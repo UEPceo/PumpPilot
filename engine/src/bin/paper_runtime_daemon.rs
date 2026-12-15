@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
+use pumppilot_engine::decision_funnel::{DecisionFunnel, FunnelStage};
 use pumppilot_engine::strategy::{CurveMirrorObservation, EntryAction};
 use std::env;
 use std::process::ExitCode;
@@ -1357,11 +1358,18 @@ fn process_candidate_preselection(
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
         let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
+        let mut decision_funnel = DecisionFunnel::default();
+        let mut sizing_policy_allowed = false;
+        let mut sizing_policy_json = "{\"status\":\"not_assessed\",\"allowed\":false}".to_string();
+        decision_funnel.record_stage(FunnelStage::Received);
         let curve_mirror_observation = build_curve_mirror_observation_if_valid(
             mirror_observations_valid, mint, curve_mirror, trade_event_cursor, now_ms(),
         );
         let curve_mirror_observation_json =
             curve_mirror_observation_json(curve_mirror_observation.as_ref());
+        let curve_mirror_round_trip_json = curve_mirror_round_trip_json(
+            mirror_observations_valid, mint, curve_mirror, trade_event_cursor, quote_size_lamports,
+        );
         let state = json_field(object, "state").ok_or("candidate_missing_state")?;
         let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
             .parse::<u8>().map_err(|_| "candidate_invalid_score")?;
@@ -1436,6 +1444,7 @@ fn process_candidate_preselection(
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
             let (adapter_status, decision_json, pumpswap_assessment_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
                 Ok(mut build) => {
+                    decision_funnel.record_stage(FunnelStage::EvidenceValidated);
                     // Attach confirmed CurveMirror state as provenance only. It is
                     // deliberately excluded from every strategy gate and quote model.
                     build.input.curve_mirror_observation = curve_mirror_observation.clone();
@@ -1484,6 +1493,7 @@ fn process_candidate_preselection(
                     // The builder's missing-evidence gate is authoritative. Never bypass it
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let base_decision = build.evaluate();
+                    decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
                     let decision = if matches!(
                         base_decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1524,6 +1534,7 @@ fn process_candidate_preselection(
                         (base_decision, "null".to_string())
                     };
                     let (mut decision, flow_json) = decision;
+                    for reason in &decision.reasons { decision_funnel.record_blocker(reason); }
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1572,8 +1583,12 @@ fn process_candidate_preselection(
                     // This path creates no PAPER fill or position.
                     // A localnet intent is eligible only after PumpSwap economics
                     // are assessed on the exact route the runner will use.
+                    if quote_assessment_json.contains("\"quote_model_eligible\":true") {
+                        decision_funnel.record_stage(FunnelStage::QuoteValidated);
+                    }
                     let mut pumpswap_assessment_json =
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
+                    let mut pumpswap_cost_fraction = None;
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1610,6 +1625,7 @@ fn process_candidate_preselection(
                                         route_binding.reason,
                                     );
                                 } else {
+                                    pumpswap_cost_fraction = assessment.round_trip_cost_fraction;
                                     let cost = assessment.round_trip_cost_fraction
                                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
                                     let stressed = assessment.stressed_net_return_pct
@@ -1631,6 +1647,129 @@ fn process_candidate_preselection(
                                 // validated Pump bonding-curve route can still be considered.
                                 pumpswap_assessment_json =
                                     "{\"status\":\"round_trip_quote_model_gate_closed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
+                            }
+                        }
+                    }
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
+                        let available_exposure_sol = (
+                            build.input.account.max_exposure_sol
+                                - build.input.account.current_exposure_sol
+                        ).max(0.0);
+                        let max_position_sol = decision.estimated_position_sol
+                            .min(build.input.account.max_position_sol)
+                            .min(available_exposure_sol)
+                            .min(quote_capacity_sol);
+                        if decision.action == pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                            || decision.research_mode
+                        {
+                            // Research entries are explicit exploration, not validated
+                            // edge. They still require a measured admissible quote and
+                            // are capped by the same account risk budget and exact quote size.
+                            match pumpswap_cost_fraction {
+                                Some(all_in_cost) if all_in_cost.is_finite() && all_in_cost >= 0.0 => {
+                                    let result = pumppilot_engine::sizing_policy::size_research_only(
+                                        pumppilot_engine::sizing_policy::ResearchSizingInput {
+                                            equity_sol: build.input.account.equity_sol,
+                                            risk_fraction: build.input.account.risk_fraction,
+                                            stop_loss_fraction: build.input.account.stop_distance_fraction,
+                                            max_position_sol,
+                                            minimum_notional_sol: quote_capacity_sol,
+                                        }
+                                    );
+                                    if result.allowed {
+                                        sizing_policy_allowed = true;
+                                        decision.estimated_position_sol = result.notional_sol;
+                                        decision.reasons.push("paper_research_risk_sized");
+                                        sizing_policy_json = format!(
+                                            "{{\"status\":\"research_only\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"all_in_round_trip_cost_fraction\":{},\"validated_edge_claimed\":false}}",
+                                            result.notional_sol, result.risk_cap_sol, all_in_cost
+                                        );
+                                        decision_funnel.record_stage(FunnelStage::SizingAccepted);
+                                    } else {
+                                        decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                        decision.estimated_position_sol = 0.0;
+                                        decision.research_mode = false;
+                                        decision.reasons.push("paper_research_minimum_notional_or_risk_cap_failed");
+                                        sizing_policy_json = format!(
+                                            "{{\"status\":\"blocked\",\"allowed\":false,\"mode\":\"research_only\",\"reason\":\"{:?}\",\"risk_cap_sol\":{},\"minimum_notional_sol\":{}}}",
+                                            result.reject, result.risk_cap_sol, quote_capacity_sol
+                                        );
+                                        decision_funnel.record_blocker("paper_research_minimum_notional_or_risk_cap_failed");
+                                    }
+                                }
+                                _ => {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_research_quote_cost_incomplete");
+                                    sizing_policy_json = "{\"status\":\"blocked\",\"allowed\":false,\"mode\":\"research_only\",\"reason\":\"exact_pumpswap_cost_missing\"}".into();
+                                    decision_funnel.record_blocker("paper_research_quote_cost_incomplete");
+                                }
+                            }
+                        } else {
+                            let sizing = match (
+                                pumpswap_cost_fraction,
+                                build.input.execution.expected_gross_edge_fraction,
+                                build.input.execution.minimum_net_edge_fraction,
+                            ) {
+                                (Some(all_in_cost), Some(gross_edge), Some(buffer)) => {
+                                    Some(pumppilot_engine::sizing_policy::size(
+                                        pumppilot_engine::sizing_policy::SizingInput {
+                                            equity_sol: build.input.account.equity_sol,
+                                            risk_fraction: build.input.account.risk_fraction,
+                                            stop_loss_fraction: build.input.account.stop_distance_fraction,
+                                            gross_edge_fraction: gross_edge,
+                                            // This assessment already includes route loss,
+                                            // protocol/creator/network/priority costs and
+                                            // slippage at the exact quote size; do not double count.
+                                            variable_round_trip_cost_fraction: all_in_cost,
+                                            fixed_round_trip_cost_sol: 0.0,
+                                            uncertainty_buffer_fraction: buffer,
+                                            max_position_sol,
+                                            minimum_notional_sol: quote_capacity_sol,
+                                        }
+                                    ))
+                                }
+                                _ => None,
+                            };
+                            match sizing {
+                                Some(result) if result.allowed => {
+                                    sizing_policy_allowed = true;
+                                    decision.estimated_position_sol = result.notional_sol;
+                                    decision.reasons.push("paper_cost_aware_sizing_applied");
+                                    sizing_policy_json = format!(
+                                        "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"minimum_notional_sol\":{}}}",
+                                        result.notional_sol, result.break_even_gross_edge_fraction,
+                                        result.expected_net_edge_fraction, result.estimated_net_edge_sol,
+                                        quote_capacity_sol
+                                    );
+                                    decision_funnel.record_stage(FunnelStage::SizingAccepted);
+                                }
+                                Some(result) => {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_cost_aware_sizing_rejected");
+                                    sizing_policy_json = format!(
+                                        "{{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"{:?}\",\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"minimum_notional_sol\":{}}}",
+                                        result.reject, result.break_even_gross_edge_fraction,
+                                        result.expected_net_edge_fraction, quote_capacity_sol
+                                    );
+                                    decision_funnel.record_blocker("paper_cost_aware_sizing_rejected");
+                                }
+                                None => {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_cost_aware_sizing_evidence_incomplete");
+                                    sizing_policy_json = "{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"exact_pumpswap_cost_or_strategy_edge_missing\"}".into();
+                                    decision_funnel.record_blocker("paper_cost_aware_sizing_evidence_incomplete");
+                                }
                             }
                         }
                     }
@@ -1714,10 +1853,14 @@ fn process_candidate_preselection(
         } else {
             (false, "{\"status\":\"not_applicable\",\"mark_to_market_used\":false}".to_string())
         };
+        if paper_risk_budget_allowed { decision_funnel.record_stage(FunnelStage::RiskBudgetPassed); }
+        else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
+        let decision_funnel_json = decision_funnel.snapshot_json();
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{}}}",
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{}}}",
             candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote,
-            paper_risk_budget_json, curve_mirror_observation_json
+            paper_risk_budget_json, curve_mirror_observation_json, curve_mirror_round_trip_json,
+            decision_funnel_json, sizing_policy_json
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
@@ -1725,16 +1868,16 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
-            curve_mirror_observation_json, paper_entry_submitted
+            curve_mirror_observation_json, curve_mirror_round_trip_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
-        let entry_candidate = paper_risk_budget_allowed && pumpswap_localnet_intent_eligible(
+        let entry_candidate = paper_risk_budget_allowed && sizing_policy_allowed && pumpswap_localnet_intent_eligible(
             &decision_json, &pumpswap_assessment_json,
         );
         // Strategy observations are not fills. Persist the final decision first,
@@ -1769,7 +1912,7 @@ fn process_candidate_preselection(
         // Pump curve is evaluated independently and remains a safe fallback
         // when PumpSwap economics or route identity do not pass. Prefer a
         // valid PumpSwap intent when both venues are independently eligible.
-        if paper_risk_budget_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
+        if paper_risk_budget_allowed && sizing_policy_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
             match pump_curve_localnet_assessment(pumpfun_curve_quote, now_ms()) {
                 Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
                     client.record_localnet_candidate_intent(
@@ -2362,6 +2505,14 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn runtime_wakeup_classifies_only_exact_known_messages() {
+        assert_eq!(classify_runtime_wakeup(b"candidate_queue_committed"), (true, false));
+        assert_eq!(classify_runtime_wakeup(b"confirmed_trade_events_committed"), (false, true));
+        assert_eq!(classify_runtime_wakeup(b"candidate_queue_committed\0"), (false, false));
+        assert_eq!(classify_runtime_wakeup(b"unknown"), (false, false));
+    }
+
+    #[test]
     fn position_token_amount_conversion_requires_exact_representable_raw_quantity() {
         assert_eq!(exact_token_amount_raw(1.25, 6).unwrap(), 1_250_000);
         // A 25% adaptive reduction quotes the same 25% quantity that close() records.
@@ -2730,6 +2881,14 @@ mod bounded_shutdown_tests {
 }
 
 
+fn classify_runtime_wakeup(payload: &[u8]) -> (bool, bool) {
+    (
+        payload == b"candidate_queue_committed",
+        payload == b"confirmed_trade_events_committed",
+    )
+}
+
+
 fn load_candidate_wakeup_socket() -> Result<Option<UdpSocket>, String> {
     let raw = env::var("PAPER_RUNTIME_WAKEUP_ENABLED")
         .unwrap_or_else(|_| "false".into()).trim().to_ascii_lowercase();
@@ -3003,6 +3162,35 @@ fn build_curve_mirror_observation(
     })
 }
 
+fn curve_mirror_round_trip_json(
+    valid: bool, mint: &str, mirror: &CurveMirror,
+    cursor: Option<(u64, u64, u32)>, input_lamports: u64,
+) -> String {
+    if !valid { return "null".into(); }
+    let Ok(mint_bytes) = decode_base58_pubkey(mint) else { return "null".into(); };
+    let Some(state) = mirror.get(&mint_bytes) else { return "null".into(); };
+    let Some(current_feed_slot) = cursor.map(|value| value.0) else { return "null".into(); };
+    let Some(age_slots) = current_feed_slot.checked_sub(state.slot) else {
+        return "{\"status\":\"slot_order_invalid\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    };
+    if age_slots > 32 {
+        return format!(
+            "{{\"status\":\"stale\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"execution_ready\":false,\"indicative_only\":true}}",
+            state.slot, current_feed_slot, age_slots
+        );
+    }
+    let Ok(quote) = mirror.indicative_round_trip(&mint_bytes, input_lamports) else {
+        return "{\"status\":\"unavailable\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    };
+    format!(
+        "{{\"status\":\"indicative\",\"source\":\"confirmed_dual_provider_curve_mirror\",\"mint\":\"{}\",\"signature\":\"{}\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"input_lamports\":{},\"tokens_out_raw\":{},\"gross_sell_lamports\":{},\"net_sell_lamports\":{},\"buy_fee_lamports\":{},\"sell_fee_lamports\":{},\"observed_fee_cost_bps\":{},\"fee_basis_points\":{},\"creator_fee_basis_points\":{},\"block0_fee_complete\":false,\"token_transfer_fee_complete\":false,\"network_costs_complete\":false,\"cash_requirements_complete\":false,\"simulation_complete\":false,\"execution_ready\":false,\"indicative_only\":true}}",
+        mint, state.signature, state.slot, current_feed_slot, age_slots, quote.input_lamports,
+        quote.tokens_out_raw, quote.gross_sell_lamports, quote.net_sell_lamports,
+        quote.buy_fee_lamports, quote.sell_fee_lamports, quote.round_trip_cost_bps,
+        state.fee_basis_points, state.creator_fee_basis_points,
+    )
+}
+
 fn curve_mirror_observation_json(observation: Option<&CurveMirrorObservation>) -> String {
     let Some(value) = observation else { return "null".into(); };
     format!(
@@ -3208,6 +3396,7 @@ fn run() -> Result<(), String> {
     loop {
         let wait = next_maintenance.saturating_duration_since(Instant::now());
         let mut candidate_wakeup = false;
+        let mut trade_event_wakeup = false;
         if let Some(socket) = wakeup_socket.as_ref() {
             socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))
                 .map_err(|error| format!("paper_runtime_wakeup_timeout_config_failed:{error}"))?;
@@ -3215,25 +3404,54 @@ fn run() -> Result<(), String> {
             match socket.recv_from(&mut buffer) {
                 Ok((length, peer)) => {
                     let private_peer = matches!(peer.ip(), IpAddr::V4(address) if address.is_private());
-                    candidate_wakeup = private_peer && &buffer[..length] == b"candidate_queue_committed";
+                    if private_peer {
+                        (candidate_wakeup, trade_event_wakeup) = classify_runtime_wakeup(&buffer[..length]);
+                    }
                 }
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                 Err(error) => eprintln!("paper_runtime_wakeup_receive_degraded={}", error.kind()),
             }
         } else { thread::sleep(wait); }
         let maintenance_due = Instant::now() >= next_maintenance;
-        if candidate_wakeup && !maintenance_due
+        if (candidate_wakeup || trade_event_wakeup) && !maintenance_due
             && last_candidate_wakeup.elapsed() >= Duration::from_secs(1)
         {
-            // Advisory fast path only: durable queue read and candidate observations.
-            // No reconciliation, learner refresh, position or exit-quote work.
+            // Durable Postgres/API remains authoritative. A confirmed TradeEvent
+            // notification only accelerates the normal keyset sync; gaps still freeze entries.
+            if trade_event_wakeup && trade_event_feed_enabled {
+                match sync_confirmed_trade_events(
+                    &client, &account_id, &mut curve_mirror, trade_event_cursor,
+                ) {
+                    Ok((cursor, applied, blocked_gap)) => {
+                        trade_event_cursor = cursor;
+                        mirror_observations_valid = !blocked_gap;
+                        if blocked_gap {
+                            client.sync_entry_freeze(&account_id, "latch_stale")
+                                .map_err(|error| format!("trade_event_wakeup_gap_freeze_failed:{}",
+                                    safe_heartbeat_error(&error.to_string())))?;
+                        }
+                        if applied > 0 {
+                            println!("paper_runtime_trade_event_wakeup_applied events={} cursor_slot={}",
+                                applied, trade_event_cursor.map(|value| value.0).unwrap_or(0));
+                        }
+                    }
+                    Err(error) => {
+                        mirror_observations_valid = false;
+                        client.sync_entry_freeze(&account_id, "latch_stale")
+                            .map_err(|freeze_error| format!("trade_event_wakeup_freeze_failed:{}",
+                                safe_heartbeat_error(&freeze_error.to_string())))?;
+                        eprintln!("paper_runtime_trade_event_wakeup_degraded={} entries_frozen=true",
+                            safe_heartbeat_error(&error));
+                    }
+                }
+            }
             let started = Instant::now();
             match process_candidate_preselection(
                 &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
                 &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
-                Ok((count, error)) => println!("candidate_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
-                Err(error) => eprintln!("paper_runtime_candidate_wakeup_degraded={}", safe_heartbeat_error(&error)),
+                Ok((count, error)) => println!("candidate_or_trade_event_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
+                Err(error) => eprintln!("paper_runtime_wakeup_degraded={}", safe_heartbeat_error(&error)),
             }
             last_candidate_wakeup = Instant::now();
             continue;

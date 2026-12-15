@@ -39,7 +39,7 @@ from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
-from .candidate_discovery import discovery_loop
+from .candidate_discovery import discovery_loop, emit_trade_event_wakeup
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
 from .slot_coverage import run_with_pool as slot_coverage_loop
@@ -1250,9 +1250,10 @@ async def decode_and_persist(
                 # the already hydrated transaction; it makes no RPC calls and
                 # never changes decode status, PAPER fills or entry authorization.
                 try:
+                    trade_events_inserted = 0
                     if trade_events_enabled():
                         for source, transaction, observed_at, _ in decoded_views:
-                            await persist_trade_events(
+                            trade_events_inserted += await persist_trade_events(
                                 pool, source.provider_id, signature, slot,
                                 observed_at, received_at, transaction,
                                 transaction_index=(
@@ -1262,6 +1263,11 @@ async def decode_and_persist(
                                     else None
                                 ),
                             )
+                    if trade_events_inserted and emit_trade_event_wakeup(trade_events_inserted):
+                        LOG.debug(
+                            "trade_event_runtime_wakeup_sent signature=%s inserted=%s",
+                            signature[:10], trade_events_inserted,
+                        )
                 except Exception as exc:  # noqa: BLE001
                     LOG.warning(
                         "trade_event_persist_failed signature=%s error=%s",
