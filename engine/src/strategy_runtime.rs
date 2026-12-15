@@ -15,7 +15,7 @@ use crate::portfolio_allocator::{
     allocate_portfolio, paper_allocation_fraction, strategy_policy, AllocationContext,
     PortfolioState, StrategyInput as PortfolioStrategyInput, MIN_CASH_RESERVE,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Outcome of a learner-history restore: how many closed outcomes the
 /// runtime now represents, whether they came from the durable snapshot,
@@ -286,9 +286,105 @@ pub struct AdaptiveNetEdgeRuntime {
     last_edge_outcome_id: Option<u64>,
     position_controllers: HashMap<String, AdaptiveController>,
     position_state_timestamps: HashMap<String, u64>,
+    drift_monitors: HashMap<SetupKey, BucketDriftMonitor>,
 }
 
 impl AdaptiveNetEdgeRuntime {
+    fn observe_auxiliary_page(
+        &mut self,
+        outcomes: &[ClosedTradeOutcome],
+        indicator_samples: &[IndicatorTrainingSample],
+    ) -> Result<(), String> {
+        let mut ftrl = self.ftrl_learner.clone().unwrap_or_else(|| {
+            FtrlProximal::new(FtrlConfig {
+                alpha: 0.1, beta: 1.0, l1: 0.01, l2: 1.0,
+                max_features: 256, max_seen_positions: 100_000,
+            }).expect("static FTRL config is valid")
+        });
+        let mut bandit = match self.discounted_thompson.clone() {
+            Some(value) => value,
+            None => DiscountedThompson::new(30 * 24 * 60 * 60 * 1000)
+                .map_err(|error| format!("thompson_init:{error:?}"))?,
+        };
+        let mut drift = self.drift_monitors.clone();
+        let mut seen_ftrl = HashSet::new();
+        for sample in indicator_samples.iter().filter(|sample| sample.key.setup != 0) {
+            if !seen_ftrl.insert(sample.position_id.clone()) { continue; }
+            let entry_features = sample.values.iter().enumerate().map(|(index, value)| FtrlFeature {
+                hash: hash_feature(&format!("indicator_v1_{index}")),
+                value: *value,
+                observed_at_ms: sample.opened_at_ms,
+            }).collect::<Vec<_>>();
+            ftrl.observe(FtrlOutcome {
+                position_id: sample.position_id.clone(),
+                opened_at_ms: sample.opened_at_ms,
+                closed_at_ms: sample.closed_at_ms,
+                net_return_fraction: sample.net_return_fraction,
+                reconciled: true,
+                entry_features,
+            }, sample.closed_at_ms).map_err(|error| format!("ftrl_closed_outcome:{error:?}"))?;
+        }
+        for outcome in outcomes {
+            bandit.update(BanditOutcome {
+                position_id: outcome.position_id.clone(),
+                key: outcome.key,
+                net_return_fraction: outcome.net_return_fraction,
+                closed_at_ms: outcome.closed_at_ms,
+                reconciled: true,
+            }, outcome.closed_at_ms).map_err(|error| format!("thompson_closed_outcome:{error:?}"))?;
+            let monitor = match drift.get_mut(&outcome.key) {
+                Some(value) => value,
+                None => {
+                    let value = BucketDriftMonitor::new(DriftConfig {
+                        delta: 0.005, threshold: 0.10, minimum_samples: 30,
+                    }).map_err(|error| format!("drift_init:{error:?}"))?;
+                    drift.insert(outcome.key, value);
+                    drift.get_mut(&outcome.key).expect("inserted drift monitor")
+                }
+            };
+            monitor.observe(&outcome.position_id, outcome.net_return_fraction, true)
+                .map_err(|error| format!("drift_closed_outcome:{error:?}"))?;
+        }
+        self.ftrl_learner = Some(ftrl);
+        self.discounted_thompson = Some(bandit);
+        self.drift_monitors = drift;
+        Ok(())
+    }
+
+    /// Auxiliary models are replayed from the append-only reconciled ledger on
+    /// startup. This is intentionally separate from the compact net-edge snapshot:
+    /// no auxiliary model can be restored without validating its full source history.
+    fn rebuild_auxiliary_history(
+        &mut self, client: &PaperLedgerClient, account_id: &str,
+    ) -> Result<(), String> {
+        self.ftrl_learner = None;
+        self.discounted_thompson = None;
+        self.drift_monitors.clear();
+        let mut after = None;
+        loop {
+            let page = client.edge_history_page(account_id, after, 500)
+                .map_err(|error| format!("auxiliary_learner_history_fetch:{error}"))?;
+            if let (Some(next), Some(previous)) = (page.next_cursor, after) {
+                if next <= previous { return Err("auxiliary_learner_cursor_not_advancing".into()); }
+            }
+            let count = page.outcomes.len();
+            self.observe_auxiliary_page(&page.outcomes, &page.indicator_samples)?;
+            after = page.next_cursor;
+            if !page.has_more { break; }
+            if count == 0 { return Err("auxiliary_learner_empty_nonterminal_page".into()); }
+        }
+        Ok(())
+    }
+
+    /// Read-only diagnostics; these learners never participate in entry authorization.
+    pub fn auxiliary_learner_counts(&self) -> (u64, usize, usize) {
+        (
+            self.ftrl_learner.as_ref().map(FtrlProximal::sample_count).unwrap_or(0),
+            self.discounted_thompson.as_ref().map(DiscountedThompson::unique_positions).unwrap_or(0),
+            self.drift_monitors.len(),
+        )
+    }
+
     /// Gross edge for one setup bucket from this runtime's closed-trade
     /// learner: `Some(HAC 95% LCB)` only when the bucket is
     /// `AllowValidated`, `None` otherwise. See `learner_edge_for`.
@@ -413,44 +509,42 @@ impl AdaptiveNetEdgeRuntime {
         let snapshot_state = client.learner_snapshot(account_id).ok().and_then(|snapshot| {
             let mut candidate = AdaptiveNetEdgeRuntime::default();
             candidate.restore_snapshot_json(&snapshot.snapshot_json).ok()?;
-            if candidate.last_edge_outcome_id != snapshot.last_edge_outcome_id {
-                return None;
-            }
-            if candidate.learner.recorded_count() != snapshot.recorded_count {
+            if candidate.last_edge_outcome_id != snapshot.last_edge_outcome_id
+                || candidate.learner.recorded_count() != snapshot.recorded_count {
                 return None;
             }
             Some(candidate)
         });
-        if let Some(candidate) = snapshot_state {
+        let outcome = if let Some(candidate) = snapshot_state {
             self.learner = candidate.learner;
             self.indicator_learner = candidate.indicator_learner;
             self.last_edge_outcome_id = candidate.last_edge_outcome_id;
             let restored = self.learner.recorded_count();
-            return match self.refresh_learner_history(client, account_id) {
-                Ok(added) => Ok(LearnerRestoreOutcome {
+            match self.refresh_learner_history(client, account_id) {
+                Ok(added) => LearnerRestoreOutcome {
                     restored_count: restored + added,
                     used_snapshot: true,
                     refreshed_after_snapshot: added,
-                }),
+                },
                 Err(_) => {
-                    // The snapshot itself was valid; only the catch-up
-                    // failed. Replay from scratch rather than leaving the
-                    // runtime on a stale snapshot.
                     let total = self.restore_learner_history(client, account_id)?;
-                    Ok(LearnerRestoreOutcome {
+                    LearnerRestoreOutcome {
                         restored_count: total,
                         used_snapshot: false,
                         refreshed_after_snapshot: 0,
-                    })
+                    }
                 }
-            };
-        }
-        let total = self.restore_learner_history(client, account_id)?;
-        Ok(LearnerRestoreOutcome {
-            restored_count: total,
-            used_snapshot: false,
-            refreshed_after_snapshot: 0,
-        })
+            }
+        } else {
+            let total = self.restore_learner_history(client, account_id)?;
+            LearnerRestoreOutcome {
+                restored_count: total,
+                used_snapshot: false,
+                refreshed_after_snapshot: 0,
+            }
+        };
+        self.rebuild_auxiliary_history(client, account_id)?;
+        Ok(outcome)
     }
 
     /// Rebuild learner state from every page of the reconciled PostgreSQL fill ledger.
