@@ -2932,7 +2932,11 @@ async def internal_paper_exit_engine_state(request: web.Request) -> web.Response
                       first_buy.effective_price::text AS fill_entry_price,
                       COALESCE(s.entry_price,first_buy.effective_price)::text AS entry_price,
                       COALESCE(s.peak_price,first_buy.effective_price)::text AS peak_price,
-                      COALESCE(s.first_take_profit_taken,FALSE) AS first_take_profit_taken,
+                      (COALESCE(s.first_take_profit_taken,FALSE) OR EXISTS (
+                        SELECT 1 FROM paper_fills tp
+                        WHERE tp.position_id=p.position_id AND tp.side='sell'
+                          AND tp.exit_reason='take_profit'
+                      )) AS first_take_profit_taken,
                       COALESCE(s.observed_at_ms,0) AS observed_at_ms,
                       COALESCE(s.version,0) AS version
                FROM paper_positions p
