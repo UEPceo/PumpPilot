@@ -2388,7 +2388,7 @@ fn persist_and_apply_market_directives(
         if let Some(position) = book.position(&position_id).cloned().filter(|position| !position.closed) {
             match execute_exit_engine_if_ready(
                 client, account_id, book, &position, fresh_sell_quote.as_ref(),
-                context.onchain_creator_sold_60s == Some(true),
+                context.onchain_evidence_fresh && context.onchain_creator_sold_60s == Some(true),
             ) {
                 Ok(true) => {
                     directives_written += 1;
