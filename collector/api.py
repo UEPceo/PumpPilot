@@ -3050,8 +3050,10 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         rows = await conn.fetch(
             """SELECT o.outcome_id,o.position_id,o.regime,o.setup,o.net_return_fraction,o.indicator_features,
                       s.profit_score,s.grade AS profit_grade,
-                      (EXTRACT(EPOCH FROM o.closed_at)*1000)::BIGINT AS closed_at_ms
+                      (EXTRACT(EPOCH FROM o.closed_at)*1000)::BIGINT AS closed_at_ms,
+                      (EXTRACT(EPOCH FROM p.opened_at)*1000)::BIGINT AS opened_at_ms
                FROM paper_edge_outcomes o
+               JOIN paper_positions p ON p.position_id=o.position_id AND p.account_id=o.account_id AND p.status='closed'
                LEFT JOIN paper_trade_scores s ON s.position_id=o.position_id
                WHERE o.account_id=$1 AND o.outcome_id>$2
                ORDER BY outcome_id
@@ -3075,6 +3077,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "profit_score": row["profit_score"],
             "profit_grade": row["profit_grade"],
             "closed_at_ms": row["closed_at_ms"],
+            "opened_at_ms": row["opened_at_ms"],
             "indicator_features": (json.loads(row["indicator_features"])
                 if isinstance(row["indicator_features"], str) else row["indicator_features"]),
         } for row in page],
