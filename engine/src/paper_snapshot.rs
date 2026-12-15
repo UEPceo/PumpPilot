@@ -1782,7 +1782,7 @@ mod tests {
         assert!(parse_jupiter_position_exit_quote(&mismatch).is_err());
         let incomplete_fees = body.replace("\"network_fees_complete\":true", "\"network_fees_complete\":false");
         assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
-        let missing_jito = body.replace(",\\\"jito_tip_lamports\\\":0", "");
+        let missing_jito = body.replace("jito_tip_lamports", "missing_jito_tip_lamports");
         assert!(parse_jupiter_position_exit_quote(&missing_jito).is_err());
     }
 
