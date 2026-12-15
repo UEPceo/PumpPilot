@@ -27,6 +27,47 @@ The concurrency unit test verifies that duplicate mints are fetched once and tha
 
 The polling interval remains 15 seconds by default. It is a monitoring cadence, not a transaction execution delay. Do not interpret DEX Screener context as an executable quote or as a sell permission.
 
+## Collector -> daemon synchronization latency
+
+Synchronization between the collector and the PAPER daemon goes through
+Postgres plus the internal HTTP API; that durable path is authoritative.
+Three cadences bound how quickly committed collector work reaches the
+daemon, and none of them changes any decision or gate:
+
+- **Maintenance cycle** (`PAPER_RECONCILE_INTERVAL_SECONDS`, default 15 s,
+  valid 5-300 s): reconciles the persisted book, refreshes learner history,
+  syncs the TradeEvent feed when enabled, and processes
+  candidates/positions. The default is deliberately not lowered: each
+  cycle is internal API/Postgres work, so a faster default would multiply
+  that load for every deployment. The wakeup path below is the low-latency
+  route; a faster maintenance poll is an operator choice with measured
+  headroom, not a new default.
+- **UDP wakeup** (`PAPER_RUNTIME_WAKEUP_ENABLED`, default `false`): the
+  collector emits an advisory datagram after each committed candidate batch
+  and, when the TradeEvent feed is enabled, after committed confirmed
+  TradeEvents. The daemon only accepts exact known payloads from private
+  peers and runs at most one wakeup-driven sync pass per
+  `PAPER_RUNTIME_WAKEUP_THROTTLE_MS` (default 1000 ms, valid 100-60000 ms,
+  invalid values fail closed at startup). That throttle is the anti-storm
+  bound: emission can burst per decoded transaction, while a sync pass
+  fetches candidate/strategy-input evidence over the internal API.
+  Lowering it toward 100-250 ms shortens sync latency once wakeups are
+  enabled, at proportionally more daemon cycles and API/DB load; the
+  100 ms floor caps wakeup-driven passes at 10/s.
+- **Calibration refresh** (`PAPER_CALIBRATION_REFRESH_SECONDS`, default
+  60 s, valid 15-3600 s): one internal API call, checked only inside the
+  maintenance cycle, so its effective granularity is that cycle.
+
+TradeEvent evidence defaults stay off: `COLLECTOR_PERSIST_TRADE_EVENTS`
+(collector writes decoded confirmed TradeEvents to Postgres; extra DB
+writes/storage, no extra RPC, no execution authority) and
+`PAPER_TRADE_EVENT_FEED_ENABLED` (daemon syncs that evidence into the
+CurveMirror journal; observational only, feed gaps freeze entries) both
+default `false`. Enabling them on the VPS is an explicit operator
+decision. Recommended staged order: persistence first and let evidence
+accumulate, then the daemon feed, then the UDP wakeup so syncs become
+wakeup-driven instead of waiting for the maintenance cycle.
+
 ## Next latency milestone: a real execution path
 
 Before measuring order latency, a separate paper execution adapter must model the complete path and record monotonic timestamps for:
