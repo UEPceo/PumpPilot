@@ -3503,6 +3503,11 @@ fn run() -> Result<(), String> {
             return Err(format!("startup_edge_history_recovery_failed:{}", safe_heartbeat_error(&error)));
         }
     };
+    let (ftrl_samples, thompson_samples, drift_buckets) = runtime.auxiliary_learner_counts();
+    println!(
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"auxiliary_learners_rebuilt\",\"ftrl_samples\":{},\"thompson_samples\":{},\"drift_buckets\":{},\"source\":\"reconciled_closed_ledger_replay\",\"entry_authorization_effect\":false}}",
+        ftrl_samples, thompson_samples, drift_buckets
+    );
     if let Ok(mint) = env::var("PAPER_RUNTIME_PREFLIGHT_MINT") {
         preflight_strategy_input(&client, &account_id, &book, &mut runtime, &mint)?;
         println!("P0_STRATEGY_PREFLIGHT_APPROVED mint={}", mint);
