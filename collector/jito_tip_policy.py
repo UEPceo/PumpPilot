@@ -38,6 +38,8 @@ def load_jito_tip_floor_probe_config(env=None) -> tuple[bool, float, int]:
     if raw not in {"true", "false", "1", "0"}:
         raise RuntimeError("jito_tip_floor_probe_enabled_invalid")
     enabled = raw in {"true", "1"}
+    if not enabled:
+        return False, 60.0, 3
     try:
         interval = float(env.get("JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS", "60"))
         timeout = int(env.get("JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS", "3"))

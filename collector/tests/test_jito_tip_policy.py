@@ -61,6 +61,16 @@ class JitoTipPolicyConfigTests(unittest.TestCase):
     def test_tip_floor_probe_is_disabled_by_default(self):
         self.assertEqual(load_jito_tip_floor_probe_config({}), (False, 60.0, 3))
 
+    def test_disabled_probe_ignores_unused_invalid_timing(self):
+        self.assertEqual(
+            load_jito_tip_floor_probe_config({
+                "JITO_TIP_FLOOR_PROBE_ENABLED": "false",
+                "JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS": "not-used",
+                "JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS": "not-used",
+            }),
+            (False, 60.0, 3),
+        )
+
     def test_tip_floor_probe_requires_bounded_valid_settings(self):
         self.assertEqual(
             load_jito_tip_floor_probe_config({
