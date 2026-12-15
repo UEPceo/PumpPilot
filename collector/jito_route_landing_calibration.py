@@ -28,6 +28,18 @@ def _integer(value, name, *, minimum=0):
     return parsed
 
 
+def _signed_integer(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name}_invalid")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{name}_invalid") from exc
+    if parsed != value:
+        raise ValueError(f"{name}_invalid")
+    return parsed
+
+
 def wilson_lower_bound(successes: int, trials: int, z: float = Z_95) -> float | None:
     if trials <= 0 or successes < 0 or successes > trials:
         return None
@@ -78,8 +90,8 @@ def _validate_pair(pair):
     control_tip = _integer(control.get("tip_lamports", 0), "control_tip_lamports")
     if control_tip != 0:
         raise ValueError("control_arm_must_have_zero_tip")
-    treatment_pnl = _integer(treatment.get("realized_net_pnl_lamports"), "treatment_pnl", minimum=0)
-    control_pnl = _integer(control.get("realized_net_pnl_lamports"), "control_pnl", minimum=0)
+    treatment_pnl = _signed_integer(treatment.get("realized_net_pnl_lamports"), "treatment_pnl")
+    control_pnl = _signed_integer(control.get("realized_net_pnl_lamports"), "control_pnl")
     # PnL fields exclude Jito tip; subtract the full treatment tip conservatively.
     incremental_net = treatment_pnl - tip - control_pnl
     return opportunity_id, tuple(str(treatment[field]).strip() for field in dimensions), bool(treatment["landed"]), incremental_net, tip
