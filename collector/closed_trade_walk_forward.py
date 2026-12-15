@@ -243,10 +243,15 @@ def analyze(rows, *, excluded=None):
             "minimum_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
             "pooled_selected_oos": _metrics([]),
             "folds": [], "excluded": dict(excluded or {}),
+            "latency_sensitivity": {
+                "status": "not_evaluable",
+                "reason": "The ledger does not persist quote-capture timestamps and executable market replay at delayed entry horizons.",
+            },
             "limitations": [
                 "Closed-trade ledger does not contain failed launches that never opened a position.",
                 "Unsellable/open positions are excluded from realized closed-return metrics and reported separately.",
                 "This study is PAPER ledger evidence, not mainnet execution evidence.",
+                "Counterfactual entry-delay sensitivity is not evaluated: quote-capture timestamps and replayable executable price paths are not persisted.",
             ],
         }
     folds = []
@@ -296,6 +301,10 @@ def analyze(rows, *, excluded=None):
         "pooled_selected_oos": metrics,
         "folds": folds,
         "excluded": dict(excluded or {}),
+        "latency_sensitivity": {
+            "status": "not_evaluable",
+            "reason": "The ledger does not persist quote-capture timestamps and executable market replay at delayed entry horizons.",
+        },
         "candidate_risk_cohort": summarize_candidate_risk_cohort(candidate_rows or []) if candidate_rows is not None else {
             "status": "not_loaded",
             "interpretation": "Candidate launch and sellability attrition was not supplied; no zero counts are inferred.",
@@ -305,6 +314,7 @@ def analyze(rows, *, excluded=None):
             "Positions that remain open, including potentially unsellable positions, are not treated as realized zero-return trades; they are counted as exclusions.",
             "The report cannot infer execution costs absent from the ledger. It uses persisted realized net_return_fraction only.",
             "A reported study is research evidence, not authorization to unfreeze PAPER or enable LIVE.",
+            "Counterfactual entry-delay sensitivity is not evaluated: quote-capture timestamps and replayable executable price paths are not persisted.",
         ],
     }
 
