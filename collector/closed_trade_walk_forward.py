@@ -210,6 +210,7 @@ def summarize_candidate_risk_cohort(rows):
     return {
         "status": "reported" if rows else "no_candidate_rows",
         "sample_unit": "unique_mint_from_paper_candidate_queue",
+        "scope": "global_collector_candidate_universe_not_account_specific",
         "candidate_count": counts["candidates"],
         "candidate_states": {
             key.split(":", 1)[1]: value
@@ -423,7 +424,10 @@ def main():
             except ValueError:
                 parser.error("--account-id must be a UUID")
         raw = asyncio.run(fetch_rows(account_id, since, until, args.max_rows))
-        candidate_raw = asyncio.run(fetch_candidate_rows(since, until, args.max_rows))
+        candidate_raw = (
+            load_rows_from_json(args.candidate_input_json)
+            if args.candidate_input_json else asyncio.run(fetch_candidate_rows(since, until, args.max_rows))
+        )
     report = build_report(raw, candidate_rows=candidate_raw)
     report["generated_at"] = datetime.now(timezone.utc).isoformat()
     output = Path(args.output)
