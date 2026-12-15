@@ -11,6 +11,7 @@ import asyncio
 import json
 import math
 import os
+import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -273,12 +274,18 @@ def main():
     if args.input_json:
         raw = load_rows_from_json(args.input_json)
     else:
-        raw = asyncio.run(fetch_rows(args.account_id, since, until, args.max_rows))
+        account_id = None
+        if args.account_id:
+            try:
+                account_id = uuid.UUID(args.account_id)
+            except ValueError:
+                parser.error("--account-id must be a UUID")
+        raw = asyncio.run(fetch_rows(account_id, since, until, args.max_rows))
     report = build_report(raw)
     report["generated_at"] = datetime.now(timezone.utc).isoformat()
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2, sort_keys=True, default=str) + "\\n", encoding="utf-8")
+    output.write_text(json.dumps(report, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
     print(json.dumps(report, indent=2, sort_keys=True, default=str))
     raise SystemExit(0 if report["status"] == "reported" else 3)
 
