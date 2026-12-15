@@ -1359,6 +1359,8 @@ fn process_candidate_preselection(
         let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
         let mut decision_funnel = DecisionFunnel::default();
+        let mut sizing_policy_allowed = false;
+        let mut sizing_policy_json = "{\"status\":\"not_assessed\",\"allowed\":false}".to_string();
         decision_funnel.record_stage(FunnelStage::Received);
         let curve_mirror_observation = build_curve_mirror_observation_if_valid(
             mirror_observations_valid, mint, curve_mirror, trade_event_cursor, now_ms(),
@@ -1588,6 +1590,7 @@ fn process_candidate_preselection(
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) {
+                        let mut pumpswap_cost_fraction = None;
                         let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment)> {
                             let quote = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())?;
                             if !pumpswap_quote_matches_entry_size(&quote, quote_size_lamports)
@@ -1619,6 +1622,7 @@ fn process_candidate_preselection(
                                         route_binding.reason,
                                     );
                                 } else {
+                                    pumpswap_cost_fraction = assessment.round_trip_cost_fraction;
                                     let cost = assessment.round_trip_cost_fraction
                                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
                                     let stressed = assessment.stressed_net_return_pct
@@ -1640,6 +1644,80 @@ fn process_candidate_preselection(
                                 // validated Pump bonding-curve route can still be considered.
                                 pumpswap_assessment_json =
                                     "{\"status\":\"round_trip_quote_model_gate_closed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
+                            }
+                        }
+                    }
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
+                        let available_exposure_sol = (
+                            build.input.account.max_exposure_sol
+                                - build.input.account.current_exposure_sol
+                        ).max(0.0);
+                        let max_position_sol = decision.estimated_position_sol
+                            .min(build.input.account.max_position_sol)
+                            .min(available_exposure_sol)
+                            .min(quote_capacity_sol);
+                        let sizing = match (
+                            pumpswap_cost_fraction,
+                            build.input.execution.expected_gross_edge_fraction,
+                            build.input.execution.minimum_net_edge_fraction,
+                        ) {
+                            (Some(all_in_cost), Some(gross_edge), Some(buffer)) => {
+                                Some(pumppilot_engine::sizing_policy::size(
+                                    pumppilot_engine::sizing_policy::SizingInput {
+                                        equity_sol: build.input.account.equity_sol,
+                                        risk_fraction: build.input.account.risk_fraction,
+                                        stop_loss_fraction: build.input.account.stop_distance_fraction,
+                                        gross_edge_fraction: gross_edge,
+                                        // This assessment already includes route loss,
+                                        // protocol/creator/network/priority costs and
+                                        // slippage at the exact quote size; do not double count.
+                                        variable_round_trip_cost_fraction: all_in_cost,
+                                        fixed_round_trip_cost_sol: 0.0,
+                                        uncertainty_buffer_fraction: buffer,
+                                        max_position_sol,
+                                        minimum_notional_sol: quote_capacity_sol,
+                                    }
+                                ))
+                            }
+                            _ => None,
+                        };
+                        match sizing {
+                            Some(result) if result.allowed => {
+                                sizing_policy_allowed = true;
+                                decision.estimated_position_sol = result.notional_sol;
+                                decision.reasons.push("paper_cost_aware_sizing_applied");
+                                sizing_policy_json = format!(
+                                    "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"minimum_notional_sol\":{}}}",
+                                    result.notional_sol, result.break_even_gross_edge_fraction,
+                                    result.expected_net_edge_fraction, result.estimated_net_edge_sol,
+                                    quote_capacity_sol
+                                );
+                                decision_funnel.record_stage(FunnelStage::SizingAccepted);
+                            }
+                            Some(result) => {
+                                decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                decision.estimated_position_sol = 0.0;
+                                decision.research_mode = false;
+                                decision.reasons.push("paper_cost_aware_sizing_rejected");
+                                sizing_policy_json = format!(
+                                    "{{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"{:?}\",\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"minimum_notional_sol\":{}}}",
+                                    result.reject, result.break_even_gross_edge_fraction,
+                                    result.expected_net_edge_fraction, quote_capacity_sol
+                                );
+                                decision_funnel.record_blocker("paper_cost_aware_sizing_rejected");
+                            }
+                            None => {
+                                decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                decision.estimated_position_sol = 0.0;
+                                decision.research_mode = false;
+                                decision.reasons.push("paper_cost_aware_sizing_evidence_incomplete");
+                                sizing_policy_json = "{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"exact_pumpswap_cost_or_strategy_edge_missing\"}".into();
+                                decision_funnel.record_blocker("paper_cost_aware_sizing_evidence_incomplete");
                             }
                         }
                     }
@@ -1727,9 +1805,9 @@ fn process_candidate_preselection(
         else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
         let decision_funnel_json = decision_funnel.snapshot_json();
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{}}}",
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{},\"sizing_policy\":{}}}",
             candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote,
-            paper_risk_budget_json, curve_mirror_observation_json, decision_funnel_json
+            paper_risk_budget_json, curve_mirror_observation_json, decision_funnel_json, sizing_policy_json
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
@@ -1737,16 +1815,16 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
-            curve_mirror_observation_json, decision_funnel_json, paper_entry_submitted
+            curve_mirror_observation_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
-        let entry_candidate = paper_risk_budget_allowed && pumpswap_localnet_intent_eligible(
+        let entry_candidate = paper_risk_budget_allowed && sizing_policy_allowed && pumpswap_localnet_intent_eligible(
             &decision_json, &pumpswap_assessment_json,
         );
         // Strategy observations are not fills. Persist the final decision first,
@@ -1781,7 +1859,7 @@ fn process_candidate_preselection(
         // Pump curve is evaluated independently and remains a safe fallback
         // when PumpSwap economics or route identity do not pass. Prefer a
         // valid PumpSwap intent when both venues are independently eligible.
-        if paper_risk_budget_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
+        if paper_risk_budget_allowed && sizing_policy_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
             match pump_curve_localnet_assessment(pumpfun_curve_quote, now_ms()) {
                 Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
                     client.record_localnet_candidate_intent(
