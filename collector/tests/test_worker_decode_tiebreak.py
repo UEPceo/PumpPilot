@@ -139,7 +139,8 @@ class DecodeTiebreakTests(unittest.IsolatedAsyncioTestCase):
             if "SET decode_status=$2" in sql and "WHERE id=$1" in sql
         ]
 
-    async def _run(self, conn, provider_a, providers, fetched, resolver):
+    async def _run(self, conn, provider_a, providers, fetched, resolver, attempt=3):
+        conn.fetchval_result = attempt
         received_at = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
         with (
             patch(
@@ -192,6 +193,17 @@ class DecodeTiebreakTests(unittest.IsolatedAsyncioTestCase):
         status_updates = self._status_updates(conn)
         self.assertEqual(len(status_updates), 1)
         self.assertEqual(status_updates[0][1], "pending")
+
+    async def test_early_missing_provider_does_not_spend_tiebreaker(self):
+        conn = FakeConnection()
+        provider_a, provider_b = make_providers()
+        providers = {p.provider_id: p for p in (provider_a, provider_b)}
+        transaction = make_transaction()
+        resolve_mock = await self._run(
+            conn, provider_a, providers, [(provider_a, transaction)], None, attempt=1,
+        )
+        resolve_mock.assert_not_called()
+        self.assertEqual(self._status_updates(conn)[0][1], "pending")
 
     async def test_agreeing_pair_does_not_call_tiebreaker(self):
         conn = FakeConnection()

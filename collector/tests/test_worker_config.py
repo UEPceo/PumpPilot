@@ -364,19 +364,19 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         worker._SIGNATURE_HYDRATION_CACHE.clear()
         worker._DECODE_QUEUE_ACTIVE_IDS.clear()
 
-    async def test_retries_rate_limit_then_returns_transaction(self):
+    async def test_rate_limit_defers_without_inline_sleep_or_retry(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
         session = FakeSession([
             FakeResponse(429, headers={"Retry-After": "0"}),
             FakeResponse(200, {"result": {"slot": 123}}),
         ])
+        sleep = AsyncMock()
         with patch("collector.worker._wait_for_provider_slot", new=AsyncMock()), \
-             patch("collector.worker.asyncio.sleep", new=AsyncMock()):
+             patch("collector.worker.asyncio.sleep", new=sleep):
             result = await fetch_transaction(session, provider, "signature")
-        self.assertEqual(result, {"slot": 123})
-        self.assertEqual(
-            session.requests[-1]["params"][1]["maxSupportedTransactionVersion"], 1,
-        )
+        self.assertIsNone(result)
+        self.assertEqual(len(session.requests), 1)
+        sleep.assert_not_awaited()
 
     async def test_429_sets_shared_provider_cooldown(self):
         from collector.rpc_rate_limit import _PROVIDER_RATE_STATES, record_provider_rate_limit
@@ -412,7 +412,7 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
              patch("collector.worker.asyncio.sleep", new=AsyncMock()):
             result = await fetch_transaction(session, provider, "signature")
         self.assertIsNone(result)
-        self.assertEqual(len(session.requests), 2)
+        self.assertEqual(len(session.requests), 1)
 
     async def test_null_result_is_reported_as_unindexed_and_returns_none(self):
         provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")

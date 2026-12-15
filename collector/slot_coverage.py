@@ -16,6 +16,8 @@ from typing import Any
 
 import aiohttp
 
+from .rpc_rate_limit import record_provider_rate_limit, wait_for_provider_slot
+
 LOG = logging.getLogger("pumppilot.slot_coverage")
 POLL_SECONDS = max(30, int(os.getenv("COLLECTOR_SLOT_COVERAGE_POLL_SECONDS", "60")))
 BATCH_SIZE = max(1, min(4, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "2"))))
@@ -132,8 +134,15 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int) -> dic
     }
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     try:
+        await wait_for_provider_slot(
+            provider.provider_id, priority="background", caller="slot_coverage",
+        )
         async with session.post(provider.http_url, json=request, headers=headers) as response:
             if response.status != 200:
+                if response.status == 429:
+                    record_provider_rate_limit(
+                        provider.provider_id, response.headers.get("Retry-After"),
+                    )
                 LOG.info("slot_coverage_rpc_http provider=%s status=%s slot=%s",
                          provider.provider_id, response.status, slot)
                 return None
@@ -150,6 +159,9 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int) -> dic
                 chunks.append(chunk)
         payload = json.loads(b"".join(chunks))
         if not isinstance(payload, dict) or payload.get("error"):
+            error = payload.get("error") if isinstance(payload, dict) else None
+            if isinstance(error, dict) and error.get("code") == -32005:
+                record_provider_rate_limit(provider.provider_id)
             return None
         result = payload.get("result")
         return result if isinstance(result, dict) else None
