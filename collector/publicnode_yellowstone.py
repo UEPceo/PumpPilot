@@ -489,8 +489,10 @@ class ProcessedSignalCache:
         self._expire(received)
         existing = self._items.get(signature)
         if existing is not None:
-            # Preserve the earliest observation; a signature changing slots is not correlated.
-            if existing[0] != slot:
+            # A signature must identify one slot and transaction index. Any
+            # disagreement invalidates the ephemeral correlation rather than
+            # preserving an arbitrary processed observation.
+            if existing[0] != slot or existing[1] != transaction_index:
                 self._items.pop(signature, None)
                 return
             return
