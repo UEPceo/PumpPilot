@@ -1536,7 +1536,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn strategy_evidence_read_fails_fast_on_stall_without_resending_request() {
         // Audit 2026-12-09 P2-3: the nominal timeout is a hard deadline
         // for the whole request. A 50 ms budget cannot cover a 100 ms
