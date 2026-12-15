@@ -3006,8 +3006,10 @@ async def internal_paper_exit_engine_state_update(request: web.Request) -> web.R
             if current_version != expected_version:
                 raise web.HTTPConflict(text="exit_engine_state_compare_and_swap_conflict")
             if current is not None:
-                if entry_price != current["entry_price"] or peak_price < current["peak_price"]:
+                tolerance = max(Decimal("0.000000000001"), abs(current["entry_price"]) * Decimal("0.000000001"))
+                if abs(entry_price - current["entry_price"]) > tolerance or peak_price + tolerance < current["peak_price"]:
                     raise web.HTTPConflict(text="exit_engine_price_state_regression")
+                peak_price = max(peak_price, current["peak_price"])
                 if current["first_take_profit_taken"] and not first_tp:
                     raise web.HTTPConflict(text="exit_engine_first_take_profit_cannot_reset")
                 if observed_at_ms <= current["observed_at_ms"]:
