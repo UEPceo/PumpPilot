@@ -44,7 +44,7 @@ def test_closed_trade_requires_exact_fill_reconciliation_and_outcome():
 def test_walk_forward_uses_only_training_selected_buckets_and_disjoint_oos():
     rows = []
     for index in range(600):
-        value = "0.09" if index % 2 else "0.11"
+        value = str(0.09 + ((index * 37) % 101) * 0.0002)
         row, reason = normalize_ledger_row(ledger_row(index, net=value))
         assert reason is None
         rows.append(row)
