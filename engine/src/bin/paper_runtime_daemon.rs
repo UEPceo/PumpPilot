@@ -18,7 +18,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
-use pumppilot_engine::decision_funnel::{DecisionFunnel, FunnelStage};
 use pumppilot_engine::strategy::{CurveMirrorObservation, EntryAction};
 use std::env;
 use std::process::ExitCode;
@@ -1358,8 +1357,6 @@ fn process_candidate_preselection(
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
         let candidate_result = (|| -> Result<(), String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
-        let mut decision_funnel = DecisionFunnel::default();
-        decision_funnel.record_stage(FunnelStage::Received);
         let curve_mirror_observation = build_curve_mirror_observation_if_valid(
             mirror_observations_valid, mint, curve_mirror, trade_event_cursor, now_ms(),
         );
@@ -1439,7 +1436,6 @@ fn process_candidate_preselection(
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
             let (adapter_status, decision_json, pumpswap_assessment_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
                 Ok(mut build) => {
-                    decision_funnel.record_stage(FunnelStage::EvidenceValidated);
                     // Attach confirmed CurveMirror state as provenance only. It is
                     // deliberately excluded from every strategy gate and quote model.
                     build.input.curve_mirror_observation = curve_mirror_observation.clone();
@@ -1488,7 +1484,6 @@ fn process_candidate_preselection(
                     // The builder's missing-evidence gate is authoritative. Never bypass it
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let base_decision = build.evaluate();
-                    decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
                     let decision = if matches!(
                         base_decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1529,7 +1524,6 @@ fn process_candidate_preselection(
                         (base_decision, "null".to_string())
                     };
                     let (mut decision, flow_json) = decision;
-                    for reason in &decision.reasons { decision_funnel.record_blocker(reason); }
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1578,9 +1572,6 @@ fn process_candidate_preselection(
                     // This path creates no PAPER fill or position.
                     // A localnet intent is eligible only after PumpSwap economics
                     // are assessed on the exact route the runner will use.
-                    if quote_assessment_json.contains("\"quote_model_eligible\":true") {
-                        decision_funnel.record_stage(FunnelStage::QuoteValidated);
-                    }
                     let mut pumpswap_assessment_json =
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                     if matches!(
@@ -1678,7 +1669,6 @@ fn process_candidate_preselection(
         let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json) = match evaluation {
             Ok(values) => values,
             Err(error) => {
-                decision_funnel.record_blocker("strategy_input_evaluation_failed");
                 eprintln!("paper_runtime_candidate_strategy_input_degraded mint={} error={}", &mint[..mint.len().min(10)], error);
                 let missing = ["collector_strategy_input_unavailable"];
                 (
@@ -1724,13 +1714,10 @@ fn process_candidate_preselection(
         } else {
             (false, "{\"status\":\"not_applicable\",\"mark_to_market_used\":false}".to_string())
         };
-        if paper_risk_budget_allowed { decision_funnel.record_stage(FunnelStage::RiskBudgetPassed); }
-        else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
-        let decision_funnel_json = decision_funnel.snapshot_json();
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{}}}",
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{}}}",
             candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote,
-            paper_risk_budget_json, curve_mirror_observation_json, decision_funnel_json
+            paper_risk_budget_json, curve_mirror_observation_json
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
@@ -1738,12 +1725,12 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
-            curve_mirror_observation_json, decision_funnel_json, paper_entry_submitted
+            curve_mirror_observation_json, paper_entry_submitted
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
@@ -2375,6 +2362,14 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn runtime_wakeup_classifies_only_exact_known_messages() {
+        assert_eq!(classify_runtime_wakeup(b"candidate_queue_committed"), (true, false));
+        assert_eq!(classify_runtime_wakeup(b"confirmed_trade_events_committed"), (false, true));
+        assert_eq!(classify_runtime_wakeup(b"candidate_queue_committed\0"), (false, false));
+        assert_eq!(classify_runtime_wakeup(b"unknown"), (false, false));
+    }
+
+    #[test]
     fn position_token_amount_conversion_requires_exact_representable_raw_quantity() {
         assert_eq!(exact_token_amount_raw(1.25, 6).unwrap(), 1_250_000);
         // A 25% adaptive reduction quotes the same 25% quantity that close() records.
@@ -2740,6 +2735,14 @@ mod bounded_shutdown_tests {
         assert!(observation_cycle_limit(2, 4).is_err());
         assert!(observation_cycle_limit(2, 301).is_err());
     }
+}
+
+
+fn classify_runtime_wakeup(payload: &[u8]) -> (bool, bool) {
+    (
+        payload == b"candidate_queue_committed",
+        payload == b"confirmed_trade_events_committed",
+    )
 }
 
 
@@ -3221,6 +3224,7 @@ fn run() -> Result<(), String> {
     loop {
         let wait = next_maintenance.saturating_duration_since(Instant::now());
         let mut candidate_wakeup = false;
+        let mut trade_event_wakeup = false;
         if let Some(socket) = wakeup_socket.as_ref() {
             socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))
                 .map_err(|error| format!("paper_runtime_wakeup_timeout_config_failed:{error}"))?;
@@ -3228,25 +3232,54 @@ fn run() -> Result<(), String> {
             match socket.recv_from(&mut buffer) {
                 Ok((length, peer)) => {
                     let private_peer = matches!(peer.ip(), IpAddr::V4(address) if address.is_private());
-                    candidate_wakeup = private_peer && &buffer[..length] == b"candidate_queue_committed";
+                    if private_peer {
+                        (candidate_wakeup, trade_event_wakeup) = classify_runtime_wakeup(&buffer[..length]);
+                    }
                 }
                 Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
                 Err(error) => eprintln!("paper_runtime_wakeup_receive_degraded={}", error.kind()),
             }
         } else { thread::sleep(wait); }
         let maintenance_due = Instant::now() >= next_maintenance;
-        if candidate_wakeup && !maintenance_due
+        if (candidate_wakeup || trade_event_wakeup) && !maintenance_due
             && last_candidate_wakeup.elapsed() >= Duration::from_secs(1)
         {
-            // Advisory fast path only: durable queue read and candidate observations.
-            // No reconciliation, learner refresh, position or exit-quote work.
+            // Durable Postgres/API remains authoritative. A confirmed TradeEvent
+            // notification only accelerates the normal keyset sync; gaps still freeze entries.
+            if trade_event_wakeup && trade_event_feed_enabled {
+                match sync_confirmed_trade_events(
+                    &client, &account_id, &mut curve_mirror, trade_event_cursor,
+                ) {
+                    Ok((cursor, applied, blocked_gap)) => {
+                        trade_event_cursor = cursor;
+                        mirror_observations_valid = !blocked_gap;
+                        if blocked_gap {
+                            client.sync_entry_freeze(&account_id, "latch_stale")
+                                .map_err(|error| format!("trade_event_wakeup_gap_freeze_failed:{}",
+                                    safe_heartbeat_error(&error.to_string())))?;
+                        }
+                        if applied > 0 {
+                            println!("paper_runtime_trade_event_wakeup_applied events={} cursor_slot={}",
+                                applied, trade_event_cursor.map(|value| value.0).unwrap_or(0));
+                        }
+                    }
+                    Err(error) => {
+                        mirror_observations_valid = false;
+                        client.sync_entry_freeze(&account_id, "latch_stale")
+                            .map_err(|freeze_error| format!("trade_event_wakeup_freeze_failed:{}",
+                                safe_heartbeat_error(&freeze_error.to_string())))?;
+                        eprintln!("paper_runtime_trade_event_wakeup_degraded={} entries_frozen=true",
+                            safe_heartbeat_error(&error));
+                    }
+                }
+            }
             let started = Instant::now();
             match process_candidate_preselection(
                 &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
                 &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
-                Ok((count, error)) => println!("candidate_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
-                Err(error) => eprintln!("paper_runtime_candidate_wakeup_degraded={}", safe_heartbeat_error(&error)),
+                Ok((count, error)) => println!("candidate_or_trade_event_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
+                Err(error) => eprintln!("paper_runtime_wakeup_degraded={}", safe_heartbeat_error(&error)),
             }
             last_candidate_wakeup = Instant::now();
             continue;

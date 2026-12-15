@@ -2,8 +2,36 @@ import unittest
 
 from collector.candidate_discovery import (
     assess_candidate, is_candidate_mint, block_stale_quote_asset_candidates,
-    expire_stale_candidates, emit_candidate_wakeup,
+    expire_stale_candidates, emit_candidate_wakeup, emit_trade_event_wakeup,
 )
+
+
+class TradeEventWakeupTests(unittest.TestCase):
+    def test_wakeup_requires_both_runtime_and_confirmed_feed_flags(self):
+        calls = []
+        class FakeSocket:
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def setblocking(self, value): calls.append(("blocking", value))
+            def sendto(self, payload, address): calls.append((payload, address))
+        def factory(*args): return FakeSocket()
+        base = {
+            "PAPER_RUNTIME_WAKEUP_ENABLED": "true",
+            "PAPER_RUNTIME_WAKEUP_HOST": "paper-runtime",
+            "PAPER_RUNTIME_WAKEUP_PORT": "8091",
+        }
+        self.assertFalse(emit_trade_event_wakeup(1, environ=base, socket_factory=factory))
+        enabled = {**base, "PAPER_TRADE_EVENT_FEED_ENABLED": "true"}
+        self.assertTrue(emit_trade_event_wakeup(2, environ=enabled, socket_factory=factory))
+        self.assertIn((b"confirmed_trade_events_committed", ("paper-runtime", 8091)), calls)
+
+    def test_wakeup_is_disabled_for_zero_count_or_invalid_flags(self):
+        env = {
+            "PAPER_RUNTIME_WAKEUP_ENABLED": "true",
+            "PAPER_TRADE_EVENT_FEED_ENABLED": "true",
+        }
+        self.assertFalse(emit_trade_event_wakeup(0, environ=env))
+        self.assertFalse(emit_trade_event_wakeup(1, environ={**env, "PAPER_RUNTIME_WAKEUP_ENABLED": "yes"}))
 
 
 class CandidateDiscoveryTests(unittest.TestCase):
