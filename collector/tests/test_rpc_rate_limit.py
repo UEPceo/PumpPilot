@@ -8,6 +8,9 @@ from collector.rpc_rate_limit import (
     provider_id_for_url,
     record_provider_rate_limit,
     provider_rate_metrics_snapshot,
+    validate_provider_rate_limit_config,
+    _429_cooldown_seconds,
+    _background_max_defer_seconds,
     _minimum_interval_seconds,
     wait_for_provider_slot,
 )
@@ -180,6 +183,40 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict("os.environ", env, clear=True):
             with self.assertRaises(ValueError):
                 await wait_for_provider_slot("helius")
+
+    async def test_code_defaults_match_deployed_compose_values(self):
+        # Outside Compose the defaults must not multiply the request rate
+        # against free providers: 1.5 s pacing, 60 s 429 cooldown, 5 s
+        # background defer, exactly as deployment/.env.example ships.
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(_minimum_interval_seconds("helius"), 1.5)
+            self.assertEqual(_429_cooldown_seconds(), 60.0)
+            self.assertEqual(_background_max_defer_seconds(), 5.0)
+            validate_provider_rate_limit_config()
+
+    async def test_429_events_are_counted_and_reset_with_snapshot(self):
+        with patch.dict("os.environ", {}, clear=True):
+            record_provider_rate_limit("helius")
+            record_provider_rate_limit("helius", "120")
+            snapshot = provider_rate_metrics_snapshot(reset=True)[0]
+            self.assertEqual(snapshot["rate_limit_429_events"], 2)
+            self.assertEqual(
+                provider_rate_metrics_snapshot()[0]["rate_limit_429_events"], 0
+            )
+
+    async def test_invalid_cooldown_and_defer_fail_closed(self):
+        for env in (
+            {"COLLECTOR_RPC_429_COOLDOWN_SECONDS": "soon"},
+            {"COLLECTOR_RPC_429_COOLDOWN_SECONDS": "0"},
+            {"COLLECTOR_RPC_429_COOLDOWN_SECONDS": "7200"},
+            {"COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "soon"},
+            {"COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "-1"},
+            {"COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "600"},
+        ):
+            with self.subTest(env=env):
+                with patch.dict("os.environ", env, clear=True):
+                    with self.assertRaises(ValueError):
+                        validate_provider_rate_limit_config()
 
 
 if __name__ == "__main__":
