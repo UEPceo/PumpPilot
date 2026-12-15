@@ -5,7 +5,7 @@ import json
 
 from collector.jito_tip_policy import (
     JitoTipPolicyError, fetch_jito_tip_floor, load_jito_tip_floor_probe_config,
-    parse_jito_tip_floor_payload, plan_jito_tip,
+    parse_jito_tip_floor_payload, persist_jito_tip_floor_snapshot, plan_jito_tip,
 )
 
 NOW = datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc)
@@ -57,6 +57,36 @@ class _FakeSession:
         return _FakeResponse(self.raw, self.status)
 
 
+class _FakeConnection:
+    def __init__(self):
+        self.query = None
+        self.args = None
+
+    async def execute(self, query, *args):
+        self.query = query
+        self.args = args
+        return "INSERT 0 1"
+
+
+class _FakeAcquire:
+    def __init__(self, connection):
+        self.connection = connection
+
+    async def __aenter__(self):
+        return self.connection
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakePool:
+    def __init__(self):
+        self.connection = _FakeConnection()
+
+    def acquire(self):
+        return _FakeAcquire(self.connection)
+
+
 class JitoTipPolicyConfigTests(unittest.TestCase):
     def test_tip_floor_probe_is_disabled_by_default(self):
         self.assertEqual(load_jito_tip_floor_probe_config({}), (False, 60.0, 3))
@@ -90,6 +120,21 @@ class JitoTipPolicyConfigTests(unittest.TestCase):
 
 
 class JitoTipFloorTests(unittest.TestCase):
+    def test_persists_validated_tip_floor_snapshot_idempotently(self):
+        import asyncio
+        snapshot = parse_jito_tip_floor_payload(payload(), now=NOW)
+        pool = _FakePool()
+        asyncio.run(persist_jito_tip_floor_snapshot(pool, snapshot))
+        self.assertIn("ON CONFLICT(observed_at) DO NOTHING", pool.connection.query)
+        self.assertEqual(pool.connection.args[1:], (10_000, 20_000, 50_000, 100_000, 200_000, 18_000))
+
+    def test_refuses_invalid_snapshot_before_database_write(self):
+        import asyncio
+        snapshot = parse_jito_tip_floor_payload(payload(), now=NOW)
+        snapshot.percentile_lamports["p75"] = 1
+        with self.assertRaisesRegex(JitoTipPolicyError, "snapshot_invalid"):
+            asyncio.run(persist_jito_tip_floor_snapshot(_FakePool(), snapshot))
+
     def test_fetches_bounded_live_rest_payload(self):
         session = _FakeSession(json.dumps(payload()).encode())
         import asyncio

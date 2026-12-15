@@ -175,6 +175,36 @@ def parse_jito_tip_floor_payload(
     return JitoTipFloorSnapshot(observed_at, values, ema)
 
 
+async def persist_jito_tip_floor_snapshot(pool: Any, snapshot: JitoTipFloorSnapshot) -> None:
+    """Persist one validated public tip-floor observation idempotently.
+
+    These observations are descriptive market data only. Callers must not use
+    them as route-specific landing probabilities or as an executable tip plan.
+    """
+    if not isinstance(snapshot, JitoTipFloorSnapshot):
+        raise JitoTipPolicyError("tip_floor_snapshot_invalid")
+    values = snapshot.percentile_lamports
+    ordered = [values.get(key) for key in ("p25", "p50", "p75", "p95", "p99")]
+    if (any(isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in ordered)
+            or ordered != sorted(ordered)
+            or isinstance(snapshot.ema_p50_lamports, bool)
+            or not isinstance(snapshot.ema_p50_lamports, int)
+            or snapshot.ema_p50_lamports < 0
+            or snapshot.observed_at.tzinfo is None):
+        raise JitoTipPolicyError("tip_floor_snapshot_invalid")
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_jito_tip_floor_observations
+               (observed_at,p25_lamports,p50_lamports,p75_lamports,p95_lamports,
+                p99_lamports,ema_p50_lamports)
+               VALUES($1,$2,$3,$4,$5,$6,$7)
+               ON CONFLICT(observed_at) DO NOTHING""",
+            snapshot.observed_at,
+            values["p25"], values["p50"], values["p75"], values["p95"],
+            values["p99"], snapshot.ema_p50_lamports,
+        )
+
+
 def plan_jito_tip(
     snapshot: JitoTipFloorSnapshot,
     *,
