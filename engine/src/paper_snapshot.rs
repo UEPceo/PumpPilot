@@ -519,6 +519,8 @@ pub struct JupiterPositionExitQuote {
     pub signature_fee_lamports: u64,
     pub priority_fee_lamports: u64,
     pub rent_fee_lamports: u64,
+    /// Explicit route tip cost; None means the Jito/non-Jito transport cost is unknown.
+    pub jito_tip_lamports: Option<u64>,
     pub network_fees_complete: bool,
     pub transfer_fee_complete: bool,
     pub quote_only: bool,
@@ -1081,6 +1083,7 @@ pub fn paper_exit_quote_model_eligible(
         && quote.token_amount_raw == expected_token_amount_raw
         && quote.token_decimals <= 18
         && quote.age_ms <= 3_000
+        && quote.jito_tip_lamports.is_some()
         && quote.network_fees_complete
         && quote.transfer_fee_complete
         && quote.quote_only
@@ -1309,6 +1312,7 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
             .ok_or("exit_priority_fee_missing")?,
         rent_fee_lamports: optional_u64(sell, "rent_fee_lamports")?
             .ok_or("exit_rent_fee_missing")?,
+        jito_tip_lamports: optional_u64(sell, "jito_tip_lamports")?,
         network_fees_complete: boolean(root, "network_fees_complete")?,
         transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
         quote_only: boolean(root, "quote_only")?,
@@ -1317,6 +1321,9 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
         execution_ready: boolean(root, "execution_ready")?,
         indicative_only: boolean(root, "indicative_only")?,
     };
+    if quote.jito_tip_lamports.is_none() {
+        return Err("exit_jito_tip_cost_unknown".into());
+    }
     if quote.mint.len() < 32 || quote.mint.len() > 44
         || quote.out_amount_lamports == 0 || quote.age_ms > 3_000
         || !quote.price_impact_pct.is_finite()
