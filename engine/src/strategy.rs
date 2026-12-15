@@ -853,7 +853,7 @@ mod tests {
     fn observed_rug_risk_remains_failure_when_other_risk_evidence_is_missing() {
         let mut input = fixture();
         input.snapshot.top10_holder_pct = None;
-        input.behaviour.creator_sold_within_60s = Some(true);
+        input.rugpull.ownership.creator_sold_supply_pct_60s = Some(10.0);
         let gates = diagnose_entry_gates(&input);
         assert_eq!(
             gates.iter().find(|gate| gate.gate == "token_and_launch_risk").unwrap().state,
