@@ -7,7 +7,7 @@ use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::paper_snapshot::{field, integer_field, object, parse_json_value_large, Value};
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
-use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner, IndicatorTrainingSample, FEATURE_COUNT};
+use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner, IndicatorTrainingSample};
 use crate::ftrl_proximal::{FtrlConfig, FtrlFeature, FtrlOutcome, FtrlProximal, hash_feature};
 use crate::discounted_bandit::{DiscountedThompson, ReconciledOutcome as BanditOutcome};
 use crate::change_detector::{BucketDriftMonitor, DriftConfig};
@@ -286,7 +286,6 @@ pub struct AdaptiveNetEdgeRuntime {
     last_edge_outcome_id: Option<u64>,
     position_controllers: HashMap<String, AdaptiveController>,
     position_state_timestamps: HashMap<String, u64>,
-    drift_monitors: HashMap<SetupKey, BucketDriftMonitor>,
 }
 
 impl AdaptiveNetEdgeRuntime {
