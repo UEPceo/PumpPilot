@@ -1089,6 +1089,39 @@ mod tests {
         assert_eq!(d.action, EntryAction::EnterPaperResearch);
     }
 
+    #[test]
+    fn auxiliary_learners_consume_only_closed_reconciled_entry_features() {
+        use crate::indicator_intelligence::{IndicatorTrainingSample, FEATURE_COUNT};
+        let key = SetupKey { regime: 1, setup: 17 };
+        let outcome = ClosedTradeOutcome {
+            key,
+            position_id: "aux-position-1".into(),
+            net_return_fraction: 0.025,
+            closed_at_ms: 1_000,
+        };
+        let sample = IndicatorTrainingSample {
+            key,
+            position_id: "aux-position-1".into(),
+            values: [0.25; FEATURE_COUNT],
+            net_return_fraction: 0.025,
+            opened_at_ms: 900,
+            closed_at_ms: 1_000,
+        };
+        let mut runtime = AdaptiveNetEdgeRuntime::default();
+        runtime.observe_auxiliary_page(&[outcome.clone()], &[sample]).unwrap();
+        assert_eq!(runtime.auxiliary_learner_counts(), (1, 1, 1));
+
+        let no_features = ClosedTradeOutcome {
+            position_id: "aux-position-2".into(),
+            closed_at_ms: 2_000,
+            ..outcome
+        };
+        runtime.observe_auxiliary_page(&[no_features], &[]).unwrap();
+        // Thompson and drift consume reconciled close outcomes; FTRL does not
+        // invent an entry feature vector for historical positions without one.
+        assert_eq!(runtime.auxiliary_learner_counts(), (1, 2, 1));
+    }
+
     fn feed_outcomes(runtime: &mut AdaptiveNetEdgeRuntime, start: u64, count: u64) {
         use crate::indicator_intelligence::{IndicatorTrainingSample, FEATURE_COUNT};
         for i in start..start + count {
