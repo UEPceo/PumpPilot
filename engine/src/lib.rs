@@ -166,3 +166,4 @@ pub mod discounted_bandit;
 pub mod change_detector;
 pub mod pump_curve_net_quote;
 pub mod ftrl_proximal;
+pub mod latency;
