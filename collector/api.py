@@ -2500,8 +2500,11 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
         raise web.HTTPConflict(text="position_exit_quote_stale")
     fee_keys = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
     fees_complete = all(quote.get(key) is not None for key in fee_keys)
-    if not fees_complete:
-        raise web.HTTPConflict(text="position_exit_quote_network_fees_incomplete")
+    jito_tip_lamports = quote.get("jito_tip_lamports")
+    if (jito_tip_lamports is not None
+            and (isinstance(jito_tip_lamports, bool) or not isinstance(jito_tip_lamports, int)
+                 or jito_tip_lamports < 0)):
+        raise web.HTTPBadGateway(text="position_exit_quote_jito_tip_invalid")
     return web.json_response({
         "mint": mint,
         "token_amount_raw": str(token_amount_raw),
@@ -2516,8 +2519,10 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
             "router": quote["router"],
             "price_impact_pct": quote["price_impact_pct"],
             **{key: quote[key] for key in fee_keys},
+            "jito_tip_lamports": jito_tip_lamports,
         },
-        "network_fees_complete": True,
+        # Unknown Jito/non-Jito transport cost is not silently treated as zero.
+        "network_fees_complete": fees_complete and jito_tip_lamports is not None,
         "quote_only": True,
         "transaction_built": False,
         "simulated": False,
