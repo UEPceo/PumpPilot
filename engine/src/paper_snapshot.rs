@@ -2203,7 +2203,7 @@ mod tests {
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":2,"has_more":true,"next_cursor":2,
             "outcomes":[
-              {"outcome_id":1,"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","closed_at_ms":1000},
+              {"outcome_id":1,"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000},
               {"outcome_id":2,"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","closed_at_ms":2000}
             ]}"#;
         let page = parse_edge_history_page(body).unwrap();
@@ -2220,7 +2220,7 @@ mod tests {
             r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
                 "limit":1,"has_more":false,"next_cursor":1,
                 "outcomes":[{{"outcome_id":1,"position_id":"indicator-closed-1","regime":2,"setup":17,
-                "net_return_fraction":"0.0125","closed_at_ms":1000,
+                "net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000,
                 "indicator_features":{{"version":1,"regime":2,"values":[{}]}}}}]}}"#,
             values
         );
@@ -2238,7 +2238,7 @@ mod tests {
         let body = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":1,"has_more":false,"next_cursor":1,
             "outcomes":[{"outcome_id":1,"position_id":"indicator-bad","regime":2,"setup":17,
-            "net_return_fraction":"0.0125","closed_at_ms":1000,
+            "net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000,
             "indicator_features":{"version":1,"regime":2,"values":[0.5]}}]}"#;
         assert!(parse_edge_history_page(body).is_err());
     }
