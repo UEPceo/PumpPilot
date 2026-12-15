@@ -976,6 +976,60 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered["open_position_count"], 1)
         self.assertEqual(recovered["fill_count"], 1)
 
+        # ExitEngine state must be initialized from the persisted all-in BUY fill,
+        # then updated with compare-and-swap and monotonic first-TP semantics.
+        exit_state_path = f"/internal/v1/paper/accounts/{self.account_id}/positions/{self.key}/exit-engine-state"
+        state_response = await self.client.get(
+            exit_state_path, headers=self.signed_headers("GET", exit_state_path)
+        )
+        self.assertEqual(state_response.status, 200, await state_response.text())
+        exit_state = await state_response.json()
+        expected_entry_price = (Decimal("0.05") + Decimal("0.00005")) / Decimal("0.0398")
+        self.assertAlmostEqual(Decimal(exit_state["entry_price"]), expected_entry_price)
+        self.assertEqual(Decimal(exit_state["peak_price"]), expected_entry_price)
+        self.assertFalse(exit_state["restored"])
+        self.assertEqual(exit_state["version"], 0)
+
+        state_update_path = "/internal/v1/paper/exit-engine-state"
+        observed_at_ms = int(time.time() * 1000)
+        state_update = {
+            "account_id": str(self.account_id),
+            "position_id": self.key,
+            "entry_price": exit_state["entry_price"],
+            "peak_price": str(expected_entry_price * Decimal("1.10")),
+            "first_take_profit_taken": False,
+            "observed_at_ms": observed_at_ms,
+            "expected_version": 0,
+        }
+        persisted, _, _ = await self.post_signed_json(state_update_path, state_update)
+        self.assertEqual(persisted.status, 200, await persisted.text())
+        self.assertEqual((await persisted.json())["version"], 1)
+
+        stale_update = dict(state_update, expected_version=0, observed_at_ms=observed_at_ms + 1)
+        stale, _, _ = await self.post_signed_json(state_update_path, stale_update)
+        self.assertEqual(stale.status, 409)
+
+        state_update["first_take_profit_taken"] = True
+        state_update["observed_at_ms"] = observed_at_ms + 2
+        state_update["expected_version"] = 1
+        persisted_tp, _, _ = await self.post_signed_json(state_update_path, state_update)
+        self.assertEqual(persisted_tp.status, 200, await persisted_tp.text())
+        self.assertEqual((await persisted_tp.json())["version"], 2)
+
+        reset_tp = dict(state_update, first_take_profit_taken=False,
+                        observed_at_ms=observed_at_ms + 3, expected_version=2)
+        rejected_reset, _, _ = await self.post_signed_json(state_update_path, reset_tp)
+        self.assertEqual(rejected_reset.status, 409)
+
+        restored_state = await self.client.get(
+            exit_state_path, headers=self.signed_headers("GET", exit_state_path)
+        )
+        self.assertEqual(restored_state.status, 200)
+        restored_body = await restored_state.json()
+        self.assertTrue(restored_body["restored"])
+        self.assertTrue(restored_body["first_take_profit_taken"])
+        self.assertEqual(restored_body["version"], 2)
+
         exit_path = "/internal/v1/paper/exit"
         exit_payload = {
             "account_id": str(self.account_id),
