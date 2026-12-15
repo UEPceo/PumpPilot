@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
-use pumppilot_engine::strategy::{CurveMirrorObservation, EntryAction};
+use pumppilot_engine::strategy::{diagnose_entry_gates, CurveMirrorObservation, EntryAction, GateState};
 use std::env;
 use std::process::ExitCode;
 use std::thread;
@@ -1648,8 +1648,24 @@ fn process_candidate_preselection(
                         decision.calibration_mode,
                         decision.stages_passed, decision.stages_total, reasons
                     );
+                    // Persist the engine's tri-state gate diagnostics alongside the
+                    // decision. This is observational only: it never changes the action.
+                    let gate_diagnostics_json = diagnose_entry_gates(&build.input).iter()
+                        .map(|gate| {
+                            let state = match gate.state {
+                                GateState::Pass => "PASS",
+                                GateState::Fail => "FAIL",
+                                GateState::Unknown => "UNKNOWN",
+                            };
+                            format!(
+                                "{{\"gate\":\"{}\",\"state\":\"{}\",\"reason\":\"{}\"}}",
+                                gate.gate, state, gate.reason
+                            )
+                        })
+                        .collect::<Vec<_>>().join(",");
+                    let gate_diagnostics_json = format!("[{}]", gate_diagnostics_json);
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{}}}", decision.action, setup, regime, flow_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"entry_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, gate_diagnostics_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
