@@ -162,6 +162,12 @@ services:
       JITO_TIP_FLOOR_PROBE_ENABLED: ${JITO_TIP_FLOOR_PROBE_ENABLED:-false}
       JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS: ${JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS:-60}
       JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS: ${JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS:-3}
+      # Optional Jito bundle sender. Disabled by default; enabling it alone
+      # sends nothing (tip plan, signatures, confirmation and the LIVE
+      # broadcast gate are all additionally required).
+      JITO_BUNDLE_SENDER_ENABLED: ${JITO_BUNDLE_SENDER_ENABLED:-false}
+      JITO_BUNDLE_SENDER_URLS: ${JITO_BUNDLE_SENDER_URLS:-}
+      JITO_BUNDLE_SENDER_TIMEOUT_SECONDS: ${JITO_BUNDLE_SENDER_TIMEOUT_SECONDS:-1.5}
       # Conservative defaults: prioritize fresh events and preserve RPC quota headroom.
       COLLECTOR_MAX_HTTP_CONCURRENCY: ${COLLECTOR_MAX_HTTP_CONCURRENCY:-2}
       COLLECTOR_MAX_PENDING_DECODE: ${COLLECTOR_MAX_PENDING_DECODE:-200}

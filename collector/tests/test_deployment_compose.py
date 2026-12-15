@@ -110,6 +110,16 @@ class LiveSecurityHardeningComposeTests(unittest.TestCase):
                 self.assertIn(var, env)
         self.assertNotIn("Optional external Neon connection string", env)
 
+    def test_jito_bundle_sender_disabled_by_default(self):
+        root = Path(__file__).resolve().parents[2]
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("JITO_BUNDLE_SENDER_ENABLED=false", env)
+        compose = COMPOSE.read_text(encoding="utf-8")
+        self.assertIn(
+            "JITO_BUNDLE_SENDER_ENABLED: ${JITO_BUNDLE_SENDER_ENABLED:-false}",
+            compose,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
