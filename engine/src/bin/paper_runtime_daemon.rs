@@ -2208,11 +2208,17 @@ fn execute_exit_engine_if_ready(
     let state = client.exit_engine_state(account_id, &position.position_id)
         .map_err(|error| format!("exit_engine_state_restore:{error}"))?;
     let peak_price = state.peak_price.max(current_price);
-    let observed_at_ms = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
-    let mut version = client.record_exit_engine_state(
-        account_id, &position.position_id, state.entry_price, peak_price,
-        state.first_take_profit_taken, observed_at_ms, state.version,
-    ).map_err(|error| format!("exit_engine_state_persist:{error}"))?;
+    let mut version = state.version;
+    // The durable state is updated only when it changes (or on first
+    // initialization). Avoid turning every monitoring cycle into a database
+    // write while preserving the high-water mark before any close attempt.
+    if !state.restored || peak_price > state.peak_price {
+        let observed_at_ms = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
+        version = client.record_exit_engine_state(
+            account_id, &position.position_id, state.entry_price, peak_price,
+            state.first_take_profit_taken, observed_at_ms, state.version,
+        ).map_err(|error| format!("exit_engine_state_persist:{error}"))?;
+    }
 
     let config = pumppilot_engine::exit_engine::ExitConfig {
         hard_stop_fraction: 0.20,
@@ -2309,7 +2315,7 @@ fn execute_exit_engine_if_ready(
     if reason == pumppilot_engine::exit_engine::ExitReason::FirstTakeProfit {
         // Commit the fill first. GET also derives this flag from persisted TP fills,
         // so a crash between the fill and this state update cannot repeat the partial TP.
-        let next_observed = observed_at_ms.saturating_add(1);
+        let next_observed = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
         version = client.record_exit_engine_state(
             account_id, &position.position_id, state.entry_price, peak_price,
             true, next_observed, version,
