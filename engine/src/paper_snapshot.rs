@@ -1546,9 +1546,14 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
                     // supervision deliberately queries setup=0 because positions do not
                     // persist a mutable/reclassified pattern label.
                     let indicator_regime = indicator_regime as u8;
+                    let opened_at_ms = number(row, "opened_at_ms")?;
+                    if opened_at_ms.fract() != 0.0 || opened_at_ms <= 0.0 || opened_at_ms > closed_at_ms {
+                        return Err("invalid_indicator_feature_open_timestamp".into());
+                    }
                     let sample = |setup: u16| crate::indicator_intelligence::IndicatorTrainingSample {
                         key: crate::edge_optimizer::SetupKey { regime: indicator_regime, setup },
                         position_id: position_id.clone(), values, net_return_fraction,
+                        opened_at_ms: opened_at_ms as u64,
                         closed_at_ms: closed_at_ms as u64,
                     };
                     indicator_samples.push(sample(setup as u16));
