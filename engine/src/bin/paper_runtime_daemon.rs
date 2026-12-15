@@ -2155,7 +2155,8 @@ fn execute_review_exit_if_ready(
     let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
     let exit_price = proceeds_sol / quantity;
     let fees = quote.signature_fee_lamports as u128
-        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
+        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128
+        + quote.jito_tip_lamports.ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())? as u128;
     let fee_fraction = fees as f64 / (quote.out_amount_lamports as f64 * (1.0 - 0.005));
     // The quoted proceeds already include route impact. Keep a separate 50 bps
     // execution-variance reserve without charging route impact a second time.
@@ -2197,7 +2198,8 @@ fn execute_exit_engine_if_ready(
     if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
     let quote_fees_lamports = fresh_quote.quote.signature_fee_lamports as u128
         + fresh_quote.quote.priority_fee_lamports as u128
-        + fresh_quote.quote.rent_fee_lamports as u128;
+        + fresh_quote.quote.rent_fee_lamports as u128
+        + fresh_quote.quote.jito_tip_lamports.ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())? as u128;
     let net_out_lamports = (fresh_quote.quote.out_amount_lamports as u128)
         .checked_sub(quote_fees_lamports)
         .ok_or_else(|| "exit_engine_quote_fees_exceed_proceeds".to_string())?;
