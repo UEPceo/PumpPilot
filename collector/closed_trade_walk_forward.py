@@ -50,6 +50,28 @@ ORDER BY COALESCE(e.closed_at,p.closed_at,p.opened_at), p.position_id
 LIMIT $4
 """
 
+FETCH_CANDIDATE_COHORT_SQL = """
+SELECT c.mint, c.candidate_state, c.first_seen_at, c.last_seen_at,
+       c.strategy_input_ready, c.entry_authorized, c.missing_evidence,
+       tl.completeness AS launch_completeness,
+       cp.completeness AS checkpoint_completeness,
+       cp.sell_quote_available, cp.sell_quote_age_ms,
+       cp.sell_depth_to_position_ratio::text AS sell_depth_to_position_ratio
+FROM paper_candidate_queue c
+LEFT JOIN token_launches tl ON tl.mint=c.mint
+LEFT JOIN LATERAL (
+    SELECT completeness,sell_quote_available,sell_quote_age_ms,sell_depth_to_position_ratio
+    FROM launch_checkpoints
+    WHERE mint=c.mint
+    ORDER BY captured_at DESC,checkpoint_name
+    LIMIT 1
+) cp ON TRUE
+WHERE ($1::timestamptz IS NULL OR c.first_seen_at >= $1)
+  AND ($2::timestamptz IS NULL OR c.first_seen_at < $2)
+ORDER BY c.first_seen_at,c.mint
+LIMIT $3
+"""
+
 
 def _finite(value):
     try:
@@ -154,6 +176,60 @@ def _bucket_selection(training):
     return selected, diagnostics
 
 
+def summarize_candidate_risk_cohort(rows):
+    """Report failed/unverified launch and observed sellability attrition separately.
+
+    These are real collector observations, not realized returns. Missing evidence
+    stays unknown and is never relabelled as a sellable or failed token.
+    """
+    counts = Counter()
+    for row in rows:
+        counts["candidates"] += 1
+        counts[f"candidate_state:{row.get('candidate_state') or 'unknown'}"] += 1
+        completeness = row.get("launch_completeness")
+        if completeness == "complete":
+            counts["verified_launches"] += 1
+        elif completeness in ("invalid", "censored"):
+            counts["failed_or_censored_launches"] += 1
+        elif completeness == "partial":
+            counts["partial_launches"] += 1
+        else:
+            counts["unverified_launches"] += 1
+
+        ratio = _finite(row.get("sell_depth_to_position_ratio"))
+        quote_available = row.get("sell_quote_available")
+        if quote_available is False or (ratio is not None and ratio < 1.0):
+            counts["observed_unsellable_or_insufficient_depth"] += 1
+        elif quote_available is True and ratio is not None and ratio >= 1.0:
+            counts["observed_sellable_at_checkpoint_size"] += 1
+        else:
+            counts["sellability_unknown"] += 1
+
+        if row.get("entry_authorized") is True:
+            counts["candidate_entry_authorized"] += 1
+    return {
+        "status": "reported" if rows else "no_candidate_rows",
+        "sample_unit": "unique_mint_from_paper_candidate_queue",
+        "candidate_count": counts["candidates"],
+        "candidate_states": {
+            key.split(":", 1)[1]: value
+            for key, value in counts.items() if key.startswith("candidate_state:")
+        },
+        "verified_launches": counts["verified_launches"],
+        "failed_or_censored_launches": counts["failed_or_censored_launches"],
+        "partial_launches": counts["partial_launches"],
+        "unverified_launches": counts["unverified_launches"],
+        "observed_unsellable_or_insufficient_depth": counts["observed_unsellable_or_insufficient_depth"],
+        "observed_sellable_at_checkpoint_size": counts["observed_sellable_at_checkpoint_size"],
+        "sellability_unknown": counts["sellability_unknown"],
+        "candidate_entry_authorized": counts["candidate_entry_authorized"],
+        "interpretation": (
+            "Collector launch/sellability attrition only. These rows are not trades, "
+            "not realized PnL and are never inserted into the OOS return series."
+        ),
+    }
+
+
 def analyze(rows, *, excluded=None):
     """Expanding chronological walk-forward; selection uses training only."""
     ordered = sorted(rows, key=lambda row: (row["closed_at"], row["outcome_id"]))
@@ -219,6 +295,10 @@ def analyze(rows, *, excluded=None):
         "pooled_selected_oos": metrics,
         "folds": folds,
         "excluded": dict(excluded or {}),
+        "candidate_risk_cohort": summarize_candidate_risk_cohort(candidate_rows or []) if candidate_rows is not None else {
+            "status": "not_loaded",
+            "interpretation": "Candidate launch and sellability attrition was not supplied; no zero counts are inferred.",
+        },
         "limitations": [
             "Failed launches without a persisted PAPER position are not represented in the closed-trade ledger.",
             "Positions that remain open, including potentially unsellable positions, are not treated as realized zero-return trades; they are counted as exclusions.",
@@ -228,14 +308,14 @@ def analyze(rows, *, excluded=None):
     }
 
 
-def load_rows_from_json(path):
+def load_rows_from_json(path, key="rows"):
     raw = Path(path).read_text(encoding="utf-8")
     try:
         parsed = json.loads(raw)
-        if isinstance(parsed, dict) and isinstance(parsed.get("rows"), list):
-            return parsed["rows"]
+        if isinstance(parsed, dict) and isinstance(parsed.get(key), list):
+            return parsed[key]
         if isinstance(parsed, list):
-            return parsed
+            return parsed if key == "rows" else []
     except json.JSONDecodeError:
         pass
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
@@ -263,7 +343,29 @@ async def fetch_rows(account_id, since, until, max_rows):
         await conn.close()
 
 
-def build_report(raw_rows):
+async def fetch_candidate_rows(since, until, max_rows):
+    try:
+        import asyncpg
+    except ImportError as exc:
+        raise RuntimeError("asyncpg_required_for_postgres_mode") from exc
+    dsn = os.environ.get("DATABASE_URL", "")
+    if not dsn:
+        raise RuntimeError("DATABASE_URL_required")
+    conn = await asyncpg.connect(dsn, command_timeout=30, server_settings={
+        "default_transaction_read_only": "on",
+        "statement_timeout": "20000",
+        "idle_in_transaction_session_timeout": "5000",
+    })
+    try:
+        rows = await conn.fetch(FETCH_CANDIDATE_COHORT_SQL, since, until, max_rows + 1)
+        if len(rows) > max_rows:
+            raise RuntimeError("candidate_cohort_row_cap_reached_narrow_time_range")
+        return [dict(row) for row in rows]
+    finally:
+        await conn.close()
+
+
+def build_report(raw_rows, candidate_rows=None):
     normalized = []
     excluded = Counter()
     seen = set()
@@ -283,6 +385,7 @@ def build_report(raw_rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--input-json")
+    parser.add_argument("--candidate-input-json")
     parser.add_argument("--account-id")
     parser.add_argument("--since")
     parser.add_argument("--until")
@@ -300,6 +403,10 @@ def main():
         parser.error("--since must be earlier than --until")
     if args.input_json:
         raw = load_rows_from_json(args.input_json)
+        candidate_raw = (
+            load_rows_from_json(args.candidate_input_json)
+            if args.candidate_input_json else load_rows_from_json(args.input_json, "candidate_rows")
+        )
     else:
         account_id = None
         if args.account_id:
@@ -308,7 +415,8 @@ def main():
             except ValueError:
                 parser.error("--account-id must be a UUID")
         raw = asyncio.run(fetch_rows(account_id, since, until, args.max_rows))
-    report = build_report(raw)
+        candidate_raw = asyncio.run(fetch_candidate_rows(since, until, args.max_rows))
+    report = build_report(raw, candidate_rows=candidate_raw)
     report["generated_at"] = datetime.now(timezone.utc).isoformat()
     output = Path(args.output)
     output.parent.mkdir(parents=True, exist_ok=True)
