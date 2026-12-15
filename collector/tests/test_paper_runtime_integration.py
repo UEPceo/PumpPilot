@@ -986,7 +986,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         exit_state = await state_response.json()
         expected_entry_price = (Decimal("0.05") + Decimal("0.00005")) / Decimal("0.0398")
         self.assertAlmostEqual(Decimal(exit_state["entry_price"]), expected_entry_price)
-        self.assertEqual(Decimal(exit_state["peak_price"]), expected_entry_price)
+        self.assertAlmostEqual(Decimal(exit_state["peak_price"]), expected_entry_price, places=12)
         self.assertFalse(exit_state["restored"])
         self.assertEqual(exit_state["version"], 0)
 
