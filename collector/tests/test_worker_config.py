@@ -67,6 +67,7 @@ class RawNotificationAtomicPrefilterTests(unittest.IsolatedAsyncioTestCase):
         raw_id = await store_raw_notification(
             pool, "provider-a", "signature-a", 123, "program-a",
             {"logs": ["conclusive unsupported"]}, "no_matching_instruction",
+            transaction_index=17,
         )
         self.assertEqual(raw_id, 99)
         self.assertEqual(len(pool.connection.calls), 1)
@@ -74,7 +75,7 @@ class RawNotificationAtomicPrefilterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("decode_status,decoder_version,last_decode_attempt_at", sql)
         self.assertIn("COALESCE($6,'pending')", sql)
         self.assertIn("CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END", sql)
-        self.assertEqual(args[5:], ("no_matching_instruction", DECODER_VERSION))
+        self.assertEqual(args[5:], ("no_matching_instruction", DECODER_VERSION, 17))
 
     async def test_yellowstone_raw_insert_persists_prefilter_status_in_one_statement(self):
         from collector.worker import store_raw_yellowstone_notification

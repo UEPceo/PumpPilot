@@ -4244,49 +4244,54 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                 "reason": "two_fresh_independent_providers_required",
                 "provider_ids": provider_ids, "events": [], "next_cursor": None,
             })
-        unindexed = await conn.fetchval(
-            """SELECT EXISTS (
-                 SELECT 1 FROM collector_pump_trade_events
-                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NULL
-                   AND fee_recipient IS NOT NULL AND slot >= $2
-               )""",
-            provider_ids, after_slot,
-        )
-        if unindexed:
-            return web.json_response({
-                "schema_version": 1, "status": "degraded",
-                "reason": "recent_trade_event_missing_transaction_index",
-                "provider_ids": provider_ids, "events": [], "next_cursor": None,
-                "execution_authorized": False,
-            })
+        # The block transaction index is ordering metadata observed by the
+        # Yellowstone transport for provider A; provider B's HTTP view does
+        # not carry it. Require exact dual-provider payload agreement plus at
+        # least one index, and reject conflicting non-null indexes. Copying
+        # A's index onto B's row would falsify provenance, while requiring it
+        # on both rows makes the real worker output permanently unusable.
         gap = await conn.fetchrow(
-            """WITH provider_gaps AS (
-                 SELECT slot,transaction_index,event_index,
-                        CASE WHEN COUNT(DISTINCT provider_id) <> 2
-                             THEN 'provider_observation_missing'
-                             ELSE 'provider_payload_mismatch' END AS reason
+            """WITH grouped AS (
+                 SELECT signature,event_index,MIN(slot) AS slot,
+                        COUNT(DISTINCT slot) AS slot_variants,
+                        MIN(transaction_index) AS transaction_index,
+                        COUNT(DISTINCT transaction_index) AS index_variants,
+                        COUNT(DISTINCT provider_id) AS provider_count,
+                        COUNT(DISTINCT ROW(
+                          mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                          virtual_sol_reserves,virtual_token_reserves,
+                          real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                          creator,creator_fee_basis_points,creator_fee,block0_fee,
+                          quote_mint,ix_name,event_timestamp
+                        )) AS payload_variants
                  FROM collector_pump_trade_events
-                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
-                   AND fee_recipient IS NOT NULL
-                   AND (slot,transaction_index,event_index)>($2::bigint,$3::bigint,$4::integer)
-                 GROUP BY signature,event_index,slot,transaction_index
-                 HAVING COUNT(DISTINCT provider_id) <> 2
-                     OR COUNT(DISTINCT ROW(
-                       mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
-                       virtual_sol_reserves,virtual_token_reserves,real_sol_reserves,
-                       real_token_reserves,fee_basis_points,fee,creator,
-                       creator_fee_basis_points,creator_fee,block0_fee,quote_mint,
-                       ix_name,event_timestamp
-                     )) <> 1
+                 WHERE provider_id=ANY($1::text[]) AND fee_recipient IS NOT NULL
+                   AND slot >= $2
+                 GROUP BY signature,event_index
+               ), provider_gaps AS (
+                 SELECT slot,transaction_index,event_index,
+                        CASE
+                          WHEN index_variants = 0
+                            THEN 'recent_trade_event_missing_transaction_index'
+                          WHEN index_variants <> 1
+                            THEN 'provider_transaction_index_mismatch'
+                          WHEN slot_variants <> 1 THEN 'provider_slot_mismatch'
+                          WHEN provider_count <> 2
+                            THEN 'provider_observation_missing'
+                          ELSE 'provider_payload_mismatch' END AS reason
+                 FROM grouped
+                 WHERE (slot > $2 OR transaction_index IS NULL
+                        OR (transaction_index,event_index) > ($3::bigint,$4::integer))
+                   AND (provider_count <> 2 OR payload_variants <> 1
+                        OR slot_variants <> 1 OR index_variants <> 1)
                ), coverage_gaps AS (
-                 SELECT e.slot,e.transaction_index,e.event_index,
+                 SELECT g.slot,g.transaction_index,g.event_index,
                         'slot_coverage_incomplete'::text AS reason
-                 FROM collector_pump_trade_events e
-                 JOIN collector_slot_coverage sc ON sc.slot=e.slot
-                 WHERE e.provider_id=ANY($1::text[]) AND e.transaction_index IS NOT NULL
-                   AND e.fee_recipient IS NOT NULL AND sc.complete IS FALSE
-                   AND (e.slot,e.transaction_index,e.event_index)>($2::bigint,$3::bigint,$4::integer)
-                 GROUP BY e.signature,e.slot,e.transaction_index,e.event_index
+                 FROM grouped g
+                 JOIN collector_slot_coverage sc ON sc.slot=g.slot
+                 WHERE g.transaction_index IS NOT NULL AND sc.complete IS FALSE
+                   AND (g.slot,g.transaction_index,g.event_index)>
+                       ($2::bigint,$3::bigint,$4::integer)
                )
                SELECT slot,transaction_index,event_index,reason
                FROM (
@@ -4294,13 +4299,14 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                  UNION ALL
                  SELECT * FROM coverage_gaps
                ) unresolved
-               ORDER BY slot,transaction_index,event_index
+               ORDER BY slot,transaction_index NULLS FIRST,event_index
                LIMIT 1""",
             provider_ids, after_slot, after_tx, after_event,
         )
         rows = await conn.fetch(
             """WITH corroborated AS (
-                 SELECT signature,event_index,slot,transaction_index,
+                 SELECT signature,event_index,MIN(slot) AS slot,
+                        MIN(transaction_index) AS transaction_index,
                         MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,
                         MIN(fee_recipient) AS fee_recipient,
                         BOOL_AND(is_buy) AS is_buy,
@@ -4318,6 +4324,8 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                         MIN(quote_mint) AS quote_mint, MIN(ix_name) AS ix_name,
                         MIN(event_timestamp) AS event_timestamp,
                         COUNT(DISTINCT provider_id) AS provider_count,
+                        COUNT(DISTINCT slot) AS slot_variants,
+                        COUNT(DISTINCT transaction_index) AS index_variants,
                         COUNT(DISTINCT ROW(
                           mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
                           virtual_sol_reserves,virtual_token_reserves,
@@ -4326,10 +4334,12 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                           quote_mint,ix_name,event_timestamp
                         )) AS payload_variants
                  FROM collector_pump_trade_events
-                 WHERE provider_id=ANY($1::text[]) AND transaction_index IS NOT NULL
-                   AND fee_recipient IS NOT NULL
-                 GROUP BY signature,event_index,slot,transaction_index
+                 WHERE provider_id=ANY($1::text[]) AND fee_recipient IS NOT NULL
+                   AND slot >= $2
+                 GROUP BY signature,event_index
                  HAVING COUNT(DISTINCT provider_id)=2
+                    AND COUNT(DISTINCT slot)=1
+                    AND COUNT(DISTINCT transaction_index)=1
                     AND COUNT(DISTINCT ROW(
                       mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
                       virtual_sol_reserves,virtual_token_reserves,
@@ -4343,8 +4353,9 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                FROM corroborated c
                LEFT JOIN collector_slot_coverage sc ON sc.slot=c.slot
                WHERE (c.slot,c.transaction_index,c.event_index)>($2::bigint,$3::bigint,$4::integer)
-                 AND ($6::bigint IS NULL OR
-                      (c.slot,c.transaction_index,c.event_index)<($6::bigint,$7::bigint,$8::integer))
+                 AND ($6::bigint IS NULL OR c.slot < $6::bigint OR
+                      ($7::bigint IS NOT NULL AND
+                       (c.slot,c.transaction_index,c.event_index)<($6::bigint,$7::bigint,$8::integer)))
                ORDER BY c.slot,c.transaction_index,c.event_index
                LIMIT $5""",
             provider_ids, after_slot, after_tx, after_event, limit,
@@ -4383,7 +4394,10 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
             "schema_version": 1, "status": "degraded",
             "reason": gap["reason"], "blocking_gap": {
                 "slot": int(gap["slot"]),
-                "transaction_index": int(gap["transaction_index"]),
+                "transaction_index": (
+                    int(gap["transaction_index"])
+                    if gap["transaction_index"] is not None else None
+                ),
                 "event_index": int(gap["event_index"]),
                 "reason": gap["reason"],
             },
@@ -4396,7 +4410,10 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
         "events": events, "next_cursor": next_cursor,
         "blocking_gap": None if gap is None else {
             "slot": int(gap["slot"]),
-            "transaction_index": int(gap["transaction_index"]),
+            "transaction_index": (
+                int(gap["transaction_index"])
+                if gap["transaction_index"] is not None else None
+            ),
             "event_index": int(gap["event_index"]),
             "reason": gap["reason"],
         },

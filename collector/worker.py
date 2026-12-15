@@ -359,21 +359,31 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
 async def store_raw_notification(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     program_id: str, payload: dict, prefilter_status: str | None = None,
+    transaction_index: int | None = None,
 ) -> int | None:
     """Persist raw evidence and any conclusive log-only classification in one write."""
     if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
         raise ValueError("unsupported_raw_notification_prefilter_status")
+    if (transaction_index is not None
+            and (isinstance(transaction_index, bool)
+                 or not isinstance(transaction_index, int)
+                 or not 0 <= transaction_index <= 2**63 - 1)):
+        raise ValueError("raw_notification_transaction_index_invalid")
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """INSERT INTO collector_raw_notifications
                (provider_id,signature,slot,program_id,raw_payload,
-                decode_status,decoder_version,last_decode_attempt_at)
+                decode_status,decoder_version,last_decode_attempt_at,transaction_index)
                VALUES($1,$2,$3,$4,$5::jsonb,COALESCE($6,'pending'),
-                      CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END,now())
-               ON CONFLICT(provider_id,signature,program_id) DO NOTHING
+                      CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END,now(),$8)
+               ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
+                 transaction_index=COALESCE(
+                   collector_raw_notifications.transaction_index,
+                   EXCLUDED.transaction_index)
+               WHERE EXCLUDED.transaction_index IS NOT NULL
                RETURNING id""",
             provider_id, signature, slot, program_id, json.dumps(payload),
-            prefilter_status, DECODER_VERSION,
+            prefilter_status, DECODER_VERSION, transaction_index,
         )
         return int(row["id"]) if row else None
 
@@ -1876,6 +1886,7 @@ async def consume_publicnode_yellowstone(
                         raw_id = await store_raw_notification(
                             pool, provider.provider_id, signature, slot,
                             program_id, notification, prefilter_status,
+                            transaction_index=transaction_index,
                         )
                     persist_ms += (time.monotonic() - persist_started) * 1000.0
                     if raw_id is None:
