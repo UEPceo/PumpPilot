@@ -2944,7 +2944,7 @@ async def internal_paper_exit_engine_state(request: web.Request) -> web.Response
                  SELECT SUM(f.filled_size_sol + f.fee_sol) / NULLIF(SUM(f.token_quantity),0) AS effective_price
                  FROM paper_fills f
                  WHERE f.position_id=p.position_id AND f.side='buy'
-               ) first_buy ON TRUE
+               ) first_buy ON first_buy.effective_price IS NOT NULL
                LEFT JOIN paper_exit_engine_state s
                  ON s.account_id=p.account_id AND s.position_id=p.position_id
                WHERE p.account_id=$1 AND p.position_id=$2""",
