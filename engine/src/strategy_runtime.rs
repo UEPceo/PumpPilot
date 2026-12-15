@@ -278,7 +278,7 @@ pub struct AdaptiveNetEdgeRuntime {
     /// They never authorize entries or increase position size.
     ftrl_learner: Option<FtrlProximal>,
     discounted_thompson: Option<DiscountedThompson>,
-    drift_monitor: Option<BucketDriftMonitor>,
+    drift_monitors: HashMap<SetupKey, BucketDriftMonitor>,
     /// Last outcome_id consumed from the reconciled edge-history ledger.
     /// The ledger table is append-only on a monotonic BIGSERIAL key, so
     /// this cursor is the exact resume point for the next refresh; a
@@ -309,7 +309,7 @@ impl AdaptiveNetEdgeRuntime {
         };
         let mut drift = self.drift_monitors.clone();
         let mut seen_ftrl = HashSet::new();
-        for sample in indicator_samples.iter().filter(|sample| sample.key.setup != 0) {
+        for sample in indicator_samples.iter() {
             if !seen_ftrl.insert(sample.position_id.clone()) { continue; }
             let entry_features = sample.values.iter().enumerate().map(|(index, value)| FtrlFeature {
                 hash: hash_feature(&format!("indicator_v1_{index}")),
@@ -333,16 +333,11 @@ impl AdaptiveNetEdgeRuntime {
                 closed_at_ms: outcome.closed_at_ms,
                 reconciled: true,
             }, outcome.closed_at_ms).map_err(|error| format!("thompson_closed_outcome:{error:?}"))?;
-            let monitor = match drift.get_mut(&outcome.key) {
-                Some(value) => value,
-                None => {
-                    let value = BucketDriftMonitor::new(DriftConfig {
-                        delta: 0.005, threshold: 0.10, minimum_samples: 30,
-                    }).map_err(|error| format!("drift_init:{error:?}"))?;
-                    drift.insert(outcome.key, value);
-                    drift.get_mut(&outcome.key).expect("inserted drift monitor")
-                }
-            };
+            let monitor = drift.entry(outcome.key).or_insert(
+                BucketDriftMonitor::new(DriftConfig {
+                    delta: 0.005, threshold: 0.10, minimum_samples: 30,
+                }).map_err(|error| format!("drift_init:{error:?}"))?
+            );
             monitor.observe(&outcome.position_id, outcome.net_return_fraction, true)
                 .map_err(|error| format!("drift_closed_outcome:{error:?}"))?;
         }
