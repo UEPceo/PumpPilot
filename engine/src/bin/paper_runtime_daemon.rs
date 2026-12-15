@@ -2209,7 +2209,16 @@ fn execute_exit_engine_if_ready(
         }
         return Ok(false);
     };
-    if !fresh_quote.is_fresh_for(position) { return Ok(false); }
+    if !fresh_quote.is_fresh_for(position) {
+        if !state.restored {
+            let observed = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
+            client.record_exit_engine_state(
+                account_id, &position.position_id, state.entry_price, state.entry_price,
+                state.first_take_profit_taken, observed, state.version,
+            ).map_err(|error| format!("exit_engine_initial_state_persist:{error}"))?;
+        }
+        return Ok(false);
+    }
     let quote_fees_lamports = fresh_quote.quote.signature_fee_lamports as u128
         + fresh_quote.quote.priority_fee_lamports as u128
         + fresh_quote.quote.rent_fee_lamports as u128
