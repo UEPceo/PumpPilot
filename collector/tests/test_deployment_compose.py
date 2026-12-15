@@ -161,3 +161,49 @@ class CollectorDaemonLatencyComposeTests(unittest.TestCase):
         ):
             with self.subTest(setting=setting):
                 self.assertIn(setting, env)
+
+
+class DecodeThroughputComposeTests(unittest.TestCase):
+    """ULL PR 7: complete decode/pacing surface, quota-safe defaults."""
+
+    def test_vps_compose_passes_full_pacing_surface_with_safe_defaults(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        start = compose.index("  collector:\n")
+        block = compose[start:compose.index("\n  paper-runtime:\n", start)]
+        for setting in (
+            "COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS: ${COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS:-120}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS: ${COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS:-5}",
+            "COLLECTOR_RPC_429_COOLDOWN_SECONDS: ${COLLECTOR_RPC_429_COOLDOWN_SECONDS:-60}",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, block)
+
+    def test_standalone_compose_passes_full_pacing_surface(self):
+        root = Path(__file__).resolve().parents[2]
+        compose = (root / "docker-compose.collector.yml").read_text(encoding="utf-8")
+        env = (root / ".env.collector.example").read_text(encoding="utf-8")
+        for setting in (
+            "COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS: ${COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS:-120}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS: ${COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS:-5}",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, compose)
+        self.assertIn("COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS=120", env)
+        self.assertIn("COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS=5", env)
+
+    def test_env_example_documents_ranges_and_quota_warning(self):
+        root = Path(__file__).resolve().parents[2]
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        for setting in (
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS=5",
+            "#COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C=1.5",
+            "docs/COLLECTOR_RPC_CAPACITY.md",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, env)

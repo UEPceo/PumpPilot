@@ -381,7 +381,10 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         from collector.rpc_rate_limit import _PROVIDER_RATE_STATES, record_provider_rate_limit
         provider_id = "rate-gate-test"
         _PROVIDER_RATE_STATES.pop(provider_id, None)
-        delay = record_provider_rate_limit(provider_id, "45")
+        # Retry-After extends the configured cooldown (default now 60 s,
+        # matching deployment; pin 30 s here to exercise the extension).
+        with patch.dict("os.environ", {"COLLECTOR_RPC_429_COOLDOWN_SECONDS": "30"}):
+            delay = record_provider_rate_limit(provider_id, "45")
         state = _PROVIDER_RATE_STATES[provider_id]
         self.assertEqual(delay, 45.0)
         self.assertGreater(state.cooldown_until, asyncio.get_running_loop().time())

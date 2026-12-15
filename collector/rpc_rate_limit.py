@@ -28,6 +28,13 @@ import os
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
+# Code defaults match the deployed Compose/.env.example values, so running
+# outside Compose can never silently multiply the request rate against free
+# providers (previously 1.0 s / 30 s here vs 1.5 s / 60 s deployed).
+DEFAULT_MIN_INTERVAL_SECONDS = 1.5
+DEFAULT_429_COOLDOWN_SECONDS = 60.0
+DEFAULT_BACKGROUND_MAX_DEFER_SECONDS = 5.0
+
 DECODE_PRIORITY = "decode"
 BACKGROUND_PRIORITY = "background"
 PRIORITIES = frozenset({DECODE_PRIORITY, BACKGROUND_PRIORITY})
@@ -47,6 +54,10 @@ class ProviderRateState:
     decode_slot_grants: int = 0
     background_slot_grants: int = 0
     slot_wait_seconds_total: float = 0.0
+    # Observational count of HTTP 429 responses recorded for this provider;
+    # the evidence required before anyone lowers pacing. Reset with the
+    # other slot counters by the diagnostics snapshot.
+    rate_limit_429_events: int = 0
 
 
 _PROVIDER_RATE_STATES: dict[str, ProviderRateState] = {}
@@ -75,7 +86,8 @@ def _minimum_interval_seconds(provider_id: str) -> float:
                    if os.getenv(f"SOLANA_PROVIDER_{item}_ID", "").strip() == provider_id), None)
     raw = os.getenv(f"COLLECTOR_RPC_MIN_INTERVAL_SECONDS_{suffix}") if suffix else None
     if raw is None:
-        raw = os.getenv("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "1.0")
+        raw = os.getenv("COLLECTOR_RPC_MIN_INTERVAL_SECONDS",
+                        str(DEFAULT_MIN_INTERVAL_SECONDS))
     try:
         interval = float(raw)
     except (TypeError, ValueError) as exc:
@@ -85,6 +97,30 @@ def _minimum_interval_seconds(provider_id: str) -> float:
     return interval
 
 
+def _429_cooldown_seconds() -> float:
+    raw = os.getenv("COLLECTOR_RPC_429_COOLDOWN_SECONDS",
+                    str(DEFAULT_429_COOLDOWN_SECONDS))
+    try:
+        delay = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rpc_429_cooldown_invalid") from exc
+    if not 1.0 <= delay <= 3600.0:
+        raise ValueError("rpc_429_cooldown_out_of_range")
+    return delay
+
+
+def _background_max_defer_seconds() -> float:
+    raw = os.getenv("COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS",
+                    str(DEFAULT_BACKGROUND_MAX_DEFER_SECONDS))
+    try:
+        defer = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rpc_background_max_defer_invalid") from exc
+    if not 0.0 <= defer <= 60.0:
+        raise ValueError("rpc_background_max_defer_out_of_range")
+    return defer
+
+
 def validate_provider_rate_limit_config() -> None:
     """Validate shared and configured A/B/C pacing values before tasks start."""
     _minimum_interval_seconds("__unconfigured_provider__")
@@ -92,6 +128,8 @@ def validate_provider_rate_limit_config() -> None:
         provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
         if provider_id:
             _minimum_interval_seconds(provider_id)
+    _429_cooldown_seconds()
+    _background_max_defer_seconds()
 
 
 def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
@@ -109,20 +147,16 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             "decode_waiters": state.decode_waiters,
             "cooldown_remaining_seconds": round(max(0.0, state.cooldown_until - now), 2),
             "minimum_interval_seconds": interval,
+            "rate_limit_429_events": state.rate_limit_429_events,
         })
         if reset:
             state.slot_grants = 0
             state.decode_slot_grants = 0
             state.background_slot_grants = 0
             state.slot_wait_seconds_total = 0.0
+            state.rate_limit_429_events = 0
     return result
 
-
-def _background_max_defer_seconds() -> float:
-    try:
-        return max(0.0, float(os.getenv("COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS", "5.0")))
-    except (TypeError, ValueError):
-        return 5.0
 
 
 async def wait_for_provider_slot(provider_id: str, priority: str = DEFAULT_PRIORITY) -> None:
@@ -167,16 +201,14 @@ async def wait_for_provider_slot(provider_id: str, priority: str = DEFAULT_PRIOR
 def record_provider_rate_limit(provider_id: str, retry_after: str | None = None) -> float:
     if not provider_id:
         raise ValueError("rpc_provider_id_required")
-    try:
-        delay = max(1.0, float(os.getenv("COLLECTOR_RPC_429_COOLDOWN_SECONDS", "30")))
-    except (TypeError, ValueError):
-        delay = 30.0
+    delay = _429_cooldown_seconds()
     if retry_after:
         try:
             delay = max(delay, min(300.0, float(retry_after)))
         except (TypeError, ValueError):
             pass
     state = _provider_rate_state(provider_id)
+    state.rate_limit_429_events += 1
     state.cooldown_until = max(
         state.cooldown_until, asyncio.get_running_loop().time() + delay,
     )

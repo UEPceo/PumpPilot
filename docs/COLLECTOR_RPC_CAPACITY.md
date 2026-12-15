@@ -27,7 +27,14 @@ The collector emits periodic `rpc_capacity` log lines with:
 - decode versus background slot grants;
 - average time spent waiting for a slot;
 - configured minimum interval;
-- current decode waiters and remaining 429 cooldown.
+- current decode waiters, remaining 429 cooldown, and the count of HTTP 429
+  responses recorded in the window (`rate_limit_429_events`).
+
+The same loop emits `decode_queue_pressure` lines when the in-memory decode
+queue deferred persisted notifications (`deferred_queue_full`) or evicted a
+stale head (`stale_head_evictions`) during the window. Both are
+observational counters; deferred/evicted rows remain durable in Postgres and
+are recovered by the pending-retry loop.
 
 Read them with:
 
@@ -42,6 +49,103 @@ Interpretation:
 - High background slot grants during a growing pending backlog indicate that non-decode RPC work is consuming material capacity.
 - A non-zero cooldown means a provider returned 429 and the limiter is holding subsequent calls.
 - Different A/B slot counts or wait times can justify different intervals, but only within each provider's documented method and account limits.
+
+## Decode throughput levers and the 429 trade-off (ULL PR 7)
+
+Every lever is configurable and range-validated fail-closed at startup
+(invalid values stop the collector instead of being silently clamped).
+**No deployed default changed in this PR**; the only default that moved is
+in code, where the pacing/cooldown fallbacks (previously 1.0 s / 30 s when
+running outside Compose) now match the deployed Compose values
+(1.5 s / 60 s), so a bare process can never silently request 1.5x faster
+against free providers.
+
+| Lever | Default | Valid range | RPC cost of raising it |
+|---|---|---|---|
+| `COLLECTOR_RPC_MIN_INTERVAL_SECONDS` (+ `_A`/`_B`/`_C`) | 1.5 s | 0.05-60 s | Direct: slots/min/provider = 60 / interval |
+| `COLLECTOR_RPC_429_COOLDOWN_SECONDS` | 60 s | 1-3600 s | None; longer = slower recovery, gentler retry |
+| `COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS` | 5 s | 0-60 s | None; only orders access to the same slots |
+| `COLLECTOR_MAX_HTTP_CONCURRENCY` | 2 | 1-32 | None while pacing binds; multiplies in-flight work waiting on the gates |
+| `COLLECTOR_MAX_PENDING_DECODE` | 200 | 1-10000 | None; deeper queue = older signatures decoded later |
+| `COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS` | 120 s | 30-900 s | None; sets when a full queue may evict its head for newer work |
+
+### Rate arithmetic (from config values, not measurements)
+
+- Paired ceiling: each signature needs one slot from A and one from B, so
+  the ceiling is `min(60/interval_A, 60/interval_B)` signatures/minute
+  before background traffic. At the 1.5 s default that is 40/minute.
+- The previously observed intake (~1,003 pending signatures/minute, above)
+  would need an interval of about 60/1003 ≈ 0.06 s per provider just to
+  break even, before background calls. That is why the UltraFast guide's
+  0.05 s / concurrency 12 / queue 800 / freshness 30 s figures assume a
+  premium RPC: 0.05 s allows 1,200 slots/minute/provider, 30x the current
+  default rate against endpoints whose free tiers are shared and
+  rate-limited per IP.
+- Concurrency does not raise the rate while pacing binds: extra decode
+  workers mostly wait for the same per-provider gates. It only helps when
+  request latency, not pacing, is the binding constraint, which has not
+  been measured on the VPS; raising it blindly adds in-flight DB/RPC
+  pressure without adding slots.
+- Queue depth costs no RPC calls, but at the 40/minute paired ceiling a
+  full 200-item queue already represents ~5 minutes of drain time with no
+  new arrivals, beyond the 120 s freshness window; 800 would represent
+  ~20 minutes of increasingly stale work. Overflow is not lost (rows stay
+  durable and the retry loop recovers them), so the default stays 200/120
+  and freshness eviction favours newer candidates. Raising the queue is a
+  signal-staleness trade, not a throughput gain.
+
+### What a 429 costs
+
+A 429 starts the cooldown (60 s default; `Retry-After` can extend it to
+300 s) during which that provider grants no slots. At 1.5 s pacing one
+60 s cooldown forfeits up to 40 slots on that provider, and because
+hydration needs both providers, the paired ceiling drops with it. Lowering
+the interval against a shared free endpoint therefore has a cliff: past
+the provider's real limit, extra attempts convert into cooldowns and net
+throughput can fall below the conservative pacing, while also risking
+longer provider-side throttling. Provider C (Alchemy) is separate: it
+stays tiebreaker/witness-only inside its measured CU budget
+(`getTransaction` = 40 CU, hard monthly cap in
+`SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET`); its pacing override `_C` defaults
+to the shared interval and must not be used to turn C into a third
+hydration path.
+
+### Free vs premium settings
+
+| Setting | Free providers (current) | Premium RPC (guide) |
+|---|---|---|
+| Min interval | 1.5 s (40 slots/min/provider) | 0.05 s (1,200 slots/min/provider) |
+| Concurrency | 2 | 12 |
+| Queue / freshness | 200 / 120 s | 800 / 30 s |
+| 429 cooldown | 60 s | Per provider contract |
+
+The premium column is expressible through the same env vars (all values
+fit the validated ranges) but is an explicit operator decision tied to a
+paid quota, never a default.
+
+### Measure before raising pacing or concurrency
+
+On the VPS, over a representative window (busy and quiet periods), collect
+before changing anything:
+
+1. `rpc_capacity` lines: `rate_limit_429_events` per provider (must be
+   zero, or fully explained, before lowering any interval),
+   `cooldown_remaining_seconds`, decode vs background slot share, and
+   average slot wait.
+2. `decode_queue_pressure` lines: `deferred_queue_full` and
+   `stale_head_evictions` rates, to tell queue/freshness pressure apart
+   from RPC-slot pressure.
+3. The provider's documented method-specific quota for the exact plan/IP,
+   not headline RPS.
+
+Only then lower one provider's interval in a small step, re-observe 429s
+and queue pressure, and keep the other provider unchanged as a control.
+Coordination note: PR #450 (provider-B `getBlock` hydration, still draft
+at the time of writing) would change the calls-per-signature arithmetic
+for provider B if it lands; re-derive the paired ceiling from its measured
+slots/minute before combining it with any pacing change. This PR does not
+duplicate or pre-empt it.
+
 
 ## Provider alternatives checked on 11 December 2026
 

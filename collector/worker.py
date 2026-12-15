@@ -75,6 +75,7 @@ from .jito_tip_policy import (
 )
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
+from .decode_config import load_decode_throughput_config
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -84,10 +85,13 @@ from .rpc_rate_limit import (
 
 LOG = logging.getLogger("pumppilot.collector")
 COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
-MAX_HTTP_CONCURRENCY = int(os.getenv("COLLECTOR_MAX_HTTP_CONCURRENCY", "2"))
-MAX_PENDING_DECODE = int(os.getenv("COLLECTOR_MAX_PENDING_DECODE", "200"))
-DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS = max(
-    30, min(900, int(os.getenv("COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS", "120")))
+# Decode throughput levers, range-validated fail-closed (defaults 2/200/120
+# unchanged; see collector/decode_config.py and docs/COLLECTOR_RPC_CAPACITY.md).
+_DECODE_THROUGHPUT = load_decode_throughput_config()
+MAX_HTTP_CONCURRENCY = _DECODE_THROUGHPUT.max_http_concurrency
+MAX_PENDING_DECODE = _DECODE_THROUGHPUT.max_pending_decode
+DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS = (
+    _DECODE_THROUGHPUT.decode_queue_freshness_max_age_seconds
 )
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
@@ -1440,6 +1444,7 @@ def validate_startup_config() -> None:
     validated here; the supervisor still restarts those.
     """
     _validate_provider_rate_limit_config()
+    load_decode_throughput_config()
     load_publicnode_yellowstone_config()
     validate_pump_curve_quote_size_config()
     validate_pumpswap_quote_size_config()
@@ -1595,6 +1600,36 @@ _DECODE_QUEUE_ACTIVE_IDS: set[int] = set()
 _DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
 
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
+_DECODE_QUEUE_STALE_EVICTION_COUNTS: dict[str, int] = {}
+
+
+def decode_queue_metrics_snapshot(reset: bool = False) -> list[dict]:
+    """Bounded observational counters for decode-queue pressure.
+
+    ``deferred_queue_full`` counts persisted notifications that did not fit
+    the in-memory queue (their DB rows stay pending for the retry loop);
+    ``stale_head_evictions`` counts queued items evicted by age in favour of
+    newer work (also still durable). Counting only: enqueue/eviction
+    behaviour is unchanged. Emitted periodically by the diagnostics loop so
+    queue/freshness tuning is based on observed discards, not guesses.
+    """
+    providers = sorted(
+        set(_DECODE_QUEUE_FULL_COUNTS) | set(_DECODE_QUEUE_STALE_EVICTION_COUNTS)
+    )
+    result = [
+        {
+            "provider_id": provider_id,
+            "deferred_queue_full": _DECODE_QUEUE_FULL_COUNTS.get(provider_id, 0),
+            "stale_head_evictions": _DECODE_QUEUE_STALE_EVICTION_COUNTS.get(
+                provider_id, 0
+            ),
+        }
+        for provider_id in providers
+    ]
+    if reset:
+        _DECODE_QUEUE_FULL_COUNTS.clear()
+        _DECODE_QUEUE_STALE_EVICTION_COUNTS.clear()
+    return result
 
 
 def _evict_stale_decode_queue_head(
@@ -1628,6 +1663,10 @@ def _evict_stale_decode_queue_head(
         return False
     _DECODE_QUEUE_ACTIVE_IDS.discard(int(oldest[1]))
     _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(oldest[2]))
+    evicted_provider = str(oldest[0].provider_id)
+    _DECODE_QUEUE_STALE_EVICTION_COUNTS[evicted_provider] = (
+        _DECODE_QUEUE_STALE_EVICTION_COUNTS.get(evicted_provider, 0) + 1
+    )
     LOG.warning(
         "decode_queue_stale_item_evicted provider=%s evicted_provider=%s "
         "evicted_age_seconds=%.0f recovery=persistent_retry",
@@ -2371,18 +2410,31 @@ async def rpc_capacity_diagnostics_loop() -> None:
         await asyncio.sleep(interval)
         for item in _provider_rate_metrics_snapshot(reset=True):
             if (item["slot_grants"] == 0 and item["cooldown_remaining_seconds"] == 0
-                    and item["decode_waiters"] == 0):
+                    and item["decode_waiters"] == 0
+                    and item["rate_limit_429_events"] == 0):
                 continue
             grants = item["slot_grants"]
             avg_wait = item["slot_wait_seconds_total"] / grants if grants else 0.0
             LOG.info(
                 "rpc_capacity provider=%s slots=%s decode_slots=%s background_slots=%s "
                 "avg_slot_wait_seconds=%.3f min_interval_seconds=%.3f "
-                "decode_waiters=%s cooldown_remaining_seconds=%.2f",
+                "decode_waiters=%s cooldown_remaining_seconds=%.2f "
+                "rate_limit_429_events=%s",
                 item["provider_id"], grants, item["decode_slot_grants"],
                 item["background_slot_grants"], avg_wait,
                 item["minimum_interval_seconds"], item["decode_waiters"],
                 item["cooldown_remaining_seconds"],
+                item["rate_limit_429_events"],
+            )
+        for item in decode_queue_metrics_snapshot(reset=True):
+            if item["deferred_queue_full"] == 0 and item["stale_head_evictions"] == 0:
+                continue
+            LOG.info(
+                "decode_queue_pressure provider=%s deferred_queue_full=%s "
+                "stale_head_evictions=%s queue_capacity=%s freshness_max_age_seconds=%s",
+                item["provider_id"], item["deferred_queue_full"],
+                item["stale_head_evictions"], MAX_PENDING_DECODE,
+                DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS,
             )
 
 
@@ -2467,8 +2519,6 @@ async def main() -> None:
             providers[0].provider_id, providers[0].ws_url,
             providers[0].http_url, yellowstone_config.endpoint,
         )
-    if MAX_HTTP_CONCURRENCY < 1 or MAX_PENDING_DECODE < 1:
-        raise RuntimeError("collector concurrency and queue limits must be positive")
     validate_startup_config()
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
     async with pool.acquire() as conn:
