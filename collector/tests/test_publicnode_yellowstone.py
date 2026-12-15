@@ -315,8 +315,14 @@ class ProcessedSignalCacheTests(unittest.TestCase):
         cache.record("sig-c", 100, 4, now=1.0)
         cache.record("sig-c", 100, 5, now=1.1)
         self.assertEqual(len(cache), 0)
-        self.assertIsNone(cache.match_confirmed("sig-c", 100, 4, now=1.2))
-        self.assertIsNone(cache.match_confirmed("sig-c", 100, 5, now=1.2))
+        # A third processed observation cannot resurrect a poisoned signature.
+        cache.record("sig-c", 100, 4, now=1.2)
+        self.assertEqual(len(cache), 0)
+        self.assertIsNone(cache.match_confirmed("sig-c", 100, 4, now=1.3))
+        self.assertIsNone(cache.match_confirmed("sig-c", 100, 5, now=1.3))
+        # The tombstone expires with the bounded correlation TTL.
+        cache.record("sig-c", 100, 4, now=32.0)
+        self.assertEqual(len(cache), 1)
 
     def test_cache_is_bounded_and_expires(self):
         cache = ProcessedSignalCache(capacity=2, ttl_seconds=2)
