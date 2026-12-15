@@ -2195,7 +2195,14 @@ fn execute_exit_engine_if_ready(
     if !fresh_quote.is_fresh_for(position) { return Ok(false); }
     let quantity = position.remaining_token_quantity;
     if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
-    let current_price = (fresh_quote.quote.out_amount_lamports as f64 / 1_000_000_000.0) / quantity;
+    let quote_fees_lamports = fresh_quote.quote.signature_fee_lamports as u128
+        + fresh_quote.quote.priority_fee_lamports as u128
+        + fresh_quote.quote.rent_fee_lamports as u128;
+    let net_out_lamports = (fresh_quote.quote.out_amount_lamports as u128)
+        .checked_sub(quote_fees_lamports)
+        .ok_or_else(|| "exit_engine_quote_fees_exceed_proceeds".to_string())?;
+    if net_out_lamports == 0 { return Ok(false); }
+    let current_price = (net_out_lamports as f64 / 1_000_000_000.0) / quantity;
     if !current_price.is_finite() || current_price <= 0.0 { return Ok(false); }
 
     let state = client.exit_engine_state(account_id, &position.position_id)
