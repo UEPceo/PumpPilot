@@ -1368,7 +1368,7 @@ fn process_candidate_preselection(
         let curve_mirror_observation_json =
             curve_mirror_observation_json(curve_mirror_observation.as_ref());
         let curve_mirror_round_trip_json = curve_mirror_round_trip_json(
-            mirror_observations_valid, mint, curve_mirror, quote_size_lamports,
+            mirror_observations_valid, mint, curve_mirror, trade_event_cursor, quote_size_lamports,
         );
         let state = json_field(object, "state").ok_or("candidate_missing_state")?;
         let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
@@ -3163,19 +3163,30 @@ fn build_curve_mirror_observation(
 }
 
 fn curve_mirror_round_trip_json(
-    valid: bool, mint: &str, mirror: &CurveMirror, input_lamports: u64,
+    valid: bool, mint: &str, mirror: &CurveMirror,
+    cursor: Option<(u64, u64, u32)>, input_lamports: u64,
 ) -> String {
     if !valid { return "null".into(); }
     let Ok(mint_bytes) = decode_base58_pubkey(mint) else { return "null".into(); };
     let Some(state) = mirror.get(&mint_bytes) else { return "null".into(); };
+    let Some(current_feed_slot) = cursor.map(|value| value.0) else { return "null".into(); };
+    let Some(age_slots) = current_feed_slot.checked_sub(state.slot) else {
+        return "{\"status\":\"slot_order_invalid\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    };
+    if age_slots > 32 {
+        return format!(
+            "{{\"status\":\"stale\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"execution_ready\":false,\"indicative_only\":true}}",
+            state.slot, current_feed_slot, age_slots
+        );
+    }
     let Ok(quote) = mirror.indicative_round_trip(&mint_bytes, input_lamports) else {
         return "{\"status\":\"unavailable\",\"execution_ready\":false,\"indicative_only\":true}".into();
     };
     format!(
-        "{{\"status\":\"indicative\",\"source\":\"confirmed_dual_provider_curve_mirror\",\"mint\":\"{}\",\"signature\":\"{}\",\"slot\":{},\"input_lamports\":{},\"tokens_out_raw\":{},\"gross_sell_lamports\":{},\"net_sell_lamports\":{},\"buy_fee_lamports\":{},\"sell_fee_lamports\":{},\"observed_fee_cost_bps\":{},\"fee_basis_points\":{},\"creator_fee_basis_points\":{},\"block0_fee_complete\":false,\"token_transfer_fee_complete\":false,\"network_costs_complete\":false,\"cash_requirements_complete\":false,\"simulation_complete\":false,\"execution_ready\":false,\"indicative_only\":true}}",
-        mint, state.signature, state.slot, quote.input_lamports, quote.tokens_out_raw,
-        quote.gross_sell_lamports, quote.net_sell_lamports, quote.buy_fee_lamports,
-        quote.sell_fee_lamports, quote.round_trip_cost_bps,
+        "{{\"status\":\"indicative\",\"source\":\"confirmed_dual_provider_curve_mirror\",\"mint\":\"{}\",\"signature\":\"{}\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"input_lamports\":{},\"tokens_out_raw\":{},\"gross_sell_lamports\":{},\"net_sell_lamports\":{},\"buy_fee_lamports\":{},\"sell_fee_lamports\":{},\"observed_fee_cost_bps\":{},\"fee_basis_points\":{},\"creator_fee_basis_points\":{},\"block0_fee_complete\":false,\"token_transfer_fee_complete\":false,\"network_costs_complete\":false,\"cash_requirements_complete\":false,\"simulation_complete\":false,\"execution_ready\":false,\"indicative_only\":true}}",
+        mint, state.signature, state.slot, current_feed_slot, age_slots, quote.input_lamports,
+        quote.tokens_out_raw, quote.gross_sell_lamports, quote.net_sell_lamports,
+        quote.buy_fee_lamports, quote.sell_fee_lamports, quote.round_trip_cost_bps,
         state.fee_basis_points, state.creator_fee_basis_points,
     )
 }
