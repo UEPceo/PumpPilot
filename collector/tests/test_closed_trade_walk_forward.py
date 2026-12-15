@@ -23,6 +23,8 @@ def ledger_row(index, *, status="closed", buy="100", sell="100", net="0.10"):
         "outcome_closed_at": closed if status == "closed" else None,
         "source": "reconciled_paper_fill_ledger" if status == "closed" else None,
         "scored_net_return_fraction": net if status == "closed" else None,
+        "scored_net_pnl_sol": "0.5" if status == "closed" else "0",
+        "scored_entry_notional_sol": str(0.5 / float(net)) if status == "closed" else "0",
         "fills_net_pnl_sol": "0.5" if status == "closed" else "0",
         "position_net_pnl_sol": "0.5" if status == "closed" else "0",
         "buy_qty": buy,
