@@ -80,3 +80,27 @@ def test_build_report_counts_unreconciled_and_duplicate_positions():
     report = build_report([valid, invalid, duplicate])
     assert report["excluded"]["buy_sell_quantity_not_reconciled"] == 1
     assert report["excluded"]["duplicate_position_id"] == 1
+
+
+
+def test_candidate_cohort_reports_failed_launches_and_unsellable_without_return_imputation():
+    rows = [
+        {"candidate_state": "blocked", "launch_completeness": "invalid",
+         "sell_quote_available": False, "sell_depth_to_position_ratio": None, "entry_authorized": False},
+        {"candidate_state": "expired", "launch_completeness": "censored",
+         "sell_quote_available": True, "sell_depth_to_position_ratio": "0.4", "entry_authorized": False},
+        {"candidate_state": "awaiting_evidence", "launch_completeness": "complete",
+         "sell_quote_available": True, "sell_depth_to_position_ratio": "1.2", "entry_authorized": False},
+        {"candidate_state": "blocked", "launch_completeness": None,
+         "sell_quote_available": None, "sell_depth_to_position_ratio": None, "entry_authorized": False},
+    ]
+    report = build_report([], candidate_rows=rows)
+    cohort = report["candidate_risk_cohort"]
+    assert cohort["candidate_count"] == 4
+    assert cohort["failed_or_censored_launches"] == 2
+    assert cohort["observed_unsellable_or_insufficient_depth"] == 2
+    assert cohort["observed_sellable_at_checkpoint_size"] == 1
+    assert cohort["sellability_unknown"] == 1
+    assert cohort["candidate_entry_authorized"] == 0
+    assert report["oos_selected_closed_trades"] == 0
+    json.dumps(report, allow_nan=False)
