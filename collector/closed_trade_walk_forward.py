@@ -29,6 +29,8 @@ SELECT p.position_id, p.status, p.opened_at, p.closed_at,
        e.outcome_id, e.regime, e.setup, e.net_return_fraction,
        e.closed_at AS outcome_closed_at, e.source,
        ts.net_return_fraction::text AS scored_net_return_fraction,
+       ts.net_pnl_sol::text AS scored_net_pnl_sol,
+       ts.entry_notional_sol::text AS scored_entry_notional_sol,
        p.realized_net_pnl_sol::text AS position_net_pnl_sol,
        COALESCE(SUM(f.realized_net_pnl_sol), 0)::text AS fills_net_pnl_sol,
        COALESCE(SUM(f.token_quantity) FILTER (WHERE f.side='buy'), 0)::text AS buy_qty,
@@ -43,7 +45,7 @@ WHERE ($1::uuid IS NULL OR p.account_id=$1)
   AND ($3::timestamptz IS NULL OR p.opened_at < $3)
 GROUP BY p.position_id, p.status, p.opened_at, p.closed_at,
          e.outcome_id, e.regime, e.setup, e.net_return_fraction,
-         e.closed_at, e.source, ts.net_return_fraction, p.realized_net_pnl_sol
+         e.closed_at, e.source, ts.net_return_fraction, ts.net_pnl_sol, ts.entry_notional_sol, p.realized_net_pnl_sol
 ORDER BY COALESCE(e.closed_at,p.closed_at,p.opened_at), p.position_id
 LIMIT $4
 """
@@ -92,12 +94,20 @@ def normalize_ledger_row(row):
     scored_net = _finite(row.get("scored_net_return_fraction"))
     fills_pnl = _finite(row.get("fills_net_pnl_sol"))
     position_pnl = _finite(row.get("position_net_pnl_sol"))
+    scored_pnl = _finite(row.get("scored_net_pnl_sol"))
+    entry_notional = _finite(row.get("scored_entry_notional_sol"))
     if net is None or not -1.0 <= net <= 10.0:
         return None, "invalid_realized_net_return"
     if scored_net is None or abs(net - scored_net) > 1e-9:
         return None, "edge_outcome_profit_score_mismatch"
-    if fills_pnl is None or position_pnl is None or abs(fills_pnl - position_pnl) > max(1e-12, abs(position_pnl) * 1e-9):
-        return None, "fill_position_realized_pnl_mismatch"
+    if (fills_pnl is None or position_pnl is None or scored_pnl is None
+            or entry_notional is None or entry_notional <= 0.0):
+        return None, "missing_scored_or_ledger_pnl"
+    pnl_tolerance = max(1e-12, abs(position_pnl) * 1e-9)
+    if abs(fills_pnl - position_pnl) > pnl_tolerance or abs(scored_pnl - position_pnl) > pnl_tolerance:
+        return None, "fill_position_score_pnl_mismatch"
+    if abs(net - scored_pnl / entry_notional) > 1e-9:
+        return None, "score_return_not_derived_from_net_pnl"
     return {
         "position_id": str(row["position_id"]),
         "outcome_id": outcome_id,
