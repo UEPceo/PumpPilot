@@ -295,12 +295,13 @@ impl AdaptiveNetEdgeRuntime {
         outcomes: &[ClosedTradeOutcome],
         indicator_samples: &[IndicatorTrainingSample],
     ) -> Result<(), String> {
-        let mut ftrl = self.ftrl_learner.clone().unwrap_or_else(|| {
-            FtrlProximal::new(FtrlConfig {
+        let mut ftrl = match self.ftrl_learner.clone() {
+            Some(value) => value,
+            None => FtrlProximal::new(FtrlConfig {
                 alpha: 0.1, beta: 1.0, l1: 0.01, l2: 1.0,
                 max_features: 256, max_seen_positions: 100_000,
-            }).expect("static FTRL config is valid")
-        });
+            }).map_err(|error| format!("ftrl_init:{error:?}"))?,
+        };
         let mut bandit = match self.discounted_thompson.clone() {
             Some(value) => value,
             None => DiscountedThompson::new(30 * 24 * 60 * 60 * 1000)
@@ -596,6 +597,7 @@ impl AdaptiveNetEdgeRuntime {
     ) -> Result<usize, String> {
         let mut next_learner = self.learner.clone();
         let mut next_indicators = self.indicator_learner.clone();
+        let mut next_auxiliary = self.clone();
         let mut after = self.last_edge_outcome_id;
         let mut added = 0usize;
         loop {
@@ -607,7 +609,7 @@ impl AdaptiveNetEdgeRuntime {
                 }
             }
             let count = page.outcomes.len();
-            self.observe_auxiliary_page(&page.outcomes, &page.indicator_samples)?;
+            next_auxiliary.observe_auxiliary_page(&page.outcomes, &page.indicator_samples)?;
             for outcome in page.outcomes {
                 next_learner.record_closed(outcome).map_err(|e| e.to_string())?;
             }
@@ -623,6 +625,9 @@ impl AdaptiveNetEdgeRuntime {
         }
         self.learner = next_learner;
         self.indicator_learner = next_indicators;
+        self.ftrl_learner = next_auxiliary.ftrl_learner;
+        self.discounted_thompson = next_auxiliary.discounted_thompson;
+        self.drift_monitors = next_auxiliary.drift_monitors;
         self.last_edge_outcome_id = after;
         Ok(added)
     }
