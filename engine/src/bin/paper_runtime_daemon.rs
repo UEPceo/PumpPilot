@@ -1489,7 +1489,6 @@ fn process_candidate_preselection(
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let base_decision = build.evaluate();
                     decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
-                    for reason in &base_decision.reasons { decision_funnel.record_blocker(reason); }
                     let decision = if matches!(
                         base_decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1679,6 +1678,7 @@ fn process_candidate_preselection(
         let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json) = match evaluation {
             Ok(values) => values,
             Err(error) => {
+                decision_funnel.record_blocker("strategy_input_evaluation_failed");
                 eprintln!("paper_runtime_candidate_strategy_input_degraded mint={} error={}", &mint[..mint.len().min(10)], error);
                 let missing = ["collector_strategy_input_unavailable"];
                 (
