@@ -538,7 +538,13 @@ impl AdaptiveNetEdgeRuntime {
                 refreshed_after_snapshot: 0,
             }
         };
-        self.rebuild_auxiliary_history(client, account_id)?;
+        // A full ledger restore already rebuilt auxiliary models while paging.
+        // When the compact snapshot path was used, auxiliary learners still need
+        // a full replay because their state is intentionally not trusted from that
+        // compact snapshot.
+        if outcome.used_snapshot {
+            self.rebuild_auxiliary_history(client, account_id)?;
+        }
         Ok(outcome)
     }
 
@@ -550,6 +556,9 @@ impl AdaptiveNetEdgeRuntime {
     pub fn restore_learner_history(
         &mut self, client: &PaperLedgerClient, account_id: &str,
     ) -> Result<usize, String> {
+        self.ftrl_learner = None;
+        self.discounted_thompson = None;
+        self.drift_monitors.clear();
         let mut rebuilt = NetEdgeLearner::default();
         let mut rebuilt_indicators = AdaptiveIndicatorLearner::default();
         let mut after: Option<u64> = None;
