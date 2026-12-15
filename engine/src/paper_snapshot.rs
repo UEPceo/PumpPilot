@@ -1757,7 +1757,7 @@ mod tests {
             "sell":{"in_amount":"2000000000","out_amount":"102000000",
                 "router":"jupiter","price_impact_pct":0.2,
                 "signature_fee_lamports":5000,"priority_fee_lamports":1000,
-                "rent_fee_lamports":0}}"#;
+                "rent_fee_lamports":0,"jito_tip_lamports":0}}"#;
         let quote = parse_jupiter_position_exit_quote(body).unwrap();
         assert!(!paper_exit_quote_execution_ready(&quote));
     }
@@ -1773,7 +1773,7 @@ mod tests {
             "sell":{"in_amount":"2000000000","out_amount":"102000000",
                 "router":"jupiter","price_impact_pct":0.2,
                 "signature_fee_lamports":5000,"priority_fee_lamports":1000,
-                "rent_fee_lamports":0}}"#;
+                "rent_fee_lamports":0,"jito_tip_lamports":0}}"#;
         let quote = parse_jupiter_position_exit_quote(body).unwrap();
         assert_eq!(quote.token_amount_raw, 2_000_000_000);
         assert_eq!(quote.out_amount_lamports, 102_000_000);
@@ -1782,6 +1782,8 @@ mod tests {
         assert!(parse_jupiter_position_exit_quote(&mismatch).is_err());
         let incomplete_fees = body.replace("\"network_fees_complete\":true", "\"network_fees_complete\":false");
         assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
+        let missing_jito = body.replace(",\\\"jito_tip_lamports\\\":0", "");
+        assert!(parse_jupiter_position_exit_quote(&missing_jito).is_err());
     }
 
     fn indicative_round_trip(sell_output_lamports: u64, age_ms: u64) -> JupiterRoundTripQuote {
@@ -2142,7 +2144,7 @@ mod tests {
             "sell":{"in_amount":"2000000000","out_amount":"102000000",
                 "router":"jupiter","price_impact_pct":0.2,
                 "signature_fee_lamports":5000,"priority_fee_lamports":1000,
-                "rent_fee_lamports":0}}"#;
+                "rent_fee_lamports":0,"jito_tip_lamports":0}}"#;
         let quote = parse_jupiter_position_exit_quote(body).unwrap();
         assert!(paper_exit_quote_model_eligible(
             &quote, "So11111111111111111111111111111111111111112", 2_000_000_000,
