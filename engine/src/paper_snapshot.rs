@@ -1424,6 +1424,45 @@ pub struct PaperPositionControllerState {
     pub restored: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaperExitEngineState {
+    pub opened_at_ms: u64,
+    pub entry_price: f64,
+    pub peak_price: f64,
+    pub first_take_profit_taken: bool,
+    pub observed_at_ms: u64,
+    pub version: u64,
+    pub restored: bool,
+}
+
+pub fn parse_exit_engine_state(input: &str) -> Result<PaperExitEngineState, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let opened = number(root, "opened_at_ms")?;
+    let entry = number(root, "entry_price")?;
+    let peak = number(root, "peak_price")?;
+    let observed = number(root, "observed_at_ms")?;
+    let version = number(root, "version")?;
+    let restored = boolean(root, "restored")?;
+    let first_take_profit_taken = boolean(root, "first_take_profit_taken")?;
+    if opened.fract() != 0.0 || opened <= 0.0 || opened > u64::MAX as f64
+        || !entry.is_finite() || entry <= 0.0 || !peak.is_finite() || peak < entry
+        || observed.fract() != 0.0 || observed < 0.0 || observed > u64::MAX as f64
+        || version.fract() != 0.0 || version < 0.0 || version > u64::MAX as f64
+        || (restored && version < 1.0) {
+        return Err("invalid_persisted_exit_engine_state".into());
+    }
+    Ok(PaperExitEngineState {
+        opened_at_ms: opened as u64,
+        entry_price: entry,
+        peak_price: peak,
+        first_take_profit_taken,
+        observed_at_ms: observed as u64,
+        version: version as u64,
+        restored,
+    })
+}
+
 pub fn parse_position_controller_state(input: &str) -> Result<PaperPositionControllerState, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
