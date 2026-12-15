@@ -1665,7 +1665,7 @@ fn process_candidate_preselection(
                         .collect::<Vec<_>>().join(",");
                     let gate_diagnostics_json = format!("[{}]", gate_diagnostics_json);
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"entry_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, gate_diagnostics_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"strategy_input_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, gate_diagnostics_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
