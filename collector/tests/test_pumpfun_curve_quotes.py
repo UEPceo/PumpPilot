@@ -89,7 +89,7 @@ class PumpQuotePollSchedulerTests(unittest.IsolatedAsyncioTestCase):
              patch("collector.pumpfun_curve_quotes.record_provider_rate_limit") as record:
             with self.assertRaisesRegex(RuntimeError, "pump_curve_rpc_transient_http_429"):
                 await _rpc_curve(Session(), "helius", "https://rpc.example", "", MINT)
-        wait.assert_awaited_once_with("helius", priority="background")
+        wait.assert_awaited_once_with("helius", priority="background", caller="curve_quotes")
         record.assert_called_once_with("helius", "3")
 
     async def test_rate_limit_failure_uses_durable_backoff(self):
