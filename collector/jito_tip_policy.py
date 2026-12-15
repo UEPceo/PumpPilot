@@ -8,8 +8,6 @@ probabilities and a positive incremental expected value.
 from __future__ import annotations
 
 import json
-import math
-import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_FLOOR
@@ -29,25 +27,6 @@ PERCENTILE_FIELDS = {
 
 class JitoTipPolicyError(ValueError):
     pass
-
-
-def load_jito_tip_floor_probe_config(env=None) -> tuple[bool, float, int]:
-    """Read-only tip-floor sampler settings; disabled unless explicitly enabled."""
-    env = os.environ if env is None else env
-    raw = str(env.get("JITO_TIP_FLOOR_PROBE_ENABLED", "false")).strip().lower()
-    if raw not in {"true", "false", "1", "0"}:
-        raise RuntimeError("jito_tip_floor_probe_enabled_invalid")
-    enabled = raw in {"true", "1"}
-    try:
-        interval = float(env.get("JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS", "60"))
-        timeout = int(env.get("JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS", "3"))
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("jito_tip_floor_probe_timing_invalid") from exc
-    if not math.isfinite(interval) or not 30 <= interval <= 600:
-        raise RuntimeError("jito_tip_floor_probe_interval_out_of_range")
-    if not 1 <= timeout <= 10:
-        raise RuntimeError("jito_tip_floor_probe_timeout_out_of_range")
-    return enabled, interval, timeout
 
 
 @dataclass(frozen=True)

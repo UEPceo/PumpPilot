@@ -68,7 +68,6 @@ from .migrate import assert_required_schema
 from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
 from .yellowstone_stream_metrics import YELLOWSTONE_STREAM_METRICS, YellowstoneStreamWindow
 from .jito_region_probe import load_jito_region_probe_config, probe_jito_regions
-from .jito_tip_policy import fetch_jito_tip_floor, load_jito_tip_floor_probe_config
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .rpc_rate_limit import (
@@ -2396,40 +2395,6 @@ async def jito_region_probe_loop(
             await asyncio.sleep(max(1.0, interval_seconds - (time.monotonic() - started)))
 
 
-async def jito_tip_floor_probe_loop(interval_seconds: float, timeout_seconds: int) -> None:
-    """Sample public landed-tip floors; never creates or submits a tip."""
-    timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-    connector = aiohttp.TCPConnector(limit=1, ttl_dns_cache=300)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        while True:
-            started = time.monotonic()
-            try:
-                snapshot = await fetch_jito_tip_floor(
-                    session, now=datetime.now(timezone.utc), max_age_seconds=180,
-                    timeout_seconds=timeout_seconds,
-                )
-                age_ms = max(0, int(
-                    (datetime.now(timezone.utc) - snapshot.observed_at).total_seconds() * 1000
-                ))
-                LOG.info(
-                    "jito_tip_floor_snapshot age_ms=%s p25_lamports=%s p50_lamports=%s "
-                    "p75_lamports=%s p95_lamports=%s p99_lamports=%s ema_p50_lamports=%s "
-                    "execution_enabled=false",
-                    age_ms, snapshot.percentile_lamports["p25"],
-                    snapshot.percentile_lamports["p50"], snapshot.percentile_lamports["p75"],
-                    snapshot.percentile_lamports["p95"], snapshot.percentile_lamports["p99"],
-                    snapshot.ema_p50_lamports,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001
-                LOG.warning(
-                    "jito_tip_floor_snapshot_degraded error_type=%s execution_enabled=false",
-                    type(exc).__name__,
-                )
-            await asyncio.sleep(max(1.0, interval_seconds - (time.monotonic() - started)))
-
-
 async def main() -> None:
     logging.basicConfig(
         level=os.getenv("LOG_LEVEL", "INFO"),
@@ -2452,7 +2417,6 @@ async def main() -> None:
     if processed_enabled and not yellowstone_config.enabled:
         raise RuntimeError("collector_publicnode_grpc_processed_requires_yellowstone")
     jito_probe_enabled, jito_endpoints, jito_probe_interval, jito_probe_timeout = load_jito_region_probe_config()
-    jito_tip_floor_enabled, jito_tip_floor_interval, jito_tip_floor_timeout = load_jito_tip_floor_probe_config()
     if yellowstone_config.enabled:
         validate_publicnode_provider_binding(
             providers[0].provider_id, providers[0].ws_url,
@@ -2539,13 +2503,6 @@ async def main() -> None:
                 "jito-region-probe",
                 lambda: jito_region_probe_loop(
                     jito_endpoints, jito_probe_interval, jito_probe_timeout,
-                ),
-            ))
-        if jito_tip_floor_enabled:
-            entries.append((
-                "jito-tip-floor-probe",
-                lambda: jito_tip_floor_probe_loop(
-                    jito_tip_floor_interval, jito_tip_floor_timeout,
                 ),
             ))
         tasks = [asyncio.create_task(factory(), name=name) for name, factory in entries]
