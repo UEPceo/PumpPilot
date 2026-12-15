@@ -298,7 +298,7 @@ impl AdaptiveNetEdgeRuntime {
             Some(value) => value,
             None => FtrlProximal::new(FtrlConfig {
                 alpha: 0.1, beta: 1.0, l1: 0.01, l2: 1.0,
-                max_features: 256, max_seen_positions: 100_000,
+                max_features: 256, max_seen_positions: 1_000_000,
             }).map_err(|error| format!("ftrl_init:{error:?}"))?,
         };
         let mut bandit = match self.discounted_thompson.clone() {
