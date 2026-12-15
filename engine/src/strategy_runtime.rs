@@ -7,7 +7,10 @@ use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::paper_snapshot::{field, integer_field, object, parse_json_value_large, Value};
 use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
-use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner};
+use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner, IndicatorTrainingSample, FEATURE_COUNT};
+use crate::ftrl_proximal::{FtrlConfig, FtrlFeature, FtrlOutcome, FtrlProximal, hash_feature};
+use crate::discounted_bandit::{DiscountedThompson, ReconciledOutcome as BanditOutcome};
+use crate::change_detector::{BucketDriftMonitor, DriftConfig};
 use crate::portfolio_allocator::{
     allocate_portfolio, paper_allocation_fraction, strategy_policy, AllocationContext,
     PortfolioState, StrategyInput as PortfolioStrategyInput, MIN_CASH_RESERVE,
@@ -271,6 +274,11 @@ pub struct AdaptiveNetEdgeRuntime {
     pub learner: NetEdgeLearner,
     pub indicator_learner: AdaptiveIndicatorLearner,
     pub controller: AdaptiveController,
+    /// Auxiliary research learners are reconstructed from the immutable closed ledger on restart.
+    /// They never authorize entries or increase position size.
+    ftrl_learner: Option<FtrlProximal>,
+    discounted_thompson: Option<DiscountedThompson>,
+    drift_monitor: Option<BucketDriftMonitor>,
     /// Last outcome_id consumed from the reconciled edge-history ledger.
     /// The ledger table is append-only on a monotonic BIGSERIAL key, so
     /// this cursor is the exact resume point for the next refresh; a
@@ -466,6 +474,7 @@ impl AdaptiveNetEdgeRuntime {
                 }
             }
             let count = page.outcomes.len();
+            self.observe_auxiliary_page(&page.outcomes, &page.indicator_samples)?;
             for outcome in page.outcomes {
                 rebuilt.record_closed(outcome).map_err(|e| e.to_string())?;
             }
@@ -504,6 +513,7 @@ impl AdaptiveNetEdgeRuntime {
                 }
             }
             let count = page.outcomes.len();
+            self.observe_auxiliary_page(&page.outcomes, &page.indicator_samples)?;
             for outcome in page.outcomes {
                 next_learner.record_closed(outcome).map_err(|e| e.to_string())?;
             }
@@ -993,7 +1003,7 @@ mod tests {
             let ret = if i % 5 == 0 { -0.01 } else { 0.02 };
             runtime.learner.record_closed(ClosedTradeOutcome {
                 key, position_id: format!("pos-{i}"),
-                net_return_fraction: ret, closed_at_ms: 1000 + i,
+                net_return_fraction: ret, opened_at_ms: 900 + i, closed_at_ms: 1000 + i,
             }).unwrap();
             runtime.indicator_learner.record_closed(IndicatorTrainingSample {
                 key, position_id: format!("pos-{i}"), values: [0.25; FEATURE_COUNT],
