@@ -2192,10 +2192,24 @@ fn execute_exit_engine_if_ready(
     fresh_quote: Option<&FreshPositionExitQuote>,
     creator_sold: bool,
 ) -> Result<bool, String> {
-    let Some(fresh_quote) = fresh_quote else { return Ok(false); };
-    if !fresh_quote.is_fresh_for(position) { return Ok(false); }
     let quantity = position.remaining_token_quantity;
     if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
+    let state = client.exit_engine_state(account_id, &position.position_id)
+        .map_err(|error| format!("exit_engine_state_restore:{error}"))?;
+    let Some(fresh_quote) = fresh_quote else {
+        // Initialize entry-derived durable state even while the exact sell
+        // quote is unavailable. Peak starts at entry; no market high is
+        // fabricated, and no exit fill can occur without a complete quote.
+        if !state.restored {
+            let observed = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
+            client.record_exit_engine_state(
+                account_id, &position.position_id, state.entry_price, state.entry_price,
+                state.first_take_profit_taken, observed, state.version,
+            ).map_err(|error| format!("exit_engine_initial_state_persist:{error}"))?;
+        }
+        return Ok(false);
+    };
+    if !fresh_quote.is_fresh_for(position) { return Ok(false); }
     let quote_fees_lamports = fresh_quote.quote.signature_fee_lamports as u128
         + fresh_quote.quote.priority_fee_lamports as u128
         + fresh_quote.quote.rent_fee_lamports as u128
@@ -2211,8 +2225,6 @@ fn execute_exit_engine_if_ready(
         / 1_000_000_000.0) / quantity;
     if !current_price.is_finite() || current_price <= 0.0 { return Ok(false); }
 
-    let state = client.exit_engine_state(account_id, &position.position_id)
-        .map_err(|error| format!("exit_engine_state_restore:{error}"))?;
     let peak_price = state.peak_price.max(current_price);
     let mut version = state.version;
     let mut persisted_observed_at_ms = state.observed_at_ms;
