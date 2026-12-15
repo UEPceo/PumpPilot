@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use pumppilot_engine::strategy_runtime::{AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
+use pumppilot_engine::strategy_runtime::{diagnose_onchain_flow_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
 use pumppilot_engine::strategy::{diagnose_entry_gates, CurveMirrorObservation, EntryAction, GateState};
 use std::env;
@@ -1505,6 +1505,19 @@ fn process_candidate_preselection(
                             creator_sold_60s: context.onchain_creator_sold_60s,
                             price_change_pct: context.price_change_pct,
                         };
+                        let flow_diagnostic = diagnose_onchain_flow_gate(&flow);
+                        let flow_state = match flow_diagnostic.state {
+                            GateState::Pass => "PASS",
+                            GateState::Fail => "FAIL",
+                            GateState::Unknown => "UNKNOWN",
+                        };
+                        let flow_reasons = flow_diagnostic.reasons.iter()
+                            .map(|reason| format!("\"{}\"", reason))
+                            .collect::<Vec<_>>().join(",");
+                        let flow_diagnostics_json = format!(
+                            "{{\"state\":\"{}\",\"reasons\":[{}]}}",
+                            flow_state, flow_reasons
+                        );
                         let gated = runtime.evaluate_entry_with_onchain_flow(
                             &build.input, SetupKey { regime, setup }, &flow,
                         );
@@ -1519,11 +1532,12 @@ fn process_candidate_preselection(
                             flow.creator_sold_60s.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
                             flow.price_change_pct.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
                         );
-                        (gated, flow_json)
+                        (gated, flow_json, flow_diagnostics_json)
                     } else {
-                        (base_decision, "null".to_string())
+                        (base_decision, "null".to_string(),
+                            "{\"state\":\"UNKNOWN\",\"status\":\"not_assessed\",\"reasons\":[\"strategy_not_entry_candidate\"]}".to_string())
                     };
-                    let (mut decision, flow_json) = decision;
+                    let (mut decision, flow_json, flow_diagnostics_json) = decision;
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -1665,7 +1679,7 @@ fn process_candidate_preselection(
                         .collect::<Vec<_>>().join(",");
                     let gate_diagnostics_json = format!("[{}]", gate_diagnostics_json);
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"strategy_input_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, gate_diagnostics_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
