@@ -100,7 +100,7 @@ def normalize_ledger_row(row):
         outcome_id = int(row["outcome_id"])
     except (KeyError, TypeError, ValueError, OverflowError):
         return None, "invalid_ledger_identity_or_timestamps"
-    if buy is None or sell is None or buy <= 0 or sell <= 0:
+    if buy is None or sell is None or buy <= 0:
         return None, "missing_buy_or_sell_fill"
     if abs(buy - sell) > max(1e-12, abs(buy) * 1e-9):
         return None, "buy_sell_quantity_not_reconciled"
@@ -231,7 +231,7 @@ def summarize_candidate_risk_cohort(rows):
     }
 
 
-def analyze(rows, *, excluded=None):
+def analyze(rows, *, excluded=None, candidate_rows=None):
     """Expanding chronological walk-forward; selection uses training only."""
     ordered = sorted(rows, key=lambda row: (row["closed_at"], row["outcome_id"]))
     if len(ordered) < 2:
@@ -400,7 +400,7 @@ def build_report(raw_rows, candidate_rows=None):
             continue
         seen.add(row["position_id"])
         normalized.append(row)
-    report = analyze(normalized, excluded=excluded)
+    report = analyze(normalized, excluded=excluded, candidate_rows=candidate_rows)
     report["candidate_risk_cohort"] = (
         summarize_candidate_risk_cohort(candidate_rows)
         if candidate_rows is not None else {
