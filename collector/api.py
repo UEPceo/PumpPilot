@@ -2937,7 +2937,7 @@ async def internal_paper_exit_engine_state(request: web.Request) -> web.Response
                       COALESCE(s.version,0) AS version
                FROM paper_positions p
                JOIN LATERAL (
-                 SELECT f.effective_price
+                 SELECT (f.filled_size_sol + f.fee_sol) / NULLIF(f.token_quantity,0) AS effective_price
                  FROM paper_fills f
                  WHERE f.position_id=p.position_id AND f.side='buy'
                  ORDER BY f.occurred_at ASC,f.fill_id ASC LIMIT 1
@@ -3016,7 +3016,7 @@ async def internal_paper_exit_engine_state_update(request: web.Request) -> web.R
                     raise web.HTTPConflict(text="stale_exit_engine_state_update")
             else:
                 first_buy_price = await conn.fetchval(
-                    """SELECT effective_price FROM paper_fills
+                    """SELECT (filled_size_sol + fee_sol) / NULLIF(token_quantity,0) AS effective_price FROM paper_fills
                        WHERE position_id=$1 AND side='buy'
                        ORDER BY occurred_at ASC,fill_id ASC LIMIT 1""",
                     position_id,
