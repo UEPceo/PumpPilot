@@ -92,7 +92,7 @@ pub fn size_research_only(input: ResearchSizingInput) -> ResearchSizingResult {
     if values.iter().any(|value| !value.is_finite())
         || input.equity_sol <= 0.0
         || input.risk_fraction <= 0.0
-        || input.risk_fraction > 0.02
+        || input.risk_fraction > 0.001
         || input.stop_loss_fraction <= 0.0
         || input.stop_loss_fraction >= 1.0
         || input.max_position_sol <= 0.0
@@ -132,4 +132,5 @@ mod tests {
  #[test] fn rejects_nonfinite_and_excessive_risk(){let mut x=good();x.equity_sol=f64::NAN;assert_eq!(size(x).reject,Some(SizingReject::InvalidInput));let mut x=good();x.risk_fraction=0.03;assert_eq!(size(x).reject,Some(SizingReject::InvalidInput));}
  #[test] fn research_sizing_allows_bounded_exploration_without_fabricating_edge(){let r=size_research_only(ResearchSizingInput{equity_sol:10.0,risk_fraction:0.001,stop_loss_fraction:0.2,max_position_sol:1.0,minimum_notional_sol:0.01});assert!(r.allowed);assert!((r.notional_sol-0.05).abs()<1e-12);assert_eq!(r.reject,None);}
  #[test] fn research_sizing_rejects_dust_below_exact_quote_minimum(){let r=size_research_only(ResearchSizingInput{equity_sol:10.0,risk_fraction:0.001,stop_loss_fraction:0.2,max_position_sol:1.0,minimum_notional_sol:0.1});assert!(!r.allowed);assert_eq!(r.reject,Some(SizingReject::BelowMinimumNotional));}
+ #[test] fn research_sizing_rejects_risk_above_point_one_percent(){let r=size_research_only(ResearchSizingInput{equity_sol:100.0,risk_fraction:0.0011,stop_loss_fraction:0.2,max_position_sol:1.0,minimum_notional_sol:0.01});assert!(!r.allowed);assert_eq!(r.reject,Some(SizingReject::InvalidInput));}
 }
