@@ -2263,12 +2263,20 @@ fn execute_exit_engine_if_ready(
     let quote = if close_fraction >= 1.0 {
         fresh_quote.clone()
     } else {
-        fetch_fresh_position_exit_quote(client, &quoted_position)
-            .map_err(|error| format!("exit_engine_partial_quote:{error}"))?
-            .ok_or_else(|| "exit_engine_partial_quote_not_fresh_or_cost_complete".to_string())?
+        match fetch_fresh_position_exit_quote(client, &quoted_position) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                eprintln!("paper_runtime_exit_engine_partial_quote_waiting position_id={} reason={}",
+                    position.position_id, safe_heartbeat_error(&error));
+                return Ok(false);
+            }
+        }
     };
-    let quote = quote.into_fresh_quote(&quoted_position)
-        .ok_or_else(|| "exit_engine_execution_quote_not_fresh_or_exact".to_string())?;
+    let quote = match quote.into_fresh_quote(&quoted_position) {
+        Some(value) => value,
+        None => return Ok(false),
+    };
     if reason == pumppilot_engine::exit_engine::ExitReason::FirstTakeProfit {
         let next_observed = observed_at_ms.saturating_add(1);
         version = client.record_exit_engine_state(
