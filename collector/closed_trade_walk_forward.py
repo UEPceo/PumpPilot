@@ -439,12 +439,12 @@ def main():
             if args.candidate_input_json else load_candidate_rows_from_bundle(args.input_json)
         )
     else:
-        account_id = None
-        if args.account_id:
-            try:
-                account_id = uuid.UUID(args.account_id)
-            except ValueError:
-                parser.error("--account-id must be a UUID")
+        if not args.account_id:
+            parser.error("--account-id is required for database runs; use --input-json for explicit offline bundles")
+        try:
+            account_id = uuid.UUID(args.account_id)
+        except ValueError:
+            parser.error("--account-id must be a UUID")
         raw = asyncio.run(fetch_rows(account_id, since, until, args.max_rows))
         candidate_raw = (
             load_rows_from_json(args.candidate_input_json)
