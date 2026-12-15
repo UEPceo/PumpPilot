@@ -153,6 +153,8 @@ impl CurveMirror {
     }
 
     /// Indicative constant-product round trip using the latest confirmed mirror state.
+    /// `round_trip_cost_bps` covers only observed protocol/creator fees; it excludes
+    /// Block0 tax, token transfer fees, network/priority fees, Jito and rent.
     /// Token-2022, rent, network/priority fees, Jito tips and transaction simulation
     /// are deliberately incomplete, so this result can never authorize execution.
     pub fn indicative_round_trip(
@@ -187,6 +189,9 @@ impl CurveMirror {
         let sell_fee = mul_div_ceil(gross_sell, bps as u128, 10_000)?;
         let net_sell = gross_sell.checked_sub(sell_fee)
             .ok_or(MirrorError::ArithmeticOverflow)?;
+        let real_sol_after_buy = (state.real_sol_reserves as u128)
+            .checked_add(net_buy).ok_or(MirrorError::ArithmeticOverflow)?;
+        if gross_sell > real_sol_after_buy { return Err(MirrorError::InvalidReserves); }
         if net_sell > input_lamports as u128 {
             return Err(MirrorError::InvalidReserves);
         }
