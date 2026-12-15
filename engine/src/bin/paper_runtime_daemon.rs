@@ -3156,6 +3156,100 @@ mod bounded_shutdown_tests {
 }
 
 
+/// Optional env var: absent is `None`; present but non-UTF-8 fails closed
+/// instead of silently falling back to a default.
+fn optional_env(name: &str) -> Result<Option<String>, String> {
+    match env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("invalid_{}", name.to_ascii_lowercase())),
+    }
+}
+
+
+/// Minimum spacing between wakeup-driven sync passes in the daemon.
+///
+/// The collector emits an advisory UDP wakeup after each committed candidate
+/// batch (discovery loop) and after committed confirmed TradeEvents (per
+/// decoded transaction), so emission can burst far above the rate at which a
+/// sync pass (candidate preselection plus, when enabled, the TradeEvent
+/// keyset sync over the internal API/Postgres) should run. This throttle is
+/// the anti-storm bound on that work: at the 1000 ms default the daemon runs
+/// at most one wakeup-driven pass per second, exactly as before this knob
+/// existed. Lowering it (e.g. 100-250 ms) shortens collector->daemon sync
+/// latency when wakeups are enabled, at the cost of proportionally more
+/// daemon cycles and internal API/Postgres load; it does not add RPC calls
+/// by itself, but each extra pass can fetch candidate/strategy-input
+/// evidence. The 100 ms floor caps wakeup-driven passes at 10/s so a
+/// misconfiguration cannot turn the wakeup socket into a busy loop.
+/// Invalid values fail closed at startup.
+fn parse_wakeup_throttle_ms(raw: Option<&str>) -> Result<Duration, String> {
+    let millis: u64 = match raw {
+        None => 1_000,
+        Some(value) => value.trim().parse()
+            .map_err(|_| "invalid_paper_runtime_wakeup_throttle_ms".to_string())?,
+    };
+    if !(100..=60_000).contains(&millis) {
+        return Err("paper_runtime_wakeup_throttle_ms_must_be_100_to_60000".into());
+    }
+    Ok(Duration::from_millis(millis))
+}
+
+/// Calibration status refresh cadence. The refresh is one internal API call
+/// (GET /internal/v1/runtime/calibration) checked only inside the
+/// maintenance cycle, so the effective granularity is the maintenance
+/// interval; lowering this below that interval has no effect. The 60 s
+/// default is unchanged. The 15 s floor bounds API/Postgres load from this
+/// endpoint even if the maintenance interval is also lowered.
+fn parse_calibration_refresh_seconds(raw: Option<&str>) -> Result<Duration, String> {
+    let seconds: u64 = match raw {
+        None => 60,
+        Some(value) => value.trim().parse()
+            .map_err(|_| "invalid_paper_calibration_refresh_seconds".to_string())?,
+    };
+    if !(15..=3_600).contains(&seconds) {
+        return Err("paper_calibration_refresh_seconds_must_be_15_to_3600".into());
+    }
+    Ok(Duration::from_secs(seconds))
+}
+
+#[cfg(test)]
+mod collector_daemon_latency_tests {
+    use super::{parse_calibration_refresh_seconds, parse_wakeup_throttle_ms};
+    use std::time::Duration;
+
+    #[test]
+    fn wakeup_throttle_defaults_to_previous_hardcoded_one_second() {
+        assert_eq!(parse_wakeup_throttle_ms(None).unwrap(), Duration::from_secs(1));
+        assert_eq!(parse_wakeup_throttle_ms(Some("1000")).unwrap(), Duration::from_millis(1_000));
+        assert_eq!(parse_wakeup_throttle_ms(Some(" 250 ")).unwrap(), Duration::from_millis(250));
+        assert_eq!(parse_wakeup_throttle_ms(Some("100")).unwrap(), Duration::from_millis(100));
+        assert_eq!(parse_wakeup_throttle_ms(Some("60000")).unwrap(), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn wakeup_throttle_invalid_values_fail_closed() {
+        for raw in ["0", "99", "60001", "-250", "1.5", "fast", ""] {
+            assert!(parse_wakeup_throttle_ms(Some(raw)).is_err(), "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn calibration_refresh_defaults_to_previous_hardcoded_sixty_seconds() {
+        assert_eq!(parse_calibration_refresh_seconds(None).unwrap(), Duration::from_secs(60));
+        assert_eq!(parse_calibration_refresh_seconds(Some("15")).unwrap(), Duration::from_secs(15));
+        assert_eq!(parse_calibration_refresh_seconds(Some("3600")).unwrap(), Duration::from_secs(3_600));
+    }
+
+    #[test]
+    fn calibration_refresh_invalid_values_fail_closed() {
+        for raw in ["0", "14", "3601", "-60", "1.5", "often", ""] {
+            assert!(parse_calibration_refresh_seconds(Some(raw)).is_err(), "raw={raw}");
+        }
+    }
+}
+
+
 fn classify_runtime_wakeup(payload: &[u8]) -> (bool, bool) {
     (
         payload == b"candidate_queue_committed",
@@ -3541,6 +3635,15 @@ fn run() -> Result<(), String> {
     let interval: u64 = env::var("PAPER_RECONCILE_INTERVAL_SECONDS")
         .unwrap_or_else(|_| "15".into()).parse().map_err(|_| "invalid_reconcile_interval")?;
     if !(5..=300).contains(&interval) { return Err("reconcile_interval_must_be_5_to_300_seconds".into()); }
+    // Collector->daemon sync latency knobs. Defaults preserve the previous
+    // hardcoded behavior (1 s wakeup throttle, 60 s calibration refresh);
+    // invalid values fail closed before any socket or cycle starts.
+    let wakeup_throttle = parse_wakeup_throttle_ms(
+        optional_env("PAPER_RUNTIME_WAKEUP_THROTTLE_MS")?.as_deref(),
+    )?;
+    let calibration_refresh_interval = parse_calibration_refresh_seconds(
+        optional_env("PAPER_CALIBRATION_REFRESH_SECONDS")?.as_deref(),
+    )?;
     let observation_minutes: u64 = env::var("PAPER_OBSERVATION_MINUTES")
         .unwrap_or_else(|_| "0".into()).parse().map_err(|_| "invalid_observation_minutes")?;
     let max_cycles = observation_cycle_limit(observation_minutes, interval)?;
@@ -3670,11 +3773,11 @@ fn run() -> Result<(), String> {
     let mut learner_refresh_failures = 0u32;
     let wakeup_socket = load_candidate_wakeup_socket()?;
     if wakeup_socket.is_some() {
-        println!("candidate_wakeup_listener_ready bind=0.0.0.0:8091 authority=durable_queue_only");
+        println!("candidate_wakeup_listener_ready bind=0.0.0.0:8091 throttle_ms={} authority=durable_queue_only", wakeup_throttle.as_millis());
     }
     let maintenance_interval = Duration::from_secs(interval);
     let mut next_maintenance = Instant::now() + maintenance_interval;
-    let mut last_candidate_wakeup = Instant::now() - Duration::from_secs(1);
+    let mut last_candidate_wakeup = Instant::now() - wakeup_throttle;
     loop {
         let wait = next_maintenance.saturating_duration_since(Instant::now());
         let mut candidate_wakeup = false;
@@ -3696,7 +3799,7 @@ fn run() -> Result<(), String> {
         } else { thread::sleep(wait); }
         let maintenance_due = Instant::now() >= next_maintenance;
         if (candidate_wakeup || trade_event_wakeup) && !maintenance_due
-            && last_candidate_wakeup.elapsed() >= Duration::from_secs(1)
+            && last_candidate_wakeup.elapsed() >= wakeup_throttle
         {
             // Durable Postgres/API remains authoritative. A confirmed TradeEvent
             // notification only accelerates the normal keyset sync; gaps still freeze entries.
@@ -3779,7 +3882,7 @@ fn run() -> Result<(), String> {
                 }
             }
         }
-        if last_calibration_refresh.elapsed() >= Duration::from_secs(60) {
+        if last_calibration_refresh.elapsed() >= calibration_refresh_interval {
             let previous_mode = calibration.calibration_mode_enabled;
             calibration = evaluate_learning_calibration(&client);
             if calibration.calibration_mode_enabled != previous_mode {

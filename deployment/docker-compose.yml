@@ -210,6 +210,10 @@ services:
       PAPER_TRADE_EVENT_FEED_ENABLED: ${PAPER_TRADE_EVENT_FEED_ENABLED:-false}
       PAPER_RUNTIME_WAKEUP_ENABLED: ${PAPER_RUNTIME_WAKEUP_ENABLED:-false}
       PAPER_RUNTIME_WAKEUP_BIND: 0.0.0.0:8091
+      # Collector->daemon sync latency knobs; defaults preserve previous
+      # hardcoded behavior (1 s wakeup throttle, 60 s calibration refresh).
+      PAPER_RUNTIME_WAKEUP_THROTTLE_MS: ${PAPER_RUNTIME_WAKEUP_THROTTLE_MS:-1000}
+      PAPER_CALIBRATION_REFRESH_SECONDS: ${PAPER_CALIBRATION_REFRESH_SECONDS:-60}
       # Production supervisor is continuous; bounded observation windows are for explicit local diagnostics only.
       PAPER_OBSERVATION_MINUTES: "0"
       PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}

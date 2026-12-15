@@ -123,3 +123,41 @@ class LiveSecurityHardeningComposeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CollectorDaemonLatencyComposeTests(unittest.TestCase):
+    """ULL PR 6: sync-latency knobs keep previous hardcoded defaults."""
+
+    def test_paper_runtime_latency_knobs_use_safe_defaults(self):
+        root = Path(__file__).resolve().parents[2]
+        compose = COMPOSE.read_text(encoding="utf-8")
+        start = compose.index("\n  paper-runtime:\n")
+        block = compose[start:compose.index("\n  localnet-paper-worker:", start)]
+        for setting in (
+            "PAPER_RECONCILE_INTERVAL_SECONDS: ${PAPER_RECONCILE_INTERVAL_SECONDS:-15}",
+            "PAPER_RUNTIME_WAKEUP_THROTTLE_MS: ${PAPER_RUNTIME_WAKEUP_THROTTLE_MS:-1000}",
+            "PAPER_CALIBRATION_REFRESH_SECONDS: ${PAPER_CALIBRATION_REFRESH_SECONDS:-60}",
+            # Feed/persistence defaults stay off; enabling on the VPS is an
+            # explicit operator decision.
+            "PAPER_TRADE_EVENT_FEED_ENABLED: ${PAPER_TRADE_EVENT_FEED_ENABLED:-false}",
+            "PAPER_RUNTIME_WAKEUP_ENABLED: ${PAPER_RUNTIME_WAKEUP_ENABLED:-false}",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, block)
+        collector_start = compose.index("  collector:\n")
+        collector_block = compose[collector_start:start]
+        self.assertIn(
+            "COLLECTOR_PERSIST_TRADE_EVENTS: ${COLLECTOR_PERSIST_TRADE_EVENTS:-false}",
+            collector_block,
+        )
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        for setting in (
+            "PAPER_RECONCILE_INTERVAL_SECONDS=15",
+            "PAPER_CALIBRATION_REFRESH_SECONDS=60",
+            "PAPER_RUNTIME_WAKEUP_THROTTLE_MS=1000",
+            "PAPER_RUNTIME_WAKEUP_ENABLED=false",
+            "COLLECTOR_PERSIST_TRADE_EVENTS=false",
+            "PAPER_TRADE_EVENT_FEED_ENABLED=false",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, env)
