@@ -1,10 +1,14 @@
 from datetime import datetime, timedelta, timezone
 import json
+import sys
+
+import pytest
 
 from collector.closed_trade_walk_forward import (
     analyze,
     build_report,
     normalize_ledger_row,
+    main,
 )
 
 
@@ -45,6 +49,13 @@ def test_closed_trade_requires_exact_fill_reconciliation_and_outcome():
     row, reason = normalize_ledger_row(ledger_row(3, status="open"))
     assert row is None
     assert reason == "position_not_closed"
+
+
+def test_database_study_requires_explicit_paper_account_scope(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["closed_trade_walk_forward.py"])
+    with pytest.raises(SystemExit) as error:
+        main()
+    assert error.value.code == 2
 
 
 def test_closed_trade_rejects_score_or_fill_pnl_mismatch():
