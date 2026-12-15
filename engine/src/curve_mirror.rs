@@ -51,6 +51,22 @@ pub struct IndicativeQuote {
     pub execution_ready: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndicativeRoundTripQuote {
+    pub input_lamports: u64,
+    pub tokens_out_raw: u64,
+    pub gross_sell_lamports: u64,
+    pub net_sell_lamports: u64,
+    pub buy_fee_lamports: u64,
+    pub sell_fee_lamports: u64,
+    pub round_trip_cost_bps: u64,
+    pub execution_ready: bool,
+    pub indicative_only: bool,
+    pub token_transfer_fee_complete: bool,
+    pub network_costs_complete: bool,
+    pub cash_requirements_complete: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct CurveMirror {
     curves: HashMap<[u8; 32], CurveState>,
@@ -136,6 +152,63 @@ impl CurveMirror {
             fee_lamports: u64::try_from(fee).map_err(|_| MirrorError::ArithmeticOverflow)?, execution_ready: false })
     }
 
+    /// Indicative constant-product round trip using the latest confirmed mirror state.
+    /// Token-2022, rent, network/priority fees, Jito tips and transaction simulation
+    /// are deliberately incomplete, so this result can never authorize execution.
+    pub fn indicative_round_trip(
+        &self, mint: &[u8; 32], input_lamports: u64,
+    ) -> Result<IndicativeRoundTripQuote, MirrorError> {
+        if input_lamports == 0 { return Err(MirrorError::InvalidAmount); }
+        let state = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
+        let bps = state.fee_basis_points.checked_add(state.creator_fee_basis_points)
+            .ok_or(MirrorError::ArithmeticOverflow)?;
+        if bps > 10_000 { return Err(MirrorError::InvalidFeeSchedule); }
+        let buy_fee = mul_div_ceil(input_lamports as u128, bps as u128, 10_000)?;
+        let net_buy = (input_lamports as u128).checked_sub(buy_fee)
+            .ok_or(MirrorError::ArithmeticOverflow)?;
+        let k = (state.virtual_sol_reserves as u128)
+            .checked_mul(state.virtual_token_reserves as u128)
+            .ok_or(MirrorError::ArithmeticOverflow)?;
+        let post_buy_sol = (state.virtual_sol_reserves as u128)
+            .checked_add(net_buy).ok_or(MirrorError::ArithmeticOverflow)?;
+        let post_buy_token = k.checked_add(post_buy_sol - 1)
+            .ok_or(MirrorError::ArithmeticOverflow)? / post_buy_sol;
+        let tokens_out = (state.virtual_token_reserves as u128)
+            .checked_sub(post_buy_token).ok_or(MirrorError::InvalidReserves)?;
+        if tokens_out == 0 || tokens_out > state.real_token_reserves as u128 {
+            return Err(MirrorError::InvalidAmount);
+        }
+        let post_sell_token = post_buy_token.checked_add(tokens_out)
+            .ok_or(MirrorError::ArithmeticOverflow)?;
+        let post_sell_sol = k.checked_add(post_sell_token - 1)
+            .ok_or(MirrorError::ArithmeticOverflow)? / post_sell_token;
+        let gross_sell = post_buy_sol.checked_sub(post_sell_sol)
+            .ok_or(MirrorError::InvalidReserves)?;
+        let sell_fee = mul_div_ceil(gross_sell, bps as u128, 10_000)?;
+        let net_sell = gross_sell.checked_sub(sell_fee)
+            .ok_or(MirrorError::ArithmeticOverflow)?;
+        if net_sell > input_lamports as u128 {
+            return Err(MirrorError::InvalidReserves);
+        }
+        let cost = (input_lamports as u128).checked_sub(net_sell)
+            .ok_or(MirrorError::ArithmeticOverflow)?;
+        let cost_bps = mul_div_ceil(cost, 10_000, input_lamports as u128)?;
+        Ok(IndicativeRoundTripQuote {
+            input_lamports,
+            tokens_out_raw: u64::try_from(tokens_out).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            gross_sell_lamports: u64::try_from(gross_sell).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            net_sell_lamports: u64::try_from(net_sell).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            buy_fee_lamports: u64::try_from(buy_fee).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            sell_fee_lamports: u64::try_from(sell_fee).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            round_trip_cost_bps: u64::try_from(cost_bps).map_err(|_| MirrorError::ArithmeticOverflow)?,
+            execution_ready: false,
+            indicative_only: true,
+            token_transfer_fee_complete: false,
+            network_costs_complete: false,
+            cash_requirements_complete: false,
+        })
+    }
+
     pub fn indicative_sell(&self, mint: &[u8; 32], token_amount_raw: u64) -> Result<IndicativeQuote, MirrorError> {
         if token_amount_raw == 0 { return Err(MirrorError::InvalidAmount); }
         let s = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
@@ -213,6 +286,20 @@ mod tests {
         assert_eq!(mirror.eviction_order.len(), 1);
         assert!(mirror.eviction_order.contains(&(11, 2, 1, [1u8; 32])));
         assert!(!mirror.eviction_order.contains(&(10, 2, 1, [1u8; 32])));
+    }
+
+    #[test] fn indicative_round_trip_is_sequential_and_fails_closed_for_execution() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+        let quote = mirror.indicative_round_trip(&[1; 32], 10_000).unwrap();
+        assert!(quote.tokens_out_raw > 0);
+        assert!(quote.net_sell_lamports < quote.input_lamports);
+        assert!(quote.round_trip_cost_bps > 0);
+        assert!(!quote.execution_ready);
+        assert!(quote.indicative_only);
+        assert!(!quote.token_transfer_fee_complete);
+        assert!(!quote.network_costs_complete);
+        assert!(!quote.cash_requirements_complete);
     }
 
     #[test] fn quotes_are_explicitly_not_execution_ready() {
