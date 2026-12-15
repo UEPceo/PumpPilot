@@ -379,7 +379,15 @@ def build_report(raw_rows, candidate_rows=None):
             continue
         seen.add(row["position_id"])
         normalized.append(row)
-    return analyze(normalized, excluded=excluded)
+    report = analyze(normalized, excluded=excluded)
+    report["candidate_risk_cohort"] = (
+        summarize_candidate_risk_cohort(candidate_rows)
+        if candidate_rows is not None else {
+            "status": "not_loaded",
+            "interpretation": "Candidate launch and sellability attrition was not supplied; no zero counts are inferred.",
+        }
+    )
+    return report
 
 
 def main():
