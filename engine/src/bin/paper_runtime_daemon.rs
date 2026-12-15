@@ -4102,6 +4102,7 @@ mod candidate_queue_json_tests {
             signature_fee_lamports: 5_000,
             priority_fee_lamports: 1_000,
             rent_fee_lamports: 0,
+            jito_tip_lamports: Some(0),
             network_fees_complete: true,
             transfer_fee_complete: true,
             quote_only: true,
