@@ -118,7 +118,7 @@ impl<'a> Parser<'a> {
         self.depth -= 1;
         Ok(result)
     }
-    fn finish(mut self) -> Result<Value, String> {
+    pub(crate) fn finish(mut self) -> Result<Value, String> {
         let limit = if self.large { 10_485_760 } else { 1_048_576 };
         if self.input.len() > limit { return Err("recovery_json_too_large".into()); }
         let value = self.value()?;
