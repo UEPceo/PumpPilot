@@ -87,5 +87,13 @@ mod tests{
  current_liquidity:Some(100.0),held_seconds:10,quote_age_ms:100,creator_sold:false,first_take_profit_already_taken:false}}
  #[test]fn takes_half_at_first_tp(){let mut o=obs();o.current_price=1.36;o.peak_price=1.36;let r=recommend(cfg(),o).unwrap();assert_eq!(r.reason,Some(ExitReason::FirstTakeProfit));assert_eq!(r.close_fraction,0.5);}
  #[test]fn hard_stop_and_stale_quote(){let mut o=obs();o.current_price=0.79;assert_eq!(recommend(cfg(),o).unwrap().reason,Some(ExitReason::HardStop));let mut o=obs();o.quote_age_ms=2_001;assert_eq!(recommend(cfg(),o),Err(ExitError::StaleQuote));}
+    #[test]
+    fn missing_absolute_liquidity_does_not_trigger_liquidity_floor() {
+        let mut observation = obs();
+        observation.entry_liquidity = None;
+        observation.current_liquidity = None;
+        observation.current_price = 0.99;
+        assert_eq!(recommend(cfg(), observation).unwrap().reason, None);
+    }
  #[test]fn creator_sell_exits_all(){let mut o=obs();o.creator_sold=true;assert_eq!(recommend(cfg(),o).unwrap().close_fraction,1.0);}
 }
