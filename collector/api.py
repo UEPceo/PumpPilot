@@ -3019,7 +3019,7 @@ async def internal_paper_exit_engine_state_update(request: web.Request) -> web.R
                        ORDER BY occurred_at ASC,fill_id ASC LIMIT 1""",
                     position_id,
                 )
-                if first_buy_price is None or entry_price != first_buy_price:
+                if first_buy_price is None or abs(entry_price - first_buy_price) > max(Decimal("0.000000000001"), abs(first_buy_price) * Decimal("0.000000001")):
                     raise web.HTTPConflict(text="exit_engine_entry_price_mismatch")
             await conn.execute(
                 """INSERT INTO paper_exit_engine_state
