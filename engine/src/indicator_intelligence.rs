@@ -148,6 +148,7 @@ pub struct IndicatorTrainingSample {
     pub position_id: String,
     pub values: [f64; FEATURE_COUNT],
     pub net_return_fraction: f64,
+    pub opened_at_ms: u64,
     pub closed_at_ms: u64,
 }
 
