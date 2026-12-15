@@ -294,7 +294,7 @@ async def witness_confirmed_slot(session: aiohttp.ClientSession, url: str) -> in
         raise WitnessRpcUnavailableError("witness_monthly_cu_budget_exceeded")
     await record_tiebreaker_cu("getSlot", GET_SLOT_CU)
     try:
-        await wait_for_rpc_url(url, priority=BACKGROUND_PRIORITY)
+        await wait_for_rpc_url(url, priority=BACKGROUND_PRIORITY, caller="reconcile_quorum")
         async with session.post(
             url,
             json={

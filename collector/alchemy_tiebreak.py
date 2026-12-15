@@ -272,7 +272,7 @@ async def _fetch_tiebreaker_transaction(
         }],
     }
     try:
-        await wait_for_rpc_url(url, priority=DECODE_PRIORITY)
+        await wait_for_rpc_url(url, priority=DECODE_PRIORITY, caller="alchemy_tiebreak")
         timeout = aiohttp.ClientTimeout(total=TIEBREAK_REQUEST_TIMEOUT_SECONDS)
         async with session.post(url, json=request, timeout=timeout) as response:
             if response.status == 429:

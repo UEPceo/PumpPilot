@@ -24,7 +24,9 @@ The defaults remain unchanged. The feature exposes independent tuning; it does n
 The collector emits periodic `rpc_capacity` log lines with:
 
 - total slots granted per provider;
-- decode versus background slot grants;
+- decode versus background slot grants, plus bounded per-caller grants
+  (`caller_slot_grants`, e.g. `decode_get_transaction`, `slot_coverage`,
+  `curve_quotes`, `mint_authorities`);
 - average time spent waiting for a slot;
 - configured minimum interval;
 - current decode waiters, remaining 429 cooldown, and the count of HTTP 429
@@ -64,7 +66,8 @@ against free providers.
 |---|---|---|---|
 | `COLLECTOR_RPC_MIN_INTERVAL_SECONDS` (+ `_A`/`_B`/`_C`) | 1.5 s | 0.05-60 s | Direct: slots/min/provider = 60 / interval |
 | `COLLECTOR_RPC_429_COOLDOWN_SECONDS` | 60 s | 1-3600 s | None; longer = slower recovery, gentler retry |
-| `COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS` | 5 s | 0-60 s | None; only orders access to the same slots |
+| `COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS` | 5 s | 0-60 s | None; age bound after which background becomes due |
+| `COLLECTOR_RPC_DECODE_BACKGROUND_RATIO` | 4 | 1-16 | None; decode grants per background grant under contention, total rate unchanged |
 | `COLLECTOR_MAX_HTTP_CONCURRENCY` | 2 | 1-32 | None while pacing binds; multiplies in-flight work waiting on the gates |
 | `COLLECTOR_MAX_PENDING_DECODE` | 200 | 1-10000 | None; deeper queue = older signatures decoded later |
 | `COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS` | 120 s | 30-900 s | None; sets when a full queue may evict its head for newer work |
@@ -97,7 +100,16 @@ against free providers.
 ### What a 429 costs
 
 A 429 starts the cooldown (60 s default; `Retry-After` can extend it to
-300 s) during which that provider grants no slots. At 1.5 s pacing one
+300 s) during which that provider grants no slots. Decode hydration does
+not sleep or retry inline after a 429: it records the shared cooldown and
+returns the signature to the durable pending-retry path, freeing the decode
+worker instead of retaining it (and its concurrency slot) for the cooldown.
+Slot-coverage `getBlock` calls now pass through the same background limiter
+and record 429/`-32005` cooldowns instead of bypassing pacing. A provider
+view that is merely missing on decode attempts 1-2 likewise stays pending
+for ordinary A/B retry; Alchemy tiebreaking for a missing view starts only
+on attempt 3, while actual slot/failure/payload disagreement can still be
+tiebroken immediately. At 1.5 s pacing one
 60 s cooldown forfeits up to 40 slots on that provider, and because
 hydration needs both providers, the paired ceiling drops with it. Lowering
 the interval against a shared free endpoint therefore has a cliff: past

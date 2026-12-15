@@ -15,16 +15,18 @@ access to that slot:
   per provider, and background loops (curves, fees, mint/holder evidence,
   Jupiter mint checks) can otherwise saturate the shared budget (~39 of 40
   calls/min/provider at full tilt) and starve it.
-- ``"background"`` — everything else. A background caller defers while a
-  decode caller is waiting, up to
-  ``COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS`` (default 5 s), then takes
-  the next slot anyway so background work cannot starve under sustained
-  decode load.
+- ``"background"`` — everything else. Under contention decode receives a
+  bounded weighted share (default four decode grants per background grant);
+  a background caller also becomes due after
+  ``COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS`` (default 5 s), so neither
+  class can monopolize the fixed slot budget indefinitely.
 """
 from __future__ import annotations
 
 import asyncio
 import os
+import re
+from collections import deque
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -34,6 +36,8 @@ from urllib.parse import urlparse
 DEFAULT_MIN_INTERVAL_SECONDS = 1.5
 DEFAULT_429_COOLDOWN_SECONDS = 60.0
 DEFAULT_BACKGROUND_MAX_DEFER_SECONDS = 5.0
+DEFAULT_DECODE_BACKGROUND_RATIO = 4
+_CALLER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 DECODE_PRIORITY = "decode"
 BACKGROUND_PRIORITY = "background"
@@ -50,6 +54,10 @@ class ProviderRateState:
     # callers check this counter without holding the lock so a decode caller
     # that is queued behind background work still jumps the queue.
     decode_waiters: int = 0
+    waiters: deque = None
+    scheduler_task: asyncio.Task | None = None
+    decode_grants_since_background: int = 0
+    caller_slot_grants: dict = None
     slot_grants: int = 0
     decode_slot_grants: int = 0
     background_slot_grants: int = 0
@@ -58,6 +66,12 @@ class ProviderRateState:
     # the evidence required before anyone lowers pacing. Reset with the
     # other slot counters by the diagnostics snapshot.
     rate_limit_429_events: int = 0
+
+    def __post_init__(self):
+        if self.waiters is None:
+            self.waiters = deque()
+        if self.caller_slot_grants is None:
+            self.caller_slot_grants = {}
 
 
 _PROVIDER_RATE_STATES: dict[str, ProviderRateState] = {}
@@ -121,6 +135,18 @@ def _background_max_defer_seconds() -> float:
     return defer
 
 
+def _decode_background_ratio() -> int:
+    raw = os.getenv("COLLECTOR_RPC_DECODE_BACKGROUND_RATIO",
+                    str(DEFAULT_DECODE_BACKGROUND_RATIO))
+    try:
+        ratio = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rpc_decode_background_ratio_invalid") from exc
+    if not 1 <= ratio <= 16:
+        raise ValueError("rpc_decode_background_ratio_out_of_range")
+    return ratio
+
+
 def validate_provider_rate_limit_config() -> None:
     """Validate shared and configured A/B/C pacing values before tasks start."""
     _minimum_interval_seconds("__unconfigured_provider__")
@@ -130,6 +156,7 @@ def validate_provider_rate_limit_config() -> None:
             _minimum_interval_seconds(provider_id)
     _429_cooldown_seconds()
     _background_max_defer_seconds()
+    _decode_background_ratio()
 
 
 def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
@@ -148,6 +175,8 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             "cooldown_remaining_seconds": round(max(0.0, state.cooldown_until - now), 2),
             "minimum_interval_seconds": interval,
             "rate_limit_429_events": state.rate_limit_429_events,
+            "caller_slot_grants": dict(sorted(state.caller_slot_grants.items())),
+            "decode_background_ratio": _decode_background_ratio(),
         })
         if reset:
             state.slot_grants = 0
@@ -155,47 +184,133 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             state.background_slot_grants = 0
             state.slot_wait_seconds_total = 0.0
             state.rate_limit_429_events = 0
+            state.caller_slot_grants.clear()
     return result
 
 
 
-async def wait_for_provider_slot(provider_id: str, priority: str = DEFAULT_PRIORITY) -> None:
+@dataclass
+class _SlotWaiter:
+    priority: str
+    caller: str
+    requested_at: float
+    future: asyncio.Future
+
+
+def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
+    live = [waiter for waiter in state.waiters if not waiter.future.done()]
+    if not live:
+        return None
+    decode = next((w for w in live if w.priority == DECODE_PRIORITY), None)
+    background = next((w for w in live if w.priority == BACKGROUND_PRIORITY), None)
+    if decode is None:
+        return background
+    if background is None:
+        return decode
+    # Weighted fair share under contention, with an age bound so a sustained
+    # decode backlog cannot starve evidence/quote refresh indefinitely.
+    if state.decode_grants_since_background >= _decode_background_ratio():
+        return background
+    if now - background.requested_at >= _background_max_defer_seconds():
+        return background
+    return decode
+
+
+async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> None:
+    loop = asyncio.get_running_loop()
+    try:
+        while True:
+            # Drop cancelled waiters before selecting; cancellation of one
+            # caller must not consume a provider slot.
+            while state.waiters and state.waiters[0].future.done():
+                state.waiters.popleft()
+            state.waiters = deque(
+                waiter for waiter in state.waiters if not waiter.future.done()
+            )
+            state.decode_waiters = sum(
+                waiter.priority == DECODE_PRIORITY for waiter in state.waiters
+            )
+            waiter = _choose_waiter(state, loop.time())
+            if waiter is None:
+                return
+            wait = max(state.next_request_at, state.cooldown_until) - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+                continue
+            # Re-choose after sleeping: a decode caller may have arrived while
+            # a background caller was selected, and a 429 may have extended
+            # the cooldown. This is the priority inversion the old lock queue
+            # could not avoid.
+            waiter = _choose_waiter(state, loop.time())
+            if waiter is None:
+                return
+            if max(state.next_request_at, state.cooldown_until) > loop.time():
+                continue
+            state.waiters.remove(waiter)
+            interval = _minimum_interval_seconds(provider_id)
+            granted_at = loop.time()
+            state.next_request_at = granted_at + interval
+            state.slot_grants += 1
+            state.slot_wait_seconds_total += max(0.0, granted_at - waiter.requested_at)
+            state.caller_slot_grants[waiter.caller] = (
+                state.caller_slot_grants.get(waiter.caller, 0) + 1
+            )
+            if waiter.priority == DECODE_PRIORITY:
+                state.decode_slot_grants += 1
+                state.decode_grants_since_background += 1
+            else:
+                state.background_slot_grants += 1
+                state.decode_grants_since_background = 0
+            state.decode_waiters = sum(
+                item.priority == DECODE_PRIORITY for item in state.waiters
+                if not item.future.done()
+            )
+            if not waiter.future.done():
+                waiter.future.set_result(None)
+    finally:
+        state.scheduler_task = None
+        state.decode_waiters = sum(
+            item.priority == DECODE_PRIORITY for item in state.waiters
+            if not item.future.done()
+        )
+        # A waiter may have arrived just as the scheduler decided to exit.
+        if any(not item.future.done() for item in state.waiters):
+            state.scheduler_task = asyncio.create_task(
+                _run_slot_scheduler(provider_id, state)
+            )
+
+
+async def wait_for_provider_slot(
+    provider_id: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
+) -> None:
     if not provider_id:
         raise ValueError("rpc_provider_id_required")
     if priority not in PRIORITIES:
         raise ValueError("rpc_priority_unknown")
+    if not _CALLER_RE.fullmatch(caller):
+        raise ValueError("rpc_caller_invalid")
+    # Validate deterministic config before queueing so invalid values fail
+    # closed at the caller instead of inside the scheduler task.
+    _minimum_interval_seconds(provider_id)
+    _background_max_defer_seconds()
+    _decode_background_ratio()
     state = _provider_rate_state(provider_id)
     loop = asyncio.get_running_loop()
-    requested_at = loop.time()
-    if priority == DECODE_PRIORITY:
-        state.decode_waiters += 1
+    waiter = _SlotWaiter(priority, caller, loop.time(), loop.create_future())
+    state.waiters.append(waiter)
+    state.decode_waiters = sum(
+        item.priority == DECODE_PRIORITY for item in state.waiters
+        if not item.future.done()
+    )
+    if state.scheduler_task is None or state.scheduler_task.done():
+        state.scheduler_task = asyncio.create_task(
+            _run_slot_scheduler(provider_id, state)
+        )
     try:
-        if priority == BACKGROUND_PRIORITY:
-            # Defer to a waiting decode caller instead of consuming the next
-            # slot. The cap keeps background work moving when decode load is
-            # sustained; the interval itself is still honoured below.
-            defer_deadline = loop.time() + _background_max_defer_seconds()
-            while state.decode_waiters > 0 and loop.time() < defer_deadline:
-                await asyncio.sleep(0.02)
-        async with state.lock:
-            # Re-check after sleeping: another concurrent request may receive a 429
-            # while this task is waiting for its ordinary inter-request interval.
-            while True:
-                wait = max(state.next_request_at, state.cooldown_until) - loop.time()
-                if wait <= 0:
-                    break
-                await asyncio.sleep(wait)
-            interval = _minimum_interval_seconds(provider_id)
-            state.next_request_at = loop.time() + interval
-            state.slot_grants += 1
-            state.slot_wait_seconds_total += max(0.0, loop.time() - requested_at)
-            if priority == DECODE_PRIORITY:
-                state.decode_slot_grants += 1
-            else:
-                state.background_slot_grants += 1
-    finally:
-        if priority == DECODE_PRIORITY:
-            state.decode_waiters -= 1
+        await asyncio.shield(waiter.future)
+    except asyncio.CancelledError:
+        waiter.future.cancel()
+        raise
 
 
 def record_provider_rate_limit(provider_id: str, retry_after: str | None = None) -> float:
@@ -215,9 +330,11 @@ def record_provider_rate_limit(provider_id: str, retry_after: str | None = None)
     return delay
 
 
-async def wait_for_rpc_url(url: str, priority: str = DEFAULT_PRIORITY) -> str:
+async def wait_for_rpc_url(
+    url: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
+) -> str:
     provider_id = provider_id_for_url(url)
-    await wait_for_provider_slot(provider_id, priority=priority)
+    await wait_for_provider_slot(provider_id, priority=priority, caller=caller)
     return provider_id
 
 

@@ -176,6 +176,7 @@ class DecodeThroughputComposeTests(unittest.TestCase):
             "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
             "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
             "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS: ${COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS:-5}",
+            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO: ${COLLECTOR_RPC_DECODE_BACKGROUND_RATIO:-4}",
             "COLLECTOR_RPC_429_COOLDOWN_SECONDS: ${COLLECTOR_RPC_429_COOLDOWN_SECONDS:-60}",
         ):
             with self.subTest(setting=setting):
@@ -191,17 +192,21 @@ class DecodeThroughputComposeTests(unittest.TestCase):
             "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
             "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
             "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS: ${COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS:-5}",
+            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO: ${COLLECTOR_RPC_DECODE_BACKGROUND_RATIO:-4}",
         ):
             with self.subTest(setting=setting):
                 self.assertIn(setting, compose)
         self.assertIn("COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS=120", env)
         self.assertIn("COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS=5", env)
+        self.assertIn("COLLECTOR_RPC_DECODE_BACKGROUND_RATIO=4", env)
+        self.assertIn("COLLECTOR_RPC_DECODE_BACKGROUND_RATIO=4", env)
 
     def test_env_example_documents_ranges_and_quota_warning(self):
         root = Path(__file__).resolve().parents[2]
         env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
         for setting in (
             "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS=5",
+            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO=4",
             "#COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C=1.5",
             "docs/COLLECTOR_RPC_CAPACITY.md",
         ):

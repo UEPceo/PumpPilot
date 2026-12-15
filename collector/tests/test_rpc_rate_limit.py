@@ -11,6 +11,7 @@ from collector.rpc_rate_limit import (
     validate_provider_rate_limit_config,
     _429_cooldown_seconds,
     _background_max_defer_seconds,
+    _decode_background_ratio,
     _minimum_interval_seconds,
     wait_for_provider_slot,
 )
@@ -131,25 +132,43 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             # the decode burst drains.
             self.assertGreater(background_slots, background_before)
 
-    async def test_background_proceeds_after_defer_cap_when_decode_keeps_waiting(self):
+    async def test_background_proceeds_after_defer_cap_under_decode_contention(self):
         env = {
             "COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
-            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "0.2",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "0.12",
+            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "16",
         }
         with patch.dict("os.environ", env, clear=True):
-            # Simulate a decode caller stuck waiting for a slot.
-            state = _PROVIDER_RATE_STATES.get("helius")
-            if state is None:
-                state = ProviderRateState(asyncio.Lock())
-                _PROVIDER_RATE_STATES["helius"] = state
-            state.decode_waiters = 1
-            loop = asyncio.get_running_loop()
-            start = loop.time()
-            await asyncio.wait_for(
-                wait_for_provider_slot("helius", priority="background"), timeout=5
-            )
-            self.assertGreaterEqual(loop.time() - start, 0.15)
-            _PROVIDER_RATE_STATES["helius"].decode_waiters = 0
+            await wait_for_provider_slot("helius", priority="background")
+            order = []
+            async def call(name, priority):
+                await wait_for_provider_slot("helius", priority=priority, caller=name)
+                order.append(name)
+            background = asyncio.create_task(call("background_old", "background"))
+            await asyncio.sleep(0)
+            decodes = [asyncio.create_task(call(f"decode_{i}", "decode")) for i in range(6)]
+            await asyncio.wait_for(asyncio.gather(background, *decodes), timeout=5)
+            # Decode jumps initially, but aged background is not starved by ratio 16.
+            self.assertLess(order.index("background_old"), 6)
+            self.assertEqual(order[-1], "decode_5")
+
+    async def test_weighted_share_bounds_background_under_sustained_contention(self):
+        env = {
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "60",
+            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "2",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            await wait_for_provider_slot("helius", priority="background")
+            order = []
+            async def call(name, priority):
+                await wait_for_provider_slot("helius", priority=priority, caller=name)
+                order.append(name)
+            tasks = [asyncio.create_task(call("background_1", "background"))]
+            await asyncio.sleep(0)
+            tasks += [asyncio.create_task(call(f"decode_{i}", "decode")) for i in range(5)]
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+            self.assertEqual(order[:3], ["decode_0", "decode_1", "background_1"])
 
     async def test_provider_specific_intervals_override_shared_default(self):
         env = {
@@ -165,13 +184,17 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_slot_metrics_separate_decode_and_background_traffic(self):
         with patch.dict("os.environ", {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"}, clear=True):
-            await wait_for_provider_slot("helius", priority="decode")
-            await wait_for_provider_slot("helius", priority="background")
+            await wait_for_provider_slot("helius", priority="decode", caller="decode_get_transaction")
+            await wait_for_provider_slot("helius", priority="background", caller="slot_coverage")
             snapshot = provider_rate_metrics_snapshot(reset=True)[0]
             self.assertEqual(snapshot["slot_grants"], 2)
             self.assertEqual(snapshot["decode_slot_grants"], 1)
             self.assertEqual(snapshot["background_slot_grants"], 1)
             self.assertGreaterEqual(snapshot["slot_wait_seconds_total"], 0)
+            self.assertEqual(snapshot["caller_slot_grants"], {
+                "decode_get_transaction": 1, "slot_coverage": 1,
+            })
+            self.assertEqual(snapshot["decode_background_ratio"], 4)
             self.assertEqual(provider_rate_metrics_snapshot()[0]["slot_grants"], 0)
 
     async def test_invalid_provider_interval_fails_closed(self):
@@ -192,6 +215,7 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(_minimum_interval_seconds("helius"), 1.5)
             self.assertEqual(_429_cooldown_seconds(), 60.0)
             self.assertEqual(_background_max_defer_seconds(), 5.0)
+            self.assertEqual(_decode_background_ratio(), 4)
             validate_provider_rate_limit_config()
 
     async def test_429_events_are_counted_and_reset_with_snapshot(self):
@@ -212,6 +236,9 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             {"COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "soon"},
             {"COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "-1"},
             {"COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "600"},
+            {"COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "soon"},
+            {"COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "0"},
+            {"COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "17"},
         ):
             with self.subTest(env=env):
                 with patch.dict("os.environ", env, clear=True):

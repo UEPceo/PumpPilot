@@ -107,10 +107,14 @@ entrypoint never executes a file path, only a module.
 - All Solana RPC readers share one per-provider limiter (`collector/rpc_rate_limit.py`).
   The limiter does not raise the total rate (one slot per provider per
   `COLLECTOR_RPC_MIN_INTERVAL_SECONDS`); it only orders access: `getTransaction`
-  decode (live intake and pending retry) has priority over background loops
-  (curve/fee quotes, mint-authority and holder evidence, Jupiter mint checks),
-  which defer while a decode caller waits, up to
-  `COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS` (default 5 s). The pending
+  decode (live intake and pending retry) receives a weighted share over
+  background loops (curve/fee quotes, mint-authority and holder evidence,
+  Jupiter mint checks, slot coverage): default
+  `COLLECTOR_RPC_DECODE_BACKGROUND_RATIO=4` decode grants per background
+  grant under contention, with background also becoming due after
+  `COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS` (default 5 s). A decode 429
+  records the shared cooldown and defers to durable pending retry instead
+  of sleeping inside a decode worker. The pending
   retry claims half-decoded signatures first (one `getTransaction` completes
   the dual-provider pair). Preselection accepts sell quotes up to 30 s old
   (the Jupiter poller cadence); the daemon still re-validates with a fresh

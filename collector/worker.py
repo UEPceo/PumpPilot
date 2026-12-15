@@ -537,7 +537,7 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
     for attempt in range(GET_TRANSACTION_MAX_ATTEMPTS):
         retry_delay = min(0.5 * (2 ** attempt), 2.0)
         try:
-            await _wait_for_provider_slot(provider.provider_id, priority="decode")
+            await _wait_for_provider_slot(provider.provider_id, priority="decode", caller="decode_get_transaction")
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
                 forbidden = authorization_failure_reason(response.status)
@@ -552,10 +552,15 @@ async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, 
                     last_reason = f"http_{response.status}"
                     retry_after = response.headers.get("Retry-After")
                     if response.status == 429:
-                        retry_delay = _record_provider_rate_limit(provider.provider_id, retry_after)
-                    elif retry_after:
+                        cooldown = _record_provider_rate_limit(provider.provider_id, retry_after)
+                        LOG.info(
+                            "getTransaction rate limited provider=%s cooldown=%.2fs deferred_to_pending_retry=true",
+                            provider.provider_id, cooldown,
+                        )
+                        break
+                    if retry_after:
                         try:
-                            retry_delay = min(max(float(retry_after), 0.25), 3.0)
+                            retry_delay = min(max(float(retry_after), 0.25), 2.0)
                         except ValueError:
                             pass
                     if attempt + 1 < GET_TRANSACTION_MAX_ATTEMPTS:
@@ -1110,19 +1115,21 @@ def _decode_views_disputed(
     expected_sources: int,
     slots_match: bool,
     failure_states: list[bool],
+    attempt_number: int = 1,
 ) -> bool:
     """True when the A/B views disagree enough to ask the tiebreaker.
 
-    A dispute is a missing provider, a slot mismatch, differing failure
-    states, or differing raw payloads (same raw payload always decodes to
-    the same fingerprint). Single-source mode (``expected_sources != 2``)
-    never disputes: there is no A/B pair to break the tie for, and its
-    behaviour stays exactly as today.
+    A dispute is a persistent missing provider, a slot mismatch, differing
+    failure states, or differing raw payloads (same raw payload always
+    decodes to the same fingerprint). A merely absent view on the first two
+    attempts is usually indexing/429 lag, not evidence of disagreement, so
+    it stays pending for the ordinary A/B retry instead of spending Alchemy
+    CU. Single-source mode (``expected_sources != 2``) never disputes.
     """
     if expected_sources != 2:
         return False
     if len(provider_transactions) < expected_sources:
-        return True
+        return attempt_number >= 3
     if not slots_match:
         return True
     if len(set(failure_states)) > 1:
@@ -1198,6 +1205,7 @@ async def decode_and_persist(
         )
         if _decode_views_disputed(
             provider_transactions, expected_sources, slots_match, failure_states,
+            attempt_number=attempt_number,
         ):
             # A/B disagree about this signature: ask the optional Alchemy
             # tiebreaker once. It returns None when C is absent, capped, or
