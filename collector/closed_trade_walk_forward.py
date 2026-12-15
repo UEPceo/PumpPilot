@@ -112,12 +112,14 @@ def _metrics(values):
     if not values:
         return {"n": 0, "mean_net_return": None, "hac_lcb95": None,
                 "win_rate": None, "profit_factor": None}
+    profit_factor = _profit_factor(values)
     return {
         "n": len(values),
         "mean_net_return": mean(values),
         "hac_lcb95": _lcb95(values),
         "win_rate": sum(value > 0 for value in values) / len(values),
-        "profit_factor": _profit_factor(values),
+        "profit_factor": profit_factor if math.isfinite(profit_factor) else None,
+        "profit_factor_infinite": not math.isfinite(profit_factor),
     }
 
 
