@@ -322,6 +322,16 @@ def load_rows_from_json(path, key="rows"):
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
 
+def load_candidate_rows_from_bundle(path):
+    try:
+        parsed = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(parsed, dict) and isinstance(parsed.get("candidate_rows"), list):
+        return parsed["candidate_rows"]
+    return None
+
+
 async def fetch_rows(account_id, since, until, max_rows):
     try:
         import asyncpg
@@ -416,7 +426,7 @@ def main():
             parser.error("--input-json must contain a rows array or JSONL rows")
         candidate_raw = (
             load_rows_from_json(args.candidate_input_json)
-            if args.candidate_input_json else load_rows_from_json(args.input_json, "candidate_rows")
+            if args.candidate_input_json else load_candidate_rows_from_bundle(args.input_json)
         )
     else:
         account_id = None
