@@ -528,7 +528,7 @@ impl PaperLedgerClient {
             return Err(PaperLedgerClientError("invalid ExitEngine state".into()));
         }
         let body = format!(
-            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"entry_price\":{:.18},\"peak_price\":{:.18},\"first_take_profit_taken\":{},\"observed_at_ms\":{},\"expected_version\":{}}}",
+            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"entry_price\":{},\"peak_price\":{},\"first_take_profit_taken\":{},\"observed_at_ms\":{},\"expected_version\":{}}}",
             escape_json(account_id), escape_json(position_id), entry_price, peak_price,
             first_take_profit_taken, observed_at_ms, expected_version
         );
