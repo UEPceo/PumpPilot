@@ -2915,6 +2915,126 @@ async def internal_paper_controller_state_update(request: web.Request) -> web.Re
 
 
 
+async def internal_paper_exit_engine_state(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        position_id = request.match_info["position_id"]
+        if not 1 <= len(position_id) <= 128:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_exit_engine_state_identity")
+    async with request.app[POOL_KEY].acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT p.status,
+                      (EXTRACT(EPOCH FROM p.opened_at)*1000)::BIGINT AS opened_at_ms,
+                      first_buy.effective_price::text AS fill_entry_price,
+                      COALESCE(s.entry_price,first_buy.effective_price)::text AS entry_price,
+                      COALESCE(s.peak_price,first_buy.effective_price)::text AS peak_price,
+                      COALESCE(s.first_take_profit_taken,FALSE) AS first_take_profit_taken,
+                      COALESCE(s.observed_at_ms,0) AS observed_at_ms,
+                      COALESCE(s.version,0) AS version
+               FROM paper_positions p
+               JOIN LATERAL (
+                 SELECT f.effective_price
+                 FROM paper_fills f
+                 WHERE f.position_id=p.position_id AND f.side='buy'
+                 ORDER BY f.occurred_at ASC,f.fill_id ASC LIMIT 1
+               ) first_buy ON TRUE
+               LEFT JOIN paper_exit_engine_state s
+                 ON s.account_id=p.account_id AND s.position_id=p.position_id
+               WHERE p.account_id=$1 AND p.position_id=$2""",
+            account_id, position_id,
+        )
+    if row is None:
+        raise web.HTTPNotFound(text="exit_engine_position_or_entry_fill_missing")
+    if row["status"] != "open":
+        raise web.HTTPConflict(text="exit_engine_position_not_open")
+    return web.json_response({
+        "restored": row["version"] > 0,
+        "opened_at_ms": row["opened_at_ms"],
+        "entry_price": row["entry_price"],
+        "peak_price": row["peak_price"],
+        "first_take_profit_taken": row["first_take_profit_taken"],
+        "observed_at_ms": row["observed_at_ms"],
+        "version": row["version"],
+    })
+
+
+async def internal_paper_exit_engine_state_update(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    required = {
+        "account_id", "position_id", "entry_price", "peak_price",
+        "first_take_profit_taken", "observed_at_ms", "expected_version",
+    }
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_exit_engine_state_fields")
+    try:
+        if not isinstance(body["account_id"], str) or not isinstance(body["position_id"], str):
+            raise ValueError()
+        account_id = uuid.UUID(body["account_id"])
+        position_id = body["position_id"]
+        entry_price = Decimal(str(body["entry_price"]))
+        peak_price = Decimal(str(body["peak_price"]))
+        first_tp = body["first_take_profit_taken"]
+        observed_at_ms = body["observed_at_ms"]
+        expected_version = body["expected_version"]
+        if (not 1 <= len(position_id) <= 128
+                or not entry_price.is_finite() or not peak_price.is_finite()
+                or entry_price <= 0 or peak_price < entry_price
+                or not isinstance(first_tp, bool)
+                or isinstance(observed_at_ms, bool) or not isinstance(observed_at_ms, int) or observed_at_ms <= 0
+                or isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0):
+            raise ValueError()
+    except (ValueError, TypeError, InvalidOperation):
+        raise web.HTTPBadRequest(text="invalid_exit_engine_state")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            position = await conn.fetchrow(
+                "SELECT account_id,status FROM paper_positions WHERE position_id=$1 FOR UPDATE",
+                position_id,
+            )
+            if position is None or position["account_id"] != account_id or position["status"] != "open":
+                raise web.HTTPConflict(text="exit_engine_position_not_open_or_not_owned")
+            current = await conn.fetchrow(
+                """SELECT entry_price,peak_price,first_take_profit_taken,observed_at_ms,version
+                   FROM paper_exit_engine_state WHERE account_id=$1 AND position_id=$2 FOR UPDATE""",
+                account_id, position_id,
+            )
+            current_version = 0 if current is None else current["version"]
+            if current_version != expected_version:
+                raise web.HTTPConflict(text="exit_engine_state_compare_and_swap_conflict")
+            if current is not None:
+                if entry_price != current["entry_price"] or peak_price < current["peak_price"]:
+                    raise web.HTTPConflict(text="exit_engine_price_state_regression")
+                if current["first_take_profit_taken"] and not first_tp:
+                    raise web.HTTPConflict(text="exit_engine_first_take_profit_cannot_reset")
+                if observed_at_ms <= current["observed_at_ms"]:
+                    raise web.HTTPConflict(text="stale_exit_engine_state_update")
+            else:
+                first_buy_price = await conn.fetchval(
+                    """SELECT effective_price FROM paper_fills
+                       WHERE position_id=$1 AND side='buy'
+                       ORDER BY occurred_at ASC,fill_id ASC LIMIT 1""",
+                    position_id,
+                )
+                if first_buy_price is None or entry_price != first_buy_price:
+                    raise web.HTTPConflict(text="exit_engine_entry_price_mismatch")
+            await conn.execute(
+                """INSERT INTO paper_exit_engine_state
+                   (account_id,position_id,entry_price,peak_price,first_take_profit_taken,observed_at_ms,version)
+                   VALUES($1,$2,$3,$4,$5,$6,1)
+                   ON CONFLICT(account_id,position_id) DO UPDATE SET
+                     peak_price=EXCLUDED.peak_price,
+                     first_take_profit_taken=EXCLUDED.first_take_profit_taken,
+                     observed_at_ms=EXCLUDED.observed_at_ms,
+                     version=paper_exit_engine_state.version+1,updated_at=now()""",
+                account_id, position_id, entry_price, peak_price, first_tp, observed_at_ms,
+            )
+    return web.json_response({"persisted": True, "version": expected_version + 1})
+
+
 async def internal_paper_freeze(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     if set(body) != {"account_id", "reason"} or not isinstance(body["reason"], str):
@@ -5311,6 +5431,8 @@ def create_app(
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/exit-engine-state", internal_paper_exit_engine_state)
+    app.router.add_post("/internal/v1/paper/exit-engine-state", internal_paper_exit_engine_state_update)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
     app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
     app.router.add_post("/internal/v1/live/kill-switch/engage", internal_live_kill_switch_engage)
