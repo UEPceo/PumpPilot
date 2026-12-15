@@ -1792,7 +1792,7 @@ fn process_candidate_preselection(
                     // A negative instant round trip is a cost, not a reason to reject by itself.
                     // This is a modelled paper fill, never an RPC simulation,
                     // transaction build, LIVE authorization, or evidence of an actual fill.
-                            .map(|reason| format!("\"{}\"", reason))
+                    let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                         .collect::<Vec<_>>().join(",");
                     let decision_json = format!(
                         "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
