@@ -1220,7 +1220,7 @@ fn open_candidate_paper_position(
     let pumpswap_reasons = pumpswap_assessment
         .reasons
         .iter()
-                            .map(|reason| format!("\"{}\"", reason))
+        .map(|reason| format!("\"{}\"", reason))
         .collect::<Vec<_>>()
         .join(",");
     let pumpswap_assessment_json = format!(
@@ -1569,7 +1569,7 @@ fn process_candidate_preselection(
                                 ) {
                                     Ok(model) => {
                                         let reasons = model.reasons.iter()
-                            .map(|reason| format!("\"{}\"", reason))
+                                            .map(|reason| format!("\"{}\"", reason))
                                             .collect::<Vec<_>>().join(",");
                                         let stressed = model.stressed_net_return_pct
                                             .map(|value| value.to_string())
@@ -1644,7 +1644,7 @@ fn process_candidate_preselection(
                                     let stressed = assessment.stressed_net_return_pct
                                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
                                     let reasons = assessment.reasons.iter()
-                            .map(|reason| format!("\"{}\"", reason))
+                                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
                                     pumpswap_assessment_json = format!(
                                         "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"buy_token_amount_raw\":{},\"minimum_buy_token_raw\":{},\"minimum_sell_quote_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
                                         route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
