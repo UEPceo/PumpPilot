@@ -317,6 +317,61 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["source"], "reconciled_paper_fill_ledger")
         self.assertEqual(count, 1)
 
+    async def test_exit_engine_state_is_fill_derived_cas_protected_and_restorable(self):
+        payload = self.entry_payload("paper-exit-engine-state-001")
+        await self.persist_entry(payload)
+        secret = "internal-paper-integration-secret-000000"
+        app = create_app(self.pool, "jwt-integration-secret-000000000000000000", secret)
+        client = TestClient(TestServer(app))
+        await client.start_server()
+        try:
+            position_id = payload["position"]["position_id"]
+            get_path = f"/internal/v1/paper/accounts/{self.account_id}/positions/{position_id}/exit-engine-state"
+
+            def signed_headers(method, path, body=b""):
+                timestamp = str(int(time.time()))
+                nonce = "nonce-" + uuid.uuid4().hex
+                signature = internal_request_signature(secret, timestamp, nonce, method, path, body)
+                return {
+                    "Content-Type": "application/json",
+                    "X-PumpPilot-Timestamp": timestamp,
+                    "X-PumpPilot-Nonce": nonce,
+                    "X-PumpPilot-Signature": signature,
+                }
+
+            response = await client.get(get_path, headers=signed_headers("GET", get_path))
+            self.assertEqual(response.status, 200)
+            initial = await response.json()
+            expected_entry = (Decimal("0.05") + Decimal("0.00005")) / Decimal("0.0398")
+            self.assertAlmostEqual(float(initial["entry_price"]), float(expected_entry), places=12)
+            self.assertEqual(initial["version"], 0)
+            self.assertFalse(initial["first_take_profit_taken"])
+
+            post_path = "/internal/v1/paper/exit-engine-state"
+            update = {
+                "account_id": str(self.account_id), "position_id": position_id,
+                "entry_price": str(expected_entry), "peak_price": str(expected_entry * Decimal("1.4")),
+                "first_take_profit_taken": True, "observed_at_ms": 1000, "expected_version": 0,
+            }
+            raw = json.dumps(update, separators=(",", ":")).encode()
+            response = await client.post(post_path, data=raw, headers=signed_headers("POST", post_path, raw))
+            self.assertEqual(response.status, 200)
+            self.assertEqual((await response.json())["version"], 1)
+
+            response = await client.get(get_path, headers=signed_headers("GET", get_path))
+            self.assertEqual(response.status, 200)
+            restored = await response.json()
+            self.assertEqual(restored["version"], 1)
+            self.assertTrue(restored["first_take_profit_taken"])
+            self.assertAlmostEqual(float(restored["peak_price"]), float(expected_entry * Decimal("1.4")), places=12)
+
+            stale = dict(update, peak_price=str(expected_entry * Decimal("1.5")))
+            raw_stale = json.dumps(stale, separators=(",", ":")).encode()
+            response = await client.post(post_path, data=raw_stale, headers=signed_headers("POST", post_path, raw_stale))
+            self.assertEqual(response.status, 409)
+        finally:
+            await client.close()
+
     async def test_authenticated_edge_history_api_returns_reconciled_persisted_outcomes(self):
         payload = self.entry_payload("paper-edge-api-001")
         payload["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 17}
@@ -363,6 +418,24 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(body["outcomes"][0]["position_id"], "paper-edge-api-001")
             self.assertEqual(body["outcomes"][0]["regime"], 2)
             self.assertEqual(body["outcomes"][0]["setup"], 17)
+
+            # A corrupted fill ledger must not be presented as reconciled to learners.
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "UPDATE paper_fills SET realized_net_pnl_sol='0.003' WHERE position_id=$1 AND side='sell'",
+                    "paper-edge-api-001",
+                )
+            timestamp = str(int(time.time()))
+            nonce = "nonce-" + uuid.uuid4().hex
+            signature = internal_request_signature(secret, timestamp, nonce, "GET", path, b"")
+            response = await client.get(path + "?limit=10", headers={
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature,
+            })
+            self.assertEqual(response.status, 200)
+            corrupted = await response.json()
+            self.assertEqual(corrupted["outcomes"], [])
         finally:
             await client.close()
 

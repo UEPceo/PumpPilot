@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, OhlcvHistory, JupiterRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_exit_engine_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, PaperExitEngineState, OhlcvHistory, JupiterRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -502,6 +502,47 @@ impl PaperLedgerClient {
         );
         self.send("POST", "/internal/v1/paper/position-directive", body.as_bytes()).map(|_| ())
     }
+    /// Load durable ExitEngine state and the original position open timestamp.
+    pub fn exit_engine_state(
+        &self, account_id: &str, position_id: &str,
+    ) -> Result<PaperExitEngineState, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || !position_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Err(PaperLedgerClientError("invalid ExitEngine state identity".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/positions/{}/exit-engine-state", account_id, position_id);
+        let body = self.send("GET", &path, b"")?;
+        parse_exit_engine_state(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Compare-and-swap the durable peak/first-TP state before an exit action is applied.
+    pub fn record_exit_engine_state(
+        &self, account_id: &str, position_id: &str, entry_price: f64,
+        peak_price: f64, first_take_profit_taken: bool, observed_at_ms: u64,
+        expected_version: u64,
+    ) -> Result<u64, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || position_id.is_empty()
+            || position_id.len() > 128 || !position_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !entry_price.is_finite() || entry_price <= 0.0
+            || !peak_price.is_finite() || peak_price < entry_price || observed_at_ms == 0 {
+            return Err(PaperLedgerClientError("invalid ExitEngine state".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"position_id\":\"{}\",\"entry_price\":{},\"peak_price\":{},\"first_take_profit_taken\":{},\"observed_at_ms\":{},\"expected_version\":{}}}",
+            escape_json(account_id), escape_json(position_id), entry_price, peak_price,
+            first_take_profit_taken, observed_at_ms, expected_version
+        );
+        let response = self.send("POST", "/internal/v1/paper/exit-engine-state", body.as_bytes())?;
+        let root = crate::paper_snapshot::Parser::new(&response).finish()
+            .map_err(PaperLedgerClientError)?;
+        let root = crate::paper_snapshot::object(&root).map_err(PaperLedgerClientError)?;
+        let version = crate::paper_snapshot::number(root, "version").map_err(PaperLedgerClientError)?;
+        if version.fract() != 0.0 || version < 1.0 || version > u64::MAX as f64 {
+            return Err(PaperLedgerClientError("invalid ExitEngine state response version".into()));
+        }
+        Ok(version as u64)
+    }
+
     /// Restore one position's adaptive hysteresis counter from the authenticated ledger.
     pub fn position_controller_state(
         &self, account_id: &str, position_id: &str,
@@ -1494,7 +1535,6 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
     #[test]
     fn strategy_evidence_read_fails_fast_on_stall_without_resending_request() {
         // Audit 2026-12-09 P2-3: the nominal timeout is a hard deadline

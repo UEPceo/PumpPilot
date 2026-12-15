@@ -2023,6 +2023,7 @@ where F: Fn(&str) -> OhlcvHistory + Sync {
     histories
 }
 
+#[derive(Clone)]
 struct FreshPositionExitQuote {
     quote: pumppilot_engine::paper_snapshot::JupiterPositionExitQuote,
     received_at: Instant,
@@ -2154,7 +2155,8 @@ fn execute_review_exit_if_ready(
     let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
     let exit_price = proceeds_sol / quantity;
     let fees = quote.signature_fee_lamports as u128
-        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
+        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128
+        + quote.jito_tip_lamports.ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())? as u128;
     let fee_fraction = fees as f64 / (quote.out_amount_lamports as f64 * (1.0 - 0.005));
     // The quoted proceeds already include route impact. Keep a separate 50 bps
     // execution-variance reserve without charging route impact a second time.
@@ -2179,6 +2181,179 @@ fn execute_review_exit_if_ready(
     };
     book.close_persisted(client, account_id, request)
         .map_err(|error| format!("review_exit_ledger_persist:{error}"))?;
+    Ok(true)
+}
+
+fn execute_exit_engine_if_ready(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &mut PaperBook,
+    position: &pumppilot_engine::paper_execution::PaperPosition,
+    fresh_quote: Option<&FreshPositionExitQuote>,
+    creator_sold: bool,
+) -> Result<bool, String> {
+    let quantity = position.remaining_token_quantity;
+    if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
+    let state = client.exit_engine_state(account_id, &position.position_id)
+        .map_err(|error| format!("exit_engine_state_restore:{error}"))?;
+    let Some(fresh_quote) = fresh_quote else {
+        // Initialize entry-derived durable state even while the exact sell
+        // quote is unavailable. Peak starts at entry; no market high is
+        // fabricated, and no exit fill can occur without a complete quote.
+        if !state.restored {
+            let observed = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
+            client.record_exit_engine_state(
+                account_id, &position.position_id, state.entry_price, state.entry_price,
+                state.first_take_profit_taken, observed, state.version,
+            ).map_err(|error| format!("exit_engine_initial_state_persist:{error}"))?;
+        }
+        return Ok(false);
+    };
+    if !fresh_quote.is_fresh_for(position) {
+        if !state.restored {
+            let observed = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
+            client.record_exit_engine_state(
+                account_id, &position.position_id, state.entry_price, state.entry_price,
+                state.first_take_profit_taken, observed, state.version,
+            ).map_err(|error| format!("exit_engine_initial_state_persist:{error}"))?;
+        }
+        return Ok(false);
+    }
+    let quote_fees_lamports = fresh_quote.quote.signature_fee_lamports as u128
+        + fresh_quote.quote.priority_fee_lamports as u128
+        + fresh_quote.quote.rent_fee_lamports as u128
+        + fresh_quote.quote.jito_tip_lamports.ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())? as u128;
+    let net_out_lamports = (fresh_quote.quote.out_amount_lamports as u128)
+        .checked_sub(quote_fees_lamports)
+        .ok_or_else(|| "exit_engine_quote_fees_exceed_proceeds".to_string())?;
+    if net_out_lamports == 0 { return Ok(false); }
+    // Align the decision mark with the same conservative 50 bps execution
+    // reserve applied by PaperBook::close; quote impact itself is already
+    // reflected in out_amount_lamports and is not subtracted a second time.
+    let current_price = (net_out_lamports as f64 * (1.0 - 0.005)
+        / 1_000_000_000.0) / quantity;
+    if !current_price.is_finite() || current_price <= 0.0 { return Ok(false); }
+
+    let peak_price = state.peak_price.max(current_price);
+    let mut version = state.version;
+    let mut persisted_observed_at_ms = state.observed_at_ms;
+    // The durable state is updated only when it changes (or on first
+    // initialization). Avoid turning every monitoring cycle into a database
+    // write while preserving the high-water mark before any close attempt.
+    if !state.restored || peak_price > state.peak_price {
+        let observed_at_ms = now_ms().max(state.observed_at_ms.saturating_add(1)).max(1);
+        version = client.record_exit_engine_state(
+            account_id, &position.position_id, state.entry_price, peak_price,
+            state.first_take_profit_taken, observed_at_ms, state.version,
+        ).map_err(|error| format!("exit_engine_state_persist:{error}"))?;
+        persisted_observed_at_ms = observed_at_ms;
+    }
+
+    let config = pumppilot_engine::exit_engine::ExitConfig {
+        hard_stop_fraction: 0.20,
+        first_take_profit_fraction: 0.35,
+        first_take_profit_close_fraction: 0.50,
+        final_take_profit_fraction: 1.00,
+        trailing_activation_fraction: 0.20,
+        trailing_drawdown_fraction: 0.15,
+        max_hold_seconds: 600,
+        minimum_liquidity_ratio: 0.70,
+        max_quote_age_ms: 3_000,
+    };
+    let observation = pumppilot_engine::exit_engine::ExitObservation {
+        entry_price: state.entry_price,
+        current_price,
+        peak_price,
+        // No absolute entry/current liquidity source is available in this adapter.
+        // None disables only the liquidity-floor rule; other exit rules remain active.
+        entry_liquidity: None,
+        current_liquidity: None,
+        held_seconds: now_ms().saturating_sub(state.opened_at_ms) / 1_000,
+        quote_age_ms: quote_age_with_elapsed_ms(fresh_quote.quote.age_ms, fresh_quote.received_at),
+        creator_sold,
+        first_take_profit_already_taken: state.first_take_profit_taken,
+    };
+    let recommendation = pumppilot_engine::exit_engine::recommend(config, observation)
+        .map_err(|error| format!("exit_engine_recommendation:{error:?}"))?;
+    let Some(reason) = recommendation.reason else { return Ok(false); };
+
+    let paper_reason = match reason {
+        pumppilot_engine::exit_engine::ExitReason::HardStop => PaperExitReason::StopLoss,
+        pumppilot_engine::exit_engine::ExitReason::FirstTakeProfit
+        | pumppilot_engine::exit_engine::ExitReason::FinalTakeProfit => PaperExitReason::TakeProfit,
+        pumppilot_engine::exit_engine::ExitReason::TrailingStop => PaperExitReason::TrailingStop,
+        pumppilot_engine::exit_engine::ExitReason::TimeStop => PaperExitReason::TimeStop,
+        pumppilot_engine::exit_engine::ExitReason::CreatorSell
+        | pumppilot_engine::exit_engine::ExitReason::LiquidityFloor => PaperExitReason::LiquidityRisk,
+    };
+    let close_fraction = recommendation.close_fraction;
+    if !close_fraction.is_finite() || close_fraction <= 0.0 || close_fraction > 1.0 {
+        return Err("exit_engine_invalid_close_fraction".into());
+    }
+
+    // A partial take-profit must have its own exact-quantity sell quote. Never
+    // reuse the full-position quote to price half of the position.
+    let mut quoted_position = position.clone();
+    quoted_position.remaining_token_quantity = quantity * close_fraction;
+    let quote = if close_fraction >= 1.0 {
+        fresh_quote.clone()
+    } else {
+        match fetch_fresh_position_exit_quote(client, &quoted_position) {
+            Ok(Some(value)) => value,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                eprintln!("paper_runtime_exit_engine_partial_quote_waiting position_id={} reason={}",
+                    position.position_id, safe_heartbeat_error(&error));
+                return Ok(false);
+            }
+        }
+    };
+    let quote = match quote.into_fresh_quote(&quoted_position) {
+        Some(value) => value,
+        None => return Ok(false),
+    };
+    let out_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
+    let fees = quote.signature_fee_lamports as u128
+        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
+    let fee_denominator = out_sol * (1.0 - 0.005);
+    if !fee_denominator.is_finite() || fee_denominator <= 0.0 {
+        return Err("exit_engine_invalid_quote_fee_denominator".into());
+    }
+    let fee_fraction = fees as f64 / (fee_denominator * 1_000_000_000.0);
+    if !fee_fraction.is_finite() || fee_fraction < 0.0 || fee_fraction > 1.0 {
+        return Err("exit_engine_invalid_quote_fee_fraction".into());
+    }
+    let close_price = out_sol / quoted_position.remaining_token_quantity;
+    let request = PaperCloseRequest {
+        idempotency_key: format!(
+            "exit-engine-{}-{}",
+            position.position_id.chars().take(64).collect::<String>(),
+            now_ms(),
+        ),
+        position_id: position.position_id.clone(),
+        exit_reason: Some(paper_reason),
+        exit_quote_price: close_price,
+        quote_age_ms: quote.age_ms,
+        quote_fresh: quote.age_ms <= 3_000,
+        close_fraction,
+        fee_fraction,
+        slippage_fraction: 0.005,
+    };
+    book.close_persisted(client, account_id, request)
+        .map_err(|error| format!("exit_engine_close_persist:{error}"))?;
+    if reason == pumppilot_engine::exit_engine::ExitReason::FirstTakeProfit {
+        // Commit the fill first. GET also derives this flag from persisted TP fills,
+        // so a crash between the fill and this state update cannot repeat the partial TP.
+        let next_observed = now_ms().max(persisted_observed_at_ms.saturating_add(1)).max(1);
+        version = client.record_exit_engine_state(
+            account_id, &position.position_id, state.entry_price, peak_price,
+            true, next_observed, version,
+        ).map_err(|error| format!("exit_engine_first_take_profit_persist_after_fill:{error}"))?;
+    }
+    eprintln!(
+        "paper_runtime_exit_engine_executed position_id={} reason={:?} close_fraction={:.4} state_version={}",
+        position.position_id, reason, close_fraction, version
+    );
     Ok(true)
 }
 
@@ -2245,6 +2420,24 @@ fn persist_and_apply_market_directives(
             .zip(fresh_sell_quote.as_ref())
             .map(|(position, quote)| quote.is_fresh_for(position))
             .unwrap_or(false);
+        if let Some(position) = book.position(&position_id).cloned().filter(|position| !position.closed) {
+            match execute_exit_engine_if_ready(
+                client, account_id, book, &position, fresh_sell_quote.as_ref(),
+                context.onchain_evidence_fresh && context.onchain_creator_sold_60s == Some(true),
+            ) {
+                Ok(true) => {
+                    directives_written += 1;
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if let Err(freeze_error) = freeze_account_checked(client, account_id, "paper_runtime_exit_engine_state_or_close_failed") {
+                        return Err(format!("exit_engine_failure:{error}:{freeze_error}"));
+                    }
+                    return Err(format!("exit_engine_failure:{error}"));
+                }
+            }
+        }
         if let Some(error) = sell_quote_error.as_deref() {
             eprintln!("paper_runtime_sell_quote_unavailable position_id={} reason={}", position_id, error);
         } else if fresh_sell_quote.is_none() {
@@ -3355,6 +3548,11 @@ fn run() -> Result<(), String> {
             return Err(format!("startup_edge_history_recovery_failed:{}", safe_heartbeat_error(&error)));
         }
     };
+    let (ftrl_samples, thompson_samples, drift_buckets) = runtime.auxiliary_learner_counts();
+    println!(
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"auxiliary_learners_rebuilt\",\"ftrl_samples\":{},\"thompson_samples\":{},\"drift_buckets\":{},\"source\":\"reconciled_closed_ledger_replay\",\"entry_authorization_effect\":false}}",
+        ftrl_samples, thompson_samples, drift_buckets
+    );
     if let Ok(mint) = env::var("PAPER_RUNTIME_PREFLIGHT_MINT") {
         preflight_strategy_input(&client, &account_id, &book, &mut runtime, &mint)?;
         println!("P0_STRATEGY_PREFLIGHT_APPROVED mint={}", mint);
@@ -3904,6 +4102,7 @@ mod candidate_queue_json_tests {
             signature_fee_lamports: 5_000,
             priority_fee_lamports: 1_000,
             rent_fee_lamports: 0,
+            jito_tip_lamports: Some(0),
             network_fees_complete: true,
             transfer_fee_complete: true,
             quote_only: true,

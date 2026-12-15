@@ -148,6 +148,7 @@ pub struct IndicatorTrainingSample {
     pub position_id: String,
     pub values: [f64; FEATURE_COUNT],
     pub net_return_fraction: f64,
+    pub opened_at_ms: u64,
     pub closed_at_ms: u64,
 }
 
@@ -416,7 +417,7 @@ mod tests {
     fn key() -> SetupKey { SetupKey { regime:0, setup:7 } }
     fn sample(id: usize, ret: f64) -> IndicatorTrainingSample {
         IndicatorTrainingSample { key:key(), position_id:format!("p-{id}"),
-            values:[0.5; FEATURE_COUNT], net_return_fraction:ret, closed_at_ms:id as u64 }
+            values:[0.5; FEATURE_COUNT], net_return_fraction:ret, opened_at_ms:id as u64, closed_at_ms:id as u64 }
     }
     #[test]
     fn interprets_multiple_indicators_and_rejects_short_history() {

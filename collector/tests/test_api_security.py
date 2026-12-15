@@ -38,6 +38,8 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/internal/v1/paper/localnet-candidate-intent", paths)
         self.assertIn("/internal/v1/paper/entry", paths)
         self.assertIn("/internal/v1/paper/exit", paths)
+        self.assertIn("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/exit-engine-state", paths)
+        self.assertIn("/internal/v1/paper/exit-engine-state", paths)
         self.assertIn("/internal/v1/paper/local-executions/reconciled", paths)
         self.assertIn("/internal/v1/paper/accounts/{account_id}/edge-history", paths)
         self.assertIn("/internal/v1/paper/freeze", paths)

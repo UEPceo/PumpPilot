@@ -217,6 +217,31 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status, 409)
         self.assertIn("transfer_fee_unverified", await response.text())
 
+    async def test_position_exit_quote_marks_unknown_jito_tip_as_incomplete(self):
+        await self.seed_mint_authority([self.provider_a, self.provider_b])
+        quote = {
+            "in_amount": "2000000000",
+            "out_amount": "102000000",
+            "router": "metis",
+            "price_impact_pct": "0.2",
+            "signature_fee_lamports": 5000,
+            "priority_fee_lamports": 10000,
+            "rent_fee_lamports": 0,
+        }
+        path = f"/internal/v1/market/{self.mint}/paper-position-exit-quote?token_amount_raw=2000000000"
+        with patch(
+            "collector.jupiter_route_quotes.fetch_order_quote",
+            new=AsyncMock(return_value=quote),
+        ):
+            response = await self.client.get(path, headers=self.headers("GET", path))
+        self.assertEqual(response.status, 200)
+        body = await response.json()
+        self.assertIsNone(body["sell"]["jito_tip_lamports"])
+        self.assertFalse(body["network_fees_complete"])
+        self.assertFalse(body["execution_ready"])
+        self.assertTrue(body["quote_only"])
+        self.assertTrue(body["indicative_only"])
+
     async def test_rejects_stale_quote(self):
         stale = self.quote_observation(observed_at=datetime.now(timezone.utc)-timedelta(minutes=2))
         path = f"/internal/v1/market/{self.mint}/paper-round-trip-quote?size_lamports=100000000&max_age_seconds=20"

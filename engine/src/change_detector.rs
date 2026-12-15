@@ -6,6 +6,7 @@ pub struct DriftConfig { pub delta:f64, pub threshold:f64, pub minimum_samples:u
 pub struct DriftSnapshot { pub samples:u64, pub reference_mean:f64, pub cumulative:f64, pub alarm:bool }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriftError { InvalidConfig, Unreconciled, InvalidReturn, Duplicate, TimeRegression }
+#[derive(Clone, Debug)]
 pub struct BucketDriftMonitor { config:DriftConfig, samples:u64, mean:f64, cumulative:f64, alarm:bool, seen_positions:std::collections::HashSet<String> }
 impl BucketDriftMonitor {
  pub fn new(config:DriftConfig)->Result<Self,DriftError>{

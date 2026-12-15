@@ -118,7 +118,7 @@ impl<'a> Parser<'a> {
         self.depth -= 1;
         Ok(result)
     }
-    fn finish(mut self) -> Result<Value, String> {
+    pub(crate) fn finish(mut self) -> Result<Value, String> {
         let limit = if self.large { 10_485_760 } else { 1_048_576 };
         if self.input.len() > limit { return Err("recovery_json_too_large".into()); }
         let value = self.value()?;
@@ -519,6 +519,8 @@ pub struct JupiterPositionExitQuote {
     pub signature_fee_lamports: u64,
     pub priority_fee_lamports: u64,
     pub rent_fee_lamports: u64,
+    /// Explicit route tip cost; None means the Jito/non-Jito transport cost is unknown.
+    pub jito_tip_lamports: Option<u64>,
     pub network_fees_complete: bool,
     pub transfer_fee_complete: bool,
     pub quote_only: bool,
@@ -1081,6 +1083,7 @@ pub fn paper_exit_quote_model_eligible(
         && quote.token_amount_raw == expected_token_amount_raw
         && quote.token_decimals <= 18
         && quote.age_ms <= 3_000
+        && quote.jito_tip_lamports.is_some()
         && quote.network_fees_complete
         && quote.transfer_fee_complete
         && quote.quote_only
@@ -1309,6 +1312,7 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
             .ok_or("exit_priority_fee_missing")?,
         rent_fee_lamports: optional_u64(sell, "rent_fee_lamports")?
             .ok_or("exit_rent_fee_missing")?,
+        jito_tip_lamports: optional_u64(sell, "jito_tip_lamports")?,
         network_fees_complete: boolean(root, "network_fees_complete")?,
         transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
         quote_only: boolean(root, "quote_only")?,
@@ -1317,6 +1321,9 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
         execution_ready: boolean(root, "execution_ready")?,
         indicative_only: boolean(root, "indicative_only")?,
     };
+    if quote.jito_tip_lamports.is_none() {
+        return Err("exit_jito_tip_cost_unknown".into());
+    }
     if quote.mint.len() < 32 || quote.mint.len() > 44
         || quote.out_amount_lamports == 0 || quote.age_ms > 3_000
         || !quote.price_impact_pct.is_finite()
@@ -1422,6 +1429,45 @@ pub struct PaperPositionControllerState {
     pub adverse_observations: u8,
     pub observed_at_ms: u64,
     pub restored: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PaperExitEngineState {
+    pub opened_at_ms: u64,
+    pub entry_price: f64,
+    pub peak_price: f64,
+    pub first_take_profit_taken: bool,
+    pub observed_at_ms: u64,
+    pub version: u64,
+    pub restored: bool,
+}
+
+pub fn parse_exit_engine_state(input: &str) -> Result<PaperExitEngineState, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    let opened = number(root, "opened_at_ms")?;
+    let entry = number(root, "entry_price")?;
+    let peak = number(root, "peak_price")?;
+    let observed = number(root, "observed_at_ms")?;
+    let version = number(root, "version")?;
+    let restored = boolean(root, "restored")?;
+    let first_take_profit_taken = boolean(root, "first_take_profit_taken")?;
+    if opened.fract() != 0.0 || opened <= 0.0 || opened > u64::MAX as f64
+        || !entry.is_finite() || entry <= 0.0 || !peak.is_finite() || peak < entry
+        || observed.fract() != 0.0 || observed < 0.0 || observed > u64::MAX as f64
+        || version.fract() != 0.0 || version < 0.0 || version > u64::MAX as f64
+        || (restored && version < 1.0) {
+        return Err("invalid_persisted_exit_engine_state".into());
+    }
+    Ok(PaperExitEngineState {
+        opened_at_ms: opened as u64,
+        entry_price: entry,
+        peak_price: peak,
+        first_take_profit_taken,
+        observed_at_ms: observed as u64,
+        version: version as u64,
+        restored,
+    })
 }
 
 pub fn parse_position_controller_state(input: &str) -> Result<PaperPositionControllerState, String> {
@@ -1546,9 +1592,14 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
                     // supervision deliberately queries setup=0 because positions do not
                     // persist a mutable/reclassified pattern label.
                     let indicator_regime = indicator_regime as u8;
+                    let opened_at_ms = number(row, "opened_at_ms")?;
+                    if opened_at_ms.fract() != 0.0 || opened_at_ms <= 0.0 || opened_at_ms > closed_at_ms {
+                        return Err("invalid_indicator_feature_open_timestamp".into());
+                    }
                     let sample = |setup: u16| crate::indicator_intelligence::IndicatorTrainingSample {
                         key: crate::edge_optimizer::SetupKey { regime: indicator_regime, setup },
                         position_id: position_id.clone(), values, net_return_fraction,
+                        opened_at_ms: opened_at_ms as u64,
                         closed_at_ms: closed_at_ms as u64,
                     };
                     indicator_samples.push(sample(setup as u16));
@@ -1706,7 +1757,7 @@ mod tests {
             "sell":{"in_amount":"2000000000","out_amount":"102000000",
                 "router":"jupiter","price_impact_pct":0.2,
                 "signature_fee_lamports":5000,"priority_fee_lamports":1000,
-                "rent_fee_lamports":0}}"#;
+                "rent_fee_lamports":0,"jito_tip_lamports":0}}"#;
         let quote = parse_jupiter_position_exit_quote(body).unwrap();
         assert!(!paper_exit_quote_execution_ready(&quote));
     }
@@ -1722,7 +1773,7 @@ mod tests {
             "sell":{"in_amount":"2000000000","out_amount":"102000000",
                 "router":"jupiter","price_impact_pct":0.2,
                 "signature_fee_lamports":5000,"priority_fee_lamports":1000,
-                "rent_fee_lamports":0}}"#;
+                "rent_fee_lamports":0,"jito_tip_lamports":0}}"#;
         let quote = parse_jupiter_position_exit_quote(body).unwrap();
         assert_eq!(quote.token_amount_raw, 2_000_000_000);
         assert_eq!(quote.out_amount_lamports, 102_000_000);
@@ -1731,6 +1782,8 @@ mod tests {
         assert!(parse_jupiter_position_exit_quote(&mismatch).is_err());
         let incomplete_fees = body.replace("\"network_fees_complete\":true", "\"network_fees_complete\":false");
         assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
+        let missing_jito = body.replace("jito_tip_lamports", "missing_jito_tip_lamports");
+        assert!(parse_jupiter_position_exit_quote(&missing_jito).is_err());
     }
 
     fn indicative_round_trip(sell_output_lamports: u64, age_ms: u64) -> JupiterRoundTripQuote {
@@ -2091,7 +2144,7 @@ mod tests {
             "sell":{"in_amount":"2000000000","out_amount":"102000000",
                 "router":"jupiter","price_impact_pct":0.2,
                 "signature_fee_lamports":5000,"priority_fee_lamports":1000,
-                "rent_fee_lamports":0}}"#;
+                "rent_fee_lamports":0,"jito_tip_lamports":0}}"#;
         let quote = parse_jupiter_position_exit_quote(body).unwrap();
         assert!(paper_exit_quote_model_eligible(
             &quote, "So11111111111111111111111111111111111111112", 2_000_000_000,
@@ -2159,7 +2212,7 @@ mod tests {
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":2,"has_more":true,"next_cursor":2,
             "outcomes":[
-              {"outcome_id":1,"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","closed_at_ms":1000},
+              {"outcome_id":1,"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000},
               {"outcome_id":2,"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","closed_at_ms":2000}
             ]}"#;
         let page = parse_edge_history_page(body).unwrap();
@@ -2176,7 +2229,7 @@ mod tests {
             r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
                 "limit":1,"has_more":false,"next_cursor":1,
                 "outcomes":[{{"outcome_id":1,"position_id":"indicator-closed-1","regime":2,"setup":17,
-                "net_return_fraction":"0.0125","closed_at_ms":1000,
+                "net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000,
                 "indicator_features":{{"version":1,"regime":2,"values":[{}]}}}}]}}"#,
             values
         );
@@ -2194,7 +2247,7 @@ mod tests {
         let body = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":1,"has_more":false,"next_cursor":1,
             "outcomes":[{"outcome_id":1,"position_id":"indicator-bad","regime":2,"setup":17,
-            "net_return_fraction":"0.0125","closed_at_ms":1000,
+            "net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000,
             "indicator_features":{"version":1,"regime":2,"values":[0.5]}}]}"#;
         assert!(parse_edge_history_page(body).is_err());
     }
