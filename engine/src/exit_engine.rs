@@ -61,7 +61,9 @@ pub fn recommend(config:ExitConfig, o:ExitObservation)->Result<ExitRecommendatio
     let pnl=o.current_price/o.entry_price-1.0;
     let rec=|reason,close_fraction|ExitRecommendation{reason:Some(reason),close_fraction,quote_required:true};
     if o.creator_sold { return Ok(rec(ExitReason::CreatorSell,1.0)); }
-    if let (Some(entry_liquidity), Some(current_liquidity)) = (o.entry_liquidity, o.current_liquidity) {\n        if current_liquidity / entry_liquidity < c.minimum_liquidity_ratio { return Ok(rec(ExitReason::LiquidityFloor,1.0)); }\n    }
+    if let (Some(entry_liquidity), Some(current_liquidity)) = (o.entry_liquidity, o.current_liquidity) {
+        if current_liquidity / entry_liquidity < c.minimum_liquidity_ratio { return Ok(rec(ExitReason::LiquidityFloor,1.0)); }
+    }
     if pnl<=-c.hard_stop_fraction { return Ok(rec(ExitReason::HardStop,1.0)); }
     if o.held_seconds>=c.max_hold_seconds { return Ok(rec(ExitReason::TimeStop,1.0)); }
     if pnl>=c.final_take_profit_fraction { return Ok(rec(ExitReason::FinalTakeProfit,1.0)); }
