@@ -313,10 +313,10 @@ def load_rows_from_json(path, key="rows"):
     raw = Path(path).read_text(encoding="utf-8")
     try:
         parsed = json.loads(raw)
-        if isinstance(parsed, dict) and isinstance(parsed.get(key), list):
-            return parsed[key]
+        if isinstance(parsed, dict):
+            return parsed[key] if isinstance(parsed.get(key), list) else None
         if isinstance(parsed, list):
-            return parsed if key == "rows" else []
+            return parsed if key == "rows" else None
     except json.JSONDecodeError:
         pass
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
@@ -412,6 +412,8 @@ def main():
         parser.error("--since must be earlier than --until")
     if args.input_json:
         raw = load_rows_from_json(args.input_json)
+        if raw is None:
+            parser.error("--input-json must contain a rows array or JSONL rows")
         candidate_raw = (
             load_rows_from_json(args.candidate_input_json)
             if args.candidate_input_json else load_rows_from_json(args.input_json, "candidate_rows")
