@@ -146,6 +146,10 @@ services:
       JITO_BLOCK_ENGINE_URLS: ${JITO_BLOCK_ENGINE_URLS:-}
       JITO_REGION_PROBE_INTERVAL_SECONDS: ${JITO_REGION_PROBE_INTERVAL_SECONDS:-60}
       JITO_REGION_PROBE_TIMEOUT_SECONDS: ${JITO_REGION_PROBE_TIMEOUT_SECONDS:-1.5}
+      # Optional read-only landed-tip floor sampler; never submits or recommends tips.
+      JITO_TIP_FLOOR_PROBE_ENABLED: ${JITO_TIP_FLOOR_PROBE_ENABLED:-false}
+      JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS: ${JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS:-60}
+      JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS: ${JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS:-3}
       # Optional tiebreaker provider C (Alchemy): witness and decode
       # tiebreaker only, no websocket, no quorum vote. Optional so the
       # collector still starts with only the A/B pair configured.

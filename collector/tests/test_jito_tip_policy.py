@@ -4,7 +4,8 @@ from decimal import Decimal
 import json
 
 from collector.jito_tip_policy import (
-    JitoTipPolicyError, fetch_jito_tip_floor, parse_jito_tip_floor_payload, plan_jito_tip,
+    JitoTipPolicyError, fetch_jito_tip_floor, load_jito_tip_floor_probe_config,
+    parse_jito_tip_floor_payload, plan_jito_tip,
 )
 
 NOW = datetime(2026, 12, 12, 14, 0, tzinfo=timezone.utc)
@@ -54,6 +55,28 @@ class _FakeSession:
         self.url = url
         self.timeout = timeout
         return _FakeResponse(self.raw, self.status)
+
+
+class JitoTipPolicyConfigTests(unittest.TestCase):
+    def test_tip_floor_probe_is_disabled_by_default(self):
+        self.assertEqual(load_jito_tip_floor_probe_config({}), (False, 60.0, 3))
+
+    def test_tip_floor_probe_requires_bounded_valid_settings(self):
+        self.assertEqual(
+            load_jito_tip_floor_probe_config({
+                "JITO_TIP_FLOOR_PROBE_ENABLED": "true",
+                "JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS": "90",
+                "JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS": "4",
+            }),
+            (True, 90.0, 4),
+        )
+        with self.assertRaisesRegex(RuntimeError, "interval_out_of_range"):
+            load_jito_tip_floor_probe_config({
+                "JITO_TIP_FLOOR_PROBE_ENABLED": "true",
+                "JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS": "5",
+            })
+        with self.assertRaisesRegex(RuntimeError, "enabled_invalid"):
+            load_jito_tip_floor_probe_config({"JITO_TIP_FLOOR_PROBE_ENABLED": "yes"})
 
 
 class JitoTipFloorTests(unittest.TestCase):
