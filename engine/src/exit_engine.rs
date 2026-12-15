@@ -95,5 +95,30 @@ mod tests{
         observation.current_price = 0.99;
         assert_eq!(recommend(cfg(), observation).unwrap().reason, None);
     }
+ #[test]
+ fn first_take_profit_is_not_repeated_after_persisted_flag() {
+     let mut observation = obs();
+     observation.current_price = 1.40;
+     observation.peak_price = 1.40;
+     observation.first_take_profit_already_taken = true;
+     assert_eq!(recommend(cfg(), observation).unwrap().reason, None);
+ }
+ #[test]
+ fn trailing_stop_uses_persisted_peak_after_activation() {
+     let mut observation = obs();
+     observation.peak_price = 1.50;
+     observation.current_price = 1.27;
+     let recommendation = recommend(cfg(), observation).unwrap();
+     assert_eq!(recommendation.reason, Some(ExitReason::TrailingStop));
+     assert_eq!(recommendation.close_fraction, 1.0);
+ }
+ #[test]
+ fn incomplete_absolute_liquidity_pair_is_unknown_not_a_floor_trigger() {
+     let mut observation = obs();
+     observation.entry_liquidity = Some(100.0);
+     observation.current_liquidity = None;
+     observation.current_price = 0.99;
+     assert_eq!(recommend(cfg(), observation).unwrap().reason, None);
+ }
  #[test]fn creator_sell_exits_all(){let mut o=obs();o.creator_sold=true;assert_eq!(recommend(cfg(),o).unwrap().close_fraction,1.0);}
 }
