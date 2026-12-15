@@ -1097,11 +1097,11 @@ mod tests {
             let ret = if i % 5 == 0 { -0.01 } else { 0.02 };
             runtime.learner.record_closed(ClosedTradeOutcome {
                 key, position_id: format!("pos-{i}"),
-                net_return_fraction: ret, opened_at_ms: 900 + i, closed_at_ms: 1000 + i,
+                net_return_fraction: ret, closed_at_ms: 1000 + i,
             }).unwrap();
             runtime.indicator_learner.record_closed(IndicatorTrainingSample {
                 key, position_id: format!("pos-{i}"), values: [0.25; FEATURE_COUNT],
-                net_return_fraction: ret, closed_at_ms: 1000 + i,
+                net_return_fraction: ret, opened_at_ms: 900 + i, closed_at_ms: 1000 + i,
             }).unwrap();
         }
     }
