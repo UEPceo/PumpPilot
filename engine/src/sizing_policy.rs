@@ -67,6 +67,59 @@ pub fn size(input: SizingInput) -> SizingResult {
     SizingResult { allowed:true,notional_sol:notional,break_even_gross_edge_fraction:break_even,
         expected_net_edge_fraction:net_edge,estimated_net_edge_sol:net_sol,reject:None }
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResearchSizingInput {
+    pub equity_sol: f64,
+    pub risk_fraction: f64,
+    pub stop_loss_fraction: f64,
+    pub max_position_sol: f64,
+    pub minimum_notional_sol: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResearchSizingResult {
+    pub allowed: bool,
+    pub notional_sol: f64,
+    pub risk_cap_sol: f64,
+    pub reject: Option<SizingReject>,
+}
+
+pub fn size_research_only(input: ResearchSizingInput) -> ResearchSizingResult {
+    let values = [
+        input.equity_sol, input.risk_fraction, input.stop_loss_fraction,
+        input.max_position_sol, input.minimum_notional_sol,
+    ];
+    if values.iter().any(|value| !value.is_finite())
+        || input.equity_sol <= 0.0
+        || input.risk_fraction <= 0.0
+        || input.risk_fraction > 0.02
+        || input.stop_loss_fraction <= 0.0
+        || input.stop_loss_fraction >= 1.0
+        || input.max_position_sol <= 0.0
+        || input.minimum_notional_sol <= 0.0
+    {
+        return ResearchSizingResult {
+            allowed: false, notional_sol: 0.0, risk_cap_sol: 0.0,
+            reject: Some(SizingReject::InvalidInput),
+        };
+    }
+    let risk_cap_sol = input.equity_sol * input.risk_fraction / input.stop_loss_fraction;
+    if !risk_cap_sol.is_finite() || risk_cap_sol <= 0.0 {
+        return ResearchSizingResult {
+            allowed: false, notional_sol: 0.0, risk_cap_sol: 0.0,
+            reject: Some(SizingReject::RiskBudgetZero),
+        };
+    }
+    let notional_sol = risk_cap_sol.min(input.max_position_sol).min(input.equity_sol);
+    if notional_sol < input.minimum_notional_sol {
+        return ResearchSizingResult {
+            allowed: false, notional_sol: 0.0, risk_cap_sol,
+            reject: Some(SizingReject::BelowMinimumNotional),
+        };
+    }
+    ResearchSizingResult { allowed: true, notional_sol, risk_cap_sol, reject: None }
+}
+
 #[cfg(test)]
 mod tests {
  use super::*;
@@ -77,4 +130,6 @@ mod tests {
  #[test] fn rejects_edge_below_all_in_hurdle(){let mut x=good();x.gross_edge_fraction=0.03;assert_eq!(size(x).reject,Some(SizingReject::NoPositiveNetEdge));}
  #[test] fn rejects_fixed_cost_dominated_dust(){let mut x=good();x.gross_edge_fraction=0.045; x.fixed_round_trip_cost_sol=0.01;assert_eq!(size(x).reject,Some(SizingReject::FixedCostsNotViable));}
  #[test] fn rejects_nonfinite_and_excessive_risk(){let mut x=good();x.equity_sol=f64::NAN;assert_eq!(size(x).reject,Some(SizingReject::InvalidInput));let mut x=good();x.risk_fraction=0.03;assert_eq!(size(x).reject,Some(SizingReject::InvalidInput));}
+ #[test] fn research_sizing_allows_bounded_exploration_without_fabricating_edge(){let r=size_research_only(ResearchSizingInput{equity_sol:10.0,risk_fraction:0.001,stop_loss_fraction:0.2,max_position_sol:1.0,minimum_notional_sol:0.01});assert!(r.allowed);assert!((r.notional_sol-0.05).abs()<1e-12);assert_eq!(r.reject,None);}
+ #[test] fn research_sizing_rejects_dust_below_exact_quote_minimum(){let r=size_research_only(ResearchSizingInput{equity_sol:10.0,risk_fraction:0.001,stop_loss_fraction:0.2,max_position_sol:1.0,minimum_notional_sol:0.1});assert!(!r.allowed);assert_eq!(r.reject,Some(SizingReject::BelowMinimumNotional));}
 }
