@@ -210,7 +210,7 @@ def summarize_candidate_risk_cohort(rows):
     return {
         "status": "reported" if rows else "no_candidate_rows",
         "sample_unit": "unique_mint_from_paper_candidate_queue",
-        "scope": "global_collector_candidate_universe_not_account_specific",
+        "scope": "observed_paper_candidate_queue_not_census_of_all_onchain_launches",
         "candidate_count": counts["candidates"],
         "candidate_states": {
             key.split(":", 1)[1]: value
