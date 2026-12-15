@@ -3,11 +3,13 @@ import unittest
 from solders.pubkey import Pubkey
 
 from collector.devnet_pump_runner import build_unsigned_devnet_pump_plan
+from collector import pump_instruction_builder as builder
 from collector.pump_instruction_builder import (
     PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID, PUMP_FEE_PROGRAM_ID,
     TOKEN_PROGRAM_ID, SYSTEM_PROGRAM_ID, ASSOCIATED_TOKEN_PROGRAM_ID,
     PUMP_ACCOUNTS, PUMPSWAP_ACCOUNTS, BUYBACK_FEE_RECIPIENT_WALLETS, WSOL_MINT,
     build_swap_instruction, build_unsigned_swap_transaction, PumpInstructionBuildError,
+    get_swap_template, clear_hot_path_caches, hot_path_cache_sizes,
 )
 from collector.devnet_pump_signer_guard import validate_pump_swap_data, validate_pump_devnet_transaction
 from solders.hash import Hash
@@ -163,6 +165,87 @@ class PumpInstructionBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(PumpInstructionBuildError, "partial_fill_policy"):
             build_swap_instruction(venue="pumpswap", leg="buy", accounts=self.account_map("pumpswap"),
                                    amount_raw=1, limit_amount_raw=1, allow_partial_fill=True)
+
+
+class HotPathPrecomputeEquivalenceTests(PumpInstructionBuilderTests):
+    """Cached/template construction must be byte-identical to the cold path."""
+
+    def setUp(self):
+        clear_hot_path_caches()
+
+    def tearDown(self):
+        clear_hot_path_caches()
+
+    def assert_ix_identical(self, left, right):
+        self.assertEqual(bytes(left.data), bytes(right.data))
+        self.assertEqual(left.program_id, right.program_id)
+        self.assertEqual(
+            [(str(m.pubkey), m.is_signer, m.is_writable) for m in left.accounts],
+            [(str(m.pubkey), m.is_signer, m.is_writable) for m in right.accounts],
+        )
+
+    def test_template_and_warm_cache_match_cold_build_byte_for_byte(self):
+        for venue in ("pump", "pumpswap"):
+            accounts = self.account_map(venue)
+            for leg in ("buy", "sell"):
+                for partial in ((False, True) if venue == "pump" and leg == "buy" else (False,)):
+                    kwargs = dict(venue=venue, leg=leg, accounts=accounts,
+                                  amount_raw=987_654_321, limit_amount_raw=123_456_789,
+                                  allow_partial_fill=partial)
+                    clear_hot_path_caches()
+                    cold_ix = build_swap_instruction(**kwargs)
+                    cold_tx = build_unsigned_swap_transaction(
+                        recent_blockhash=str(Hash.default()), **kwargs)
+                    # Warm: template precomputed once, then reused.
+                    template = get_swap_template(venue=venue, accounts=accounts)
+                    self.assertIs(template, get_swap_template(venue=venue, accounts=dict(accounts)))
+                    warm_ix = build_swap_instruction(**kwargs)
+                    template_ix = template.build_instruction(
+                        leg=leg, amount_raw=987_654_321, limit_amount_raw=123_456_789,
+                        allow_partial_fill=partial)
+                    warm_tx = build_unsigned_swap_transaction(
+                        recent_blockhash=str(Hash.default()), **kwargs)
+                    template_tx = template.build_unsigned_transaction(
+                        leg=leg, amount_raw=987_654_321, limit_amount_raw=123_456_789,
+                        recent_blockhash=str(Hash.default()), allow_partial_fill=partial)
+                    self.assert_ix_identical(cold_ix, warm_ix)
+                    self.assert_ix_identical(cold_ix, template_ix)
+                    self.assertEqual(cold_tx, warm_tx)
+                    self.assertEqual(cold_tx, template_tx)
+
+    def test_variable_fields_still_vary_on_cached_template(self):
+        accounts = self.account_map("pump")
+        template = get_swap_template(venue="pump", accounts=accounts)
+        first = template.build_instruction(leg="buy", amount_raw=1, limit_amount_raw=2)
+        second = template.build_instruction(leg="sell", amount_raw=3, limit_amount_raw=4)
+        self.assertNotEqual(bytes(first.data), bytes(second.data))
+        self.assert_ix_identical(first, build_swap_instruction(
+            venue="pump", leg="buy", accounts=accounts, amount_raw=1, limit_amount_raw=2))
+
+    def test_invalid_account_map_is_never_cached_and_still_rejected(self):
+        accounts = self.account_map("pump")
+        get_swap_template(venue="pump", accounts=accounts)
+        bad = dict(accounts, bonding_curve=str(Pubkey.new_unique()))
+        for _ in range(2):
+            with self.assertRaisesRegex(PumpInstructionBuildError, "pump_pda_binding"):
+                build_swap_instruction(venue="pump", leg="buy", accounts=bad,
+                                       amount_raw=1, limit_amount_raw=1)
+        self.assertEqual(hot_path_cache_sizes()["template"], 1)
+
+    def test_caches_are_bounded(self):
+        original_template_max = builder.TEMPLATE_CACHE_MAX_ENTRIES
+        original_pda_max = builder.PDA_CACHE_MAX_ENTRIES
+        builder.TEMPLATE_CACHE_MAX_ENTRIES = 2
+        builder.PDA_CACHE_MAX_ENTRIES = 8
+        try:
+            for _ in range(4):
+                get_swap_template(venue="pump", accounts=self.account_map("pump"))
+            sizes = hot_path_cache_sizes()
+            self.assertLessEqual(sizes["template"], 2)
+            self.assertLessEqual(sizes["pda"], 8)
+        finally:
+            builder.TEMPLATE_CACHE_MAX_ENTRIES = original_template_max
+            builder.PDA_CACHE_MAX_ENTRIES = original_pda_max
 
 
 if __name__ == "__main__":

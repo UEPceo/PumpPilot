@@ -4,10 +4,22 @@ This module builds unsigned instructions only. It never signs, submits, or
 claims execution. Callers must pass the complete account map and subsequently
 run the unsigned transaction through the fail-closed Pump signer guard and
 loopback-only LocalValidatorExecutionBackend.
+
+Hot-path precomputation (ULL speed program, PR 4): everything invariant per
+(venue, account map) -- PDA derivations, account metas, signer/writable flags,
+discriminators -- is validated and computed once, then reused from bounded
+in-process LRU caches. Only the variable fields (amounts, partial-fill flag,
+recent blockhash) are filled in per build. Cache keys are the exact account
+strings, so a cached template is by construction the one the uncached path
+validated; entries are content-addressed and need no invalidation, only the
+size bound. Construction semantics and error behavior are unchanged.
 """
 from __future__ import annotations
 
 import base64
+import threading
+from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Mapping
 
 from solders.hash import Hash
@@ -71,6 +83,44 @@ class PumpInstructionBuildError(ValueError):
     pass
 
 
+# Bounded LRU caches. Sizes cap memory on a long-lived process seeing many
+# mints; eviction only costs a re-derivation/re-validation, never correctness.
+PDA_CACHE_MAX_ENTRIES = 4096
+TEMPLATE_CACHE_MAX_ENTRIES = 256
+_cache_lock = threading.Lock()
+_pda_cache: "OrderedDict[tuple[tuple[bytes, ...], bytes], Pubkey]" = OrderedDict()
+_template_cache: "OrderedDict[tuple[str, tuple[str, ...]], SwapInstructionTemplate]" = OrderedDict()
+
+
+def _derive_pda(seeds: tuple[bytes, ...], program: Pubkey) -> Pubkey:
+    """find_program_address through the bounded cache (pure function of seeds)."""
+    key = (seeds, bytes(program))
+    with _cache_lock:
+        cached = _pda_cache.get(key)
+        if cached is not None:
+            _pda_cache.move_to_end(key)
+            return cached
+    derived = Pubkey.find_program_address(list(seeds), program)[0]
+    with _cache_lock:
+        _pda_cache[key] = derived
+        _pda_cache.move_to_end(key)
+        while len(_pda_cache) > PDA_CACHE_MAX_ENTRIES:
+            _pda_cache.popitem(last=False)
+    return derived
+
+
+def clear_hot_path_caches() -> None:
+    """Drop all precomputed PDAs/templates (tests, operator reset)."""
+    with _cache_lock:
+        _pda_cache.clear()
+        _template_cache.clear()
+
+
+def hot_path_cache_sizes() -> dict[str, int]:
+    with _cache_lock:
+        return {"pda": len(_pda_cache), "template": len(_template_cache)}
+
+
 def _u64(value: int, field: str) -> bytes:
     if isinstance(value, bool) or not isinstance(value, int) or not 0 < value <= 0xFFFFFFFFFFFFFFFF:
         raise PumpInstructionBuildError(f"invalid_{field}")
@@ -85,10 +135,10 @@ def _pubkey(value: str, field: str) -> Pubkey:
 
 
 def _ata(owner: Pubkey, mint: Pubkey, token_program: Pubkey) -> Pubkey:
-    return Pubkey.find_program_address(
-        [bytes(owner), bytes(token_program), bytes(mint)],
+    return _derive_pda(
+        (bytes(owner), bytes(token_program), bytes(mint)),
         ASSOCIATED_TOKEN_PROGRAM_ID,
-    )[0]
+    )
 
 
 def _validate_accounts(venue: str, accounts: Mapping[str, str]) -> tuple[list[Pubkey], Pubkey]:
@@ -106,13 +156,13 @@ def _validate_accounts(venue: str, accounts: Mapping[str, str]) -> tuple[list[Pu
         raise PumpInstructionBuildError("token_program_mismatch")
     if venue == "pump":
         mint = keys[1]
-        curve, _ = Pubkey.find_program_address([b"bonding-curve", bytes(mint)], PUMP_PROGRAM_ID)
-        global_pda, _ = Pubkey.find_program_address([b"global"], PUMP_PROGRAM_ID)
-        fee_config, _ = Pubkey.find_program_address([b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
-        event, _ = Pubkey.find_program_address([b"__event_authority"], PUMP_PROGRAM_ID)
+        curve = _derive_pda((b"bonding-curve", bytes(mint)), PUMP_PROGRAM_ID)
+        global_pda = _derive_pda((b"global",), PUMP_PROGRAM_ID)
+        fee_config = _derive_pda((b"fee_config", bytes(PUMP_PROGRAM_ID)), PUMP_FEE_PROGRAM_ID)
+        event = _derive_pda((b"__event_authority",), PUMP_PROGRAM_ID)
         user = keys[8]
-        user_volume, _ = Pubkey.find_program_address(
-            [b"user_volume_accumulator", bytes(user)], PUMP_PROGRAM_ID,
+        user_volume = _derive_pda(
+            (b"user_volume_accumulator", bytes(user)), PUMP_PROGRAM_ID,
         )
         if (keys[5] != curve or keys[0] != global_pda or keys[11] != user_volume
                 or keys[12] != fee_config or keys[14] != SYSTEM_PROGRAM_ID or keys[15] != event):
@@ -131,9 +181,9 @@ def _validate_accounts(venue: str, accounts: Mapping[str, str]) -> tuple[list[Pu
         if keys[13] not in valid_buyback:
             raise PumpInstructionBuildError("pump_buyback_fee_recipient_mismatch")
     else:
-        global_config, _ = Pubkey.find_program_address([b"global_config"], PUMPSWAP_PROGRAM_ID)
-        fee_config, _ = Pubkey.find_program_address([b"fee_config", bytes(PUMPSWAP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID)
-        event, _ = Pubkey.find_program_address([b"__event_authority"], PUMPSWAP_PROGRAM_ID)
+        global_config = _derive_pda((b"global_config",), PUMPSWAP_PROGRAM_ID)
+        fee_config = _derive_pda((b"fee_config", bytes(PUMPSWAP_PROGRAM_ID)), PUMP_FEE_PROGRAM_ID)
+        event = _derive_pda((b"__event_authority",), PUMPSWAP_PROGRAM_ID)
         if keys[2] != global_config or keys[13] != fee_config or keys[15] != event:
             raise PumpInstructionBuildError("pumpswap_pda_binding_mismatch")
         pool, user = keys[0], keys[1]
@@ -143,8 +193,8 @@ def _validate_accounts(venue: str, accounts: Mapping[str, str]) -> tuple[list[Pu
             7: _ata(pool, keys[3], keys[9]),
             8: _ata(pool, keys[4], keys[10]),
         }
-        user_volume, _ = Pubkey.find_program_address(
-            [b"user_volume_accumulator", bytes(user)], PUMPSWAP_PROGRAM_ID,
+        user_volume = _derive_pda(
+            (b"user_volume_accumulator", bytes(user)), PUMPSWAP_PROGRAM_ID,
         )
         if any(keys[index] != expected for index, expected in expected_atas.items()) or keys[12] != user_volume:
             raise PumpInstructionBuildError("pumpswap_associated_account_mismatch")
@@ -156,6 +206,96 @@ def _validate_accounts(venue: str, accounts: Mapping[str, str]) -> tuple[list[Pu
     return keys, program
 
 
+@dataclass(frozen=True)
+class SwapInstructionTemplate:
+    """Prevalidated, precomputed swap instruction skeleton for one account map.
+
+    Created only after the full pinned-IDL + PDA-binding validation in
+    ``_validate_accounts`` passes, so reusing it cannot skip a check the
+    uncached path would have run for the identical account strings. Building
+    fills in only the variable fields: leg discriminator, amounts,
+    partial-fill flag, and (for transactions) the recent blockhash.
+    """
+
+    venue: str
+    program: Pubkey
+    payer: Pubkey
+    metas: tuple[AccountMeta, ...]
+
+    def build_instruction(
+        self, *, leg: str, amount_raw: int, limit_amount_raw: int,
+        allow_partial_fill: bool = False,
+    ) -> Instruction:
+        if leg not in ("buy", "sell"):
+            raise PumpInstructionBuildError("unsupported_venue_or_leg")
+        if not isinstance(allow_partial_fill, bool) or (self.venue == "pumpswap" and allow_partial_fill):
+            raise PumpInstructionBuildError("partial_fill_policy_unsupported")
+        data = (DISCRIMINATORS[(self.venue, leg)]
+                + _u64(amount_raw, "amount") + _u64(limit_amount_raw, "limit_amount"))
+        if self.venue == "pump" and leg == "buy":
+            data += bytes((1 if allow_partial_fill else 0,))
+        return Instruction(self.program, data, list(self.metas))
+
+    def build_unsigned_transaction(
+        self, *, leg: str, amount_raw: int, limit_amount_raw: int,
+        recent_blockhash: str, allow_partial_fill: bool = False,
+    ) -> str:
+        ix = self.build_instruction(
+            leg=leg, amount_raw=amount_raw, limit_amount_raw=limit_amount_raw,
+            allow_partial_fill=allow_partial_fill,
+        )
+        try:
+            blockhash = Hash.from_string(recent_blockhash)
+            message = Message.new_with_blockhash([ix], self.payer, blockhash)
+            tx = VersionedTransaction.populate(message, [Signature.default()])
+            return base64.b64encode(bytes(tx)).decode("ascii")
+        except PumpInstructionBuildError:
+            raise
+        except Exception:
+            raise PumpInstructionBuildError("unsigned_transaction_compile_failed") from None
+
+
+def get_swap_template(*, venue: str, accounts: Mapping[str, str]) -> SwapInstructionTemplate:
+    """Return the cached template for (venue, account map), validating on miss.
+
+    Callers on the hot path can pre-warm this when a mint/account map first
+    becomes a candidate, so the entry/exit build itself is only data packing
+    plus message compilation.
+    """
+    if venue not in ("pump", "pumpswap"):
+        raise PumpInstructionBuildError("unsupported_venue_or_leg")
+    names = PUMP_ACCOUNTS if venue == "pump" else PUMPSWAP_ACCOUNTS
+    if set(accounts) != set(names):
+        raise PumpInstructionBuildError("account_map_must_match_pinned_idl_exactly")
+    values = tuple(accounts[name] for name in names)
+    key = None
+    if all(isinstance(value, str) for value in values):
+        key = (venue, values)
+        with _cache_lock:
+            cached = _template_cache.get(key)
+            if cached is not None:
+                _template_cache.move_to_end(key)
+                return cached
+    keys, program = _validate_accounts(venue, accounts)
+    template = SwapInstructionTemplate(
+        venue=venue,
+        program=program,
+        payer=keys[8 if venue == "pump" else 1],
+        metas=tuple(
+            AccountMeta(key_, index == (8 if venue == "pump" else 1),
+                        (venue, index) in WRITABLE)
+            for index, key_ in enumerate(keys)
+        ),
+    )
+    if key is not None:
+        with _cache_lock:
+            _template_cache[key] = template
+            _template_cache.move_to_end(key)
+            while len(_template_cache) > TEMPLATE_CACHE_MAX_ENTRIES:
+                _template_cache.popitem(last=False)
+    return template
+
+
 def build_swap_instruction(
     *, venue: str, leg: str, accounts: Mapping[str, str],
     amount_raw: int, limit_amount_raw: int, allow_partial_fill: bool = False,
@@ -165,16 +305,13 @@ def build_swap_instruction(
         raise PumpInstructionBuildError("unsupported_venue_or_leg")
     if not isinstance(allow_partial_fill, bool) or (venue == "pumpswap" and allow_partial_fill):
         raise PumpInstructionBuildError("partial_fill_policy_unsupported")
-    data = DISCRIMINATORS[(venue, leg)] + _u64(amount_raw, "amount") + _u64(limit_amount_raw, "limit_amount")
-    if venue == "pump" and leg == "buy":
-        data += bytes((1 if allow_partial_fill else 0,))
-    keys, program = _validate_accounts(venue, accounts)
-    metas = [
-        AccountMeta(key, index == (8 if venue == "pump" else 1),
-                    (venue, index) in WRITABLE)
-        for index, key in enumerate(keys)
-    ]
-    return Instruction(program, data, metas)
+    # Validate amounts before the account map, as the uncached path did.
+    _u64(amount_raw, "amount")
+    _u64(limit_amount_raw, "limit_amount")
+    return get_swap_template(venue=venue, accounts=accounts).build_instruction(
+        leg=leg, amount_raw=amount_raw, limit_amount_raw=limit_amount_raw,
+        allow_partial_fill=allow_partial_fill,
+    )
 
 
 def build_unsigned_swap_transaction(
