@@ -1220,7 +1220,7 @@ fn open_candidate_paper_position(
     let pumpswap_reasons = pumpswap_assessment
         .reasons
         .iter()
-        .map(|reason| format!("\"{}\"", reason))
+                            .map(|reason| format!("\"{}\"", reason))
         .collect::<Vec<_>>()
         .join(",");
     let pumpswap_assessment_json = format!(
@@ -1522,10 +1522,10 @@ fn process_candidate_preselection(
                             GateState::Unknown => "UNKNOWN",
                         };
                         let flow_reasons = flow_diagnostic.reasons.iter()
-                            .map(|reason| format!("\\"{}\\"", reason))
+                            .map(|reason| format!("\"{}\"", reason))
                             .collect::<Vec<_>>().join(",");
                         let flow_diagnostics_json = format!(
-                            "{{\\"state\\":\\"{}\\",\\"reasons\\":[{}]}}",
+                            "{{\"state\":\"{}\",\"reasons\":[{}]}}",
                             flow_state, flow_reasons
                         );
                         let gated = runtime.evaluate_entry_with_onchain_flow(
@@ -1544,7 +1544,7 @@ fn process_candidate_preselection(
                         );
                         (gated, flow_json, flow_diagnostics_json)
                     } else {
-                        (base_decision, "null".to_string(), "{\\"state\\":\\"UNKNOWN\\",\\"status\\":\\"not_assessed\\",\\"reasons\\":[\\"strategy_not_entry_candidate\\"]}".to_string())
+                        (base_decision, "null".to_string(), "{\"state\":\"UNKNOWN\",\"status\":\"not_assessed\",\"reasons\":[\"strategy_not_entry_candidate\"]}".to_string())
                     };
                     let (mut decision, flow_json, flow_diagnostics_json) = decision;
                     for reason in &decision.reasons { decision_funnel.record_blocker(reason); }
@@ -1569,7 +1569,7 @@ fn process_candidate_preselection(
                                 ) {
                                     Ok(model) => {
                                         let reasons = model.reasons.iter()
-                                            .map(|reason| format!("\"{}\"", reason))
+                            .map(|reason| format!("\"{}\"", reason))
                                             .collect::<Vec<_>>().join(",");
                                         let stressed = model.stressed_net_return_pct
                                             .map(|value| value.to_string())
@@ -1644,7 +1644,7 @@ fn process_candidate_preselection(
                                     let stressed = assessment.stressed_net_return_pct
                                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
                                     let reasons = assessment.reasons.iter()
-                                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
+                            .map(|reason| format!("\"{}\"", reason))
                                     pumpswap_assessment_json = format!(
                                         "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"buy_token_amount_raw\":{},\"minimum_buy_token_raw\":{},\"minimum_sell_quote_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
                                         route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
@@ -1792,7 +1792,7 @@ fn process_candidate_preselection(
                     // A negative instant round trip is a cost, not a reason to reject by itself.
                     // This is a modelled paper fill, never an RPC simulation,
                     // transaction build, LIVE authorization, or evidence of an actual fill.
-                    let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
+                            .map(|reason| format!("\"{}\"", reason))
                         .collect::<Vec<_>>().join(",");
                     let decision_json = format!(
                         "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
@@ -1808,7 +1808,7 @@ fn process_candidate_preselection(
                                 GateState::Unknown => "UNKNOWN",
                             };
                             format!(
-                                "{{\\"gate\\":\\"{}\\",\\"state\\":\\"{}\\",\\"reason\\":\\"{}\\"}}",
+                                "{{\"gate\":\"{}\",\"state\":\"{}\",\"reason\":\"{}\"}}",
                                 gate.gate, state, gate.reason
                             )
                         })
