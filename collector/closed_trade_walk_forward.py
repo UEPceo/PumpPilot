@@ -147,8 +147,12 @@ def analyze(rows, *, excluded=None):
     ordered = sorted(rows, key=lambda row: (row["closed_at"], row["outcome_id"]))
     if len(ordered) < 2:
         return {
-            "status": "insufficient_data", "eligible_closed_trades": len(ordered),
+            "status": "insufficient_data",
+            "method": "expanding_walk_forward_realized_closed_paper_ledger",
+            "eligible_closed_trades": len(ordered),
+            "oos_selected_closed_trades": 0,
             "minimum_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
+            "pooled_selected_oos": _metrics([]),
             "folds": [], "excluded": dict(excluded or {}),
             "limitations": [
                 "Closed-trade ledger does not contain failed launches that never opened a position.",
@@ -161,10 +165,10 @@ def analyze(rows, *, excluded=None):
     n = len(ordered)
     for fold_index, (train_fraction, test_end_fraction) in enumerate(FOLD_FRACTIONS, 1):
         train_end = max(1, min(n - 1, int(n * train_fraction)))
-        test_end = n if test_end_fraction >= 1.0 else max(train_end + 1, min(n, int(n * test_end_fraction)))
+        test_end = n if test_end_fraction >= 1.0 else min(n, int(n * test_end_fraction))
         training = ordered[:train_end]
         testing = ordered[train_end:test_end]
-        if not testing:
+        if test_end <= train_end or not testing:
             continue
         selected, training_metrics = _bucket_selection(training)
         selected_set = set(selected)
