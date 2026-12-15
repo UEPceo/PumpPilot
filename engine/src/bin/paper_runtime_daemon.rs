@@ -1367,6 +1367,9 @@ fn process_candidate_preselection(
         );
         let curve_mirror_observation_json =
             curve_mirror_observation_json(curve_mirror_observation.as_ref());
+        let curve_mirror_round_trip_json = curve_mirror_round_trip_json(
+            mirror_observations_valid, mint, curve_mirror, quote_size_lamports,
+        );
         let state = json_field(object, "state").ok_or("candidate_missing_state")?;
         let score = json_field(object, "preselection_score").ok_or("candidate_missing_score")?
             .parse::<u8>().map_err(|_| "candidate_invalid_score")?;
@@ -1854,9 +1857,10 @@ fn process_candidate_preselection(
         else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
         let decision_funnel_json = decision_funnel.snapshot_json();
         let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{},\"sizing_policy\":{}}}",
+            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{}}}",
             candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote,
-            paper_risk_budget_json, curve_mirror_observation_json, decision_funnel_json, sizing_policy_json
+            paper_risk_budget_json, curve_mirror_observation_json, curve_mirror_round_trip_json,
+            decision_funnel_json, sizing_policy_json
         );
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
@@ -1864,12 +1868,12 @@ fn process_candidate_preselection(
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
         let evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
-            curve_mirror_observation_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
+            curve_mirror_observation_json, curve_mirror_round_trip_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
@@ -3156,6 +3160,24 @@ fn build_curve_mirror_observation(
         execution_ready: false,
         indicative_only: true,
     })
+}
+
+fn curve_mirror_round_trip_json(
+    valid: bool, mint: &str, mirror: &CurveMirror, input_lamports: u64,
+) -> String {
+    if !valid { return "null".into(); }
+    let Ok(mint_bytes) = decode_base58_pubkey(mint) else { return "null".into(); };
+    let Some(state) = mirror.get(&mint_bytes) else { return "null".into(); };
+    let Ok(quote) = mirror.indicative_round_trip(&mint_bytes, input_lamports) else {
+        return "{\"status\":\"unavailable\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    };
+    format!(
+        "{{\"status\":\"indicative\",\"source\":\"confirmed_dual_provider_curve_mirror\",\"mint\":\"{}\",\"signature\":\"{}\",\"slot\":{},\"input_lamports\":{},\"tokens_out_raw\":{},\"gross_sell_lamports\":{},\"net_sell_lamports\":{},\"buy_fee_lamports\":{},\"sell_fee_lamports\":{},\"observed_fee_cost_bps\":{},\"fee_basis_points\":{},\"creator_fee_basis_points\":{},\"block0_fee_complete\":false,\"token_transfer_fee_complete\":false,\"network_costs_complete\":false,\"cash_requirements_complete\":false,\"simulation_complete\":false,\"execution_ready\":false,\"indicative_only\":true}}",
+        mint, state.signature, state.slot, quote.input_lamports, quote.tokens_out_raw,
+        quote.gross_sell_lamports, quote.net_sell_lamports, quote.buy_fee_lamports,
+        quote.sell_fee_lamports, quote.round_trip_cost_bps,
+        state.fee_basis_points, state.creator_fee_basis_points,
+    )
 }
 
 fn curve_mirror_observation_json(observation: Option<&CurveMirrorObservation>) -> String {
