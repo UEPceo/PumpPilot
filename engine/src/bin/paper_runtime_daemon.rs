@@ -2277,13 +2277,6 @@ fn execute_exit_engine_if_ready(
         Some(value) => value,
         None => return Ok(false),
     };
-    if reason == pumppilot_engine::exit_engine::ExitReason::FirstTakeProfit {
-        let next_observed = observed_at_ms.saturating_add(1);
-        version = client.record_exit_engine_state(
-            account_id, &position.position_id, state.entry_price, peak_price,
-            true, next_observed, version,
-        ).map_err(|error| format!("exit_engine_first_take_profit_persist:{error}"))?;
-    }
     let out_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
     let fees = quote.signature_fee_lamports as u128
         + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
@@ -2313,6 +2306,15 @@ fn execute_exit_engine_if_ready(
     };
     book.close_persisted(client, account_id, request)
         .map_err(|error| format!("exit_engine_close_persist:{error}"))?;
+    if reason == pumppilot_engine::exit_engine::ExitReason::FirstTakeProfit {
+        // Commit the fill first. GET also derives this flag from persisted TP fills,
+        // so a crash between the fill and this state update cannot repeat the partial TP.
+        let next_observed = observed_at_ms.saturating_add(1);
+        version = client.record_exit_engine_state(
+            account_id, &position.position_id, state.entry_price, peak_price,
+            true, next_observed, version,
+        ).map_err(|error| format!("exit_engine_first_take_profit_persist_after_fill:{error}"))?;
+    }
     eprintln!(
         "paper_runtime_exit_engine_executed position_id={} reason={:?} close_fraction={:.4} state_version={}",
         position.position_id, reason, close_fraction, version
