@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 
 from collector.closed_trade_walk_forward import (
     analyze,
@@ -59,6 +60,9 @@ def test_walk_forward_uses_only_training_selected_buckets_and_disjoint_oos():
     assert all(fold["selected_buckets"] == ["regime=1/setup=7"] for fold in report["folds"])
     assert sum(fold["selected_bucket_oos"]["n"] for fold in report["folds"]) == 300
     assert report["pooled_selected_oos"]["mean_net_return"] > 0
+    assert report["pooled_selected_oos"]["profit_factor"] is None
+    assert report["pooled_selected_oos"]["profit_factor_infinite"] is True
+    json.dumps(report, allow_nan=False)
 
 
 def test_empty_or_small_samples_never_claim_reported():
