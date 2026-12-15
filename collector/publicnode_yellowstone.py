@@ -421,7 +421,8 @@ async def publicnode_yellowstone_updates(
             ("grpc.max_receive_message_length", GRPC_MAX_RECEIVE_BYTES),
         ],
     )
-    requests: asyncio.Queue = asyncio.Queue()
+    # At most one control ping may wait for the bidirectional stream.
+    requests: asyncio.Queue = asyncio.Queue(maxsize=1)
 
     async def request_stream():
         yield build_subscribe_request(program_ids, commitment=commitment)
@@ -446,7 +447,7 @@ async def publicnode_yellowstone_updates(
                 # increasing SubscribeRequestPing ID; the server may reply
                 # with a SubscribeUpdatePong carrying that ID.
                 ping_id += 1
-                requests.put_nowait(geyser_pb2.SubscribeRequest(
+                await requests.put(geyser_pb2.SubscribeRequest(
                     ping=geyser_pb2.SubscribeRequestPing(id=ping_id),
                 ))
             yield update
