@@ -38,6 +38,7 @@ pub enum FtrlError { InvalidConfig, Unreconciled, InvalidOutcome, FutureFeature,
  DuplicatePosition, Capacity, SnapshotVersionUnsupported, SnapshotInvalid }
 #[derive(Clone,Copy,Debug,Default)]
 struct Weight { z:f64, n:f64 }
+#[derive(Clone, Debug)]
 pub struct FtrlProximal {
  config:FtrlConfig, weights:HashMap<u64,Weight>, seen:HashSet<String>,
  samples:u64, prequential_log_loss_sum:f64, baseline_log_loss_sum:f64,
