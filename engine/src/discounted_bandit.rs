@@ -23,7 +23,7 @@ pub struct Posterior {
 pub enum BanditError { Unreconciled, InvalidOutcome, FutureOutcome, Duplicate, InvalidDraw, TimeRegression }
 #[derive(Clone, Debug)]
 struct Bucket { weight:f64, mean:f64, m2:f64, last_update_ms:u64, samples:u64 }
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct DiscountedThompson { buckets:HashMap<SetupKey,Bucket>, seen:HashSet<String>, half_life_ms:u64 }
 impl DiscountedThompson {
     pub fn new(half_life_ms:u64)->Result<Self,BanditError>{
