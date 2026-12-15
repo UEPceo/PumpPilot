@@ -6,7 +6,7 @@ use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetE
 use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::paper_snapshot::{field, integer_field, object, parse_json_value_large, Value};
-use crate::strategy::{evaluate_entry, EntryAction, StrategyDecision, StrategyInput};
+use crate::strategy::{evaluate_entry, EntryAction, GateState, StrategyDecision, StrategyInput};
 use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner, IndicatorTrainingSample};
 use crate::ftrl_proximal::{FtrlConfig, FtrlFeature, FtrlOutcome, FtrlProximal, hash_feature};
 use crate::discounted_bandit::{DiscountedThompson, ReconciledOutcome as BanditOutcome};
@@ -151,6 +151,76 @@ pub struct OnchainFlowEvidence {
     pub buyer_change_pct: Option<f64>,
     pub creator_sold_60s: Option<bool>,
     pub price_change_pct: Option<f64>,
+}
+
+/// Tri-state audit of the independent on-chain flow gate. This is diagnostic only;
+/// the actual authorization decision remains in apply_onchain_flow_gate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OnchainFlowGateDiagnostic {
+    pub state: GateState,
+    pub reasons: Vec<&'static str>,
+}
+
+pub fn diagnose_onchain_flow_gate(evidence: &OnchainFlowEvidence) -> OnchainFlowGateDiagnostic {
+    let mut failures = Vec::new();
+    let mut missing = Vec::new();
+
+    if evidence.age_ms > 120_000 { failures.push("onchain_flow_stale_over_120s"); }
+    if evidence.event_count_5m == 0 { missing.push("onchain_flow_no_observed_events"); }
+
+    match evidence.provider_coverage_pct {
+        Some(v) if !v.is_finite() || !(0.0..=100.0).contains(&v) || v != 100.0 =>
+            failures.push("onchain_flow_provider_coverage_not_100pct"),
+        None => missing.push("onchain_flow_provider_coverage_missing"),
+        _ => {}
+    }
+    match evidence.net_flow_ratio_pct {
+        Some(v) if !v.is_finite() || !(-100.0..=100.0).contains(&v) =>
+            failures.push("onchain_flow_net_ratio_invalid"),
+        None => missing.push("onchain_flow_net_ratio_missing"),
+        _ => {}
+    }
+    match evidence.top_wallet_share_pct {
+        Some(v) if !v.is_finite() || !(0.0..=100.0).contains(&v) =>
+            failures.push("onchain_flow_top_wallet_share_invalid"),
+        None => missing.push("onchain_flow_top_wallet_share_missing"),
+        _ => {}
+    }
+    if evidence.buyer_change_pct
+        .map(|v| !v.is_finite() || !(-100.0..=1000.0).contains(&v))
+        .unwrap_or(false) {
+        failures.push("onchain_flow_buyer_change_invalid");
+    }
+    if evidence.price_change_pct
+        .map(|v| !v.is_finite() || !(-100.0..=1000.0).contains(&v))
+        .unwrap_or(false) {
+        failures.push("onchain_flow_price_change_invalid");
+    }
+    if evidence.creator_sold_60s == Some(true) {
+        failures.push("onchain_creator_sale_observed");
+    }
+    if evidence.net_flow_ratio_pct.map(|v| v <= -30.0).unwrap_or(false)
+        && evidence.unique_sellers_30s > evidence.unique_buyers_30s {
+        failures.push("onchain_flow_negative_distribution");
+    }
+    if evidence.buyer_change_pct.map(|v| v <= -50.0).unwrap_or(false)
+        && evidence.price_change_pct.map(|v| v < 0.0).unwrap_or(false) {
+        failures.push("onchain_flow_buyers_and_price_declining");
+    }
+
+    let concentrated = evidence.net_flow_ratio_pct.map(|v| v >= 20.0).unwrap_or(false)
+        && evidence.top_wallet_share_pct.map(|v| v >= 75.0).unwrap_or(false)
+        && evidence.unique_buyers_30s <= evidence.unique_sellers_30s;
+    let has_failures = !failures.is_empty();
+    let has_missing = !missing.is_empty();
+    let mut reasons = failures;
+    if concentrated { reasons.push("onchain_flow_concentrated_demand_research_only"); }
+    reasons.extend(missing.iter().copied());
+
+    let state = if has_failures { GateState::Fail }
+        else if has_missing { GateState::Unknown }
+        else { GateState::Pass };
+    OnchainFlowGateDiagnostic { state, reasons }
 }
 
 pub fn apply_onchain_flow_gate(
@@ -1364,4 +1434,40 @@ mod tests {
         assert_eq!(decision.action, EntryAction::Watch);
         assert_eq!(decision.stages_passed, 6);
     }
+    #[test]
+    fn onchain_flow_diagnostics_distinguish_missing_from_adverse_evidence() {
+        let missing = OnchainFlowEvidence {
+            age_ms: 10, provider_coverage_pct: None, event_count_5m: 0,
+            unique_buyers_30s: 0, unique_sellers_30s: 0, net_flow_ratio_pct: None,
+            top_wallet_share_pct: None, buyer_change_pct: None, creator_sold_60s: None,
+            price_change_pct: None,
+        };
+        let diagnostic = diagnose_onchain_flow_gate(&missing);
+        assert_eq!(diagnostic.state, GateState::Unknown);
+        assert!(diagnostic.reasons.contains(&"onchain_flow_provider_coverage_missing"));
+
+        let adverse = OnchainFlowEvidence {
+            age_ms: 10, provider_coverage_pct: Some(95.0), event_count_5m: 12,
+            unique_buyers_30s: 2, unique_sellers_30s: 8, net_flow_ratio_pct: Some(-40.0),
+            top_wallet_share_pct: Some(20.0), buyer_change_pct: None, creator_sold_60s: Some(true),
+            price_change_pct: Some(-5.0),
+        };
+        let diagnostic = diagnose_onchain_flow_gate(&adverse);
+        assert_eq!(diagnostic.state, GateState::Fail);
+        assert!(diagnostic.reasons.contains(&"onchain_creator_sale_observed"));
+        assert!(diagnostic.reasons.contains(&"onchain_flow_negative_distribution"));
+    }
+
+
+    #[test]
+    fn onchain_flow_diagnostics_pass_complete_fresh_neutral_flow() {
+        let evidence = OnchainFlowEvidence {
+            age_ms: 500, provider_coverage_pct: Some(100.0), event_count_5m: 20,
+            unique_buyers_30s: 10, unique_sellers_30s: 3, net_flow_ratio_pct: Some(12.0),
+            top_wallet_share_pct: Some(25.0), buyer_change_pct: Some(15.0),
+            creator_sold_60s: Some(false), price_change_pct: Some(3.0),
+        };
+        assert_eq!(diagnose_onchain_flow_gate(&evidence).state, GateState::Pass);
+    }
+
 }
