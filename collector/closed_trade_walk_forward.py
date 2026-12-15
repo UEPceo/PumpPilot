@@ -27,7 +27,7 @@ FOLD_FRACTIONS = ((0.50, 0.65), (0.65, 0.80), (0.80, 1.00))
 FETCH_CLOSED_LEDGER_SQL = """
 SELECT p.position_id, p.status, p.opened_at, p.closed_at,
        e.outcome_id, e.regime, e.setup, e.net_return_fraction,
-       e.closed_at AS outcome_closed_at, e.source,
+       e.closed_at AS outcome_closed_at, 'reconciled_paper_fill_ledger'::text AS source,
        ts.net_return_fraction::text AS scored_net_return_fraction,
        ts.net_pnl_sol::text AS scored_net_pnl_sol,
        ts.entry_notional_sol::text AS scored_entry_notional_sol,
@@ -45,7 +45,7 @@ WHERE ($1::uuid IS NULL OR p.account_id=$1)
   AND ($3::timestamptz IS NULL OR p.opened_at < $3)
 GROUP BY p.position_id, p.status, p.opened_at, p.closed_at,
          e.outcome_id, e.regime, e.setup, e.net_return_fraction,
-         e.closed_at, e.source, ts.net_return_fraction, ts.net_pnl_sol, ts.entry_notional_sol, p.realized_net_pnl_sol
+         e.closed_at, ts.net_return_fraction, ts.net_pnl_sol, ts.entry_notional_sol, p.realized_net_pnl_sol
 ORDER BY COALESCE(e.closed_at,p.closed_at,p.opened_at), p.position_id
 LIMIT $4
 """
