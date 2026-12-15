@@ -324,6 +324,18 @@ class ProcessedSignalCacheTests(unittest.TestCase):
         cache.record("sig-c", 100, 4, now=32.0)
         self.assertEqual(len(cache), 1)
 
+    def test_conflict_tombstone_capacity_disables_correlation_until_ttl(self):
+        cache = ProcessedSignalCache(capacity=1, ttl_seconds=30)
+        cache.record("sig-a", 100, 1, now=1.0)
+        cache.record("sig-a", 100, 2, now=1.1)
+        cache.record("sig-b", 100, 1, now=1.2)
+        cache.record("sig-b", 100, 2, now=1.3)
+        self.assertEqual(len(cache), 0)
+        cache.record("sig-c", 100, 1, now=1.4)
+        self.assertIsNone(cache.match_confirmed("sig-c", 100, 1, now=1.5))
+        cache.record("sig-c", 100, 1, now=32.0)
+        self.assertEqual(len(cache), 1)
+
     def test_cache_is_bounded_and_expires(self):
         cache = ProcessedSignalCache(capacity=2, ttl_seconds=2)
         cache.record("a", 1, 0, now=1.0)
