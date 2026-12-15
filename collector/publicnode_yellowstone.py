@@ -467,13 +467,27 @@ class ProcessedSignalCache:
         self.capacity = capacity
         self.ttl_seconds = float(ttl_seconds)
         self._items: OrderedDict[str, tuple[int, int, float]] = OrderedDict()
+        # Conflicts poison a signature until TTL; a third observation cannot reinsert it.
+        self._conflicts: OrderedDict[str, float] = OrderedDict()
+        self._correlation_disabled_until = 0.0
 
     def _expire(self, now: float) -> None:
+        if self._correlation_disabled_until:
+            if now <= self._correlation_disabled_until:
+                self._items.clear()
+                self._conflicts.clear()
+                return
+            self._correlation_disabled_until = 0.0
         while self._items:
             _signature, (_slot, _index, received) = next(iter(self._items.items()))
             if now - received <= self.ttl_seconds:
                 break
             self._items.popitem(last=False)
+        while self._conflicts:
+            _signature, received = next(iter(self._conflicts.items()))
+            if now - received <= self.ttl_seconds:
+                break
+            self._conflicts.popitem(last=False)
 
     def record(self, signature: str, slot: int, transaction_index: int, now: float | None = None) -> None:
         if not isinstance(signature, str) or not signature or len(signature) > 128:
@@ -487,11 +501,23 @@ class ProcessedSignalCache:
         if not math.isfinite(received) or received < 0:
             raise ValueError("yellowstone_processed_timestamp_invalid")
         self._expire(received)
+        if self._correlation_disabled_until or signature in self._conflicts:
+            return
         existing = self._items.get(signature)
         if existing is not None:
-            # Preserve the earliest observation; a signature changing slots is not correlated.
-            if existing[0] != slot:
+            # A signature must identify one slot and transaction index. Any
+            # disagreement invalidates the ephemeral correlation rather than
+            # preserving an arbitrary processed observation.
+            if existing[0] != slot or existing[1] != transaction_index:
                 self._items.pop(signature, None)
+                if len(self._conflicts) >= self.capacity:
+                    # Fail closed globally rather than evicting a poison marker and
+                    # allowing an ambiguous signature to re-enter the cache.
+                    self._items.clear()
+                    self._conflicts.clear()
+                    self._correlation_disabled_until = received + self.ttl_seconds
+                    return
+                self._conflicts[signature] = received
                 return
             return
         self._items[signature] = (slot, transaction_index, received)
@@ -501,6 +527,8 @@ class ProcessedSignalCache:
     def match_confirmed(self, signature: str, slot: int, transaction_index: int | None = None, now: float | None = None) -> float | None:
         received = time.monotonic() if now is None else float(now)
         self._expire(received)
+        if self._correlation_disabled_until or signature in self._conflicts:
+            return None
         item = self._items.pop(signature, None)
         if item is None or item[0] != slot or (transaction_index is not None and item[1] != transaction_index):
             return None
