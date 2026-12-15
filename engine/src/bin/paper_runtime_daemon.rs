@@ -2301,7 +2301,7 @@ fn execute_exit_engine_if_ready(
         idempotency_key: format!(
             "exit-engine-{}-{}",
             position.position_id.chars().take(64).collect::<String>(),
-            observed_at_ms,
+            now_ms(),
         ),
         position_id: position.position_id.clone(),
         exit_reason: Some(paper_reason),
