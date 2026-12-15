@@ -2941,10 +2941,9 @@ async def internal_paper_exit_engine_state(request: web.Request) -> web.Response
                       COALESCE(s.version,0) AS version
                FROM paper_positions p
                JOIN LATERAL (
-                 SELECT (f.filled_size_sol + f.fee_sol) / NULLIF(f.token_quantity,0) AS effective_price
+                 SELECT SUM(f.filled_size_sol + f.fee_sol) / NULLIF(SUM(f.token_quantity),0) AS effective_price
                  FROM paper_fills f
                  WHERE f.position_id=p.position_id AND f.side='buy'
-                 ORDER BY f.occurred_at ASC,f.fill_id ASC LIMIT 1
                ) first_buy ON TRUE
                LEFT JOIN paper_exit_engine_state s
                  ON s.account_id=p.account_id AND s.position_id=p.position_id
@@ -3020,9 +3019,8 @@ async def internal_paper_exit_engine_state_update(request: web.Request) -> web.R
                     raise web.HTTPConflict(text="stale_exit_engine_state_update")
             else:
                 first_buy_price = await conn.fetchval(
-                    """SELECT (filled_size_sol + fee_sol) / NULLIF(token_quantity,0) AS effective_price FROM paper_fills
-                       WHERE position_id=$1 AND side='buy'
-                       ORDER BY occurred_at ASC,fill_id ASC LIMIT 1""",
+                    """SELECT SUM(filled_size_sol + fee_sol) / NULLIF(SUM(f.token_quantity),0) AS effective_price
+                       FROM paper_fills f WHERE position_id=$1 AND side='buy'""",
                     position_id,
                 )
                 if first_buy_price is None or abs(entry_price - first_buy_price) > max(Decimal("0.000000000001"), abs(first_buy_price) * Decimal("0.000000001")):
