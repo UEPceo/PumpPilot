@@ -23,7 +23,12 @@ def _integer(value, name, *, minimum=0):
         parsed = int(value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name}_invalid") from exc
-    if parsed != value or parsed < minimum:
+    if isinstance(value, str):
+        if str(parsed) != value.strip():
+            raise ValueError(f"{name}_invalid")
+    elif parsed != value:
+        raise ValueError(f"{name}_invalid")
+    if parsed < minimum:
         raise ValueError(f"{name}_invalid")
     return parsed
 
@@ -35,7 +40,10 @@ def _signed_integer(value, name):
         parsed = int(value)
     except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{name}_invalid") from exc
-    if parsed != value:
+    if isinstance(value, str):
+        if str(parsed) != value.strip():
+            raise ValueError(f"{name}_invalid")
+    elif parsed != value:
         raise ValueError(f"{name}_invalid")
     return parsed
 
