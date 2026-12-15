@@ -1585,12 +1585,12 @@ fn process_candidate_preselection(
                     }
                     let mut pumpswap_assessment_json =
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
+                    let mut pumpswap_cost_fraction = None;
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) {
-                        let mut pumpswap_cost_fraction = None;
                         let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment)> {
                             let quote = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())?;
                             if !pumpswap_quote_matches_entry_size(&quote, quote_size_lamports)
