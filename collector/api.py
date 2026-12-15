@@ -3177,10 +3177,32 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
                       (EXTRACT(EPOCH FROM o.closed_at)*1000)::BIGINT AS closed_at_ms,
                       (EXTRACT(EPOCH FROM p.opened_at)*1000)::BIGINT AS opened_at_ms
                FROM paper_edge_outcomes o
-               JOIN paper_positions p ON p.position_id=o.position_id AND p.account_id=o.account_id AND p.status='closed'
-               LEFT JOIN paper_trade_scores s ON s.position_id=o.position_id
+               JOIN paper_positions p
+                 ON p.position_id=o.position_id AND p.account_id=o.account_id
+                AND p.status='closed' AND p.closed_at=o.closed_at
+               JOIN paper_trade_scores s
+                 ON s.position_id=o.position_id AND s.account_id=o.account_id
+               JOIN LATERAL (
+                 SELECT
+                   COALESCE(SUM(f.token_quantity) FILTER (WHERE f.side='buy'),0) AS buy_qty,
+                   COALESCE(SUM(f.token_quantity) FILTER (WHERE f.side='sell'),0) AS sell_qty,
+                   COALESCE(SUM(f.realized_net_pnl_sol),0) AS fills_net_pnl,
+                   COALESCE(SUM(f.filled_size_sol+f.fee_sol) FILTER (WHERE f.side='buy'),0) AS entry_notional,
+                   COUNT(*) AS fill_count
+                 FROM paper_fills f WHERE f.position_id=p.position_id
+               ) ledger ON TRUE
                WHERE o.account_id=$1 AND o.outcome_id>$2
-               ORDER BY outcome_id
+                 AND ledger.buy_qty>0 AND ledger.sell_qty>0 AND ledger.fill_count>=2
+                 AND ABS(ledger.buy_qty-ledger.sell_qty)
+                     <= GREATEST(0.000000000001,ABS(ledger.buy_qty)*0.000000001)
+                 AND ledger.entry_notional>0
+                 AND ABS(ledger.fills_net_pnl-p.realized_net_pnl_sol)
+                     <= GREATEST(0.000000000001,ABS(p.realized_net_pnl_sol)*0.000000001)
+                 AND ABS(s.net_pnl_sol-p.realized_net_pnl_sol)
+                     <= GREATEST(0.000000000001,ABS(p.realized_net_pnl_sol)*0.000000001)
+                 AND ABS(s.net_return_fraction-o.net_return_fraction)<=0.000000001
+                 AND ABS(s.net_return_fraction-s.net_pnl_sol/ledger.entry_notional)<=0.000000001
+               ORDER BY o.outcome_id
                LIMIT $3""",
             account_id, after_outcome_id, limit + 1,
         )
