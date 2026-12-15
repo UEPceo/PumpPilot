@@ -2202,7 +2202,11 @@ fn execute_exit_engine_if_ready(
         .checked_sub(quote_fees_lamports)
         .ok_or_else(|| "exit_engine_quote_fees_exceed_proceeds".to_string())?;
     if net_out_lamports == 0 { return Ok(false); }
-    let current_price = (net_out_lamports as f64 / 1_000_000_000.0) / quantity;
+    // Align the decision mark with the same conservative 50 bps execution
+    // reserve applied by PaperBook::close; quote impact itself is already
+    // reflected in out_amount_lamports and is not subtracted a second time.
+    let current_price = (net_out_lamports as f64 * (1.0 - 0.005)
+        / 1_000_000_000.0) / quantity;
     if !current_price.is_finite() || current_price <= 0.0 { return Ok(false); }
 
     let state = client.exit_engine_state(account_id, &position.position_id)
