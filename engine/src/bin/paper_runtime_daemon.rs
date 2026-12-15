@@ -1661,63 +1661,112 @@ fn process_candidate_preselection(
                             .min(build.input.account.max_position_sol)
                             .min(available_exposure_sol)
                             .min(quote_capacity_sol);
-                        let sizing = match (
-                            pumpswap_cost_fraction,
-                            build.input.execution.expected_gross_edge_fraction,
-                            build.input.execution.minimum_net_edge_fraction,
-                        ) {
-                            (Some(all_in_cost), Some(gross_edge), Some(buffer)) => {
-                                Some(pumppilot_engine::sizing_policy::size(
-                                    pumppilot_engine::sizing_policy::SizingInput {
-                                        equity_sol: build.input.account.equity_sol,
-                                        risk_fraction: build.input.account.risk_fraction,
-                                        stop_loss_fraction: build.input.account.stop_distance_fraction,
-                                        gross_edge_fraction: gross_edge,
-                                        // This assessment already includes route loss,
-                                        // protocol/creator/network/priority costs and
-                                        // slippage at the exact quote size; do not double count.
-                                        variable_round_trip_cost_fraction: all_in_cost,
-                                        fixed_round_trip_cost_sol: 0.0,
-                                        uncertainty_buffer_fraction: buffer,
-                                        max_position_sol,
-                                        minimum_notional_sol: quote_capacity_sol,
+                        if decision.action == pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                            || decision.research_mode
+                        {
+                            // Research entries are explicit exploration, not validated
+                            // edge. They still require a measured admissible quote and
+                            // are capped by the same account risk budget and exact quote size.
+                            match pumpswap_cost_fraction {
+                                Some(all_in_cost) if all_in_cost.is_finite() && all_in_cost >= 0.0 => {
+                                    let result = pumppilot_engine::sizing_policy::size_research_only(
+                                        pumppilot_engine::sizing_policy::ResearchSizingInput {
+                                            equity_sol: build.input.account.equity_sol,
+                                            risk_fraction: build.input.account.risk_fraction,
+                                            stop_loss_fraction: build.input.account.stop_distance_fraction,
+                                            max_position_sol,
+                                            minimum_notional_sol: quote_capacity_sol,
+                                        }
+                                    );
+                                    if result.allowed {
+                                        sizing_policy_allowed = true;
+                                        decision.estimated_position_sol = result.notional_sol;
+                                        decision.reasons.push("paper_research_risk_sized");
+                                        sizing_policy_json = format!(
+                                            "{{\"status\":\"research_only\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"all_in_round_trip_cost_fraction\":{},\"validated_edge_claimed\":false}}",
+                                            result.notional_sol, result.risk_cap_sol, all_in_cost
+                                        );
+                                        decision_funnel.record_stage(FunnelStage::SizingAccepted);
+                                    } else {
+                                        decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                        decision.estimated_position_sol = 0.0;
+                                        decision.research_mode = false;
+                                        decision.reasons.push("paper_research_minimum_notional_or_risk_cap_failed");
+                                        sizing_policy_json = format!(
+                                            "{{\"status\":\"blocked\",\"allowed\":false,\"mode\":\"research_only\",\"reason\":\"{:?}\",\"risk_cap_sol\":{},\"minimum_notional_sol\":{}}}",
+                                            result.reject, result.risk_cap_sol, quote_capacity_sol
+                                        );
+                                        decision_funnel.record_blocker("paper_research_minimum_notional_or_risk_cap_failed");
                                     }
-                                ))
+                                }
+                                _ => {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_research_quote_cost_incomplete");
+                                    sizing_policy_json = "{\"status\":\"blocked\",\"allowed\":false,\"mode\":\"research_only\",\"reason\":\"exact_pumpswap_cost_missing\"}".into();
+                                    decision_funnel.record_blocker("paper_research_quote_cost_incomplete");
+                                }
                             }
-                            _ => None,
-                        };
-                        match sizing {
-                            Some(result) if result.allowed => {
-                                sizing_policy_allowed = true;
-                                decision.estimated_position_sol = result.notional_sol;
-                                decision.reasons.push("paper_cost_aware_sizing_applied");
-                                sizing_policy_json = format!(
-                                    "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"minimum_notional_sol\":{}}}",
-                                    result.notional_sol, result.break_even_gross_edge_fraction,
-                                    result.expected_net_edge_fraction, result.estimated_net_edge_sol,
-                                    quote_capacity_sol
-                                );
-                                decision_funnel.record_stage(FunnelStage::SizingAccepted);
-                            }
-                            Some(result) => {
-                                decision.action = pumppilot_engine::strategy::EntryAction::Reject;
-                                decision.estimated_position_sol = 0.0;
-                                decision.research_mode = false;
-                                decision.reasons.push("paper_cost_aware_sizing_rejected");
-                                sizing_policy_json = format!(
-                                    "{{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"{:?}\",\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"minimum_notional_sol\":{}}}",
-                                    result.reject, result.break_even_gross_edge_fraction,
-                                    result.expected_net_edge_fraction, quote_capacity_sol
-                                );
-                                decision_funnel.record_blocker("paper_cost_aware_sizing_rejected");
-                            }
-                            None => {
-                                decision.action = pumppilot_engine::strategy::EntryAction::Reject;
-                                decision.estimated_position_sol = 0.0;
-                                decision.research_mode = false;
-                                decision.reasons.push("paper_cost_aware_sizing_evidence_incomplete");
-                                sizing_policy_json = "{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"exact_pumpswap_cost_or_strategy_edge_missing\"}".into();
-                                decision_funnel.record_blocker("paper_cost_aware_sizing_evidence_incomplete");
+                        } else {
+                            let sizing = match (
+                                pumpswap_cost_fraction,
+                                build.input.execution.expected_gross_edge_fraction,
+                                build.input.execution.minimum_net_edge_fraction,
+                            ) {
+                                (Some(all_in_cost), Some(gross_edge), Some(buffer)) => {
+                                    Some(pumppilot_engine::sizing_policy::size(
+                                        pumppilot_engine::sizing_policy::SizingInput {
+                                            equity_sol: build.input.account.equity_sol,
+                                            risk_fraction: build.input.account.risk_fraction,
+                                            stop_loss_fraction: build.input.account.stop_distance_fraction,
+                                            gross_edge_fraction: gross_edge,
+                                            // This assessment already includes route loss,
+                                            // protocol/creator/network/priority costs and
+                                            // slippage at the exact quote size; do not double count.
+                                            variable_round_trip_cost_fraction: all_in_cost,
+                                            fixed_round_trip_cost_sol: 0.0,
+                                            uncertainty_buffer_fraction: buffer,
+                                            max_position_sol,
+                                            minimum_notional_sol: quote_capacity_sol,
+                                        }
+                                    ))
+                                }
+                                _ => None,
+                            };
+                            match sizing {
+                                Some(result) if result.allowed => {
+                                    sizing_policy_allowed = true;
+                                    decision.estimated_position_sol = result.notional_sol;
+                                    decision.reasons.push("paper_cost_aware_sizing_applied");
+                                    sizing_policy_json = format!(
+                                        "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"minimum_notional_sol\":{}}}",
+                                        result.notional_sol, result.break_even_gross_edge_fraction,
+                                        result.expected_net_edge_fraction, result.estimated_net_edge_sol,
+                                        quote_capacity_sol
+                                    );
+                                    decision_funnel.record_stage(FunnelStage::SizingAccepted);
+                                }
+                                Some(result) => {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_cost_aware_sizing_rejected");
+                                    sizing_policy_json = format!(
+                                        "{{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"{:?}\",\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"minimum_notional_sol\":{}}}",
+                                        result.reject, result.break_even_gross_edge_fraction,
+                                        result.expected_net_edge_fraction, quote_capacity_sol
+                                    );
+                                    decision_funnel.record_blocker("paper_cost_aware_sizing_rejected");
+                                }
+                                None => {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_cost_aware_sizing_evidence_incomplete");
+                                    sizing_policy_json = "{\"status\":\"blocked\",\"allowed\":false,\"reason\":\"exact_pumpswap_cost_or_strategy_edge_missing\"}".into();
+                                    decision_funnel.record_blocker("paper_cost_aware_sizing_evidence_incomplete");
+                                }
                             }
                         }
                     }
