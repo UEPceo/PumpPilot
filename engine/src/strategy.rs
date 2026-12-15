@@ -410,7 +410,7 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
         && x.snapshot.top10_holder_pct.is_some()
         && x.snapshot.creator_rug_rate.is_some();
     let launch_evidence_complete = combined.behaviour.data_coverage_pct == 100;
-    let risk_state = if rug.block_new_entries && market_evidence_complete && launch_evidence_complete {
+    let risk_state = if rug.block_new_entries {
         GateState::Fail
     } else if !market_evidence_complete || !launch_evidence_complete {
         GateState::Unknown
@@ -847,6 +847,18 @@ mod tests {
             indicative_only: true,
         });
         assert_eq!(evaluate_entry(&baseline), expected);
+    }
+
+    #[test]
+    fn observed_rug_risk_remains_failure_when_other_risk_evidence_is_missing() {
+        let mut input = fixture();
+        input.snapshot.top10_holder_pct = None;
+        input.behaviour.creator_sold_within_60s = Some(true);
+        let gates = diagnose_entry_gates(&input);
+        assert_eq!(
+            gates.iter().find(|gate| gate.gate == "token_and_launch_risk").unwrap().state,
+            GateState::Fail
+        );
     }
 
     #[test]
