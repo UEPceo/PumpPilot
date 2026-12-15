@@ -68,6 +68,14 @@ decision. Recommended staged order: persistence first and let evidence
 accumulate, then the daemon feed, then the UDP wakeup so syncs become
 wakeup-driven instead of waiting for the maintenance cycle.
 
+The block `transaction_index` is ordering metadata from the Yellowstone
+provider-A transport; provider B's HTTP view does not carry it. The feed
+therefore requires exact dual-provider payload agreement plus at least one
+non-null index, and rejects conflicting indexes. It never copies A's index
+onto B's evidence row. Events with no index from either provider remain a
+blocking gap, so enabling persistence before Yellowstone can still require
+an operator-chosen activation boundary for historical unindexed rows.
+
 ## Next latency milestone: a real execution path
 
 Before measuring order latency, a separate paper execution adapter must model the complete path and record monotonic timestamps for:
