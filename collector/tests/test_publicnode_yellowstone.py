@@ -310,6 +310,14 @@ class ProcessedSignalCacheTests(unittest.TestCase):
         cache.record("sig-b", 100, 4, now=1.0)
         self.assertIsNone(cache.match_confirmed("sig-b", 100, 5, now=1.1))
 
+    def test_conflicting_processed_transaction_index_invalidates_correlation(self):
+        cache = ProcessedSignalCache()
+        cache.record("sig-c", 100, 4, now=1.0)
+        cache.record("sig-c", 100, 5, now=1.1)
+        self.assertEqual(len(cache), 0)
+        self.assertIsNone(cache.match_confirmed("sig-c", 100, 4, now=1.2))
+        self.assertIsNone(cache.match_confirmed("sig-c", 100, 5, now=1.2))
+
     def test_cache_is_bounded_and_expires(self):
         cache = ProcessedSignalCache(capacity=2, ttl_seconds=2)
         cache.record("a", 1, 0, now=1.0)
