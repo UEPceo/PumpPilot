@@ -47,6 +47,26 @@ def test_closed_trade_requires_exact_fill_reconciliation_and_outcome():
     assert reason == "position_not_closed"
 
 
+def test_closed_trade_rejects_score_or_fill_pnl_mismatch():
+    inconsistent_score = ledger_row(10)
+    inconsistent_score["scored_net_return_fraction"] = "0.12"
+    row, reason = normalize_ledger_row(inconsistent_score)
+    assert row is None
+    assert reason == "edge_outcome_profit_score_mismatch"
+
+    inconsistent_fill = ledger_row(11)
+    inconsistent_fill["fills_net_pnl_sol"] = "0.49"
+    row, reason = normalize_ledger_row(inconsistent_fill)
+    assert row is None
+    assert reason == "fill_position_score_pnl_mismatch"
+
+    inconsistent_notional = ledger_row(12)
+    inconsistent_notional["scored_entry_notional_sol"] = "0.4"
+    row, reason = normalize_ledger_row(inconsistent_notional)
+    assert row is None
+    assert reason == "score_return_not_derived_from_net_pnl"
+
+
 def test_walk_forward_uses_only_training_selected_buckets_and_disjoint_oos():
     rows = []
     for index in range(600):
