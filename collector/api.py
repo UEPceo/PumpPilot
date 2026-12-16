@@ -1164,16 +1164,19 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="candle limit must be between 35 and 300")
     async with request.app[POOL_KEY].acquire() as conn:
         pair = await conn.fetchrow(
-            """SELECT pair_address FROM (
-                 SELECT s.pair_address,s.liquidity_usd,s.observed_at,
-                        row_number() OVER (PARTITION BY s.pair_address
-                          ORDER BY s.observed_at DESC) AS rn
-                 FROM collector_market_snapshots s
-                 WHERE s.token_mint=$1 AND s.target_is_base=TRUE
-                   AND s.price_usd>0 AND s.liquidity_usd>0
-                   AND s.observed_at >= now()-interval '30 minutes'
-               ) latest
-               WHERE rn=1
+            """WITH recent AS MATERIALIZED (
+                 SELECT pair_address,liquidity_usd,observed_at
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND price_usd>0 AND liquidity_usd>0
+                   AND observed_at >= now()-interval '30 minutes'
+               ), latest AS (
+                 SELECT DISTINCT ON (pair_address)
+                        pair_address,liquidity_usd,observed_at
+                 FROM recent
+                 ORDER BY pair_address,observed_at DESC
+               )
+               SELECT pair_address FROM latest
                ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
                LIMIT 1""",
             mint,
@@ -1191,7 +1194,7 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
                       provider,fetched_at
                FROM collector_ohlcv_candles
                WHERE token_mint=$1 AND pair_address=$2 AND timeframe_seconds=60
-                 AND candle_opened_at + interval '60 seconds' <= now()
+                 AND candle_opened_at <= now()-interval '60 seconds'
                ORDER BY candle_opened_at DESC LIMIT $3""",
             mint, pair["pair_address"], limit,
         )
@@ -3557,8 +3560,39 @@ async def _calibration_mode_status(conn) -> dict:
         "disabled_reason": row["disabled_reason"],
     }
 
+# Account risk is identical for every candidate of an account in a daemon
+# cycle, yet recovery re-reads every position, fill and order key per mint
+# (186 ms in the 2026-12-16 slow-section log, second only to candles).
+# Coalesce concurrent reads per account and cache briefly like the cohort:
+# 30 s of staleness cannot authorize anything the uncached read would not,
+# because record_entry re-checks paused/frozen/max-open-positions and the
+# calibration budgets atomically at the ledger. Failures are never cached.
+_ACCOUNT_RISK_CACHE_TTL_SECONDS = 30.0
+_account_risk_cache: dict = {}
+_account_risk_inflight: dict = {}
+
+
 async def _account_risk_snapshot(pool, account_id):
     """Recovered PAPER account risk for the envelope; (data, missing_reason)."""
+    now = time.monotonic()
+    cached = _account_risk_cache.get(account_id)
+    if cached is not None and now - cached[0] < _ACCOUNT_RISK_CACHE_TTL_SECONDS:
+        return cached[1]
+    inflight = _account_risk_inflight.get(account_id)
+    if inflight is not None:
+        return await inflight
+    task = asyncio.ensure_future(_account_risk_snapshot_uncached(pool, account_id))
+    _account_risk_inflight[account_id] = task
+    try:
+        result = await task
+    finally:
+        _account_risk_inflight.pop(account_id, None)
+    if result[0] is not None:
+        _account_risk_cache[account_id] = (time.monotonic(), result)
+    return result
+
+
+async def _account_risk_snapshot_uncached(pool, account_id):
     try:
         recovered_account = await recover_account_snapshot(pool, account_id)
         recovered_risk = recovered_account["risk"]
@@ -3717,14 +3751,26 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM graph CROSS JOIN evidence""", mint, list(provider_ids),
         )
     async def _sec_candles(conn):
+        # Bounded probes only (2026-12-16: candles was 4,440 ms of a 4,509 ms
+        # envelope, most mints >15 s under contention). The materialised
+        # 30-minute slice is an index-only range scan on
+        # idx_market_snapshots_recent_pair (migration 099); DISTINCT ON over
+        # the mint's whole history walked every snapshot row. The candle
+        # probe is pair-led so idx_ohlcv_candles_pair_covering (100) serves
+        # the newest 120 closed candles index-only. Semantics unchanged:
+        # latest snapshot per pair in 30 min, best by liquidity then recency,
+        # newest 120 closed 60 s candles of that pair for this mint.
         return await conn.fetch(
-            """WITH latest_pairs AS (
-                 SELECT DISTINCT ON (pair_address)
-                        pair_address,liquidity_usd,observed_at
+            """WITH recent AS MATERIALIZED (
+                 SELECT pair_address,liquidity_usd,observed_at
                  FROM collector_market_snapshots
                  WHERE token_mint=$1 AND target_is_base=TRUE
                    AND price_usd>0 AND liquidity_usd>0
                    AND observed_at>=now()-interval '30 minutes'
+               ), latest_pairs AS (
+                 SELECT DISTINCT ON (pair_address)
+                        pair_address,liquidity_usd,observed_at
+                 FROM recent
                  ORDER BY pair_address,observed_at DESC
                ), best_pair AS (
                  SELECT pair_address FROM latest_pairs
@@ -3735,9 +3781,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       c.low_usd::text,c.close_usd::text,c.volume_usd::text,
                       c.fetched_at,c.provider,c.pair_address
                FROM collector_ohlcv_candles c
-               JOIN best_pair b ON b.pair_address=c.pair_address
-               WHERE c.token_mint=$1 AND c.timeframe_seconds=60
-                 AND c.candle_opened_at + interval '60 seconds' <= now()
+               WHERE c.pair_address=(SELECT pair_address FROM best_pair)
+                 AND c.token_mint=$1 AND c.timeframe_seconds=60
+                 AND c.candle_opened_at <= now()-interval '60 seconds'
                ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
         )
     async def _sec_authority(conn):
