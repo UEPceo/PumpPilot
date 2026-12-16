@@ -11,7 +11,7 @@ correlated ``COUNT(DISTINCT provider_id)`` subquery per decoded event with no
 ordering; on the VPS (2026-12-16) the first count alone took 19.3 s against
 the 3 s budget, so ``ready`` could never become true however much evidence
 existed. Dual-provider membership is now two ``EXISTS`` probes, one per
-configured provider (``$2[1]`` / ``$2[2]``), which is exactly the old
+configured provider (``($2::text[])[1]`` / ``($2::text[])[2]``), which is exactly the old
 ``COUNT(DISTINCT ...) = 2`` over the configured pair. Covering indexes from
 migrations 084-087 let every probe and scan run index-only.
 """
@@ -28,14 +28,14 @@ SELECT
          FROM collector_decoded_event_sources s
          WHERE s.signature=e.signature AND s.event_index=e.event_index
            AND s.program_id=e.program_id AND s.slot=e.slot
-           AND s.provider_id = $2[1]
+           AND s.provider_id = ($2::text[])[1]
        )
        AND EXISTS (
          SELECT 1
          FROM collector_decoded_event_sources s
          WHERE s.signature=e.signature AND s.event_index=e.event_index
            AND s.program_id=e.program_id AND s.slot=e.slot
-           AND s.provider_id = $2[2]
+           AND s.provider_id = ($2::text[])[2]
        )
      ORDER BY e.observed_at DESC
      LIMIT $3
@@ -56,7 +56,7 @@ SELECT
                AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                AND s.relation=de.relation
                AND s.instruction_name=de.instruction_name
-               AND s.provider_id = $2[1]
+               AND s.provider_id = ($2::text[])[1]
            )
            AND EXISTS (
              SELECT 1
@@ -66,7 +66,7 @@ SELECT
                AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                AND s.relation=de.relation
                AND s.instruction_name=de.instruction_name
-               AND s.provider_id = $2[2]
+               AND s.provider_id = ($2::text[])[2]
            )
        )
      ORDER BY e.observed_at DESC

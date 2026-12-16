@@ -37,8 +37,8 @@ class CalibrationStatusTests(unittest.TestCase):
         # never become true. Both configured providers must be probed
         # explicitly; that is exactly distinct=2 over the configured pair.
         self.assertNotIn("COUNT(DISTINCT", COUNT_SQL)
-        self.assertEqual(COUNT_SQL.count("s.provider_id = $2[1]"), 2)
-        self.assertEqual(COUNT_SQL.count("s.provider_id = $2[2]"), 2)
+        self.assertEqual(COUNT_SQL.count("s.provider_id = ($2::text[])[1]"), 2)
+        self.assertEqual(COUNT_SQL.count("s.provider_id = ($2::text[])[2]"), 2)
 
     def test_counts_scan_newest_first_so_the_cap_is_reached_early(self):
         self.assertEqual(COUNT_SQL.count("ORDER BY e.observed_at DESC"), 2)
