@@ -2,9 +2,11 @@ import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
+from collector import jupiter_route_quotes
 from collector.jupiter_route_quotes import (JupiterQuoteError, parse_order_quote,
                                              apply_mint_authority_assessment, fetch_order_quote,
-                                             paper_taker_pubkey)
+                                             paper_taker_pubkey,
+                                             wait_for_jupiter_request_turn)
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM
 
 
@@ -203,6 +205,23 @@ class JupiterFetchIdentityTests(unittest.IsolatedAsyncioTestCase):
                     "TokenMint1111111111111111111111111111111111",
                     "100000000",
                 )
+
+
+class JupiterPacingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_first_turn_has_no_sleep_and_second_waits_only_remaining_interval(self):
+        original_next = jupiter_route_quotes._JUPITER_NEXT_REQUEST_AT
+        try:
+            jupiter_route_quotes._JUPITER_NEXT_REQUEST_AT = 0.0
+            sleep = AsyncMock()
+            with patch.object(jupiter_route_quotes, "_request_interval", return_value=2.0), \
+                 patch.object(jupiter_route_quotes.time, "monotonic", return_value=100.0), \
+                 patch("collector.jupiter_route_quotes.asyncio.sleep", new=sleep):
+                await wait_for_jupiter_request_turn()
+                sleep.assert_not_awaited()
+                await wait_for_jupiter_request_turn()
+                sleep.assert_awaited_once_with(2.0)
+        finally:
+            jupiter_route_quotes._JUPITER_NEXT_REQUEST_AT = original_next
 
 
 class PaperTakerIdentityTests(unittest.TestCase):

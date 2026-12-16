@@ -184,39 +184,29 @@ class PumpFeeEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 )
 
 
-    async def test_transient_429_is_retried_without_relaxing_quorum(self):
+    async def test_429_defers_without_inline_retry_or_sleep(self):
         from collector.pump_fee_evidence import _post_rpc_json
         class Response:
-            def __init__(self,status,payload=None,headers=None): self.status,self.payload,self.headers=status,payload,headers or {}
-            async def json(self,content_type=None): return self.payload
-        class Context:
-            def __init__(self,response): self.response=response
-            async def __aenter__(self): return self.response
-            async def __aexit__(self,*args): return False
-        class Session:
-            def __init__(self): self.calls=0
-            def post(self,*args,**kwargs):
-                self.calls+=1
-                return Context(Response(429,headers={"Retry-After":"0"})) if self.calls==1 else Context(Response(200,{"result":{"epoch":123}}))
-        session=Session()
-        payload=await _post_rpc_json(session,"https://rpc.example",{},{"method":"getEpochInfo"},"rpc_epoch")
-        self.assertEqual(payload["result"]["epoch"],123)
-        self.assertEqual(session.calls,2)
-
-    async def test_persistent_429_fails_closed_after_bounded_retries(self):
-        from collector.pump_fee_evidence import _post_rpc_json
-        class Response:
-            status=429
-            headers={"Retry-After":"0"}
+            status = 429
+            headers = {"Retry-After": "0"}
         class Context:
             async def __aenter__(self): return Response()
-            async def __aexit__(self,*args): return False
+            async def __aexit__(self, *args): return False
         class Session:
-            def __init__(self): self.calls=0
-            def post(self,*args,**kwargs):
-                self.calls+=1
+            def __init__(self): self.calls = 0
+            def post(self, *args, **kwargs):
+                self.calls += 1
                 return Context()
-        session=Session()
-        with self.assertRaisesRegex(PumpFeeEvidenceError,"rpc_http_429"):
-            await _post_rpc_json(session,"https://rpc.example",{},{},"rpc")
-        self.assertEqual(session.calls,3)
+        session = Session()
+        sleep = AsyncMock()
+        with patch("collector.pump_fee_evidence.wait_for_rpc_url", new=AsyncMock()), \
+             patch("collector.pump_fee_evidence.record_rpc_rate_limit") as record, \
+             patch("collector.pump_fee_evidence.asyncio.sleep", new=sleep):
+            with self.assertRaisesRegex(PumpFeeEvidenceError, "rpc_epoch_http_429"):
+                await _post_rpc_json(
+                    session, "https://rpc.example", {},
+                    {"method": "getEpochInfo"}, "rpc_epoch",
+                )
+        self.assertEqual(session.calls, 1)
+        record.assert_called_once()
+        sleep.assert_not_awaited()

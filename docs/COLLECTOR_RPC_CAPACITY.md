@@ -106,7 +106,13 @@ not sleep or retry inline after a 429: it records the shared cooldown and
 returns the signature to the durable pending-retry path, freeing the decode
 worker instead of retaining it (and its concurrency slot) for the cooldown.
 Slot-coverage `getBlock` calls now pass through the same background limiter
-and record 429/`-32005` cooldowns instead of bypassing pacing. A provider
+and record 429/`-32005` cooldowns instead of bypassing pacing. Pump fee
+evidence likewise defers on 429 instead of retrying inline, and curve
+quotes skip dual-RPC priority-fee samples when fee evidence is unavailable
+(the net quote would discard them), saving one background slot per provider
+for that observation. Jupiter pacing reserves request-start times instead
+of sleeping a full interval before every pair/ladder and between legs;
+configured request spacing is preserved, idle latency is not. A provider
 view that is merely missing on decode attempts 1-2 likewise stays pending
 for ordinary A/B retry; Alchemy tiebreaking for a missing view starts only
 on attempt 3, while actual slot/failure/payload disagreement can still be

@@ -60,7 +60,13 @@ def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
 
 
 async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_prefix: str):
-    """Bounded retry for transient provider throttling; never relax dual-RPC quorum."""
+    """Bounded retry for transient 5xx; 429 defers to shared cooldown.
+
+    Retrying a 429 inline would spend another scarce background slot and
+    retain the caller through the cooldown. Record the shared provider
+    cooldown and fail this observation; the durable poll scheduler retries
+    later. Dual-RPC quorum is never relaxed.
+    """
     last_status = None
     for attempt in range(3):
         try:
@@ -71,7 +77,8 @@ async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_pre
                 last_status = response.status
                 if response.status == 429:
                     record_rpc_rate_limit(url, response.headers.get("Retry-After"))
-                if response.status not in {429, 500, 502, 503, 504}:
+                    raise PumpFeeEvidenceError(f"{error_prefix}_http_429")
+                if response.status not in {500, 502, 503, 504}:
                     raise PumpFeeEvidenceError(f"{error_prefix}_http_{response.status}")
                 retry_after = response.headers.get("Retry-After", "")
                 try:

@@ -35,10 +35,32 @@ BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
 KEYLESS_INTERVAL_SECONDS = 2.1
 API_KEY_INTERVAL_SECONDS = max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
 JUPITER_PAIR_LOCK = asyncio.Lock()
+_JUPITER_PACING_LOCK = asyncio.Lock()
+_JUPITER_NEXT_REQUEST_AT = 0.0
 
 
 def _request_interval() -> float:
     return API_KEY_INTERVAL_SECONDS if os.getenv("JUPITER_API_KEY", "").strip() else KEYLESS_INTERVAL_SECONDS
+
+
+async def wait_for_jupiter_request_turn() -> None:
+    """Reserve the next Jupiter request start without unconditional sleeps.
+
+    The previous code slept a full interval before the first request of
+    every pair/ladder and again between legs, even when the previous
+    request was long ago or itself took most of the interval. Reserving
+    start times preserves at least the configured spacing between request
+    starts while removing idle latency when no pacing wait is due.
+    """
+    global _JUPITER_NEXT_REQUEST_AT
+    interval = _request_interval()
+    async with _JUPITER_PACING_LOCK:
+        now = time.monotonic()
+        start_at = max(now, _JUPITER_NEXT_REQUEST_AT)
+        _JUPITER_NEXT_REQUEST_AT = start_at + interval
+        delay = start_at - now
+    if delay > 0:
+        await asyncio.sleep(delay)
 
 
 def next_quote_poll_delay(batch_count: int, batch_limit: int, poll_seconds: int,
@@ -199,7 +221,8 @@ def parse_order_quote(payload: dict, expected_input: str, *, require_transaction
 async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
                             output_mint: str, amount: str, *,
                             taker: str | None = None,
-                            throttle_after: bool = True) -> dict:
+                            throttle_after: bool = True,
+                            pace_request: bool = True) -> dict:
     if not amount.isdigit() or int(amount) <= 0:
         raise JupiterQuoteError("quote_amount_invalid")
     params = {"inputMint": input_mint, "outputMint": output_mint, "amount": amount}
@@ -215,6 +238,8 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
     if api_key:
         headers["x-api-key"] = api_key
     url = JUPITER_ORDER_URL + "?" + urlencode(params)
+    if pace_request:
+        await wait_for_jupiter_request_turn()
     async with session.get(url, headers=headers) as response:
         if response.status == 429:
             raise JupiterQuoteError("jupiter_rate_limited")
@@ -239,8 +264,9 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
     ):
         raise JupiterQuoteError("jupiter_quote_mint_pair_mismatch")
     quote = parse_order_quote(payload, amount, require_transaction=bool(taker))
-    if throttle_after:
-        await asyncio.sleep(_request_interval())
+    # throttle_after is retained for call-site compatibility; pacing is now
+    # reserved before request starts, so there is no post-request sleep.
+    _ = throttle_after
     return quote
 
 
@@ -283,13 +309,14 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
     # No private key, signing, /execute call or broadcast is performed here.
     taker = paper_taker_pubkey()
     async with JUPITER_PAIR_LOCK:
-        await asyncio.sleep(_request_interval())
+        # Reserve pacing before observed_at so any due wait stays outside
+        # the quote-age budget; no wait is inserted when none is due.
+        await wait_for_jupiter_request_turn()
         observed_at = datetime.now(timezone.utc)
         buy = await fetch_order_quote(
             session, SOL_MINT, mint, str(quote_size_lamports), taker=taker,
+            pace_request=False,
         )
-        # Keep the provider throttle between legs, but do not sleep after the final
-        # request: the caller's quote-age budget starts before the BUY request.
         sell = await fetch_order_quote(
             session, mint, SOL_MINT, buy["out_amount"],
             taker=taker, throttle_after=False,

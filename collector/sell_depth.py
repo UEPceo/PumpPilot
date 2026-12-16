@@ -22,7 +22,7 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN
 import aiohttp
 
 from .jupiter_route_quotes import (
-    JUPITER_PAIR_LOCK, SOL_MINT, _request_interval, fetch_order_quote,
+    JUPITER_PAIR_LOCK, SOL_MINT, fetch_order_quote, wait_for_jupiter_request_turn,
 )
 
 LOG = logging.getLogger("pumppilot.sell_depth")
@@ -187,13 +187,14 @@ async def quote_sell_depth_ladder(mint: str, position_lamports: int, now_ms: int
 async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:
     timeout = aiohttp.ClientTimeout(total=4, connect=2)
     async with JUPITER_PAIR_LOCK:
-        # Spacing before the first request stays outside the batch age.
-        await asyncio.sleep(_request_interval())
+        # Pacing reservation before the first request stays outside batch age.
+        await wait_for_jupiter_request_turn()
         started = time.monotonic()
         async with aiohttp.ClientSession(timeout=timeout) as session:
             try:
                 buy = await fetch_order_quote(
-                    session, SOL_MINT, mint, str(position_lamports), throttle_after=False,
+                    session, SOL_MINT, mint, str(position_lamports),
+                    throttle_after=False, pace_request=False,
                 )
             except asyncio.CancelledError:
                 raise
@@ -210,7 +211,6 @@ async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:
                 if raw_tokens <= 0 or raw_tokens > 2**64 - 1:
                     quotes.append({"multiple": multiple, "successful": False})
                     continue
-                await asyncio.sleep(_request_interval())
                 try:
                     sell = await fetch_order_quote(
                         session, mint, SOL_MINT, str(raw_tokens), throttle_after=False,
