@@ -13,9 +13,11 @@ how many decode workers drain it:
   pending-retry loop, so the queue is a freshness/memory bound, not a
   durability bound.
 - ``COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS`` — age past which a
-  full queue may evict its head in favour of newer persisted work.
+  full queue may evict its oldest item in favour of newer persisted work.
+- ``COLLECTOR_DECODE_QUEUE_FRESH_PER_OLDEST`` — freshest-first grants per
+  oldest-item grant, bounding starvation/sample bias in the decode queue.
 
-Defaults are the long-standing deployed values (2 / 200 / 120) and respect
+Defaults are the long-standing deployed values (2 / 200 / 120 / 4) and respect
 free-tier RPC quotas: nothing here multiplies calls against free providers.
 Out-of-range or non-integer values fail closed at startup instead of being
 silently clamped, so an operator typo cannot quietly change throughput.
@@ -36,6 +38,7 @@ _RANGES = {
     "COLLECTOR_MAX_HTTP_CONCURRENCY": (2, 1, 32),
     "COLLECTOR_MAX_PENDING_DECODE": (200, 1, 10_000),
     "COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS": (120, 30, 900),
+    "COLLECTOR_DECODE_QUEUE_FRESH_PER_OLDEST": (4, 1, 16),
 }
 
 
@@ -44,6 +47,7 @@ class DecodeThroughputConfig:
     max_http_concurrency: int
     max_pending_decode: int
     decode_queue_freshness_max_age_seconds: int
+    decode_queue_fresh_per_oldest: int = 4
 
 
 def _validated_int(env: Mapping[str, str], name: str) -> int:
@@ -70,5 +74,8 @@ def load_decode_throughput_config(
         max_pending_decode=_validated_int(source, "COLLECTOR_MAX_PENDING_DECODE"),
         decode_queue_freshness_max_age_seconds=_validated_int(
             source, "COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS"
+        ),
+        decode_queue_fresh_per_oldest=_validated_int(
+            source, "COLLECTOR_DECODE_QUEUE_FRESH_PER_OLDEST"
         ),
     )

@@ -70,7 +70,8 @@ against free providers.
 | `COLLECTOR_RPC_DECODE_BACKGROUND_RATIO` | 4 | 1-16 | None; decode grants per background grant under contention, total rate unchanged |
 | `COLLECTOR_MAX_HTTP_CONCURRENCY` | 2 | 1-32 | None while pacing binds; multiplies in-flight work waiting on the gates |
 | `COLLECTOR_MAX_PENDING_DECODE` | 200 | 1-10000 | None; deeper queue = older signatures decoded later |
-| `COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS` | 120 s | 30-900 s | None; sets when a full queue may evict its head for newer work |
+| `COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS` | 120 s | 30-900 s | None; sets when a full queue may evict its oldest item for newer work |
+| `COLLECTOR_DECODE_QUEUE_FRESH_PER_OLDEST` | 4 | 1-16 | None; freshest-first grants per oldest grant, ordering only |
 
 ### Rate arithmetic (from config values, not measurements)
 
@@ -144,9 +145,12 @@ before changing anything:
    zero, or fully explained, before lowering any interval),
    `cooldown_remaining_seconds`, decode vs background slot share, and
    average slot wait.
-2. `decode_queue_pressure` lines: `deferred_queue_full` and
-   `stale_head_evictions` rates, to tell queue/freshness pressure apart
-   from RPC-slot pressure.
+2. `decode_queue_pressure` lines: `deferred_queue_full`,
+   `stale_head_evictions`, `dequeued`, `stale_at_dequeue`, and average/max
+   dequeue age, to tell queue/freshness pressure apart from RPC-slot
+   pressure. The queue is freshest-first with one oldest grant per
+   `COLLECTOR_DECODE_QUEUE_FRESH_PER_OLDEST` fresh grants, so freshness
+   gains do not become unbounded starvation or sample bias.
 3. The provider's documented method-specific quota for the exact plan/IP,
    not headline RPS.
 

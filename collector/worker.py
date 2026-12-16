@@ -93,6 +93,7 @@ MAX_PENDING_DECODE = _DECODE_THROUGHPUT.max_pending_decode
 DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS = (
     _DECODE_THROUGHPUT.decode_queue_freshness_max_age_seconds
 )
+DECODE_QUEUE_FRESH_PER_OLDEST = _DECODE_THROUGHPUT.decode_queue_fresh_per_oldest
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
 SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "180"))
@@ -1619,6 +1620,95 @@ _DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
 
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_STALE_EVICTION_COUNTS: dict[str, int] = {}
+_DECODE_QUEUE_DEQUEUE_COUNTS: dict[str, int] = {}
+_DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS: dict[str, int] = {}
+_DECODE_QUEUE_AGE_SECONDS_TOTAL: dict[str, float] = {}
+_DECODE_QUEUE_AGE_SECONDS_MAX: dict[str, float] = {}
+
+
+def _notification_received_at(item: tuple) -> datetime | None:
+    value = item[4] if len(item) > 4 else None
+    return value if isinstance(value, datetime) and value.tzinfo is not None else None
+
+
+class FreshnessDecodeQueue(asyncio.Queue):
+    """Bounded freshest-first decode queue with oldest-item anti-starvation.
+
+    FIFO made a fresh candidate wait behind the whole 200-item queue (about
+    five minutes at the free paired ceiling) even though stale rows remain
+    durable and recoverable. Pure LIFO would starve older evidence and bias
+    learning samples. This queue therefore grants the freshest queued item
+    for ``fresh_per_oldest`` grants, then the oldest, repeating. It changes
+    ordering only: capacity, durability, quorum and decode attempts are
+    unchanged, and evicted/deferred rows remain pending in Postgres.
+    """
+
+    def __init__(self, maxsize: int = 0, *, fresh_per_oldest: int = DECODE_QUEUE_FRESH_PER_OLDEST):
+        if isinstance(fresh_per_oldest, bool) or not 1 <= fresh_per_oldest <= 16:
+            raise ValueError("decode_queue_fresh_per_oldest_out_of_range")
+        super().__init__(maxsize=maxsize)
+        self.fresh_per_oldest = fresh_per_oldest
+        self._fresh_grants_since_oldest = 0
+
+    def _oldest_index(self) -> int:
+        return min(
+            range(len(self._queue)),
+            key=lambda i: (
+                _notification_received_at(self._queue[i]) is not None,
+                _notification_received_at(self._queue[i]) or datetime.min.replace(tzinfo=timezone.utc),
+                i,
+            ),
+        )
+
+    def _freshest_index(self) -> int:
+        return max(
+            range(len(self._queue)),
+            key=lambda i: (
+                _notification_received_at(self._queue[i]) or datetime.min.replace(tzinfo=timezone.utc),
+                self._queue[i][3] if len(self._queue[i]) > 3 and isinstance(self._queue[i][3], int) else -1,
+                i,
+            ),
+        )
+
+    def _get(self):
+        if len(self._queue) == 1:
+            self._fresh_grants_since_oldest = 0
+            return self._queue.popleft()
+        oldest = self._oldest_index()
+        if self._fresh_grants_since_oldest >= self.fresh_per_oldest:
+            self._fresh_grants_since_oldest = 0
+            item = self._queue[oldest]
+            del self._queue[oldest]
+            return item
+        freshest = self._freshest_index()
+        item = self._queue[freshest]
+        del self._queue[freshest]
+        if freshest == oldest:
+            self._fresh_grants_since_oldest = 0
+        else:
+            self._fresh_grants_since_oldest += 1
+        return item
+
+    def peek_oldest(self) -> tuple | None:
+        if not self._queue:
+            return None
+        return self._queue[self._oldest_index()]
+
+    def pop_oldest_nowait(self) -> tuple:
+        if not self._queue:
+            raise asyncio.QueueEmpty
+        index = self._oldest_index()
+        item = self._queue[index]
+        del self._queue[index]
+        # Mirror Queue.get_nowait bookkeeping for an item intentionally
+        # removed without a worker task_done() call.
+        if self._unfinished_tasks <= 0:
+            raise ValueError("task_done() called too many times")
+        self._unfinished_tasks -= 1
+        if self._unfinished_tasks == 0:
+            self._finished.set()
+        self._wakeup_next(self._putters)
+        return item
 
 
 def decode_queue_metrics_snapshot(reset: bool = False) -> list[dict]:
@@ -1632,7 +1722,9 @@ def decode_queue_metrics_snapshot(reset: bool = False) -> list[dict]:
     queue/freshness tuning is based on observed discards, not guesses.
     """
     providers = sorted(
-        set(_DECODE_QUEUE_FULL_COUNTS) | set(_DECODE_QUEUE_STALE_EVICTION_COUNTS)
+        set(_DECODE_QUEUE_FULL_COUNTS)
+        | set(_DECODE_QUEUE_STALE_EVICTION_COUNTS)
+        | set(_DECODE_QUEUE_DEQUEUE_COUNTS)
     )
     result = [
         {
@@ -1641,12 +1733,26 @@ def decode_queue_metrics_snapshot(reset: bool = False) -> list[dict]:
             "stale_head_evictions": _DECODE_QUEUE_STALE_EVICTION_COUNTS.get(
                 provider_id, 0
             ),
+            "dequeued": _DECODE_QUEUE_DEQUEUE_COUNTS.get(provider_id, 0),
+            "stale_at_dequeue": _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS.get(
+                provider_id, 0
+            ),
+            "dequeue_age_seconds_total": round(
+                _DECODE_QUEUE_AGE_SECONDS_TOTAL.get(provider_id, 0.0), 3
+            ),
+            "dequeue_age_seconds_max": round(
+                _DECODE_QUEUE_AGE_SECONDS_MAX.get(provider_id, 0.0), 3
+            ),
         }
         for provider_id in providers
     ]
     if reset:
         _DECODE_QUEUE_FULL_COUNTS.clear()
         _DECODE_QUEUE_STALE_EVICTION_COUNTS.clear()
+        _DECODE_QUEUE_DEQUEUE_COUNTS.clear()
+        _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS.clear()
+        _DECODE_QUEUE_AGE_SECONDS_TOTAL.clear()
+        _DECODE_QUEUE_AGE_SECONDS_MAX.clear()
     return result
 
 
@@ -1654,31 +1760,46 @@ def _evict_stale_decode_queue_head(
     decode_queue: asyncio.Queue, incoming: tuple,
     *, max_age_seconds: int = DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS,
 ) -> bool:
-    """Replace only a stale queued item with newer persisted work; never delete its DB row."""
+    """Replace only the oldest stale queued item; never delete its DB row."""
     if max_age_seconds < 1:
         return False
     incoming_at = incoming[4] if len(incoming) > 4 else None
-    if not isinstance(incoming_at, datetime):
+    if not isinstance(incoming_at, datetime) or incoming_at.tzinfo is None:
         return False
-    try:
-        oldest = decode_queue.get_nowait()
-    except asyncio.QueueEmpty:
-        return False
-    oldest_at = oldest[4] if len(oldest) > 4 else None
+    if isinstance(decode_queue, FreshnessDecodeQueue):
+        oldest = decode_queue.peek_oldest()
+        if oldest is None:
+            return False
+    else:
+        # Compatibility for plain Queue test doubles: FIFO head is oldest.
+        try:
+            oldest = decode_queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return False
+        decode_queue.task_done()
+        decode_queue.put_nowait(oldest)
+    oldest_at = _notification_received_at(oldest)
     now = datetime.now(timezone.utc)
     stale = (
-        isinstance(oldest_at, datetime)
-        and oldest_at.tzinfo is not None
-        and incoming_at.tzinfo is not None
+        oldest_at is not None
         and (now - oldest_at).total_seconds() > max_age_seconds
         and incoming_at > oldest_at
     )
-    # Balance Queue's unfinished-task counter whether the old item is restored
-    # or intentionally evicted from memory. Its durable raw row remains pending.
-    decode_queue.task_done()
     if not stale:
-        decode_queue.put_nowait(oldest)
         return False
+    if isinstance(decode_queue, FreshnessDecodeQueue):
+        removed = decode_queue.pop_oldest_nowait()
+        if removed is not oldest:
+            # Single-threaded asyncio makes this unreachable in production;
+            # fail closed rather than evicting a different row.
+            decode_queue.put_nowait(removed)
+            return False
+    else:
+        removed = decode_queue.get_nowait()
+        decode_queue.task_done()
+        if removed is not oldest:
+            decode_queue.put_nowait(removed)
+            return False
     _DECODE_QUEUE_ACTIVE_IDS.discard(int(oldest[1]))
     _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(oldest[2]))
     evicted_provider = str(oldest[0].provider_id)
@@ -2105,6 +2226,25 @@ async def decode_worker(
     while True:
         notification = await queue.get()
         provider, raw_id, signature, slot, received_at = notification[:5]
+        provider_id = str(provider.provider_id)
+        _DECODE_QUEUE_DEQUEUE_COUNTS[provider_id] = (
+            _DECODE_QUEUE_DEQUEUE_COUNTS.get(provider_id, 0) + 1
+        )
+        received_dt = _notification_received_at(notification)
+        if received_dt is not None:
+            age_seconds = max(
+                0.0, (datetime.now(timezone.utc) - received_dt).total_seconds()
+            )
+            _DECODE_QUEUE_AGE_SECONDS_TOTAL[provider_id] = (
+                _DECODE_QUEUE_AGE_SECONDS_TOTAL.get(provider_id, 0.0) + age_seconds
+            )
+            _DECODE_QUEUE_AGE_SECONDS_MAX[provider_id] = max(
+                _DECODE_QUEUE_AGE_SECONDS_MAX.get(provider_id, 0.0), age_seconds
+            )
+            if age_seconds > DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS:
+                _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS[provider_id] = (
+                    _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS.get(provider_id, 0) + 1
+                )
         received_monotonic = notification[5] if len(notification) > 5 else None
         if isinstance(received_monotonic, (int, float)) and not isinstance(received_monotonic, bool):
             YELLOWSTONE_STREAM_METRICS.record_pipeline(
@@ -2446,14 +2586,23 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 item["rate_limit_429_events"],
             )
         for item in decode_queue_metrics_snapshot(reset=True):
-            if item["deferred_queue_full"] == 0 and item["stale_head_evictions"] == 0:
+            if item["deferred_queue_full"] == 0 and item["stale_head_evictions"] == 0 and item["dequeued"] == 0:
                 continue
+            avg_age = (
+                item["dequeue_age_seconds_total"] / item["dequeued"]
+                if item["dequeued"] else 0.0
+            )
             LOG.info(
                 "decode_queue_pressure provider=%s deferred_queue_full=%s "
-                "stale_head_evictions=%s queue_capacity=%s freshness_max_age_seconds=%s",
+                "stale_head_evictions=%s dequeued=%s stale_at_dequeue=%s "
+                "avg_dequeue_age_seconds=%.3f max_dequeue_age_seconds=%.3f "
+                "queue_capacity=%s freshness_max_age_seconds=%s fresh_per_oldest=%s",
                 item["provider_id"], item["deferred_queue_full"],
-                item["stale_head_evictions"], MAX_PENDING_DECODE,
+                item["stale_head_evictions"], item["dequeued"],
+                item["stale_at_dequeue"], avg_age,
+                item["dequeue_age_seconds_max"], MAX_PENDING_DECODE,
                 DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS,
+                DECODE_QUEUE_FRESH_PER_OLDEST,
             )
 
 
@@ -2567,7 +2716,7 @@ async def main() -> None:
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)
-    decode_queue = asyncio.Queue(maxsize=MAX_PENDING_DECODE)
+    decode_queue = FreshnessDecodeQueue(maxsize=MAX_PENDING_DECODE)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         provider_map = {p.provider_id: p for p in providers}
         processed_signal_cache = ProcessedSignalCache()
