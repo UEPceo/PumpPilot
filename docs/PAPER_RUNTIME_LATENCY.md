@@ -53,7 +53,11 @@ daemon, and none of them changes any decision or gate:
   fetches candidate/strategy-input evidence over the internal API.
   Lowering it toward 100-250 ms shortens sync latency once wakeups are
   enabled, at proportionally more daemon cycles and API/DB load; the
-  100 ms floor caps wakeup-driven passes at 10/s.
+  100 ms floor caps wakeup-driven passes at 10/s. Datagrams arriving
+  inside the throttle window are coalesced into pending flags rather
+  than discarded, bursts are drained in a bounded batch, candidate
+  wakeups also sync the TradeEvent feed when enabled, and startup runs
+  an initial sync instead of waiting for the first maintenance cycle.
 - **Calibration refresh** (`PAPER_CALIBRATION_REFRESH_SECONDS`, default
   60 s, valid 15-3600 s): one internal API call, checked only inside the
   maintenance cycle, so its effective granularity is that cycle.
@@ -64,9 +68,17 @@ writes/storage, no extra RPC, no execution authority) and
 `PAPER_TRADE_EVENT_FEED_ENABLED` (daemon syncs that evidence into the
 CurveMirror journal; observational only, feed gaps freeze entries) both
 default `false`. Enabling them on the VPS is an explicit operator
-decision. Recommended staged order: persistence first and let evidence
-accumulate, then the daemon feed, then the UDP wakeup so syncs become
-wakeup-driven instead of waiting for the maintenance cycle.
+decision. Recommended staged order, one flag at a time with rollback by turning
+the last flag back off: (1) deploy and observe `rpc_capacity` /
+`decode_queue_pressure` with defaults; (2) Yellowstone confirmed stream
+if a token is available; (3) `COLLECTOR_PERSIST_TRADE_EVENTS=true` and
+let indexed evidence accumulate; (4) `PAPER_TRADE_EVENT_FEED_ENABLED=true`
+and verify cursor advance with no blocking gap; (5)
+`PAPER_RUNTIME_WAKEUP_ENABLED=true` on collector and daemon, then lower
+`PAPER_RUNTIME_WAKEUP_THROTTLE_MS` only while API/DB load and sync
+duration stay measured and bounded; (6) processed stream remains
+advisory only. Stop/roll back a stage on feed gaps, entry freezes,
+429/cooldown growth, Alchemy CU growth, or queue-age regression.
 
 The block `transaction_index` is ordering metadata from the Yellowstone
 provider-A transport; provider B's HTTP view does not carry it. The feed

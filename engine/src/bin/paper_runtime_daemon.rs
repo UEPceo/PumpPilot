@@ -2788,6 +2788,20 @@ mod tests {
     }
 
     #[test]
+    fn wakeup_pending_coalesces_burst_without_losing_last_event() {
+        let mut pending = super::WakeupPending::default();
+        pending.record(true, false);
+        pending.record(false, true);
+        pending.record(true, false);
+        assert!(pending.any());
+        assert_eq!(
+            pending.take(),
+            super::WakeupPending { candidate: true, trade_event: true },
+        );
+        assert!(!pending.any());
+    }
+
+    #[test]
     fn position_token_amount_conversion_requires_exact_representable_raw_quantity() {
         assert_eq!(exact_token_amount_raw(1.25, 6).unwrap(), 1_250_000);
         // A 25% adaptive reduction quotes the same 25% quantity that close() records.
@@ -3255,6 +3269,32 @@ fn classify_runtime_wakeup(payload: &[u8]) -> (bool, bool) {
         payload == b"candidate_queue_committed",
         payload == b"confirmed_trade_events_committed",
     )
+}
+
+/// Coalesced wakeup state. Datagrams arriving inside the throttle window
+/// used to be consumed and discarded, so the last event of a burst could
+/// wait for the 15 s maintenance cycle. Pending flags retain that work
+/// until the next permitted wakeup pass; durable Postgres/API remains
+/// authoritative and the throttle bound is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WakeupPending {
+    candidate: bool,
+    trade_event: bool,
+}
+
+impl WakeupPending {
+    fn record(&mut self, candidate: bool, trade_event: bool) {
+        self.candidate |= candidate;
+        self.trade_event |= trade_event;
+    }
+
+    fn any(&self) -> bool {
+        self.candidate || self.trade_event
+    }
+
+    fn take(&mut self) -> Self {
+        std::mem::take(self)
+    }
 }
 
 
@@ -3778,32 +3818,56 @@ fn run() -> Result<(), String> {
     let maintenance_interval = Duration::from_secs(interval);
     let mut next_maintenance = Instant::now() + maintenance_interval;
     let mut last_candidate_wakeup = Instant::now() - wakeup_throttle;
+    // Initial sync: do not wait a full maintenance interval after startup
+    // to sync the feed / process already-committed candidates.
+    let mut wakeup_pending = WakeupPending {
+        candidate: true,
+        trade_event: trade_event_feed_enabled,
+    };
     loop {
-        let wait = next_maintenance.saturating_duration_since(Instant::now());
-        let mut candidate_wakeup = false;
-        let mut trade_event_wakeup = false;
+        let maintenance_wait = next_maintenance.saturating_duration_since(Instant::now());
+        let throttle_wait = if wakeup_pending.any() {
+            wakeup_throttle.saturating_sub(last_candidate_wakeup.elapsed())
+        } else {
+            maintenance_wait
+        };
+        let wait = maintenance_wait.min(throttle_wait);
         if let Some(socket) = wakeup_socket.as_ref() {
             socket.set_read_timeout(Some(wait.max(Duration::from_millis(1))))
                 .map_err(|error| format!("paper_runtime_wakeup_timeout_config_failed:{error}"))?;
-            let mut buffer = [0u8; 64];
-            match socket.recv_from(&mut buffer) {
-                Ok((length, peer)) => {
-                    let private_peer = matches!(peer.ip(), IpAddr::V4(address) if address.is_private());
-                    if private_peer {
-                        (candidate_wakeup, trade_event_wakeup) = classify_runtime_wakeup(&buffer[..length]);
+            // Drain a bounded burst into pending flags instead of consuming
+            // one datagram per loop and discarding throttled events.
+            for _ in 0..128 {
+                let mut buffer = [0u8; 64];
+                match socket.recv_from(&mut buffer) {
+                    Ok((length, peer)) => {
+                        let private_peer = matches!(peer.ip(), IpAddr::V4(address) if address.is_private());
+                        if private_peer {
+                            let (candidate, trade_event) =
+                                classify_runtime_wakeup(&buffer[..length]);
+                            wakeup_pending.record(candidate, trade_event);
+                        }
+                        socket.set_read_timeout(Some(Duration::from_millis(1)))
+                            .map_err(|error| format!("paper_runtime_wakeup_timeout_config_failed:{error}"))?;
+                    }
+                    Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                    Err(error) => {
+                        eprintln!("paper_runtime_wakeup_receive_degraded={}", error.kind());
+                        break;
                     }
                 }
-                Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-                Err(error) => eprintln!("paper_runtime_wakeup_receive_degraded={}", error.kind()),
             }
-        } else { thread::sleep(wait); }
+        } else if wait > Duration::ZERO { thread::sleep(wait); }
         let maintenance_due = Instant::now() >= next_maintenance;
-        if (candidate_wakeup || trade_event_wakeup) && !maintenance_due
+        if wakeup_pending.any() && !maintenance_due
             && last_candidate_wakeup.elapsed() >= wakeup_throttle
         {
+            let pending = wakeup_pending.take();
+            let candidate_wakeup = pending.candidate;
+            let trade_event_wakeup = pending.trade_event;
             // Durable Postgres/API remains authoritative. A confirmed TradeEvent
             // notification only accelerates the normal keyset sync; gaps still freeze entries.
-            if trade_event_wakeup && trade_event_feed_enabled {
+            if (trade_event_wakeup || candidate_wakeup) && trade_event_feed_enabled {
                 match sync_confirmed_trade_events(
                     &client, &account_id, &mut curve_mirror, trade_event_cursor,
                 ) {
@@ -3842,6 +3906,9 @@ fn run() -> Result<(), String> {
             continue;
         }
         if !maintenance_due { continue; }
+        // Maintenance performs the same feed/candidate sync; events arriving
+        // during it remain in the socket for the next loop.
+        let _ = wakeup_pending.take();
         next_maintenance = Instant::now() + maintenance_interval;
         cycles += 1;
         if trade_event_feed_enabled {

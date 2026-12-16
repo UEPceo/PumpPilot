@@ -2578,12 +2578,15 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 "rpc_capacity provider=%s slots=%s decode_slots=%s background_slots=%s "
                 "avg_slot_wait_seconds=%.3f min_interval_seconds=%.3f "
                 "decode_waiters=%s cooldown_remaining_seconds=%.2f "
-                "rate_limit_429_events=%s",
+                "rate_limit_429_events=%s decode_background_ratio=%s "
+                "caller_slot_grants=%s",
                 item["provider_id"], grants, item["decode_slot_grants"],
                 item["background_slot_grants"], avg_wait,
                 item["minimum_interval_seconds"], item["decode_waiters"],
                 item["cooldown_remaining_seconds"],
                 item["rate_limit_429_events"],
+                item["decode_background_ratio"],
+                item["caller_slot_grants"],
             )
         for item in decode_queue_metrics_snapshot(reset=True):
             if item["deferred_queue_full"] == 0 and item["stale_head_evictions"] == 0 and item["dequeued"] == 0:
