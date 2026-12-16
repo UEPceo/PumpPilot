@@ -228,3 +228,56 @@ class DecodeThroughputComposeTests(unittest.TestCase):
         ):
             with self.subTest(setting=setting):
                 self.assertIn(setting, env)
+
+
+class PostgresTuningComposeTests(unittest.TestCase):
+    """2026-12-16: image-default PostgreSQL starved PAPER on the 8 GB VPS.
+
+    Pin the tuned parameters so a compose edit cannot silently drop back
+    to shared_buffers=128MB/work_mem=4MB. Rationale per value lives in
+    deployment/POSTGRES_TUNING.md.
+    """
+
+    def _postgres_block(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        start = compose.index("  postgres:\n")
+        end = compose.index("\n  migrate:\n", start)
+        return compose[start:end]
+
+    def test_postgres_tuning_parameters_are_pinned(self):
+        block = self._postgres_block()
+        for setting in (
+            "shared_buffers=2GB",
+            "effective_cache_size=5GB",
+            "work_mem=16MB",
+            "maintenance_work_mem=512MB",
+            "max_connections=80",
+            "random_page_cost=1.1",
+            "effective_io_concurrency=200",
+            "checkpoint_timeout=15min",
+            "checkpoint_completion_target=0.9",
+            "max_wal_size=4GB",
+            "min_wal_size=1GB",
+            "wal_compression=on",
+            "max_parallel_workers=4",
+            "max_parallel_workers_per_gather=2",
+            "max_parallel_maintenance_workers=2",
+            "autovacuum_naptime=30s",
+            "autovacuum_vacuum_scale_factor=0.05",
+            "autovacuum_analyze_scale_factor=0.02",
+            "autovacuum_vacuum_cost_limit=2000",
+            "jit=off",
+            'shm_size: "1gb"',
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, block)
+
+    def test_postgres_durability_and_topology_unchanged(self):
+        block = self._postgres_block()
+        # Tuning must never trade ledger durability for speed, and must not
+        # move credentials, ports or the data volume.
+        self.assertNotIn("fsync=off", block)
+        self.assertNotIn("synchronous_commit=off", block)
+        self.assertNotIn("full_page_writes=off", block)
+        self.assertIn("pumppilot-postgres:/var/lib/postgresql/data", block)
+        self.assertNotIn("ports:", block)

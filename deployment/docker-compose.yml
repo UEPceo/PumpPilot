@@ -11,6 +11,56 @@ services:
     image: postgres:16
     restart: unless-stopped
     logging: *default-logging
+    # Tuning for the VPS (4 vCPU / 8 GB RAM shared with collector, api and
+    # paper-runtime; ~24 GB database under continuous ingestion). The image
+    # defaults (shared_buffers=128MB, work_mem=4MB) starved PAPER evidence
+    # reads on 2026-12-16. Rationale per value and the operator runbook
+    # (recreate + VACUUM FULL order) live in deployment/POSTGRES_TUNING.md.
+    # Changing these requires recreating this container; data stays in the
+    # pumppilot-postgres volume.
+    shm_size: "1gb"
+    command:
+      - postgres
+      - -c
+      - shared_buffers=2GB
+      - -c
+      - effective_cache_size=5GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=512MB
+      - -c
+      - max_connections=80
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - min_wal_size=1GB
+      - -c
+      - wal_compression=on
+      - -c
+      - max_parallel_workers=4
+      - -c
+      - max_parallel_workers_per_gather=2
+      - -c
+      - max_parallel_maintenance_workers=2
+      - -c
+      - autovacuum_naptime=30s
+      - -c
+      - autovacuum_vacuum_scale_factor=0.05
+      - -c
+      - autovacuum_analyze_scale_factor=0.02
+      - -c
+      - autovacuum_vacuum_cost_limit=2000
+      - -c
+      - jit=off
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-pumppilot}
       POSTGRES_USER: ${POSTGRES_USER:-pumppilot}
