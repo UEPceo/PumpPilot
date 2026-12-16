@@ -34,6 +34,25 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "094_raw_expired_attempt_index.sql": "idx_collector_raw_expired_attempt",
     "095_paper_decisions_account_time_index.sql": "idx_paper_decisions_account_observed",
 }
+# DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
+# holding several drops cannot run as one multi-statement string either
+# (PostgreSQL wraps it in an implicit transaction). Map each such migration
+# to the index names it must leave absent; the runner drops them one by one
+# and verifies absence. The .sql file carries the same statements for
+# operators applying them by hand.
+CONCURRENT_DROP_INDEX_MIGRATIONS = {
+    # Redundant raw-table indexes: every index is maintained on every one of
+    # the ~4,700 inserts/min. collector_raw_pending_idx is a partial subset
+    # of idx_collector_raw_status_received (083); collector_raw_retry_idx and
+    # collector_raw_retry_active_idx predate idx_collector_raw_retry_fair
+    # (052), whose partial predicate and column order match the retry claim
+    # exactly. No live query needs the three dropped shapes.
+    "097_raw_redundant_indexes_drop.sql": (
+        "collector_raw_pending_idx",
+        "collector_raw_retry_idx",
+        "collector_raw_retry_active_idx",
+    ),
+}
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),
     ("collector_jupiter_route_quotes", "sell_transaction_sha256"),
@@ -93,6 +112,45 @@ LONG_RUNNING_MIGRATIONS = frozenset({
 
 def concurrent_index_name(migration_name: str) -> str | None:
     return CONCURRENT_INDEX_MIGRATIONS.get(migration_name)
+
+
+def concurrent_drop_index_names(migration_name: str) -> tuple[str, ...] | None:
+    return CONCURRENT_DROP_INDEX_MIGRATIONS.get(migration_name)
+
+
+async def apply_concurrent_drop_indexes(
+    conn: asyncpg.Connection, index_names: tuple[str, ...],
+) -> None:
+    """Drop redundant indexes without blocking collector writes.
+
+    Idempotent (IF EXISTS) so a killed previous attempt simply re-runs;
+    absence is verified afterwards, fail-closed.
+    """
+    for index_name in index_names:
+        if not index_name.isidentifier():
+            raise RuntimeError("concurrent_drop_index_name_rejected")
+    await conn.execute(f"SET statement_timeout = '{LONG_STATEMENT_TIMEOUT}'")
+    try:
+        for index_name in index_names:
+            print(f"dropping redundant index {index_name}", flush=True)
+            await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
+    finally:
+        await conn.execute(f"SET statement_timeout = '{ORDINARY_STATEMENT_TIMEOUT}'")
+    for index_name in index_names:
+        exists = await conn.fetchval(
+            """
+            SELECT EXISTS(
+              SELECT 1 FROM pg_class AS index_class
+              JOIN pg_namespace AS index_schema
+                ON index_schema.oid = index_class.relnamespace
+              WHERE index_schema.nspname = current_schema()
+                AND index_class.relname = $1
+            )
+            """,
+            index_name,
+        )
+        if exists:
+            raise RuntimeError(f"{index_name} still exists after concurrent drop")
 
 
 def is_long_running_migration(migration_name: str) -> bool:
@@ -227,8 +285,14 @@ async def main() -> None:
                         continue
 
                     sql = path.read_text(encoding="utf-8")
+                    drop_index_names = concurrent_drop_index_names(path.name)
                     index_name = concurrent_index_name(path.name)
-                    if index_name is not None:
+                    if drop_index_names is not None:
+                        await apply_concurrent_drop_indexes(conn, drop_index_names)
+                        await conn.execute(
+                            "INSERT INTO schema_migrations(version) VALUES($1)", path.name
+                        )
+                    elif index_name is not None:
                         await apply_concurrent_index(conn, sql, index_name)
                         await conn.execute(
                             "INSERT INTO schema_migrations(version) VALUES($1)", path.name
