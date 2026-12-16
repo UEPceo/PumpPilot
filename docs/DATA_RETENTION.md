@@ -75,7 +75,12 @@ carry their own 60 s per-query timeout: the loop shares the worker pool
 10 s budget aborted every cycle under contention before anything expired or
 deleted. A failed cycle logs `raw_retention_cycle_failed operation=...`
 naming the statement that failed (`expire:<status>`, `delete:<status>` or
-`backlog:<probe>`).
+`backlog:<probe>`). The backlog probe counts per status with equality
+predicates so the `(decode_status, received_at)` index (migration 083)
+serves each count; its earlier `decode_status = ANY(...)` shape scanned the
+received-at index oldest-first filtering status and timed out past 60 s per
+cycle on 2026-12-16 once few old terminal rows remained among millions of
+pre-cutoff rows.
 
 ## Disk guard: warning now, degradation as a deliberate follow-up
 

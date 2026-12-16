@@ -260,9 +260,73 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
             backlog,
             {"old_pending": 100_001, "old_terminal": 100_001, "old_expired": 100_001},
         )
+        # The first status of each probe already hits the cap, so probing
+        # stops there: one query per probe, each capped at cap + 1.
+        self.assertEqual(len(conn.calls), 3)
         for sql, args in conn.calls:
             self.assertIn("LIMIT $3", sql)
             self.assertEqual(args[-1], 100_001)
+
+    async def test_backlog_probe_sums_per_status_under_global_cap(self):
+        # 2026-12-16 VPS: the ANY(...) probe shape scanned the received-at
+        # index filtering status and timed out past 60 s per cycle. Probes
+        # must run per status with an equality predicate so the
+        # (decode_status, received_at) index serves each one, summing
+        # under the same global cap with a shrinking LIMIT.
+        policy = retention_policy_from_env({})
+        conn = FakeConnection()
+        # old_pending: pending + transaction_unavailable;
+        # old_terminal: decoded + no_matching_instruction + failed;
+        # old_expired: expired only.
+        scalars = iter([7, 5, 3, 4, 6, 2])
+
+        async def sequenced_fetchval(sql, *args, timeout=None):
+            conn.calls.append((sql, args))
+            conn.timeouts.append(timeout)
+            return next(scalars)
+
+        conn.fetchval = sequenced_fetchval
+        backlog = await count_old_backlog(FakePool(conn), policy, cap=100)
+        self.assertEqual(
+            backlog,
+            {"old_pending": 12, "old_terminal": 13, "old_expired": 2},
+        )
+        probed_statuses = [args[0] for _sql, args in conn.calls]
+        self.assertEqual(
+            probed_statuses,
+            [
+                "pending", "transaction_unavailable",
+                "decoded", "no_matching_instruction", "failed_transaction",
+                "expired",
+            ],
+        )
+        for sql, args in conn.calls:
+            self.assertIn("decode_status = $1", sql)
+            self.assertNotIn("ANY", sql)
+        # LIMIT shrinks by what earlier statuses already counted.
+        limits = [args[-1] for _sql, args in conn.calls]
+        self.assertEqual(limits, [101, 94, 101, 98, 94, 101])
+        # Expired rows age by expiry time, everything else by receipt.
+        self.assertIn("last_decode_attempt_at <", conn.calls[-1][0])
+        for sql, _args in conn.calls[:-1]:
+            self.assertIn("received_at <", sql)
+
+    async def test_backlog_probe_stops_at_cap_across_statuses(self):
+        policy = retention_policy_from_env({})
+        conn = FakeConnection()
+        scalars = iter([60, 60, 0, 0, 0, 0])
+
+        async def sequenced_fetchval(sql, *args, timeout=None):
+            conn.calls.append((sql, args))
+            conn.timeouts.append(timeout)
+            return next(scalars)
+
+        conn.fetchval = sequenced_fetchval
+        backlog = await count_old_backlog(FakePool(conn), policy, cap=100)
+        # 60 + 60 would exceed the cap; the second probe only asks for the
+        # remaining 41 and the reported value saturates at cap + 1.
+        self.assertEqual(backlog["old_pending"], 101)
+        self.assertEqual(conn.calls[1][1][-1], 41)
 
     async def test_retention_loop_expires_before_it_deletes(self):
         order = []
@@ -312,8 +376,9 @@ class RetentionQueryTimeoutTests(unittest.IsolatedAsyncioTestCase):
         conn.rows = []
         await retention_cycle(FakePool(conn), policy)
         await count_old_backlog(FakePool(conn), policy)
-        # 2 expire + 4 delete + 3 backlog probes, all with the override.
-        self.assertEqual(len(conn.timeouts), 9)
+        # 2 expire + 4 delete + 6 per-status backlog probes (2 pending +
+        # 3 terminal + 1 expired), all with the override.
+        self.assertEqual(len(conn.timeouts), 12)
         self.assertEqual(set(conn.timeouts), {QUERY_TIMEOUT_SECONDS})
         self.assertGreater(QUERY_TIMEOUT_SECONDS, 10)
 
