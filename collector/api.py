@@ -26,7 +26,7 @@ from .paper_ledger import (
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 from .calibration_status import (
-    COUNT_SQL, COUNT_TIMEOUT_SECONDS, unavailable_calibration,
+    fetch_calibration_counts, unavailable_calibration,
 )
 from .entry_freeze import directive_freeze_command
 from .learner_snapshot import MAX_LEARNER_SNAPSHOT_BYTES, validate_learner_snapshot
@@ -3354,16 +3354,16 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
             started=True, started_at=_json_time(config["started_at"]),
         )
     try:
-        counts = await conn.fetchrow(
-            COUNT_SQL,
-            config["started_at"], list(provider_ids),
-            int(config["required_decoded_events"]) + 1,
-            int(config["required_graph_edges"]) + 1,
-            int(config["required_curve_quotes"]) + 1,
-            int(config["required_market_snapshots"]) + 1,
-            timeout=COUNT_TIMEOUT_SECONDS,
+        counts = await fetch_calibration_counts(
+            conn, config["started_at"], provider_ids,
+            decoded_cap=int(config["required_decoded_events"]) + 1,
+            graph_cap=int(config["required_graph_edges"]) + 1,
+            curve_cap=int(config["required_curve_quotes"]) + 1,
+            market_cap=int(config["required_market_snapshots"]) + 1,
         )
     except (asyncio.TimeoutError, asyncpg.QueryCanceledError):
+        counts = None
+    if counts is None:
         return unavailable_calibration(
             "calibration_counts_unavailable",
             started=True, started_at=_json_time(config["started_at"]),
