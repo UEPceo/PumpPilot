@@ -10,7 +10,10 @@ import unittest
 from pathlib import Path
 
 from collector.migrate import (
+    CONCURRENT_DROP_INDEX_MIGRATIONS,
     CONCURRENT_INDEX_MIGRATIONS,
+    apply_concurrent_drop_indexes,
+    concurrent_drop_index_names,
     LONG_RUNNING_MIGRATIONS,
     LONG_STATEMENT_TIMEOUT,
     ORDINARY_STATEMENT_TIMEOUT,
@@ -107,6 +110,57 @@ class ApplyTransactionalMigrationTests(unittest.IsolatedAsyncioTestCase):
                 ),
             ],
         )
+
+
+class ConcurrentDropIndexTests(unittest.IsolatedAsyncioTestCase):
+    def test_redundant_raw_indexes_registered_and_file_matches(self):
+        names = concurrent_drop_index_names(
+            "097_raw_redundant_indexes_drop.sql"
+        )
+        self.assertEqual(
+            names,
+            (
+                "collector_raw_pending_idx",
+                "collector_raw_retry_idx",
+                "collector_raw_retry_active_idx",
+            ),
+        )
+        sql = (MIGRATIONS_DIR / "097_raw_redundant_indexes_drop.sql").read_text()
+        for name in names:
+            self.assertIn(f"DROP INDEX CONCURRENTLY IF EXISTS {name};", sql)
+        # A drop migration must not also be a build migration.
+        self.assertNotIn(
+            "097_raw_redundant_indexes_drop.sql", CONCURRENT_INDEX_MIGRATIONS
+        )
+        for migration in CONCURRENT_DROP_INDEX_MIGRATIONS:
+            self.assertTrue((MIGRATIONS_DIR / migration).exists(), migration)
+
+    async def test_drops_run_one_by_one_and_verify_absence(self):
+        class Conn(_FakeConnection):
+            async def fetchval(self, sql, *args):
+                self.executed.append((sql, args))
+                return False
+
+        conn = Conn()
+        await apply_concurrent_drop_indexes(conn, ("idx_a", "idx_b"))
+        statements = [sql for sql, _args in conn.executed]
+        self.assertIn("DROP INDEX CONCURRENTLY IF EXISTS idx_a", statements)
+        self.assertIn("DROP INDEX CONCURRENTLY IF EXISTS idx_b", statements)
+        # Long timeout raised for the drops, ordinary budget restored after.
+        self.assertEqual(
+            statements[0], f"SET statement_timeout = '{LONG_STATEMENT_TIMEOUT}'"
+        )
+        self.assertIn(
+            f"SET statement_timeout = '{ORDINARY_STATEMENT_TIMEOUT}'", statements
+        )
+
+    async def test_surviving_index_fails_closed(self):
+        class Conn(_FakeConnection):
+            async def fetchval(self, sql, *args):
+                return True
+
+        with self.assertRaisesRegex(RuntimeError, "still exists"):
+            await apply_concurrent_drop_indexes(Conn(), ("idx_a",))
 
 
 if __name__ == "__main__":

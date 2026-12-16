@@ -36,7 +36,7 @@ retention, not decode, is what bounds this table.
    ~1,520/min net pending growth; any slow batch collapsed outflow further
    with no catch-up. Cycles now repeat batches until caught up or a bounded
    time budget (`COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS`, default 30 s)
-   is spent, sleep 5 s while behind and 60 s once caught up. Each batch is
+   is spent, sleep 15 s while behind and 60 s once caught up (IO pacing, below). Each batch is
    its own short `SKIP LOCKED` transaction, so ingestion is never blocked.
 3. **Residence time 48 h pending + 48 h expired.** Retry claims only rows
    younger than 15 minutes and strategy envelopes live 120 seconds. Pending
@@ -49,9 +49,53 @@ retention, not decode, is what bounds this table.
    (`decode_status = $1`, oldest first) backed by migration 083
    `(decode_status, received_at)`, built concurrently.
 
+## Write amplification: payload pruning, indexes, pacing (2026-12-16 IO incident)
+
+Later the same day the disk was the bottleneck again, differently: iowait
+30-41%, PAPER evidence reads timing out (>30 s) while ingestion wrote
+~4,700 rows/min with full notification JSON, retention deleted ~15k
+rows/min (3.2x inflow, ~85% duty cycle) and autovacuum ANALYZE ran 17.6 s.
+No single query was slow; everything contended for one QEMU disk.
+
+- **Payload pruning** (`collector/raw_payload_policy.py`): nothing reads
+  `raw_payload` back (decode fetches by signature or reuses
+  `raw_transaction`; tiebreak compares fresh RPC views; replay reads decoded
+  events). Terminal rows (`decoded`, `no_matching_instruction`,
+  `failed_transaction`, `expired`) now store metadata plus a stub
+  (`_pruned`, reason, original size, MD5 fingerprint) instead of the full
+  notification JSON — stubbed at insert when the prefilter classifies
+  terminal, pruned in the same UPDATE on decode/expiry transitions.
+  `raw_transaction` is kept for `decoded` (offline re-decode) and dropped
+  for failed/no-matching/expired. `pending`/`transaction_unavailable` keep
+  everything; `decode_error` keeps everything (decoder-bug evidence). Lost:
+  verbatim notification logs of terminal rows and hydrated bodies of
+  failed/no-matching rows — no live path reads either. A no-matching row
+  re-claimed after a decoder upgrade re-fetches by signature and fails
+  closed to `transaction_unavailable` if the RPC no longer serves it.
+- **Indexes** (migration 097): the table carried 11 indexes, each maintained
+  per insert. Dropped concurrently: `collector_raw_pending_idx` (partial
+  subset of 083) and the pre-052 retry indexes
+  `collector_raw_retry_idx`/`collector_raw_retry_active_idx` (the claim
+  matches `idx_collector_raw_retry_fair` exactly).
+- **Compression/autovacuum** (migration 098): lz4 TOAST for
+  `raw_payload`/`raw_transaction` where the build supports it; ANALYZE
+  cadence halved (0.02/50k) — status distribution changes slowly.
+- **Retention pacing**: rounds pause for as long as they ran (50% duty
+  inside a cycle) and behind cycles sleep 15 s. At the measured batch cost
+  that caps outflow near 7.5k rows/min, still ~1.6x inflow: backlog drains,
+  steady state keeps up, and half the disk stays free for ingestion and
+  evidence. The cap is duty cycle, so outflow rises by itself as batches
+  get cheaper (stubbed rows, fewer indexes).
+
+Existing fat rows are not rewritten in bulk (that would be its own IO
+storm); retention deletes them inside their windows, so the table reaches
+the new steady state within ~48 h of deploying.
+
 ## Steady state with deployment defaults
 
-Upper-bound stock at the measured inflow (rows × ~2.1 KB):
+Upper-bound stock at the measured inflow. Terminal rows are stub-sized
+(metadata + stub + indexes, ~0.5 KB); only pending rows carry full payloads,
+so the old rows x ~2.1 KB bound no longer applies:
 
 | status | window | stock |
 |---|---|---:|
@@ -60,7 +104,7 @@ Upper-bound stock at the measured inflow (rows × ~2.1 KB):
 | failed_transaction | 48 h | 5.34M |
 | no_matching_instruction | 48 h | 3.70M |
 | decoded | 48 h | 0.06M |
-| **total** | | **≤11.8M rows ≈ 25 GB** |
+| **total** | | **≤11.8M rows, mostly stub-sized (≈6 GB)** |
 
 `decode_error` rows are still never expired or deleted (decoder-bug evidence
 needing operator review); their volume is bounded by decoder correctness.

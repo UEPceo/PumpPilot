@@ -59,6 +59,7 @@ from .pumpswap_quotes import (
     pumpswap_quote_loop,
     validate_quote_size_config as validate_pumpswap_quote_size_config,
 )
+from .raw_payload_policy import stored_payload
 from .raw_retention import (
     pending_expiry_settings_from_env,
     retention_loop,
@@ -398,7 +399,8 @@ async def store_raw_notification(
                    EXCLUDED.transaction_index)
                WHERE EXCLUDED.transaction_index IS NOT NULL
                RETURNING id""",
-            provider_id, signature, slot, program_id, json.dumps(payload),
+            provider_id, signature, slot, program_id,
+            json.dumps(stored_payload(payload, prefilter_status)),
             prefilter_status, DECODER_VERSION, transaction_index,
         )
         return int(row["id"]) if row else None
@@ -521,7 +523,8 @@ async def store_raw_yellowstone_notification(
                                              EXCLUDED.transaction_index)
                RETURNING id""",
             provider_id, signature, slot, program_id,
-            json.dumps(payload), json.dumps(transaction), prefilter_status, DECODER_VERSION,
+            json.dumps(stored_payload(payload, prefilter_status)),
+            json.dumps(transaction), prefilter_status, DECODER_VERSION,
             transaction_index,
         )
         return int(row["id"]) if row else None
@@ -533,9 +536,20 @@ async def mark_raw_notification_classified(
     if decode_status not in {"failed_transaction", "no_matching_instruction"}:
         raise ValueError("unsupported_raw_notification_prefilter_status")
     async with pool.acquire() as conn:
+        # Terminal classification: prune payload/transaction per
+        # raw_payload_policy (nothing reads them back; metadata + stub stay).
         await conn.execute(
             """UPDATE collector_raw_notifications
-               SET decode_status=$2, decoder_version=$3, last_decode_attempt_at=now()
+               SET decode_status=$2, decoder_version=$3, last_decode_attempt_at=now(),
+                   raw_payload=CASE
+                     WHEN raw_payload ? '_pruned' THEN raw_payload
+                     ELSE jsonb_build_object(
+                       '_pruned', TRUE,
+                       'prune_reason', 'terminal_classified:' || $2,
+                       'original_bytes', pg_column_size(raw_payload),
+                       'payload_md5', md5(raw_payload::text))
+                   END,
+                   raw_transaction=NULL
                WHERE id=$1 AND decode_status='pending'""",
             raw_id, decode_status, DECODER_VERSION,
         )
@@ -1378,9 +1392,28 @@ async def decode_and_persist(
                 status = "pending" if len(provider_transactions) < expected_sources else "failed_transaction"
 
     async with pool.acquire() as conn:
+        # Terminal decode prunes the payload (and, except for 'decoded', the
+        # hydrated transaction) per raw_payload_policy; 'pending' and
+        # 'decode_error' rows keep everything.
         await conn.execute(
             """UPDATE collector_raw_notifications SET decode_status=$2,
-               decoder_version=$3 WHERE id=$1""",
+               decoder_version=$3,
+               raw_payload=CASE
+                     WHEN $2 IN ('decoded','no_matching_instruction',
+                                 'failed_transaction')
+                          AND NOT (raw_payload ? '_pruned')
+                     THEN jsonb_build_object(
+                       '_pruned', TRUE,
+                       'prune_reason', 'terminal_decode:' || $2,
+                       'original_bytes', pg_column_size(raw_payload),
+                       'payload_md5', md5(raw_payload::text))
+                     ELSE raw_payload
+                   END,
+               raw_transaction=CASE
+                     WHEN $2 IN ('no_matching_instruction','failed_transaction')
+                     THEN NULL ELSE raw_transaction
+                   END
+               WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
         )
         if status == "decode_error":
@@ -1402,7 +1435,22 @@ async def decode_and_persist(
             await conn.execute(
                 """UPDATE collector_raw_notifications
                    SET decode_status=$2, decoder_version=$3,
-                       last_decode_attempt_at=now()
+                       last_decode_attempt_at=now(),
+                       raw_payload=CASE
+                     WHEN $2 IN ('decoded','no_matching_instruction',
+                                 'failed_transaction')
+                          AND NOT (raw_payload ? '_pruned')
+                     THEN jsonb_build_object(
+                       '_pruned', TRUE,
+                       'prune_reason', 'terminal_decode:' || $2,
+                       'original_bytes', pg_column_size(raw_payload),
+                       'payload_md5', md5(raw_payload::text))
+                     ELSE raw_payload
+                   END,
+                       raw_transaction=CASE
+                     WHEN $2 IN ('no_matching_instruction','failed_transaction')
+                     THEN NULL ELSE raw_transaction
+                   END
                    WHERE signature=$1 AND id<>$4 AND slot=$5
                      AND decode_status IN ('pending','transaction_unavailable')""",
                 signature, status, DECODER_VERSION, raw_id, slot,

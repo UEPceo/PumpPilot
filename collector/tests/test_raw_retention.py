@@ -145,6 +145,9 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[4], "pending_expired")
         self.assertIn("retry_exhausted = TRUE", sql)
         self.assertIn("decode_status = $4", sql)
+        # Expiry is terminal: payload/transaction prune to the audit stub.
+        self.assertIn("'_pruned'", sql)
+        self.assertIn("raw_transaction = NULL", sql)
         self.assertIn("FOR UPDATE SKIP LOCKED", sql)
         # Decoded, terminal and decode-error rows are never a source here.
         for forbidden in ("'decoded'", "'no_matching_instruction'",
@@ -244,12 +247,44 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
         })
         conn = FakeConnection()
         conn.rows = [{"id": 1}]  # always a full batch: never caught up
-        ticks = iter([0.0, 0.0, 100.0])
+        # started, round start, budget check, pause calc, budget check,
+        # then the next round starts past the budget.
+        ticks = iter([0.0, 0.0, 0.0, 0.0, 0.0, 100.0])
+        pauses = []
+
+        async def fake_sleep(seconds):
+            pauses.append(seconds)
+
         result = await retention_cycle(
             FakePool(conn), policy, clock=lambda: next(ticks, 100.0),
+            sleep=fake_sleep,
         )
         self.assertTrue(result["behind"])
         self.assertEqual(result["rounds"], 2)
+
+    async def test_cycle_pauses_between_rounds_at_round_duration(self):
+        # IO pacing: a round that took 4 s of disk time is followed by a
+        # 4 s pause, capping retention near 50% duty cycle so evidence
+        # reads keep half the disk (2026-12-16 IO incident).
+        policy = retention_policy_from_env({
+            "COLLECTOR_PENDING_EXPIRY_BATCH": "1",
+            "COLLECTOR_RAW_RETENTION_BATCH": "1",
+            "COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS": "30",
+        })
+        conn = FakeConnection()
+        conn.rows = [{"id": 1}]  # always saturated
+        ticks = iter([0.0, 0.0, 4.0, 4.0, 4.0, 4.0, 100.0])
+        pauses = []
+
+        async def fake_sleep(seconds):
+            pauses.append(seconds)
+
+        result = await retention_cycle(
+            FakePool(conn), policy, clock=lambda: next(ticks, 100.0),
+            sleep=fake_sleep,
+        )
+        self.assertTrue(result["behind"])
+        self.assertEqual(pauses, [4.0])
 
     async def test_backlog_probe_counts_are_capped(self):
         policy = retention_policy_from_env({})

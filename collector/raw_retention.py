@@ -41,6 +41,21 @@ on their short budget while retention batches get room to finish; the
 timeout stays bounded so a wedged query still fails the cycle, and the
 failure log names the operation that timed out.
 
+Expiry also prunes the row's raw_payload/raw_transaction to the audit stub
+(see collector/raw_payload_policy.py): an expired row is terminal, nothing
+reads its payload back, and shrinking it before the delete makes the delete
+and the vacuum that follows cheaper on the same disk evidence reads need.
+
+Retention paces itself against that disk (2026-12-16 IO incident: iowait
+30-41%, PAPER evidence reads timing out while retention deleted ~15k
+rows/min, 3.2x the ~4,700/min inflow, at ~85% duty cycle). Rounds now pause
+for as long as they ran (50% duty inside a cycle) and the loop sleeps 15 s
+between behind cycles instead of 5 s, capping sustained outflow near
+7.5k rows/min at the measured batch cost — still ~1.6x inflow, so the
+backlog drains and steady state keeps up, while half the disk bandwidth
+stays available for ingestion and evidence. If batch cost falls (stubbed
+payloads, fewer indexes), the same duty cap lets outflow rise on its own.
+
 'decode_error' rows are still never expired or deleted: they are evidence of
 a decoder bug and need operator review. Their volume is bounded by decoder
 correctness, not by this module; the backlog probe logs old-row counts every
@@ -126,6 +141,13 @@ DISK_ERROR_FREE_GIB = 5.0
 # this is contention headroom, not an expectation. Bounded on purpose: a
 # wedged query fails its cycle within a minute instead of hanging the loop.
 QUERY_TIMEOUT_SECONDS = 60
+# IO pacing (see module docstring): pause between rounds for
+# ROUND_PAUSE_RATIO x the round's own duration, and sleep longer between
+# behind cycles. Duty cycle, not rows/min, is the capped quantity, so
+# outflow scales with how cheap batches become.
+ROUND_PAUSE_RATIO = 1.0
+BEHIND_CYCLE_SLEEP_SECONDS = 15
+CAUGHT_UP_CYCLE_SLEEP_SECONDS = 60
 
 
 class RetentionQueryError(RuntimeError):
@@ -292,7 +314,16 @@ async def _expire_status_batch(
                retry_exhaustion_reason = CASE
                  WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason
                  ELSE $5 END,
-               last_decode_attempt_at = now()
+               last_decode_attempt_at = now(),
+               raw_payload = CASE
+                 WHEN raw.raw_payload ? '_pruned' THEN raw.raw_payload
+                 ELSE jsonb_build_object(
+                   '_pruned', TRUE,
+                   'prune_reason', 'terminal_expired',
+                   'original_bytes', pg_column_size(raw.raw_payload),
+                   'payload_md5', md5(raw.raw_payload::text))
+               END,
+               raw_transaction = NULL
            FROM doomed
            WHERE raw.id = doomed.id
              AND raw.decode_status = $1
@@ -431,15 +462,17 @@ async def delete_expired_terminal_notifications(
 
 async def retention_cycle(
     pool: asyncpg.Pool, policy: RetentionPolicy, *,
-    clock=time.monotonic,
+    clock=time.monotonic, sleep=asyncio.sleep,
 ) -> dict[str, int | bool]:
     """Repeat expire+delete rounds until caught up or the budget is spent.
 
     A round is saturated when any status returned a full batch, meaning more
     old rows are waiting. While saturated the cycle keeps working within the
-    time budget instead of sleeping; the caller sleeps briefly when the
-    cycle ends still behind. Each batch is its own short SKIP LOCKED
-    transaction, so ingestion is never blocked behind retention.
+    time budget, pausing between rounds for ROUND_PAUSE_RATIO x the round's
+    duration so retention holds at most ~50% of disk bandwidth (see module
+    docstring); the pause counts against the cycle budget. Each batch is its
+    own short SKIP LOCKED transaction, so ingestion is never blocked behind
+    retention.
     """
     started = clock()
     expired_total = 0
@@ -448,6 +481,7 @@ async def retention_cycle(
     behind = False
     while True:
         rounds += 1
+        round_started = clock()
         expired, expire_saturated = await _expire_round(
             pool, expiry_seconds=policy.expiry_seconds,
             batch_size=policy.expiry_batch_size,
@@ -458,6 +492,9 @@ async def retention_cycle(
         behind = expire_saturated or delete_saturated
         if not behind:
             break
+        if clock() - started >= policy.cycle_budget_seconds:
+            break
+        await sleep(max(0.0, (clock() - round_started) * ROUND_PAUSE_RATIO))
         if clock() - started >= policy.cycle_budget_seconds:
             break
     return {
@@ -597,7 +634,10 @@ async def retention_loop(pool: asyncpg.Pool) -> None:
                 )
             elif free_gib is not None and free_gib < DISK_WARNING_FREE_GIB:
                 LOG.warning("raw_retention_disk_low free_gib=%.2f", free_gib)
-            await asyncio.sleep(5 if result["behind"] else 60)
+            await asyncio.sleep(
+                BEHIND_CYCLE_SLEEP_SECONDS if result["behind"]
+                else CAUGHT_UP_CYCLE_SLEEP_SECONDS
+            )
         except asyncio.CancelledError:
             raise
         except RetentionQueryError as exc:
