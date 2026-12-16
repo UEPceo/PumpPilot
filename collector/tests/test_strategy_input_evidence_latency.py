@@ -198,3 +198,93 @@ def test_fetch_rows_bounded_concurrency_and_equivalence() -> None:
     assert elapsed < 0.40
     assert timings["prior_count"] >= 40
     assert "evidence_rows" not in timings  # handler-level timing, not row fetch
+
+
+def test_candles_section_is_bounded_index_probes() -> None:
+    # Candles bounded-probe guard. 2026-12-16 slow-section log: candles=4440 ms of total_ms=4509, most
+    # mints past the 15 s budget. DISTINCT ON over the mint's whole snapshot
+    # history (067 is pair-led, no skip scan) plus a mint-led candle scan
+    # heap-fetching interleaved pairs. Now: materialised 30-minute slice
+    # (099 partial covering) and a pair-led covering probe (100).
+    expected = {
+        "099_market_snapshots_recent_pair_index.sql": "idx_market_snapshots_recent_pair",
+        "100_ohlcv_candles_pair_covering_index.sql": "idx_ohlcv_candles_pair_covering",
+    }
+    for migration, index_name in expected.items():
+        assert (ROOT / "migrations" / migration).exists(), migration
+        assert CONCURRENT_INDEX_MIGRATIONS[migration] == index_name
+        sql = (ROOT / "migrations" / migration).read_text(encoding="utf-8")
+        assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in sql
+        assert index_name in sql
+    recent_sql = (ROOT / "migrations" / "099_market_snapshots_recent_pair_index.sql").read_text(encoding="utf-8")
+    assert "(token_mint, observed_at DESC)" in recent_sql
+    assert "INCLUDE (pair_address, liquidity_usd)" in recent_sql
+    assert "WHERE target_is_base = TRUE AND price_usd > 0 AND liquidity_usd > 0" in recent_sql
+    candles_sql = (ROOT / "migrations" / "100_ohlcv_candles_pair_covering_index.sql").read_text(encoding="utf-8")
+    assert "(pair_address, timeframe_seconds, candle_opened_at DESC)" in candles_sql
+    assert "INCLUDE (token_mint, open_usd, high_usd, low_usd, close_usd, volume_usd," in candles_sql
+
+    handler = API.split("async def internal_strategy_input_evidence", 1)[1]
+    handler = handler.split("\nasync def ", 1)[0]
+    assert "WITH recent AS MATERIALIZED" in handler
+    assert "c.pair_address=(SELECT pair_address FROM best_pair)" in handler
+    assert "JOIN best_pair b ON b.pair_address=c.pair_address" not in handler
+    assert "c.candle_opened_at <= now()-interval '60 seconds'" in handler
+    # The standalone OHLCV endpoint shares the bounded best-pair shape.
+    endpoint = API.split("async def internal_ohlcv_candles", 1)[1]
+    endpoint = endpoint.split("\nasync def ", 1)[0]
+    assert "WITH recent AS MATERIALIZED" in endpoint
+    assert "row_number() OVER (PARTITION BY s.pair_address" not in endpoint
+
+
+def test_account_risk_cached_and_coalesced_per_account() -> None:
+    # Second-slowest section (186 ms): recovery re-read every position,
+    # fill and order key per mint although it is identical per account in
+    # a cycle. Coalesce concurrent reads, cache 30 s, never cache failure;
+    # record_entry re-checks live account state at the ledger.
+    import asyncio
+    import uuid
+
+    import collector.api as api
+
+    calls = 0
+
+    async def fake_recover(pool, account_id):
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.02)
+        return {
+            "account": {
+                "account_id": str(account_id), "account_mode": "research",
+                "paused": False, "entries_frozen": False,
+                "max_single_position_fraction": "0.1",
+                "max_aggregate_exposure_fraction": "0.1",
+            },
+            "risk": {
+                "equity_realized_only_sol": "10",
+                "daily_realized_pnl_24h_sol": "0",
+                "risk_fraction": "0.001", "stop_distance_fraction": "0.1",
+                "open_cost_basis_exposure_sol": "0",
+            },
+            "reconciliation": {}, "source": "test",
+        }
+
+    async def run():
+        account_id = uuid.uuid4()
+        results = await asyncio.gather(*(
+            api._account_risk_snapshot(None, account_id) for _ in range(20)
+        ))
+        assert all(data is not None for data, _ in results)
+        again = await api._account_risk_snapshot(None, account_id)
+        assert again[0] is not None
+        return account_id
+
+    original = api.recover_account_snapshot
+    api.recover_account_snapshot = fake_recover
+    try:
+        account_id = asyncio.run(run())
+    finally:
+        api.recover_account_snapshot = original
+        api._account_risk_cache.pop(account_id, None)
+        api._account_risk_inflight.pop(account_id, None)
+    assert calls == 1

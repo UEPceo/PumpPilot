@@ -126,6 +126,37 @@ received-at index oldest-first filtering status and timed out past 60 s per
 cycle on 2026-12-16 once few old terminal rows remained among millions of
 pre-cutoff rows.
 
+## OHLCV candles and market snapshots: no row retention (deliberate)
+
+`collector_ohlcv_candles` (~3.1M rows / 2.5 GB on 2026-12-16) and
+`collector_market_snapshots` (~6.2 GB) grow without a deletion window, and
+that is a reviewed decision, not an oversight:
+
+- **Live strategy reads are short-window** — evidence candles take the
+  newest 120 closed 60 s candles of the best pair from the last 30 minutes
+  of snapshots; candidate discovery counts candles in 30 minutes; the
+  calibration count reads the newest snapshots only. Nothing live needs
+  old rows, and migrations 099/100 make those reads bounded index-only
+  probes regardless of table size, so growth no longer taxes the hot path.
+- **Research consumers read arbitrary history**: `ohlcv_walk_forward`
+  replays candles from an operator-chosen `since` with point-in-time
+  liquidity joins into snapshots, and `market_replay` replays snapshots
+  from an operator-chosen `since`. Deleting old candles/snapshots would
+  silently truncate the evidence those tools exist to measure — the same
+  reason decoded events and PAPER ledger rows are never purged. A
+  retention window here is an evidence-policy decision for the operator,
+  not a performance fix.
+- **Growth is poller-bounded, not inflow-bounded**: rows arrive only for
+  polled candidate pairs at GeckoTerminal/DexScreener cadence, orders of
+  magnitude below raw-notification inflow, and the disk guard below warns
+  long before either table can repeat the raw incident.
+- **First lever if size bites**: neither table's `raw_payload` JSONB is
+  read back anywhere (verified 2026-12-16: insert-only). Stubbing it at
+  insert, mirroring `raw_payload_policy.py`, would cut most of the bytes
+  while keeping every derived column and row. That is still an evidence
+  decision (verbatim provider payloads are lost) and needs its own
+  reviewed change with operator sign-off.
+
 ## Disk guard: warning now, degradation as a deliberate follow-up
 
 The retention loop measures free space on `/` (the Compose deployment shares
