@@ -677,6 +677,89 @@ def test_ladder_buy_failure_does_not_invent_depth(monkeypatch):
     assert calls == [SOL_MINT]
 
 
+def test_ladder_wait_is_bounded_and_background_fetch_populates_cache(monkeypatch):
+    # Regression 2026-12-16/17: the ladder wait was unbounded and held the
+    # cache lock across the fetch, so envelopes queued behind each other's
+    # serialized ladders and every candidate degraded on the daemon's 15 s
+    # client timeout. The wait must expire fail-closed (None) while the
+    # fetch finishes in the background and populates the cache.
+    import time as time_module
+
+    clear_depth_cache()
+    release = {}
+
+    async def slow_ladder(mint, position_lamports):
+        await release["event"].wait()
+        return [{"multiple": 1, "successful": True, "age_ms": 0,
+                 "sell_impact_pct": "0.4", "buy_in_lamports": position_lamports,
+                 "sell_out_lamports": position_lamports}]
+
+    monkeypatch.setattr("collector.sell_depth._fetch_ladder", slow_ladder)
+
+    async def scenario():
+        release["event"] = asyncio.Event()
+        started = time_module.monotonic()
+        result = await quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 10_000, wait_seconds=0.1,
+        )
+        waited = time_module.monotonic() - started
+        assert result is None
+        assert waited < 1.0
+        release["event"].set()
+        await asyncio.sleep(0.05)
+        cached = await quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 10_500, wait_seconds=0.1,
+        )
+        assert cached is not None and cached[0]["multiple"] == 1
+
+    asyncio.run(scenario())
+    clear_depth_cache()
+
+
+def test_ladder_admission_cap_returns_none_instead_of_queueing(monkeypatch):
+    # Provider throughput is one serialized ladder at a time; mints beyond
+    # the in-system cap must fail closed immediately, not queue unbounded.
+    import time as time_module
+
+    clear_depth_cache()
+    release = {}
+
+    async def slow_ladder(mint, position_lamports):
+        await release["event"].wait()
+        return None
+
+    monkeypatch.setattr("collector.sell_depth._fetch_ladder", slow_ladder)
+
+    async def scenario():
+        release["event"] = asyncio.Event()
+        first = asyncio.ensure_future(quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 10_000, wait_seconds=5,
+        ))
+        second = asyncio.ensure_future(quote_sell_depth_ladder(
+            "mint-b", 50_000_000, 10_000, wait_seconds=5,
+        ))
+        await asyncio.sleep(0.05)
+        started = time_module.monotonic()
+        third = await quote_sell_depth_ladder(
+            "mint-c", 50_000_000, 10_000, wait_seconds=5,
+        )
+        assert third is None
+        assert time_module.monotonic() - started < 1.0
+        # Same key coalesces onto the in-flight fetch instead of a new one.
+        same = asyncio.ensure_future(quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 10_000, wait_seconds=5,
+        ))
+        await asyncio.sleep(0.05)
+        assert not same.done()
+        release["event"].set()
+        assert await first is None
+        assert await second is None
+        assert await same is None
+
+    asyncio.run(scenario())
+    clear_depth_cache()
+
+
 # --- Fix #1: provider quorum + measured round-trip cost in execution_data ---
 # The API used to emit neither, so the Rust decoder's fail-closed fallbacks
 # blocked every candidate. These tests pin the fail-closed rules: only
