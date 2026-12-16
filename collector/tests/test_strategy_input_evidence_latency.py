@@ -197,3 +197,4 @@ def test_fetch_rows_bounded_concurrency_and_equivalence() -> None:
     assert pool.peak >= 2
     assert elapsed < 0.40
     assert timings["prior_count"] >= 40
+    assert "evidence_rows" not in timings  # handler-level timing, not row fetch
