@@ -62,6 +62,7 @@ from .pumpswap_quotes import (
 from .raw_retention import (
     pending_expiry_settings_from_env,
     retention_loop,
+    retention_policy_from_env,
     retention_settings_from_env,
 )
 from .migrate import assert_required_schema
@@ -1518,6 +1519,7 @@ def validate_startup_config() -> None:
     validate_jupiter_quote_size_config()
     retention_settings_from_env()
     pending_expiry_settings_from_env()
+    retention_policy_from_env()
     validate_pending_retry_config()
     validate_readonly_config()
     LOG.info("collector startup configuration validated")

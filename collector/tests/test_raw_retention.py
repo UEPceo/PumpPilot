@@ -7,15 +7,20 @@ from contextlib import redirect_stdout
 from unittest.mock import AsyncMock, patch
 
 from collector.raw_retention import (
+    DEFAULT_EXPIRED_RETENTION_HOURS,
+    DEFAULT_FAILED_RETENTION_HOURS,
     DEFAULT_PENDING_EXPIRY_BATCH_SIZE,
     DEFAULT_PENDING_EXPIRY_HOURS,
+    count_old_backlog,
     delete_expired_terminal_notifications,
     expire_stale_pending_notifications,
     main,
     parse_args,
     pending_expiry_settings_from_env,
     pending_expiry_status_list,
+    retention_cycle,
     retention_loop,
+    retention_policy_from_env,
     retention_settings_from_env,
     run_retention_once,
     terminal_status_list,
@@ -26,10 +31,15 @@ class FakeConnection:
     def __init__(self):
         self.calls = []
         self.rows = []
+        self.scalar = 0
 
     async def fetch(self, sql, *args):
         self.calls.append((sql, args))
         return list(self.rows)
+
+    async def fetchval(self, sql, *args):
+        self.calls.append((sql, args))
+        return self.scalar
 
 
 class FakeAcquire:
@@ -58,13 +68,24 @@ class FakePool:
 class RetentionSettingsTests(unittest.TestCase):
     def test_defaults(self):
         seconds, batch = retention_settings_from_env({})
-        self.assertEqual((seconds, batch), (48 * 3600, 500))
+        self.assertEqual((seconds, batch), (48 * 3600, 1000))
         expiry_seconds, expiry_batch = pending_expiry_settings_from_env({})
         self.assertEqual(
             (expiry_seconds, expiry_batch),
             (DEFAULT_PENDING_EXPIRY_HOURS * 3600, DEFAULT_PENDING_EXPIRY_BATCH_SIZE),
         )
-        self.assertEqual(DEFAULT_PENDING_EXPIRY_HOURS, 48)
+        # 2026-12-16 disk incident: 48 h pending + 48 h expired residence and
+        # 250-row single batches could not track ~4,700 rows/min of inflow.
+        self.assertEqual(DEFAULT_PENDING_EXPIRY_HOURS, 24)
+        self.assertEqual(DEFAULT_PENDING_EXPIRY_BATCH_SIZE, 1000)
+        policy = retention_policy_from_env({})
+        self.assertEqual(
+            policy.failed_retention_seconds, DEFAULT_FAILED_RETENTION_HOURS * 3600,
+        )
+        self.assertEqual(
+            policy.expired_retention_seconds, DEFAULT_EXPIRED_RETENTION_HOURS * 3600,
+        )
+        self.assertEqual(policy.cycle_budget_seconds, 30)
 
     def test_env_overrides(self):
         self.assertEqual(
@@ -78,7 +99,7 @@ class RetentionSettingsTests(unittest.TestCase):
     def test_invalid_values_fail_closed(self):
         for env in (
             {"COLLECTOR_PENDING_EXPIRY_HOURS": "not-a-number"},
-            {"COLLECTOR_PENDING_EXPIRY_HOURS": "23"},
+            {"COLLECTOR_PENDING_EXPIRY_HOURS": "5"},
             {"COLLECTOR_PENDING_EXPIRY_HOURS": "337"},
             {"COLLECTOR_PENDING_EXPIRY_BATCH": "0"},
             {"COLLECTOR_PENDING_EXPIRY_BATCH": "5001"},
@@ -86,19 +107,34 @@ class RetentionSettingsTests(unittest.TestCase):
             with self.assertRaises(RuntimeError, msg=str(env)):
                 pending_expiry_settings_from_env(env)
 
+    def test_policy_invalid_values_fail_closed(self):
+        for env in (
+            # Failed evidence keeps a 48 h floor; it is bounded, not erasable.
+            {"COLLECTOR_FAILED_RETENTION_HOURS": "47"},
+            {"COLLECTOR_FAILED_RETENTION_HOURS": "337"},
+            {"COLLECTOR_EXPIRED_RETENTION_HOURS": "0"},
+            {"COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS": "4"},
+            {"COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS": "301"},
+            {"COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS": "soon"},
+        ):
+            with self.assertRaises(RuntimeError, msg=str(env)):
+                retention_policy_from_env(env)
+
 
 class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
     async def test_expire_marks_only_retryable_statuses_older_than_cutoff(self):
         conn = FakeConnection()
         conn.rows = [{"id": 1}, {"id": 2}]
         expired = await expire_stale_pending_notifications(
-            FakePool(conn), expiry_seconds=48 * 3600, batch_size=5000,
+            FakePool(conn), expiry_seconds=24 * 3600, batch_size=5000,
         )
-        self.assertEqual(expired, 2)
-        self.assertEqual(len(conn.calls), 1)
+        # One batch per retryable status.
+        self.assertEqual(expired, 4)
+        self.assertEqual(len(conn.calls), 2)
+        statuses = [args[0] for _sql, args in conn.calls]
+        self.assertEqual(statuses, ["pending", "transaction_unavailable"])
         sql, args = conn.calls[0]
-        self.assertEqual(list(args[0]), ["pending", "transaction_unavailable"])
-        self.assertEqual(args[1], 48 * 3600)
+        self.assertEqual(args[1], 24 * 3600)
         self.assertEqual(args[2], 5000)
         self.assertEqual(args[3], "expired")
         self.assertEqual(args[4], "pending_expired")
@@ -117,9 +153,9 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         conn = FakeConnection()
         conn.rows = [{"id": 9}]
         expired = await expire_stale_pending_notifications(
-            FakePool(conn), expiry_seconds=48 * 3600, batch_size=5000,
+            FakePool(conn), expiry_seconds=24 * 3600, batch_size=5000,
         )
-        self.assertEqual(expired, 1)
+        self.assertEqual(expired, 2)
         sql, _args = conn.calls[0]
         self.assertNotIn("retry_exhausted = FALSE", sql)
         self.assertIn("WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason", sql)
@@ -129,11 +165,11 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         conn = FakeConnection()
         with self.assertRaises(RuntimeError):
             await expire_stale_pending_notifications(
-                FakePool(conn), expiry_seconds=23 * 3600, batch_size=100,
+                FakePool(conn), expiry_seconds=5 * 3600, batch_size=100,
             )
         self.assertEqual(conn.calls, [])
 
-    async def test_expired_rows_are_terminal_for_delete(self):
+    async def test_terminal_delete_covers_every_terminal_status(self):
         self.assertIn("expired", terminal_status_list())
         self.assertEqual(
             pending_expiry_status_list(),
@@ -144,35 +180,111 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         deleted = await delete_expired_terminal_notifications(
             FakePool(conn), retention_seconds=48 * 3600, batch_size=2000,
         )
-        self.assertEqual(deleted, 1)
-        sql, args = conn.calls[0]
-        self.assertEqual(args, (48 * 3600, 2000))
-        self.assertIn("DELETE FROM collector_raw_notifications", sql)
-        self.assertIn("last_decode_attempt_at < now()", sql)
-        self.assertIn("received_at < now()", sql)
-        self.assertIn("FOR UPDATE SKIP LOCKED", sql)
-        self.assertNotIn("'failed_transaction'", sql)
-        self.assertNotIn("'decode_error'", sql)
+        # decoded + no_matching_instruction + failed_transaction + expired.
+        self.assertEqual(deleted, 4)
+        statuses = [args[0] for _sql, args in conn.calls]
+        self.assertEqual(
+            statuses,
+            ["decoded", "no_matching_instruction", "failed_transaction", "expired"],
+        )
+        for sql, _args in conn.calls:
+            self.assertIn("DELETE FROM collector_raw_notifications", sql)
+            self.assertIn("FOR UPDATE SKIP LOCKED", sql)
+            self.assertNotIn("'decode_error'", sql)
+        # Expired rows age from expiry time; the rest from receipt.
+        self.assertIn("last_decode_attempt_at < now()", conn.calls[3][0])
+        self.assertIn("received_at < now()", conn.calls[0][0])
+
+    async def test_terminal_delete_rejects_failed_window_below_floor(self):
+        conn = FakeConnection()
+        with self.assertRaises(RuntimeError):
+            await delete_expired_terminal_notifications(
+                FakePool(conn), retention_seconds=48 * 3600, batch_size=100,
+                failed_retention_seconds=47 * 3600,
+            )
+        self.assertEqual(conn.calls, [])
+
+
+class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cycle_repeats_batches_until_caught_up(self):
+        policy = retention_policy_from_env({
+            "COLLECTOR_PENDING_EXPIRY_BATCH": "2",
+            "COLLECTOR_RAW_RETENTION_BATCH": "2",
+        })
+        conn = FakeConnection()
+        # Every batch returns a full batch twice, then drains.
+        rounds = {"n": 0}
+        real_fetch = conn.fetch
+
+        async def draining_fetch(sql, *args):
+            rounds["n"] += 1
+            # 6 statements per round (2 expire + 4 delete); full for 2 rounds.
+            if rounds["n"] <= 12:
+                return [{"id": 1}, {"id": 2}]
+            return []
+
+        conn.fetch = draining_fetch
+        result = await retention_cycle(FakePool(conn), policy)
+        self.assertEqual(result["rounds"], 3)
+        self.assertFalse(result["behind"])
+        self.assertEqual(result["expired"], 8)
+        self.assertEqual(result["deleted"], 16)
+        self.assertIsNotNone(real_fetch)
+
+    async def test_cycle_stops_at_time_budget_and_reports_behind(self):
+        policy = retention_policy_from_env({
+            "COLLECTOR_PENDING_EXPIRY_BATCH": "1",
+            "COLLECTOR_RAW_RETENTION_BATCH": "1",
+            "COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS": "5",
+        })
+        conn = FakeConnection()
+        conn.rows = [{"id": 1}]  # always a full batch: never caught up
+        ticks = iter([0.0, 0.0, 100.0])
+        result = await retention_cycle(
+            FakePool(conn), policy, clock=lambda: next(ticks, 100.0),
+        )
+        self.assertTrue(result["behind"])
+        self.assertEqual(result["rounds"], 2)
+
+    async def test_backlog_probe_counts_are_capped(self):
+        policy = retention_policy_from_env({})
+        conn = FakeConnection()
+        conn.scalar = 100_001
+        backlog = await count_old_backlog(FakePool(conn), policy)
+        self.assertEqual(
+            backlog,
+            {"old_pending": 100_001, "old_terminal": 100_001, "old_expired": 100_001},
+        )
+        for sql, args in conn.calls:
+            self.assertIn("LIMIT $3", sql)
+            self.assertEqual(args[-1], 100_001)
 
     async def test_retention_loop_expires_before_it_deletes(self):
         order = []
 
         async def fake_expire(pool, **kwargs):
             order.append("expire")
-            return 0
+            return 0, False
 
         async def fake_delete(pool, **kwargs):
             order.append("delete")
-            return 0
+            return 0, False
+
+        async def fake_backlog(pool, policy):
+            return {"old_pending": 0, "old_terminal": 0, "old_expired": 0}
 
         with (
             patch(
-                "collector.raw_retention.expire_stale_pending_notifications",
+                "collector.raw_retention._expire_round",
                 side_effect=fake_expire,
             ),
             patch(
-                "collector.raw_retention.delete_expired_terminal_notifications",
+                "collector.raw_retention._delete_round",
                 side_effect=fake_delete,
+            ),
+            patch(
+                "collector.raw_retention.count_old_backlog",
+                side_effect=fake_backlog,
             ),
             patch("collector.raw_retention.asyncio.sleep", new=AsyncMock(
                 side_effect=asyncio.CancelledError(),
@@ -210,7 +322,8 @@ class RetentionCliTests(unittest.IsolatedAsyncioTestCase):
         ) as create_pool:
             result = await run_retention_once("postgresql://db/test")
         create_pool.assert_awaited_once()
-        self.assertEqual(result, {"expired": 1, "deleted": 1})
+        # 2 expiry statuses + 4 delete statuses, one row each, one round.
+        self.assertEqual(result, {"expired": 2, "deleted": 4})
         self.assertTrue(pool.closed)
         statements = [sql for sql, _ in conn.calls]
         self.assertTrue(any("decode_status = $4" in sql for sql in statements))
@@ -219,7 +332,7 @@ class RetentionCliTests(unittest.IsolatedAsyncioTestCase):
 
     def test_main_prints_counts_as_json(self):
         conn = FakeConnection()
-        conn.rows = [{"id": 1}, {"id": 2}]
+        conn.rows = [{"id": 1}]
         pool = FakePool(conn)
         env = {"DATABASE_URL": "postgresql://db/test"}
         with (
@@ -231,7 +344,7 @@ class RetentionCliTests(unittest.IsolatedAsyncioTestCase):
             redirect_stdout(io.StringIO()) as out,
         ):
             self.assertEqual(main([]), 0)
-        self.assertEqual(json.loads(out.getvalue()), {"deleted": 2, "expired": 2})
+        self.assertEqual(json.loads(out.getvalue()), {"deleted": 4, "expired": 2})
 
 
 if __name__ == "__main__":
