@@ -68,6 +68,20 @@ EVIDENCE_DB_SLOTS_KEY = web.AppKey("evidence_db_slots", asyncio.Semaphore)
 # queue, ledger writes and sell-depth on the same pool.
 EVIDENCE_DB_SLOTS = 8
 EVIDENCE_SLOW_LOG_MS = 3000
+# The daemon's internal-read deadline is 15 s per mint. The sell-depth
+# ladder (five paced Jupiter requests, serialized globally) is the only
+# envelope section that can legitimately take ~11 s, so it gets whatever
+# of a 13.5 s envelope budget the database sections did not use, and
+# returns missing depth (fail-closed) instead of hanging the envelope.
+# Before this bound existed the ladder wait was untimed and unlogged:
+# envelopes queued behind each other's ladders and every candidate
+# degraded on client timeout with no slow-section log (2026-12-16/17).
+EVIDENCE_ENVELOPE_BUDGET_SECONDS = 13.5
+EVIDENCE_SECTIONS = (
+    "auth", "launch", "market", "checkpoint", "graph", "candles",
+    "authority", "holder", "cohort", "route_quote", "feeds",
+    "account_risk", "launch_flow", "evidence_rows", "sell_depth",
+)
 
 LOG = logging.getLogger(__name__)
 
@@ -3628,8 +3642,11 @@ async def _account_risk_snapshot_uncached(pool, account_id):
 
 async def internal_strategy_input_evidence(request: web.Request) -> web.Response:
     """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
+    evidence_started = time.monotonic()
+    timings: dict[str, int] = {}
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
+    timings["auth"] = round((time.monotonic() - evidence_started) * 1000)
     mint = request.match_info.get("mint", "")
     if not 32 <= len(mint) <= 44 or any(
         char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -3647,8 +3664,6 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         raise web.HTTPBadRequest(text="valid account_id query parameter required")
     pool = request.app[POOL_KEY]
     slots = request.app[EVIDENCE_DB_SLOTS_KEY]
-    timings: dict[str, int] = {}
-    evidence_started = time.monotonic()
     async with pool.acquire() as conn:
         paper_account = await conn.fetchrow(
             "SELECT account_id FROM paper_accounts WHERE account_id=$1",
@@ -3936,13 +3951,6 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         _evidence_section(pool, slots, timings, "launch_flow", _sec_launch_flow),
         _evidence_rows_timed(),
     )
-    evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
-    if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
-        LOG.warning(
-            "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s",
-            mint[:8], evidence_total_ms,
-            " ".join(f"{k}={v}" for k, v in sorted(timings.items(), key=lambda kv: -kv[1])),
-        )
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
@@ -4310,13 +4318,25 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     }
     position_lamports = intended_position_lamports(account_risk_data)
     sell_depth_quotes = None
+    sell_depth_started = time.monotonic()
     if position_lamports is not None:
+        # Bounded wait: whatever of the envelope budget the database
+        # sections left. Missing depth is fail-closed (ratio None);
+        # queueing unbounded behind other mints' serialized ladders
+        # degraded every candidate on the daemon's client timeout.
+        wait_seconds = max(
+            0.0,
+            EVIDENCE_ENVELOPE_BUDGET_SECONDS - (sell_depth_started - evidence_started),
+        )
         try:
-            sell_depth_quotes = await quote_sell_depth_ladder(mint, position_lamports, now_ms)
+            sell_depth_quotes = await quote_sell_depth_ladder(
+                mint, position_lamports, now_ms, wait_seconds=wait_seconds,
+            )
         except asyncio.CancelledError:
             raise
         except Exception:
             sell_depth_quotes = None
+    timings["sell_depth"] = round((time.monotonic() - sell_depth_started) * 1000)
     evidence_fields = compute_strategy_evidence(build_evidence_input(
         now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
         authority_rows=authority_rows, authority_quorum=authority_data is not None,
@@ -4361,6 +4381,18 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # component observed_at_ms values keep the earlier evidence-collection
     # time; they are honestly older and are allowed 120 s.
     generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+
+    # Slow-envelope attribution at the end of the handler, after the
+    # sell-depth ladder: the previous log sat before the ladder, so the
+    # section that actually hung envelopes never appeared in it.
+    evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
+    if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
+        LOG.warning(
+            "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s pending=%s",
+            mint[:8], evidence_total_ms,
+            " ".join(f"{k}={v}" for k, v in sorted(timings.items(), key=lambda kv: -kv[1])),
+            ",".join(name for name in EVIDENCE_SECTIONS if name not in timings) or "-",
+        )
 
     return web.json_response({
         "schema_version": 1,

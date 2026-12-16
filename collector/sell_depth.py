@@ -37,13 +37,32 @@ MIN_SUCCESSFUL_SIZES = 2
 # than the time those spaced calls actually need.
 DEPTH_BATCH_MAX_MS = 15_000
 CACHE_TTL_MS = 10_000
+# A ladder is five paced Jupiter requests: at the keyless 2.1 s interval it
+# needs ~10.5 s of pacing alone, and JUPITER_PAIR_LOCK serializes ladders
+# globally, so provider throughput is roughly one mint per ladder duration
+# no matter how many envelopes ask. The evidence handler used to await the
+# ladder unbounded while holding the cache lock across the whole fetch:
+# with 20 candidates per daemon cycle at concurrency 4, envelopes queued
+# behind each other's ladders, blew the daemon's 15 s client budget, and
+# degraded every candidate (prefetch ~77 s/cycle, 2026-12-16/17). Depth
+# evidence is fail-closed when missing (ratio None blocks entry), so the
+# wait is bounded instead: at most MAX_LADDERS_IN_SYSTEM fetches exist at
+# once (one running, one queued on the pair lock), further mints return
+# None immediately, and a waiter that hits its deadline leaves the fetch
+# running in the background to populate the cache. Nothing is inferred;
+# a mint either has fresh quoted depth or it does not.
+MAX_LADDERS_IN_SYSTEM = 2
+LADDER_FETCH_TIMEOUT_SECONDS = 25.0
+DEFAULT_LADDER_WAIT_SECONDS = 12.0
 
 _cache: dict[tuple, tuple[int, list | None]] = {}
 _cache_lock = asyncio.Lock()
+_inflight: dict[tuple, asyncio.Task] = {}
 
 
 def clear_depth_cache() -> None:
     _cache.clear()
+    _inflight.clear()
 
 
 def intended_position_lamports(risk: dict | None) -> int | None:
@@ -148,40 +167,83 @@ def _quote_view(multiple: int, sell: dict | None, position_lamports: int, age_ms
     }
 
 
-async def quote_sell_depth_ladder(mint: str, position_lamports: int, now_ms: int) -> list | None:
-    """Quote 1x/2x/3x/5x sells. Cache a mint+size for a short TTL. Fail closed."""
+def _cached_ladder(key: tuple, now_ms: int) -> tuple[bool, list | None]:
+    """(hit, payload) for a fresh cache entry; caller holds _cache_lock."""
+    cached = _cache.get(key)
+    if cached is None:
+        return False, None
+    stored_ms, payload = cached
+    age = now_ms - stored_ms
+    if not 0 <= age <= CACHE_TTL_MS:
+        return False, None
+    if payload is None:
+        return True, None
+    aged = [
+        {**quote, "age_ms": int(quote.get("age_ms") or 0) + age}
+        if quote.get("successful") else quote
+        for quote in payload
+    ]
+    if any(
+        quote.get("successful") and int(quote.get("age_ms") or 0) > DEPTH_BATCH_MAX_MS
+        for quote in aged
+    ):
+        return False, None
+    return True, aged
+
+
+async def _run_ladder(key: tuple, mint: str, position_lamports: int, now_ms: int) -> list | None:
+    try:
+        payload = await asyncio.wait_for(
+            _fetch_ladder(mint, position_lamports),
+            timeout=LADDER_FETCH_TIMEOUT_SECONDS,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        LOG.warning("sell depth ladder failed error_type=%s", type(exc).__name__)
+        payload = None
+    async with _cache_lock:
+        _cache[key] = (now_ms, payload)
+        _inflight.pop(key, None)
+    return payload
+
+
+async def quote_sell_depth_ladder(
+    mint: str, position_lamports: int, now_ms: int,
+    *, wait_seconds: float = DEFAULT_LADDER_WAIT_SECONDS,
+) -> list | None:
+    """Quote 1x/2x/3x/5x sells. Cache a mint+size for a short TTL. Fail closed.
+
+    The wait is bounded by ``wait_seconds`` and by admission: when
+    MAX_LADDERS_IN_SYSTEM fetches already exist for other mints this
+    returns None immediately instead of queueing behind serialized
+    ladders. A fetch that outlives its waiter keeps running in the
+    background and populates the cache; missing depth stays missing
+    (ratio None), never inferred.
+    """
     if not isinstance(mint, str) or not mint or not isinstance(position_lamports, int) or position_lamports <= 0:
         return None
     if isinstance(now_ms, bool) or not isinstance(now_ms, int):
         return None
     key = (mint, position_lamports)
     async with _cache_lock:
-        cached = _cache.get(key)
-        if cached is not None:
-            stored_ms, payload = cached
-            age = now_ms - stored_ms
-            if 0 <= age <= CACHE_TTL_MS and payload is None:
+        hit, payload = _cached_ladder(key, now_ms)
+        if hit:
+            return payload
+        task = _inflight.get(key)
+        if task is None:
+            if len(_inflight) >= MAX_LADDERS_IN_SYSTEM:
                 return None
-            if 0 <= age <= CACHE_TTL_MS and payload is not None:
-                aged = [
-                    {**quote, "age_ms": int(quote.get("age_ms") or 0) + age}
-                    if quote.get("successful") else quote
-                    for quote in payload
-                ]
-                if not any(
-                    quote.get("successful") and int(quote.get("age_ms") or 0) > DEPTH_BATCH_MAX_MS
-                    for quote in aged
-                ):
-                    return aged
-        try:
-            payload = await _fetch_ladder(mint, position_lamports)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            LOG.warning("sell depth ladder failed error_type=%s", type(exc).__name__)
-            payload = None
-        _cache[key] = (now_ms, payload)
-        return payload
+            task = asyncio.ensure_future(
+                _run_ladder(key, mint, position_lamports, now_ms)
+            )
+            _inflight[key] = task
+    if wait_seconds <= 0:
+        return None
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=wait_seconds)
+    except (asyncio.TimeoutError, TimeoutError):
+        return None
 
 
 async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:

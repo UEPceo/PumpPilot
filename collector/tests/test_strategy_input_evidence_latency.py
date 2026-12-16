@@ -115,6 +115,20 @@ def test_evidence_handler_parallel_bounded_and_timed() -> None:
     assert "pool=pool, db_slots=slots, timings=timings" in handler
     assert "strategy_input_evidence_slow" in handler
     assert "EVIDENCE_SLOW_LOG_MS" in handler
+    # 2026-12-16/17 root cause: the sell-depth ladder (five paced Jupiter
+    # requests, serialized globally) was awaited unbounded after the slow
+    # log and outside timings, so envelopes queued behind each other's
+    # ladders and degraded on the daemon's 15 s client timeout invisibly.
+    # The wait is now budgeted from the envelope start, timed as its own
+    # section, and the slow log sits after it with pending sections.
+    assert 'timings["auth"]' in handler
+    assert 'timings["sell_depth"]' in handler
+    assert "EVIDENCE_ENVELOPE_BUDGET_SECONDS" in handler
+    assert "wait_seconds=wait_seconds" in handler
+    assert handler.index("quote_sell_depth_ladder") < handler.index(
+        "strategy_input_evidence_slow"
+    )
+    assert "pending=%s" in handler
     # account validation fails fast, before the heavy sections
     assert handler.index("requested_account_id = uuid.UUID") < handler.index("_sec_launch")
     assert "asyncio.gather(" in EVIDENCE
