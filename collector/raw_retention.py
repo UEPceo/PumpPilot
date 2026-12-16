@@ -25,6 +25,10 @@ Queries run per status (``decode_status = $1``) so the
 ``(decode_status, received_at)`` index (migration 083) serves each batch
 directly; the previous ``ANY(...)``/``OR`` shapes could not use the partial
 pending index under generic plans and scanned oldest-first filtering status.
+The backlog probe learned the same lesson separately on 2026-12-16: its
+``ANY(...)`` shape scanned the received-at index filtering status and timed
+out past 60 s per cycle after the cleanup, so it now probes per status too
+(see ``_probe_old_rows``).
 
 Every retention query carries its own explicit timeout
 (``QUERY_TIMEOUT_SECONDS``). The loop shares the worker pool, whose
@@ -464,59 +468,77 @@ async def retention_cycle(
     }
 
 
+async def _probe_old_rows(
+    conn: asyncpg.Connection, *, name: str, statuses: tuple[str, ...],
+    window_seconds: int, cap: int, age_column: str = "received_at",
+) -> int:
+    """Capped count of old rows across ``statuses``, probed per status.
+
+    Each status is probed with an equality predicate
+    (``decode_status = $1 AND <age_column> < cutoff``) so the
+    ``(decode_status, received_at)`` index (migration 083) serves the probe
+    directly. The previous ``decode_status = ANY(...)`` shape did not: on
+    2026-12-16, after the disk-incident cleanup left few old terminal rows
+    among millions of pre-cutoff rows, EXPLAIN on the VPS showed the
+    planner scanning ``idx_collector_raw_received_at`` oldest-first and
+    filtering status with heap fetches, and the probe timed out past 60 s
+    every cycle even though expiry/delete batches completed. Per-status
+    equality keeps each probe inside one index range; counts sum under the
+    same global cap and probing stops as soon as the cap is reached, so a
+    return of ``cap + 1`` still means "at least that many".
+    """
+    total = 0
+    for status in statuses:
+        remaining = cap + 1 - total
+        if remaining <= 0:
+            break
+        try:
+            value = await conn.fetchval(
+                f"""SELECT count(*) FROM (
+                     SELECT 1 FROM collector_raw_notifications
+                     WHERE decode_status = $1
+                       AND {age_column} < now() - ($2::int * interval '1 second')
+                     LIMIT $3
+                   ) AS capped""",
+                status, window_seconds, remaining,
+                timeout=QUERY_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise RetentionQueryError(f"backlog:{name}") from exc
+        total += int(value or 0)
+    return min(total, cap + 1)
+
+
 async def count_old_backlog(
     pool: asyncpg.Pool, policy: RetentionPolicy, *, cap: int = BACKLOG_PROBE_CAP,
 ) -> dict[str, int]:
     """Bounded count of rows already past their expiry/retention window.
 
     Each count stops at ``cap + 1`` rows so the probe stays cheap on a huge
-    table; a value of ``cap + 1`` means "at least that many".
+    table; a value of ``cap + 1`` means "at least that many". Probes run
+    per status with equality predicates (see ``_probe_old_rows``) so the
+    migration-083 index serves them instead of an oldest-first scan.
     """
-    probes = {
-        "old_pending": (
-            """SELECT count(*) FROM (
-                 SELECT 1 FROM collector_raw_notifications
-                 WHERE decode_status = ANY($1::text[])
-                   AND received_at < now() - ($2::int * interval '1 second')
-                 LIMIT $3
-               ) AS capped""",
-            (pending_expiry_status_list(), policy.expiry_seconds, cap + 1),
-        ),
-        "old_terminal": (
-            """SELECT count(*) FROM (
-                 SELECT 1 FROM collector_raw_notifications
-                 WHERE decode_status = ANY($1::text[])
-                   AND received_at < now() - ($2::int * interval '1 second')
-                 LIMIT $3
-               ) AS capped""",
-            (
-                [*RECEIVED_AT_DELETE_STATUSES, FAILED_DECODE_STATUS],
-                min(policy.retention_seconds, policy.failed_retention_seconds),
-                cap + 1,
-            ),
-        ),
-        "old_expired": (
-            """SELECT count(*) FROM (
-                 SELECT 1 FROM collector_raw_notifications
-                 WHERE decode_status = $1
-                   AND last_decode_attempt_at < now() - ($2::int * interval '1 second')
-                 LIMIT $3
-               ) AS capped""",
-            (EXPIRED_DECODE_STATUS, policy.expired_retention_seconds, cap + 1),
-        ),
-    }
+    probes = (
+        ("old_pending", PENDING_EXPIRY_STATUSES, policy.expiry_seconds,
+         "received_at"),
+        ("old_terminal",
+         (*RECEIVED_AT_DELETE_STATUSES, FAILED_DECODE_STATUS),
+         min(policy.retention_seconds, policy.failed_retention_seconds),
+         "received_at"),
+        ("old_expired", (EXPIRED_DECODE_STATUS,),
+         policy.expired_retention_seconds, "last_decode_attempt_at"),
+    )
     counts: dict[str, int] = {}
     async with pool.acquire() as conn:
-        for name, (sql, args) in probes.items():
-            try:
-                value = await conn.fetchval(
-                    sql, *args, timeout=QUERY_TIMEOUT_SECONDS,
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                raise RetentionQueryError(f"backlog:{name}") from exc
-            counts[name] = int(value or 0)
+        for name, statuses, window_seconds, age_column in probes:
+            counts[name] = await _probe_old_rows(
+                conn, name=name, statuses=statuses,
+                window_seconds=window_seconds, cap=cap,
+                age_column=age_column,
+            )
     return counts
 
 
