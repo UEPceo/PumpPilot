@@ -69,7 +69,13 @@ behind flag, capped old-row backlog counts and free disk GiB, and warns when
 the old-row backlog exceeds 10,000 rows or free disk drops below 10 GiB
 (error below 5 GiB). Watch those lines after deployment: `behind=true`
 persisting across cycles means outflow still cannot track inflow and windows
-or batch sizes need tightening, not operator cleanup.
+or batch sizes need tightening, not operator cleanup. Retention statements
+carry their own 60 s per-query timeout: the loop shares the worker pool
+(`command_timeout=10`, sized for hot ingest/decode), and on 2026-12-16 that
+10 s budget aborted every cycle under contention before anything expired or
+deleted. A failed cycle logs `raw_retention_cycle_failed operation=...`
+naming the statement that failed (`expire:<status>`, `delete:<status>` or
+`backlog:<probe>`).
 
 ## Disk guard: warning now, degradation as a deliberate follow-up
 

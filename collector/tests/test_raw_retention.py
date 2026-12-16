@@ -11,6 +11,8 @@ from collector.raw_retention import (
     DEFAULT_FAILED_RETENTION_HOURS,
     DEFAULT_PENDING_EXPIRY_BATCH_SIZE,
     DEFAULT_PENDING_EXPIRY_HOURS,
+    QUERY_TIMEOUT_SECONDS,
+    RetentionQueryError,
     count_old_backlog,
     delete_expired_terminal_notifications,
     expire_stale_pending_notifications,
@@ -30,15 +32,18 @@ from collector.raw_retention import (
 class FakeConnection:
     def __init__(self):
         self.calls = []
+        self.timeouts = []
         self.rows = []
         self.scalar = 0
 
-    async def fetch(self, sql, *args):
+    async def fetch(self, sql, *args, timeout=None):
         self.calls.append((sql, args))
+        self.timeouts.append(timeout)
         return list(self.rows)
 
-    async def fetchval(self, sql, *args):
+    async def fetchval(self, sql, *args, timeout=None):
         self.calls.append((sql, args))
+        self.timeouts.append(timeout)
         return self.scalar
 
 
@@ -216,7 +221,7 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
         rounds = {"n": 0}
         real_fetch = conn.fetch
 
-        async def draining_fetch(sql, *args):
+        async def draining_fetch(sql, *args, timeout=None):
             rounds["n"] += 1
             # 6 statements per round (2 expire + 4 delete); full for 2 rounds.
             if rounds["n"] <= 12:
@@ -293,6 +298,96 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(asyncio.CancelledError):
                 await retention_loop(FakePool(FakeConnection()))
         self.assertEqual(order, ["expire", "delete"])
+
+
+class RetentionQueryTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    """2026-12-16 production: the shared worker pool's command_timeout=10
+    aborted every retention cycle under ingest/decode contention, so no
+    cycle ever completed. Retention statements must carry their own
+    explicit timeout, and failures must name the operation."""
+
+    async def test_every_statement_carries_the_retention_timeout(self):
+        policy = retention_policy_from_env({})
+        conn = FakeConnection()
+        conn.rows = []
+        await retention_cycle(FakePool(conn), policy)
+        await count_old_backlog(FakePool(conn), policy)
+        # 2 expire + 4 delete + 3 backlog probes, all with the override.
+        self.assertEqual(len(conn.timeouts), 9)
+        self.assertEqual(set(conn.timeouts), {QUERY_TIMEOUT_SECONDS})
+        self.assertGreater(QUERY_TIMEOUT_SECONDS, 10)
+
+    async def test_expire_timeout_names_the_operation(self):
+        conn = FakeConnection()
+
+        async def timing_out_fetch(sql, *args, timeout=None):
+            raise TimeoutError()
+
+        conn.fetch = timing_out_fetch
+        with self.assertRaises(RetentionQueryError) as caught:
+            await expire_stale_pending_notifications(
+                FakePool(conn), expiry_seconds=24 * 3600, batch_size=1000,
+            )
+        self.assertEqual(caught.exception.operation, "expire:pending")
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+
+    async def test_delete_timeout_names_the_status(self):
+        conn = FakeConnection()
+        calls = {"n": 0}
+
+        async def fail_on_failed_status(sql, *args, timeout=None):
+            calls["n"] += 1
+            if args[0] == "failed_transaction":
+                raise TimeoutError()
+            return []
+
+        conn.fetch = fail_on_failed_status
+        with self.assertRaises(RetentionQueryError) as caught:
+            await delete_expired_terminal_notifications(
+                FakePool(conn), retention_seconds=48 * 3600, batch_size=1000,
+            )
+        self.assertEqual(
+            caught.exception.operation, "delete:failed_transaction",
+        )
+
+    async def test_backlog_probe_timeout_names_the_probe(self):
+        policy = retention_policy_from_env({})
+        conn = FakeConnection()
+
+        async def timing_out_fetchval(sql, *args, timeout=None):
+            raise TimeoutError()
+
+        conn.fetchval = timing_out_fetchval
+        with self.assertRaises(RetentionQueryError) as caught:
+            await count_old_backlog(FakePool(conn), policy)
+        self.assertEqual(caught.exception.operation, "backlog:old_pending")
+
+    async def test_loop_failure_log_names_the_operation(self):
+        async def failing_cycle(pool, policy):
+            error = RetentionQueryError("delete:failed_transaction")
+            raise error from TimeoutError()
+
+        with (
+            patch(
+                "collector.raw_retention.retention_cycle",
+                side_effect=failing_cycle,
+            ),
+            patch("collector.raw_retention.asyncio.sleep", new=AsyncMock(
+                side_effect=asyncio.CancelledError(),
+            )),
+            self.assertLogs("pumppilot.raw_retention", level="WARNING") as logs,
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await retention_loop(FakePool(FakeConnection()))
+        self.assertTrue(
+            any(
+                "raw_retention_cycle_failed" in line
+                and "operation=delete:failed_transaction" in line
+                and "error=TimeoutError" in line
+                for line in logs.output
+            ),
+            logs.output,
+        )
 
 
 class RetentionCliTests(unittest.IsolatedAsyncioTestCase):

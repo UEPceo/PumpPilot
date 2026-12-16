@@ -26,6 +26,17 @@ Queries run per status (``decode_status = $1``) so the
 directly; the previous ``ANY(...)``/``OR`` shapes could not use the partial
 pending index under generic plans and scanned oldest-first filtering status.
 
+Every retention query carries its own explicit timeout
+(``QUERY_TIMEOUT_SECONDS``). The loop shares the worker pool, whose
+``command_timeout=10`` suits hot ingest/decode statements but killed every
+retention cycle in production on 2026-12-16: a 1,000-row batch on the
+4.6M-row table under ingest+decode contention takes longer than 10 s, so
+the cycle aborted whole and nothing expired or deleted. asyncpg lets a
+per-query ``timeout`` override the pool default, which keeps the hot paths
+on their short budget while retention batches get room to finish; the
+timeout stays bounded so a wedged query still fails the cycle, and the
+failure log names the operation that timed out.
+
 'decode_error' rows are still never expired or deleted: they are evidence of
 a decoder bug and need operator review. Their volume is bounded by decoder
 correctness, not by this module; the backlog probe logs old-row counts every
@@ -105,6 +116,25 @@ BACKLOG_PROBE_CAP = 100_000
 BACKLOG_WARNING_ROWS = 10_000
 DISK_WARNING_FREE_GIB = 10.0
 DISK_ERROR_FREE_GIB = 5.0
+# Per-query timeout for retention statements, overriding the shared worker
+# pool's command_timeout=10 (see module docstring). 60 s matches the
+# standalone CLI pool below; an unloaded batch measured ~1 s on the VPS, so
+# this is contention headroom, not an expectation. Bounded on purpose: a
+# wedged query fails its cycle within a minute instead of hanging the loop.
+QUERY_TIMEOUT_SECONDS = 60
+
+
+class RetentionQueryError(RuntimeError):
+    """A retention statement failed; ``operation`` names which one.
+
+    The loop logs the operation so a timeout says whether expiry, a delete
+    status or the backlog probe is the one losing to contention, instead of
+    a bare exception type.
+    """
+
+    def __init__(self, operation: str) -> None:
+        super().__init__(f"raw_retention_query_failed operation={operation}")
+        self.operation = operation
 
 
 @dataclass(frozen=True)
@@ -222,10 +252,28 @@ def pending_expiry_status_list() -> list[str]:
     return list(PENDING_EXPIRY_STATUSES)
 
 
+async def _fetch_batch(
+    conn: asyncpg.Connection, operation: str, sql: str, *args: object,
+) -> list:
+    """Run one retention statement with the retention query timeout.
+
+    The explicit timeout overrides the shared pool's command_timeout; any
+    failure is re-raised as RetentionQueryError naming the operation.
+    Cancellation is never wrapped.
+    """
+    try:
+        return await conn.fetch(sql, *args, timeout=QUERY_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise RetentionQueryError(operation) from exc
+
+
 async def _expire_status_batch(
     conn: asyncpg.Connection, *, status: str, expiry_seconds: int, batch_size: int,
 ) -> int:
-    rows = await conn.fetch(
+    rows = await _fetch_batch(
+        conn, f"expire:{status}",
         """WITH doomed AS (
              SELECT id FROM collector_raw_notifications
              WHERE decode_status = $1
@@ -295,7 +343,8 @@ async def _delete_status_batch(
     batch_size: int, by_expiry_time: bool = False,
 ) -> int:
     age_column = "last_decode_attempt_at" if by_expiry_time else "received_at"
-    rows = await conn.fetch(
+    rows = await _fetch_batch(
+        conn, f"delete:{status}",
         f"""WITH doomed AS (
              SELECT id FROM collector_raw_notifications
              WHERE decode_status = $1
@@ -459,7 +508,15 @@ async def count_old_backlog(
     counts: dict[str, int] = {}
     async with pool.acquire() as conn:
         for name, (sql, args) in probes.items():
-            counts[name] = int(await conn.fetchval(sql, *args) or 0)
+            try:
+                value = await conn.fetchval(
+                    sql, *args, timeout=QUERY_TIMEOUT_SECONDS,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                raise RetentionQueryError(f"backlog:{name}") from exc
+            counts[name] = int(value or 0)
     return counts
 
 
@@ -521,6 +578,14 @@ async def retention_loop(pool: asyncpg.Pool) -> None:
             await asyncio.sleep(5 if result["behind"] else 60)
         except asyncio.CancelledError:
             raise
+        except RetentionQueryError as exc:
+            cause = exc.__cause__
+            LOG.warning(
+                "raw_retention_cycle_failed operation=%s error=%s",
+                exc.operation,
+                type(cause).__name__ if cause is not None else "unknown",
+            )
+            await asyncio.sleep(60)
         except Exception as exc:
             LOG.warning("raw_retention_cycle_failed error=%s", type(exc).__name__)
             await asyncio.sleep(60)
@@ -544,7 +609,8 @@ async def run_retention_once(database_url: str) -> dict[str, int]:
     """Run a single bounded adaptive cycle. Returns row counts."""
     policy = retention_policy_from_env()
     pool = await asyncpg.create_pool(
-        database_url, min_size=1, max_size=2, command_timeout=60,
+        database_url, min_size=1, max_size=2,
+        command_timeout=QUERY_TIMEOUT_SECONDS,
     )
     try:
         result = await retention_cycle(pool, policy)
