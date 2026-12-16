@@ -27,8 +27,42 @@ class CalibrationStatusTests(unittest.TestCase):
     def test_count_query_is_capped_and_filters_the_configured_pair(self):
         self.assertIn("LIMIT $3", COUNT_SQL)
         self.assertIn("LIMIT $4", COUNT_SQL)
-        self.assertIn("provider_id = ANY($2::text[])", COUNT_SQL)
+        self.assertIn("LIMIT $5", COUNT_SQL)
+        self.assertIn("LIMIT $6", COUNT_SQL)
         self.assertIn("provider_quorum IS TRUE", COUNT_SQL)
+
+    def test_dual_provider_is_two_exists_probes_not_a_correlated_count(self):
+        # COUNT(DISTINCT provider_id) per event with no ordering took 19.3 s
+        # on the VPS against the 3 s budget (2026-12-16), so ready could
+        # never become true. Both configured providers must be probed
+        # explicitly; that is exactly distinct=2 over the configured pair.
+        self.assertNotIn("COUNT(DISTINCT", COUNT_SQL)
+        self.assertEqual(COUNT_SQL.count("s.provider_id = ($2::text[])[1]"), 2)
+        self.assertEqual(COUNT_SQL.count("s.provider_id = ($2::text[])[2]"), 2)
+
+    def test_counts_scan_newest_first_so_the_cap_is_reached_early(self):
+        self.assertEqual(COUNT_SQL.count("ORDER BY e.observed_at DESC"), 2)
+        self.assertEqual(COUNT_SQL.count("ORDER BY observed_at DESC"), 2)
+        self.assertEqual(COUNT_SQL.count("observed_at >= $1"), 4)
+
+    def test_calibration_indexes_are_registered_concurrent_migrations(self):
+        collector = Path(__file__).resolve().parents[1]
+        runner = collector.joinpath("migrate.py").read_text(encoding="utf-8")
+        for name, index in (
+            ("084_decoded_event_sources_dual_provider_index.sql",
+             "idx_decoded_event_sources_dual_provider"),
+            ("085_decoded_events_observed_covering_index.sql",
+             "idx_decoded_events_observed_covering"),
+            ("086_curve_quotes_quorum_observed_index.sql",
+             "idx_curve_quotes_quorum_observed"),
+            ("087_market_snapshots_observed_index.sql",
+             "idx_market_snapshots_observed"),
+        ):
+            self.assertIn(f'"{name}": "{index}"', runner)
+            sql = collector.joinpath("migrations", name).read_text(
+                encoding="utf-8")
+            self.assertIn("CREATE INDEX CONCURRENTLY", sql)
+            self.assertIn(index, sql)
 
     def test_api_service_receives_provider_ids_without_rpc_secrets(self):
         compose = Path(__file__).resolve().parents[2].joinpath(

@@ -3,6 +3,17 @@
 The paper runtime reads this endpoint on a short timeout. A missing provider
 pair or a count that cannot finish must return ready=false. It must not scan
 until the client disconnects.
+
+Each count is capped at requirement+1 and scans newest-first so the cap is
+reached from recent rows, where dual-provider coverage is densest, instead of
+walking the whole window from ``started_at``. The previous form ran a
+correlated ``COUNT(DISTINCT provider_id)`` subquery per decoded event with no
+ordering; on the VPS (2026-12-16) the first count alone took 19.3 s against
+the 3 s budget, so ``ready`` could never become true however much evidence
+existed. Dual-provider membership is now two ``EXISTS`` probes, one per
+configured provider (``($2::text[])[1]`` / ``($2::text[])[2]``), which is exactly the old
+``COUNT(DISTINCT ...) = 2`` over the configured pair. Covering indexes from
+migrations 084-087 let every probe and scan run index-only.
 """
 from __future__ import annotations
 
@@ -12,13 +23,21 @@ SELECT
      SELECT 1
      FROM collector_decoded_events e
      WHERE e.observed_at >= $1
-       AND (
-         SELECT COUNT(DISTINCT s.provider_id)
+       AND EXISTS (
+         SELECT 1
          FROM collector_decoded_event_sources s
          WHERE s.signature=e.signature AND s.event_index=e.event_index
            AND s.program_id=e.program_id AND s.slot=e.slot
-           AND s.provider_id = ANY($2::text[])
-       ) = 2
+           AND s.provider_id = ($2::text[])[1]
+       )
+       AND EXISTS (
+         SELECT 1
+         FROM collector_decoded_event_sources s
+         WHERE s.signature=e.signature AND s.event_index=e.event_index
+           AND s.program_id=e.program_id AND s.slot=e.slot
+           AND s.provider_id = ($2::text[])[2]
+       )
+     ORDER BY e.observed_at DESC
      LIMIT $3
   ) decoded_cap) AS decoded_events,
   (SELECT count(*) FROM (
@@ -28,25 +47,41 @@ SELECT
        AND EXISTS (
          SELECT 1
          FROM collector_decoded_events de
-         JOIN collector_decoded_event_sources s
-           ON s.signature=de.signature AND s.event_index=de.event_index
-          AND s.program_id=de.program_id AND s.provider_id = ANY($2::text[])
-          AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
-          AND s.relation=de.relation AND s.instruction_name=de.instruction_name
          WHERE de.signature=e.signature AND de.event_index=e.event_index
-         GROUP BY de.program_id
-         HAVING COUNT(DISTINCT s.provider_id)=2
+           AND EXISTS (
+             SELECT 1
+             FROM collector_decoded_event_sources s
+             WHERE s.signature=de.signature AND s.event_index=de.event_index
+               AND s.program_id=de.program_id AND s.slot=de.slot
+               AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+               AND s.relation=de.relation
+               AND s.instruction_name=de.instruction_name
+               AND s.provider_id = ($2::text[])[1]
+           )
+           AND EXISTS (
+             SELECT 1
+             FROM collector_decoded_event_sources s
+             WHERE s.signature=de.signature AND s.event_index=de.event_index
+               AND s.program_id=de.program_id AND s.slot=de.slot
+               AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+               AND s.relation=de.relation
+               AND s.instruction_name=de.instruction_name
+               AND s.provider_id = ($2::text[])[2]
+           )
        )
+     ORDER BY e.observed_at DESC
      LIMIT $4
   ) edge_cap) AS graph_edges,
   (SELECT count(*) FROM (
      SELECT 1 FROM pumpfun_curve_quotes
      WHERE observed_at >= $1 AND provider_quorum IS TRUE
+     ORDER BY observed_at DESC
      LIMIT $5
   ) curve_cap) AS curve_quotes,
   (SELECT count(*) FROM (
      SELECT 1 FROM collector_market_snapshots
      WHERE observed_at >= $1
+     ORDER BY observed_at DESC
      LIMIT $6
   ) market_cap) AS market_snapshots
 """
