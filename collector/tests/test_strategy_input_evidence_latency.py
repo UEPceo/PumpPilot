@@ -71,3 +71,31 @@ def test_dual_provider_counts_are_exists_probes() -> None:
 
 def test_prior_supplies_distinct_bounded() -> None:
     assert "SELECT DISTINCT mint, provider_id, supply_raw::text" in EVIDENCE
+
+
+def test_db_load_indexes_registered_concurrent() -> None:
+    # 2026-12-16 evening: retention delete:expired timed out >60 s per cycle
+    # (no index for decode_status='expired' by last_decode_attempt_at) and
+    # account-scoped decision reads seq-scanned paper_decisions.
+    expected = {
+        "094_raw_expired_attempt_index.sql": "idx_collector_raw_expired_attempt",
+        "095_paper_decisions_account_time_index.sql": "idx_paper_decisions_account_observed",
+    }
+    for migration, index_name in expected.items():
+        assert (ROOT / "migrations" / migration).exists(), migration
+        assert CONCURRENT_INDEX_MIGRATIONS[migration] == index_name
+        sql = (ROOT / "migrations" / migration).read_text(encoding="utf-8")
+        assert "CREATE INDEX CONCURRENTLY IF NOT EXISTS" in sql
+        assert index_name in sql
+    expired_sql = (ROOT / "migrations" / "094_raw_expired_attempt_index.sql").read_text(encoding="utf-8")
+    assert "last_decode_attempt_at" in expired_sql
+    assert "decode_status = 'expired'" in expired_sql
+
+
+def test_cohort_rows_cached_per_account() -> None:
+    # Identical closed-trade cohort for all 20 candidates of a cycle: one
+    # read per account per TTL, failures never cached (fetch before store).
+    assert "_COHORT_CACHE_TTL_SECONDS = 60.0" in API
+    assert "cohort_rows = await _fetch_cohort_rows(conn, requested_account_id)" in API
+    helper = API.split("async def _fetch_cohort_rows", 1)[1].split("\nasync def ", 1)[0]
+    assert helper.index("await conn.fetch") < helper.index("_cohort_cache[account_id] =")
