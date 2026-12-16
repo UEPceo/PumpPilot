@@ -60,6 +60,14 @@ INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 INTERNAL_DEVNET_SECRET_KEY = web.AppKey("internal_devnet_secret", str)
 INTERNAL_LIVE_SECRET_KEY = web.AppKey("internal_live_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
+EVIDENCE_DB_SLOTS_KEY = web.AppKey("evidence_db_slots", asyncio.Semaphore)
+# Global cap on evidence-envelope database concurrency. The daemon asks
+# for 20 mints at concurrency 4; each envelope is ~25 reads. Capping
+# evidence at 8 of the 12 pool connections parallelises the envelope
+# while reserving headroom for calibration (3 s deadline), candidate
+# queue, ledger writes and sell-depth on the same pool.
+EVIDENCE_DB_SLOTS = 8
+EVIDENCE_SLOW_LOG_MS = 3000
 
 LOG = logging.getLogger(__name__)
 
@@ -124,6 +132,27 @@ async def _fetch_cohort_rows(conn, account_id: uuid.UUID) -> list[dict]:
     )]
     _cohort_cache[account_id] = (now, rows)
     return rows
+
+
+async def _evidence_section(pool, slots, timings, name, fn):
+    """Run one evidence read on its own pooled connection, slot-bounded."""
+    started = time.monotonic()
+    try:
+        async with slots:
+            async with pool.acquire() as conn:
+                return await fn(conn)
+    finally:
+        timings[name] = round((time.monotonic() - started) * 1000)
+
+
+async def _evidence_timed(slots, timings, name, coro_fn):
+    """Slot-bounded timing for reads that manage their own connections."""
+    started = time.monotonic()
+    try:
+        async with slots:
+            return await coro_fn()
+    finally:
+        timings[name] = round((time.monotonic() - started) * 1000)
 
 
 def _derive_paper_strategy_cohort(rows: list[dict]) -> dict:
@@ -3352,7 +3381,7 @@ async def internal_paper_learner_snapshot_update(request: web.Request) -> web.Re
     })
 
 
-async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -> dict:
+async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, pool=None) -> dict:
     if start_if_missing:
         await conn.execute(
             """INSERT INTO runtime_learning_calibration(id,started_at)
@@ -3389,6 +3418,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False) -
             graph_cap=int(config["required_graph_edges"]) + 1,
             curve_cap=int(config["required_curve_quotes"]) + 1,
             market_cap=int(config["required_market_snapshots"]) + 1,
+            pool=pool,
         )
     except (asyncio.TimeoutError, asyncpg.QueryCanceledError):
         counts = None
@@ -3486,7 +3516,7 @@ async def internal_runtime_calibration_status(request: web.Request) -> web.Respo
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     async with request.app[POOL_KEY].acquire() as conn:
-        status = await _runtime_calibration_status(conn)
+        status = await _runtime_calibration_status(conn, pool=request.app[POOL_KEY])
         status["calibration_mode"] = await _calibration_mode_status(conn)
     return web.json_response(status)
 
@@ -3527,6 +3557,41 @@ async def _calibration_mode_status(conn) -> dict:
         "disabled_reason": row["disabled_reason"],
     }
 
+async def _account_risk_snapshot(pool, account_id):
+    """Recovered PAPER account risk for the envelope; (data, missing_reason)."""
+    try:
+        recovered_account = await recover_account_snapshot(pool, account_id)
+        recovered_risk = recovered_account["risk"]
+        recovered_policy = recovered_account["account"]
+        equity = Decimal(recovered_risk["equity_realized_only_sol"])
+        daily_pnl = Decimal(recovered_risk["daily_realized_pnl_24h_sol"])
+        if not equity.is_finite() or equity <= 0:
+            raise ValueError("paper_account_equity_not_positive")
+        max_position = equity * Decimal(recovered_policy["max_single_position_fraction"])
+        max_exposure = equity * Decimal(recovered_policy["max_aggregate_exposure_fraction"])
+        daily_loss_fraction = max(Decimal(0), -daily_pnl / equity)
+        account_risk_data = {
+            "account_id": recovered_account["account"]["account_id"],
+            "account_mode": recovered_account["account"]["account_mode"],
+            "paused": recovered_account["account"]["paused"],
+            "entries_frozen": recovered_account["account"]["entries_frozen"],
+            "reconciliation": recovered_account["reconciliation"],
+            "source": recovered_account["source"],
+            **recovered_risk,
+            "equity_sol": str(equity),
+            "risk_fraction": recovered_risk["risk_fraction"],
+            "stop_distance_fraction": recovered_risk["stop_distance_fraction"],
+            "max_position_sol": str(max_position),
+            "current_exposure_sol": recovered_risk["open_cost_basis_exposure_sol"],
+            "max_exposure_sol": str(max_exposure),
+            "daily_loss_fraction": str(daily_loss_fraction),
+            "mark_to_market_available": False,
+            "snapshot_scope": "fictitious_paper_account_only",
+        }
+        return account_risk_data, "mark_to_market_and_executable_exit_quote_unavailable"
+    except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
+        return None, "paper_ledger_recovery_or_risk_policy_invalid"
+
 async def internal_strategy_input_evidence(request: web.Request) -> web.Response:
     """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
     raw = await request.read()
@@ -3539,8 +3604,27 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         raise web.HTTPBadRequest(text="mint must be a base58 public key")
 
     provider_ids = configured_provider_ids()
-    async with request.app[POOL_KEY].acquire() as conn:
-        launch = await conn.fetchrow(
+    # Validate the account before the heavy reads: a bad account_id must
+    # fail fast instead of after ~25 evidence queries.
+    raw_account_id = request.query.get("account_id", "")
+    try:
+        requested_account_id = uuid.UUID(raw_account_id)
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="valid account_id query parameter required")
+    pool = request.app[POOL_KEY]
+    slots = request.app[EVIDENCE_DB_SLOTS_KEY]
+    timings: dict[str, int] = {}
+    evidence_started = time.monotonic()
+    async with pool.acquire() as conn:
+        paper_account = await conn.fetchrow(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1",
+            requested_account_id,
+        )
+    if paper_account is None:
+        raise web.HTTPNotFound(text="paper account not found")
+
+    async def _sec_launch(conn):
+        return await conn.fetchrow(
             """SELECT creator,created_at,created_slot,decoder_version,completeness
                FROM token_launches WHERE mint=$1""", mint,
         )
@@ -3549,7 +3633,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         # snapshot of the mint (6.1 GB table) per candidate. Each branch is
         # a bounded newest-first index probe; branch priority preserves the
         # original ordering semantics.
-        market = await conn.fetchrow(
+    async def _sec_market(conn):
+        return await conn.fetchrow(
             """WITH fresh AS (
                  SELECT pair_address,target_is_base,quote_token_address,price_native::text,
                         liquidity_quote::text,price_usd::text,liquidity_usd::text,
@@ -3579,7 +3664,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM (SELECT * FROM fresh UNION ALL SELECT * FROM latest) ranked
                ORDER BY branch LIMIT 1""", mint,
         )
-        checkpoint = await conn.fetchrow(
+    async def _sec_checkpoint(conn):
+        return await conn.fetchrow(
             """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
                       market_cap_quote::text,unique_buyers,unique_sellers,
                       creator_sold_supply_pct::text,related_wallet_sold_supply_pct::text,
@@ -3589,7 +3675,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM launch_checkpoints WHERE mint=$1
                ORDER BY captured_at DESC LIMIT 1""", mint,
         )
-        graph = await conn.fetchrow(
+    async def _sec_graph(conn):
+        return await conn.fetchrow(
             """WITH graph AS (
                  SELECT COUNT(*) AS edge_count,
                         COUNT(DISTINCT CASE WHEN from_entity_id=$1 THEN to_entity_id
@@ -3629,7 +3716,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       evidence.provider_agreement_coverage_pct
                FROM graph CROSS JOIN evidence""", mint, list(provider_ids),
         )
-        candles = await conn.fetch(
+    async def _sec_candles(conn):
+        return await conn.fetch(
             """WITH latest_pairs AS (
                  SELECT DISTINCT ON (pair_address)
                         pair_address,liquidity_usd,observed_at
@@ -3652,7 +3740,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND c.candle_opened_at + interval '60 seconds' <= now()
                ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
         )
-        authority_rows = await conn.fetch(
+    async def _sec_authority(conn):
+        return await conn.fetch(
             """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
                       latest.mint_authority,latest.freeze_authority,latest.supply_raw,
                       latest.decimals,latest.initialized,
@@ -3673,7 +3762,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ) latest ON TRUE
                ORDER BY latest.provider_id""", mint, list(provider_ids),
         )
-        holder_rows = await conn.fetch(
+    async def _sec_holder(conn):
+        return await conn.fetch(
             """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
                       latest.supply_raw,latest.account_count,latest.top10_account_balance_pct,
                       latest.mapped_owner_count,latest.mapped_account_count,
@@ -3690,19 +3780,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ) latest ON TRUE
                ORDER BY latest.provider_id""", mint, list(provider_ids),
         )
-        raw_account_id = request.query.get("account_id", "")
-        try:
-            requested_account_id = uuid.UUID(raw_account_id)
-        except (ValueError, TypeError, AttributeError):
-            raise web.HTTPBadRequest(text="valid account_id query parameter required")
-        paper_account = await conn.fetchrow(
-            "SELECT account_id FROM paper_accounts WHERE account_id=$1",
-            requested_account_id,
-        )
-        if paper_account is None:
-            raise web.HTTPNotFound(text="paper account not found")
-        cohort_rows = await _fetch_cohort_rows(conn, requested_account_id)
-        route_quote = await conn.fetchrow(
+    async def _sec_route_quote(conn):
+        return await conn.fetchrow(
             """SELECT quote_provider,observed_at,quote_size_lamports,
                       buy_out_amount_raw::text,buy_router,buy_route_labels,
                       buy_price_impact_pct::text,buy_fee_bps::text,buy_fee_mint,
@@ -3716,14 +3795,16 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM collector_jupiter_route_quotes
                WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
         )
-        feed_rows = await conn.fetch(
+    async def _sec_feeds(conn):
+        return await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
                FROM collector_feeds
                WHERE enabled=TRUE AND provider_id=ANY($1::text[])
                ORDER BY provider_id""",
             list(provider_ids),
         )
-        launch_flow = await conn.fetchrow(
+    async def _sec_launch_flow(conn):
+        return await conn.fetchrow(
             """SELECT
                  COUNT(*) AS reconciled_events_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
@@ -3759,25 +3840,63 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                         AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)""",
             mint, launch["creator"] if launch else None, list(provider_ids),
         )
-        holder_owners = []
-        for holder_row in holder_rows:
-            holder_accounts = holder_row["accounts"]
-            if isinstance(holder_accounts, str):
-                holder_accounts = _json_value(holder_accounts)
-            if isinstance(holder_accounts, list):
-                holder_owners.extend(
-                    item.get("owner") for item in holder_accounts if isinstance(item, dict)
-                )
-        evidence_rows = await fetch_strategy_evidence_rows(
-            conn, mint=mint, creator=launch["creator"] if launch else None,
-            created_at=launch["created_at"] if launch else None,
-            created_slot=int(launch["created_slot"]) if launch and launch["created_slot"] is not None else None,
-            provider_ids=list(provider_ids), holder_owners=holder_owners,
-            pair_address=market["pair_address"] if market else None,
-            quote_mint=market["quote_token_address"] if market else None,
-            now=datetime.now(timezone.utc),
-        )
 
+    # Phase 1: independent sections concurrently, slot-bounded globally.
+    (launch, market, checkpoint, graph, candles, authority_rows,
+     holder_rows, cohort_rows, route_quote, feed_rows,
+     account_risk) = await asyncio.gather(
+        _evidence_section(pool, slots, timings, "launch", _sec_launch),
+        _evidence_section(pool, slots, timings, "market", _sec_market),
+        _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
+        _evidence_section(pool, slots, timings, "graph", _sec_graph),
+        _evidence_section(pool, slots, timings, "candles", _sec_candles),
+        _evidence_section(pool, slots, timings, "authority", _sec_authority),
+        _evidence_section(pool, slots, timings, "holder", _sec_holder),
+        _evidence_section(pool, slots, timings, "cohort",
+                          lambda conn: _fetch_cohort_rows(conn, requested_account_id)),
+        _evidence_section(pool, slots, timings, "route_quote", _sec_route_quote),
+        _evidence_section(pool, slots, timings, "feeds", _sec_feeds),
+        _evidence_timed(slots, timings, "account_risk",
+                        lambda: _account_risk_snapshot(pool, paper_account["account_id"])),
+    )
+    account_risk_data, account_risk_missing_reason = account_risk
+    holder_owners = []
+    for holder_row in holder_rows:
+        holder_accounts = holder_row["accounts"]
+        if isinstance(holder_accounts, str):
+            holder_accounts = _json_value(holder_accounts)
+        if isinstance(holder_accounts, list):
+            holder_owners.extend(
+                item.get("owner") for item in holder_accounts if isinstance(item, dict)
+            )
+    # Phase 2: reads that depend on launch/market/holder rows.
+    async def _evidence_rows_timed():
+        started = time.monotonic()
+        try:
+            return await fetch_strategy_evidence_rows(
+                mint=mint, creator=launch["creator"] if launch else None,
+                created_at=launch["created_at"] if launch else None,
+                created_slot=int(launch["created_slot"]) if launch and launch["created_slot"] is not None else None,
+                provider_ids=list(provider_ids), holder_owners=holder_owners,
+                pair_address=market["pair_address"] if market else None,
+                quote_mint=market["quote_token_address"] if market else None,
+                now=datetime.now(timezone.utc),
+                pool=pool, db_slots=slots, timings=timings,
+            )
+        finally:
+            timings["evidence_rows"] = round((time.monotonic() - started) * 1000)
+
+    launch_flow, evidence_rows = await asyncio.gather(
+        _evidence_section(pool, slots, timings, "launch_flow", _sec_launch_flow),
+        _evidence_rows_timed(),
+    )
+    evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
+    if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
+        LOG.warning(
+            "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s",
+            mint[:8], evidence_total_ms,
+            " ".join(f"{k}={v}" for k, v in sorted(timings.items(), key=lambda kv: -kv[1])),
+        )
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
@@ -3852,44 +3971,6 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         authority_data["ownership_distribution_status"] = (
             "partial_top20_token_account_sample" if holder_data else "missing"
         )
-
-    account_risk_data = None
-    account_risk_missing_reason = "no_paper_account_available"
-    if paper_account is not None:
-        try:
-            recovered_account = await recover_account_snapshot(
-                request.app[POOL_KEY], paper_account["account_id"],
-            )
-            recovered_risk = recovered_account["risk"]
-            recovered_policy = recovered_account["account"]
-            equity = Decimal(recovered_risk["equity_realized_only_sol"])
-            daily_pnl = Decimal(recovered_risk["daily_realized_pnl_24h_sol"])
-            if not equity.is_finite() or equity <= 0:
-                raise ValueError("paper_account_equity_not_positive")
-            max_position = equity * Decimal(recovered_policy["max_single_position_fraction"])
-            max_exposure = equity * Decimal(recovered_policy["max_aggregate_exposure_fraction"])
-            daily_loss_fraction = max(Decimal(0), -daily_pnl / equity)
-            account_risk_data = {
-                "account_id": recovered_account["account"]["account_id"],
-                "account_mode": recovered_account["account"]["account_mode"],
-                "paused": recovered_account["account"]["paused"],
-                "entries_frozen": recovered_account["account"]["entries_frozen"],
-                "reconciliation": recovered_account["reconciliation"],
-                "source": recovered_account["source"],
-                **recovered_risk,
-                "equity_sol": str(equity),
-                "risk_fraction": recovered_risk["risk_fraction"],
-                "stop_distance_fraction": recovered_risk["stop_distance_fraction"],
-                "max_position_sol": str(max_position),
-                "current_exposure_sol": recovered_risk["open_cost_basis_exposure_sol"],
-                "max_exposure_sol": str(max_exposure),
-                "daily_loss_fraction": str(daily_loss_fraction),
-                "mark_to_market_available": False,
-                "snapshot_scope": "fictitious_paper_account_only",
-            }
-            account_risk_missing_reason = "mark_to_market_and_executable_exit_quote_unavailable"
-        except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
-            account_risk_missing_reason = "paper_ledger_recovery_or_risk_policy_invalid"
 
     if market is not None:
         observed_ms = int(market["observed_at"].timestamp() * 1000)
@@ -5500,6 +5581,7 @@ def create_app(
     app[INTERNAL_DEVNET_SECRET_KEY] = internal_devnet_secret
     app[INTERNAL_LIVE_SECRET_KEY] = internal_live_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
     app.router.add_post("/v1/runtime/first-open", runtime_first_open)

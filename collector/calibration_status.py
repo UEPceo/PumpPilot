@@ -45,6 +45,7 @@ provider (``($2::text[])[1]`` / ``($2::text[])[2]``), which is exactly
 """
 from __future__ import annotations
 
+import asyncio
 import time
 
 # Probe bounds as multiples of the cap. The first bound assumes at least
@@ -172,32 +173,61 @@ async def _bounded_dual_count(conn, sql, started_at, provider_ids, cap,
 
 async def fetch_calibration_counts(conn, started_at, provider_ids, *,
                                    decoded_cap, graph_cap, curve_cap,
-                                   market_cap):
+                                   market_cap, pool=None):
     """All four capped counts inside one shared deadline.
 
     Returns None when a dual-provider count cannot be proven within the
     probe bounds; the caller must fail closed. Timeouts propagate.
+
+    With ``pool`` the three probes run concurrently on separate pooled
+    connections inside the same 3 s deadline: sequential probes queued
+    behind evidence-envelope traffic made ``ready`` oscillate false on the
+    VPS (2026-12-16) even though each probe alone was sub-second. The
+    evidence handler caps its own pool use (EVIDENCE_DB_SLOTS of 12), so
+    these connections are reserved headroom, not extra load. Semantics are
+    unchanged: same probes, same deadline, same fail-closed mapping.
     """
     deadline = time.monotonic() + COUNT_TIMEOUT_SECONDS
-    decoded = await _bounded_dual_count(
-        conn, DECODED_PROBE_SQL, started_at, provider_ids, decoded_cap,
-        deadline=deadline,
-    )
-    if decoded is None:
-        return None
-    graph = await _bounded_dual_count(
-        conn, GRAPH_PROBE_SQL, started_at, provider_ids, graph_cap,
-        deadline=deadline,
-    )
-    if graph is None:
-        return None
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("calibration_count_deadline_exceeded")
-    simple = await conn.fetchrow(
-        SIMPLE_COUNT_SQL, started_at, curve_cap, market_cap,
-        timeout=remaining,
-    )
+
+    async def _simple(c):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("calibration_count_deadline_exceeded")
+        return await c.fetchrow(
+            SIMPLE_COUNT_SQL, started_at, curve_cap, market_cap,
+            timeout=remaining,
+        )
+
+    if pool is None:
+        decoded = await _bounded_dual_count(
+            conn, DECODED_PROBE_SQL, started_at, provider_ids, decoded_cap,
+            deadline=deadline,
+        )
+        if decoded is None:
+            return None
+        graph = await _bounded_dual_count(
+            conn, GRAPH_PROBE_SQL, started_at, provider_ids, graph_cap,
+            deadline=deadline,
+        )
+        if graph is None:
+            return None
+        simple = await _simple(conn)
+    else:
+        async def _on_pooled(fn):
+            async with pool.acquire() as pooled:
+                return await fn(pooled)
+
+        decoded, graph, simple = await asyncio.gather(
+            _on_pooled(lambda c: _bounded_dual_count(
+                c, DECODED_PROBE_SQL, started_at, provider_ids, decoded_cap,
+                deadline=deadline)),
+            _on_pooled(lambda c: _bounded_dual_count(
+                c, GRAPH_PROBE_SQL, started_at, provider_ids, graph_cap,
+                deadline=deadline)),
+            _on_pooled(_simple),
+        )
+        if decoded is None or graph is None:
+            return None
     return {
         "decoded_events": decoded,
         "graph_edges": graph,

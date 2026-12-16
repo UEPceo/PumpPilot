@@ -9,7 +9,9 @@ columns null.
 """
 from __future__ import annotations
 
+import asyncio
 import math
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -1153,11 +1155,37 @@ def _flow_reconciled(row: dict) -> bool:
 
 
 async def fetch_strategy_evidence_rows(
-    conn, *, mint: str, creator: str | None, created_at: datetime | None,
+    conn=None, *, mint: str, creator: str | None, created_at: datetime | None,
     created_slot: int | None, provider_ids: list[str], holder_owners: list[str],
     pair_address: str | None, quote_mint: str | None, now: datetime,
+    pool=None, db_slots: asyncio.Semaphore | None = None,
+    timings: dict | None = None,
 ) -> dict:
-    """Load the observations compute_strategy_evidence needs. Query failure stays empty."""
+    """Load the observations compute_strategy_evidence needs.
+
+    Independent read groups run concurrently. When ``pool`` is given each
+    query takes its own pooled connection bounded by ``db_slots`` (the
+    caller's global evidence budget, shared across mints so calibration and
+    ledger traffic keep pool headroom); with only ``conn`` the reads stay on
+    that connection but still interleave at await points. Dependencies are
+    preserved: priors before prior detail/supplies/sells/slot coverage,
+    window deltas before the wash-funding walk. Query failure propagates
+    (fail-closed) except the wash walk, exactly as before.
+    """
+    async def _q(name, method, sql, *args):
+        started = time.monotonic()
+        try:
+            if pool is not None:
+                if db_slots is not None:
+                    async with db_slots:
+                        async with pool.acquire() as pooled:
+                            return await getattr(pooled, method)(sql, *args)
+                async with pool.acquire() as pooled:
+                    return await getattr(pooled, method)(sql, *args)
+            return await getattr(conn, method)(sql, *args)
+        finally:
+            if timings is not None:
+                timings[name] = round((time.monotonic() - started) * 1000)
     fetched = {
         "prior_count": None,
         "prior_60m_complete": None,
@@ -1177,207 +1205,219 @@ async def fetch_strategy_evidence_rows(
         "graph_edges": [],
         "liquidity_then": None,
     }
-    if isinstance(creator, str) and creator:
-        prior = await conn.fetchrow(
-            """SELECT COUNT(*) AS prior_count
-               FROM token_launches WHERE creator=$1 AND mint<>$2""",
-            creator, mint,
-        )
-        fetched["prior_count"] = int(prior["prior_count"]) if prior and prior["prior_count"] is not None else None
-        if isinstance(created_at, datetime):
-            window_start = created_at - timedelta(minutes=60)
-            counts = await conn.fetchrow(
-                """SELECT COUNT(*) FILTER (WHERE completeness='complete') AS complete_count,
-                          COUNT(*) FILTER (WHERE completeness<>'complete') AS other_count
-                   FROM token_launches
-                   WHERE creator=$1 AND mint<>$2 AND created_at IS NOT NULL
-                     AND created_at >= $3 AND created_at < $4""",
-                creator, mint, window_start, created_at,
-            )
-            if counts:
-                fetched["prior_60m_complete"] = int(counts["complete_count"])
-                fetched["prior_60m_other"] = int(counts["other_count"])
-        if fetched["prior_count"] is not None and 0 < fetched["prior_count"] <= PRIOR_DETAIL_LIMIT:
-            fetched["priors"] = [dict(row) for row in await conn.fetch(
-                """SELECT mint, created_at, created_slot, completeness
+    async def _priors_group():
+        if isinstance(creator, str) and creator:
+            prior = await _q("prior_count", "fetchrow",
+                """SELECT COUNT(*) AS prior_count
                    FROM token_launches WHERE creator=$1 AND mint<>$2""",
                 creator, mint,
-            )]
-    prior_mints = [row["mint"] for row in fetched["priors"]]
-    prior_slots = [int(row["created_slot"]) for row in fetched["priors"] if row.get("created_slot") is not None]
-    slots = []
-    if isinstance(created_slot, int):
-        slots.extend([created_slot, created_slot + 1, created_slot + 2])
-    slots.extend(prior_slots)
-    if slots:
-        fetched["slot_rows"] = [dict(row) for row in await conn.fetch(
-            """SELECT slot, complete, observed_by FROM collector_slot_coverage
-               WHERE slot = ANY($1::bigint[])""",
-            slots,
-        )]
-    if prior_mints:
-        supplies = [dict(row) for row in await conn.fetch(
-            """SELECT DISTINCT mint, provider_id, supply_raw::text AS supply_raw
-               FROM collector_mint_authority_observations WHERE mint = ANY($1::text[])""",
-            prior_mints,
-        )]
-        sells = [dict(row) for row in await conn.fetch(
-            """SELECT mint, observed_at, token_delta_raw::text AS token_delta_raw,
-                      balance_status, direction_consistent, relation
-               FROM collector_event_balance_deltas
-               WHERE actor_wallet=$1 AND mint = ANY($2::text[]) AND relation='sold'""",
-            creator, prior_mints,
-        )]
-        fetched["prior_supplies"] = supplies
-        fetched["prior_sells"] = sells
-    if isinstance(created_slot, int):
-        rows = [dict(row) for row in await conn.fetch(
-            """SELECT e.slot, e.relation, e.actor_wallet, e.signature, e.event_index,
-                      d.token_delta_raw::text AS token_delta_raw, d.balance_status,
-                      d.direction_consistent,
-                      (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
-                        WHERE s.signature=e.signature AND s.event_index=e.event_index
-                          AND s.program_id=e.program_id AND s.slot=e.slot
-                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
-                          AND s.relation=e.relation AND s.provider_id=($4::text[])[1]
-                      ))::int
-                      + (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
-                        WHERE s.signature=e.signature AND s.event_index=e.event_index
-                          AND s.program_id=e.program_id AND s.slot=e.slot
-                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
-                          AND s.relation=e.relation AND s.provider_id=($4::text[])[2]
-                      ))::int AS provider_count
-               FROM collector_decoded_events e
-               LEFT JOIN collector_event_balance_deltas d
-                 ON d.signature=e.signature AND d.event_index=e.event_index
-                AND d.program_id=e.program_id
-               WHERE e.mint=$1 AND e.slot BETWEEN $2 AND $3
-               ORDER BY e.slot, e.event_index
-               LIMIT $5""",
-            mint, created_slot, created_slot + 2, list(provider_ids), EVENT_ROW_LIMIT + 1,
-        )]
-        fetched["first_block_truncated"] = len(rows) > EVENT_ROW_LIMIT
-        fetched["first_block_events"] = rows[:EVENT_ROW_LIMIT]
-    if isinstance(created_at, datetime):
-        window_end = created_at + timedelta(minutes=5)
-        deltas = [dict(row) for row in await conn.fetch(
-            """SELECT actor_wallet, relation, observed_at, signature,
-                      token_delta_raw::text AS token_delta_raw,
-                      balance_status, direction_consistent
-               FROM collector_event_balance_deltas
-               WHERE mint=$1 AND observed_at >= $2 AND observed_at <= $3
-               ORDER BY observed_at LIMIT $4""",
-            mint, created_at, window_end, EVENT_ROW_LIMIT + 1,
-        )]
-        fetched["window_deltas_truncated"] = len(deltas) > EVENT_ROW_LIMIT
-        fetched["window_deltas"] = deltas[:EVENT_ROW_LIMIT]
-        flows = [dict(row) for row in await conn.fetch(
-            """SELECT f.actor_wallet, f.direction, f.attribution_status, f.observed_at, f.signature,
-                      (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
-                        WHERE s.signature=f.signature AND s.event_index=f.event_index
-                          AND s.program_id=f.program_id AND s.provider_id=($4::text[])[1]
-                          AND s.slot=f.slot AND s.mint=f.token_mint
-                          AND s.actor_wallet=f.actor_wallet
-                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
-                      ))::int
-                      + (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
-                        WHERE s.signature=f.signature AND s.event_index=f.event_index
-                          AND s.program_id=f.program_id AND s.provider_id=($4::text[])[2]
-                          AND s.slot=f.slot AND s.mint=f.token_mint
-                          AND s.actor_wallet=f.actor_wallet
-                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
-                      ))::int AS provider_count
-               FROM collector_capital_flow_events f
-               WHERE f.token_mint=$1 AND f.observed_at >= $2 AND f.observed_at <= $3
-               ORDER BY f.observed_at LIMIT $5""",
-            mint, created_at, window_end, list(provider_ids), EVENT_ROW_LIMIT + 1,
-        )]
-        fetched["flows_truncated"] = len(flows) > EVENT_ROW_LIMIT
-        fetched["flows"] = flows[:EVENT_ROW_LIMIT]
-        wash_actors = sorted({
-            row.get("actor_wallet") for row in fetched.get("window_deltas", [])
-            if isinstance(row.get("actor_wallet"), str) and row.get("actor_wallet")
-        })
-        if len(wash_actors) > 256:
-            fetched["wash_funding_truncated"] = True
-        elif wash_actors:
-            try:
-                wash_links = [dict(row) for row in await conn.fetch(
-                    """WITH RECURSIVE funding_walk AS (
-                         SELECT wallet AS target_wallet, wallet AS current_wallet,
-                                ARRAY[wallet]::text[] AS path, 0::int AS hops
-                         FROM unnest($1::text[]) AS seed(wallet)
-                         UNION ALL
-                         SELECT walk.target_wallet, link.source_wallet,
-                                walk.path || link.source_wallet, walk.hops + 1
-                         FROM funding_walk walk
-                         JOIN LATERAL (
-                           SELECT source_wallet
-                           FROM collector_wallet_funding_links
-                           WHERE destination_wallet=walk.current_wallet
-                             AND provider_agreement_count=2
-                             AND evidence_status='direct_transfer'
-                             AND transfer_kind IN ('system_sol','wrapped_sol')
-                             AND observed_at >= now()-interval '7 days'
-                             AND observed_at <= now()
-                           ORDER BY observed_at DESC
-                           LIMIT 20
-                         ) link ON TRUE
-                         WHERE walk.hops < 2
-                           AND link.source_wallet <> ALL(walk.path)
-                       )
-                       SELECT current_wallet AS source_wallet,
-                              target_wallet AS destination_wallet,
-                              2 AS provider_agreement_count, MIN(hops) AS hops
-                       FROM funding_walk
-                       WHERE hops > 0
-                       GROUP BY current_wallet,target_wallet
-                       LIMIT $2""",
-                    wash_actors, EVENT_ROW_LIMIT + 1,
+            )
+            fetched["prior_count"] = int(prior["prior_count"]) if prior and prior["prior_count"] is not None else None
+            if isinstance(created_at, datetime):
+                window_start = created_at - timedelta(minutes=60)
+                counts = await _q("prior_60m", "fetchrow",
+                    """SELECT COUNT(*) FILTER (WHERE completeness='complete') AS complete_count,
+                              COUNT(*) FILTER (WHERE completeness<>'complete') AS other_count
+                       FROM token_launches
+                       WHERE creator=$1 AND mint<>$2 AND created_at IS NOT NULL
+                         AND created_at >= $3 AND created_at < $4""",
+                    creator, mint, window_start, created_at,
+                )
+                if counts:
+                    fetched["prior_60m_complete"] = int(counts["complete_count"])
+                    fetched["prior_60m_other"] = int(counts["other_count"])
+            if fetched["prior_count"] is not None and 0 < fetched["prior_count"] <= PRIOR_DETAIL_LIMIT:
+                fetched["priors"] = [dict(row) for row in await _q("priors", "fetch",
+                    """SELECT mint, created_at, created_slot, completeness
+                       FROM token_launches WHERE creator=$1 AND mint<>$2""",
+                    creator, mint,
                 )]
-                fetched["wash_funding_truncated"] = len(wash_links) > EVENT_ROW_LIMIT
-                fetched["wash_funding_links"] = wash_links[:EVENT_ROW_LIMIT]
-                fetched["wash_funding_query_ok"] = not fetched["wash_funding_truncated"]
-            except Exception:
-                fetched["wash_funding_query_ok"] = False
-    owners = [owner for owner in holder_owners if isinstance(owner, str) and owner]
-    if isinstance(creator, str) and creator:
-        links = [dict(row) for row in await conn.fetch(
-            """SELECT source_wallet, destination_wallet, provider_agreement_count
-               FROM collector_wallet_funding_links
-               WHERE provider_agreement_count >= 2
-                 AND (source_wallet=$1 OR destination_wallet=$1
-                      OR source_wallet = ANY($2::text[])
-                      OR destination_wallet = ANY($2::text[]))
-               LIMIT $3""",
-            creator, owners or [creator], EVENT_ROW_LIMIT + 1,
-        )]
-        fetched["funding_query_ok"] = len(links) <= EVENT_ROW_LIMIT
-        fetched["funding_links"] = links[:EVENT_ROW_LIMIT]
-        edges = [dict(row) for row in await conn.fetch(
-            """SELECT from_entity_id, to_entity_id, relation,
-                      (SELECT COUNT(DISTINCT provider_id) FROM wallet_graph_evidence ev
-                        WHERE ev.edge_id=e.id) AS provider_count
-               FROM wallet_graph_edges e
-               WHERE relation IN ('funded_by','cluster_candidate')
-                 AND (from_entity_id=$1 OR to_entity_id=$1)
-               LIMIT $2""",
-            creator, 500,
-        )]
-        fetched["graph_edges"] = edges
-    if isinstance(pair_address, str) and pair_address and isinstance(quote_mint, str):
-        target = now - timedelta(seconds=60)
-        fetched["liquidity_then"] = await conn.fetchrow(
-            """SELECT liquidity_quote::text AS liquidity_quote, price_native::text AS price_native,
-                      quote_token_address, observed_at
-               FROM collector_market_snapshots
-               WHERE token_mint=$1 AND pair_address=$2 AND target_is_base=TRUE
-                 AND quote_token_address=$3
-                 AND observed_at BETWEEN $4 AND $5
-               ORDER BY ABS(EXTRACT(EPOCH FROM (observed_at - $6)))
-               LIMIT 1""",
-            mint, pair_address, quote_mint, now - timedelta(seconds=90), now - timedelta(seconds=45), target,
-        )
+        prior_mints = [row["mint"] for row in fetched["priors"]]
+        prior_slots = [int(row["created_slot"]) for row in fetched["priors"] if row.get("created_slot") is not None]
+        slots = []
+        if isinstance(created_slot, int):
+            slots.extend([created_slot, created_slot + 1, created_slot + 2])
+        slots.extend(prior_slots)
+        if slots:
+            fetched["slot_rows"] = [dict(row) for row in await _q("slot_rows", "fetch",
+                """SELECT slot, complete, observed_by FROM collector_slot_coverage
+                   WHERE slot = ANY($1::bigint[])""",
+                slots,
+            )]
+        if prior_mints:
+            supplies = [dict(row) for row in await _q("prior_supplies", "fetch",
+                """SELECT DISTINCT mint, provider_id, supply_raw::text AS supply_raw
+                   FROM collector_mint_authority_observations WHERE mint = ANY($1::text[])""",
+                prior_mints,
+            )]
+            sells = [dict(row) for row in await _q("prior_sells", "fetch",
+                """SELECT mint, observed_at, token_delta_raw::text AS token_delta_raw,
+                          balance_status, direction_consistent, relation
+                   FROM collector_event_balance_deltas
+                   WHERE actor_wallet=$1 AND mint = ANY($2::text[]) AND relation='sold'""",
+                creator, prior_mints,
+            )]
+            fetched["prior_supplies"] = supplies
+            fetched["prior_sells"] = sells
+    async def _first_block_group():
+        if isinstance(created_slot, int):
+            rows = [dict(row) for row in await _q("first_block", "fetch",
+                """SELECT e.slot, e.relation, e.actor_wallet, e.signature, e.event_index,
+                          d.token_delta_raw::text AS token_delta_raw, d.balance_status,
+                          d.direction_consistent,
+                          (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                            WHERE s.signature=e.signature AND s.event_index=e.event_index
+                              AND s.program_id=e.program_id AND s.slot=e.slot
+                              AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                              AND s.relation=e.relation AND s.provider_id=($4::text[])[1]
+                          ))::int
+                          + (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                            WHERE s.signature=e.signature AND s.event_index=e.event_index
+                              AND s.program_id=e.program_id AND s.slot=e.slot
+                              AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                              AND s.relation=e.relation AND s.provider_id=($4::text[])[2]
+                          ))::int AS provider_count
+                   FROM collector_decoded_events e
+                   LEFT JOIN collector_event_balance_deltas d
+                     ON d.signature=e.signature AND d.event_index=e.event_index
+                    AND d.program_id=e.program_id
+                   WHERE e.mint=$1 AND e.slot BETWEEN $2 AND $3
+                   ORDER BY e.slot, e.event_index
+                   LIMIT $5""",
+                mint, created_slot, created_slot + 2, list(provider_ids), EVENT_ROW_LIMIT + 1,
+            )]
+            fetched["first_block_truncated"] = len(rows) > EVENT_ROW_LIMIT
+            fetched["first_block_events"] = rows[:EVENT_ROW_LIMIT]
+    async def _window_group():
+        if isinstance(created_at, datetime):
+            window_end = created_at + timedelta(minutes=5)
+            deltas = [dict(row) for row in await _q("window_deltas", "fetch",
+                """SELECT actor_wallet, relation, observed_at, signature,
+                          token_delta_raw::text AS token_delta_raw,
+                          balance_status, direction_consistent
+                   FROM collector_event_balance_deltas
+                   WHERE mint=$1 AND observed_at >= $2 AND observed_at <= $3
+                   ORDER BY observed_at LIMIT $4""",
+                mint, created_at, window_end, EVENT_ROW_LIMIT + 1,
+            )]
+            fetched["window_deltas_truncated"] = len(deltas) > EVENT_ROW_LIMIT
+            fetched["window_deltas"] = deltas[:EVENT_ROW_LIMIT]
+            wash_actors = sorted({
+                row.get("actor_wallet") for row in fetched.get("window_deltas", [])
+                if isinstance(row.get("actor_wallet"), str) and row.get("actor_wallet")
+            })
+            if len(wash_actors) > 256:
+                fetched["wash_funding_truncated"] = True
+            elif wash_actors:
+                try:
+                    wash_links = [dict(row) for row in await _q("wash_funding", "fetch",
+                        """WITH RECURSIVE funding_walk AS (
+                             SELECT wallet AS target_wallet, wallet AS current_wallet,
+                                    ARRAY[wallet]::text[] AS path, 0::int AS hops
+                             FROM unnest($1::text[]) AS seed(wallet)
+                             UNION ALL
+                             SELECT walk.target_wallet, link.source_wallet,
+                                    walk.path || link.source_wallet, walk.hops + 1
+                             FROM funding_walk walk
+                             JOIN LATERAL (
+                               SELECT source_wallet
+                               FROM collector_wallet_funding_links
+                               WHERE destination_wallet=walk.current_wallet
+                                 AND provider_agreement_count=2
+                                 AND evidence_status='direct_transfer'
+                                 AND transfer_kind IN ('system_sol','wrapped_sol')
+                                 AND observed_at >= now()-interval '7 days'
+                                 AND observed_at <= now()
+                               ORDER BY observed_at DESC
+                               LIMIT 20
+                             ) link ON TRUE
+                             WHERE walk.hops < 2
+                               AND link.source_wallet <> ALL(walk.path)
+                           )
+                           SELECT current_wallet AS source_wallet,
+                                  target_wallet AS destination_wallet,
+                                  2 AS provider_agreement_count, MIN(hops) AS hops
+                           FROM funding_walk
+                           WHERE hops > 0
+                           GROUP BY current_wallet,target_wallet
+                           LIMIT $2""",
+                        wash_actors, EVENT_ROW_LIMIT + 1,
+                    )]
+                    fetched["wash_funding_truncated"] = len(wash_links) > EVENT_ROW_LIMIT
+                    fetched["wash_funding_links"] = wash_links[:EVENT_ROW_LIMIT]
+                    fetched["wash_funding_query_ok"] = not fetched["wash_funding_truncated"]
+                except Exception:
+                    fetched["wash_funding_query_ok"] = False
+    async def _flows_group():
+        if isinstance(created_at, datetime):
+            window_end = created_at + timedelta(minutes=5)
+            flows = [dict(row) for row in await _q("flows", "fetch",
+                """SELECT f.actor_wallet, f.direction, f.attribution_status, f.observed_at, f.signature,
+                          (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                            WHERE s.signature=f.signature AND s.event_index=f.event_index
+                              AND s.program_id=f.program_id AND s.provider_id=($4::text[])[1]
+                              AND s.slot=f.slot AND s.mint=f.token_mint
+                              AND s.actor_wallet=f.actor_wallet
+                              AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
+                          ))::int
+                          + (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                            WHERE s.signature=f.signature AND s.event_index=f.event_index
+                              AND s.program_id=f.program_id AND s.provider_id=($4::text[])[2]
+                              AND s.slot=f.slot AND s.mint=f.token_mint
+                              AND s.actor_wallet=f.actor_wallet
+                              AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
+                          ))::int AS provider_count
+                   FROM collector_capital_flow_events f
+                   WHERE f.token_mint=$1 AND f.observed_at >= $2 AND f.observed_at <= $3
+                   ORDER BY f.observed_at LIMIT $5""",
+                mint, created_at, window_end, list(provider_ids), EVENT_ROW_LIMIT + 1,
+            )]
+            fetched["flows_truncated"] = len(flows) > EVENT_ROW_LIMIT
+            fetched["flows"] = flows[:EVENT_ROW_LIMIT]
+    async def _funding_group():
+        owners = [owner for owner in holder_owners if isinstance(owner, str) and owner]
+        if isinstance(creator, str) and creator:
+            links = [dict(row) for row in await _q("funding_links", "fetch",
+                """SELECT source_wallet, destination_wallet, provider_agreement_count
+                   FROM collector_wallet_funding_links
+                   WHERE provider_agreement_count >= 2
+                     AND (source_wallet=$1 OR destination_wallet=$1
+                          OR source_wallet = ANY($2::text[])
+                          OR destination_wallet = ANY($2::text[]))
+                   LIMIT $3""",
+                creator, owners or [creator], EVENT_ROW_LIMIT + 1,
+            )]
+            fetched["funding_query_ok"] = len(links) <= EVENT_ROW_LIMIT
+            fetched["funding_links"] = links[:EVENT_ROW_LIMIT]
+            edges = [dict(row) for row in await _q("graph_edges", "fetch",
+                """SELECT from_entity_id, to_entity_id, relation,
+                          (SELECT COUNT(DISTINCT provider_id) FROM wallet_graph_evidence ev
+                            WHERE ev.edge_id=e.id) AS provider_count
+                   FROM wallet_graph_edges e
+                   WHERE relation IN ('funded_by','cluster_candidate')
+                     AND (from_entity_id=$1 OR to_entity_id=$1)
+                   LIMIT $2""",
+                creator, 500,
+            )]
+            fetched["graph_edges"] = edges
+    async def _liquidity_group():
+        if isinstance(pair_address, str) and pair_address and isinstance(quote_mint, str):
+            target = now - timedelta(seconds=60)
+            fetched["liquidity_then"] = await _q("liquidity_then", "fetchrow",
+                """SELECT liquidity_quote::text AS liquidity_quote, price_native::text AS price_native,
+                          quote_token_address, observed_at
+                   FROM collector_market_snapshots
+                   WHERE token_mint=$1 AND pair_address=$2 AND target_is_base=TRUE
+                     AND quote_token_address=$3
+                     AND observed_at BETWEEN $4 AND $5
+                   ORDER BY ABS(EXTRACT(EPOCH FROM (observed_at - $6)))
+                   LIMIT 1""",
+                mint, pair_address, quote_mint, now - timedelta(seconds=90), now - timedelta(seconds=45), target,
+            )
+    await asyncio.gather(
+        _priors_group(), _first_block_group(), _window_group(), _flows_group(),
+        _funding_group(), _liquidity_group(),
+    )
     return fetched
 
 

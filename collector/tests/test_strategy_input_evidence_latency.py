@@ -96,6 +96,105 @@ def test_cohort_rows_cached_per_account() -> None:
     # Identical closed-trade cohort for all 20 candidates of a cycle: one
     # read per account per TTL, failures never cached (fetch before store).
     assert "_COHORT_CACHE_TTL_SECONDS = 60.0" in API
-    assert "cohort_rows = await _fetch_cohort_rows(conn, requested_account_id)" in API
+    assert "lambda conn: _fetch_cohort_rows(conn, requested_account_id)" in API
     helper = API.split("async def _fetch_cohort_rows", 1)[1].split("\nasync def ", 1)[0]
     assert helper.index("await conn.fetch") < helper.index("_cohort_cache[account_id] =")
+
+
+def test_evidence_handler_parallel_bounded_and_timed() -> None:
+    # 2026-12-16 evening: ~25 sequential reads on one connection blew the
+    # 15 s client budget per mint under DB load (prefetch ~76 s/cycle)
+    # although no single query averaged over 500 ms. Sections now run
+    # concurrently under a global slot cap reserving pool headroom.
+    assert "EVIDENCE_DB_SLOTS = 8" in API
+    assert "app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)" in API
+    handler = API.split("async def internal_strategy_input_evidence", 1)[1]
+    handler = handler.split("\nasync def ", 1)[0]
+    assert handler.count("asyncio.gather(") >= 2
+    assert "_evidence_section(pool, slots, timings," in handler
+    assert "pool=pool, db_slots=slots, timings=timings" in handler
+    assert "strategy_input_evidence_slow" in handler
+    assert "EVIDENCE_SLOW_LOG_MS" in handler
+    # account validation fails fast, before the heavy sections
+    assert handler.index("requested_account_id = uuid.UUID") < handler.index("_sec_launch")
+    assert "asyncio.gather(" in EVIDENCE
+    assert "_priors_group(), _first_block_group(), _window_group(), _flows_group()," in EVIDENCE
+
+
+def test_calibration_counts_parallel_with_pool() -> None:
+    calibration = (ROOT / "calibration_status.py").read_text(encoding="utf-8")
+    assert "asyncio.gather(" in calibration
+    assert "pool=pool" in API
+    assert "COUNT_TIMEOUT_SECONDS = 3" in calibration
+
+
+def test_fetch_rows_bounded_concurrency_and_equivalence() -> None:
+    import asyncio
+    import time
+    from datetime import datetime, timedelta, timezone
+
+    from collector.strategy_evidence import fetch_strategy_evidence_rows
+
+    class FakeConn:
+        def __init__(self, pool):
+            self.pool = pool
+
+        async def _respond(self, query):
+            self.pool.active += 1
+            self.pool.peak = max(self.pool.peak, self.pool.active)
+            try:
+                await asyncio.sleep(0.05)
+            finally:
+                self.pool.active -= 1
+            if "prior_count" in query:
+                return {"prior_count": 0}
+            if "complete_count" in query:
+                return {"complete_count": 0, "other_count": 0}
+            if "liquidity_quote::text AS liquidity_quote" in query:
+                return None
+            return []
+
+        async def fetchrow(self, query, *args):
+            return await self._respond(query)
+
+        async def fetch(self, query, *args):
+            return await self._respond(query)
+
+    class FakePool:
+        def __init__(self):
+            self.active = 0
+            self.peak = 0
+
+        def acquire(self):
+            pool = self
+
+            class _Ctx:
+                async def __aenter__(self):
+                    return FakeConn(pool)
+
+                async def __aexit__(self, *exc):
+                    return False
+
+            return _Ctx()
+
+    now = datetime.now(timezone.utc)
+    pool = FakePool()
+    timings: dict = {}
+    started = time.monotonic()
+    fetched = asyncio.run(fetch_strategy_evidence_rows(
+        mint="mint", creator="creator", created_at=now - timedelta(minutes=10),
+        created_slot=100, provider_ids=["a", "b"], holder_owners=["h1"],
+        pair_address="pair", quote_mint="So11111111111111111111111111111111111111112",
+        now=now, pool=pool, db_slots=asyncio.Semaphore(3), timings=timings,
+    ))
+    elapsed = time.monotonic() - started
+    assert fetched["prior_count"] == 0
+    assert fetched["funding_query_ok"] is True
+    assert fetched["first_block_truncated"] is False
+    # 9 reads x 50 ms sequential would be 450 ms; bounded parallel is faster
+    # and never exceeds the slot cap.
+    assert pool.peak <= 3
+    assert pool.peak >= 2
+    assert elapsed < 0.40
+    assert timings["prior_count"] >= 40
+    assert "evidence_rows" not in timings  # handler-level timing, not row fetch
