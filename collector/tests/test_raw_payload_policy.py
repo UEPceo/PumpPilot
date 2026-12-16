@@ -11,6 +11,7 @@ from collector.raw_payload_policy import (
 
 
 class PayloadStubTests(unittest.TestCase):
+    """Terminal payloads become audit stubs; retryable rows keep evidence."""
     def test_stub_records_size_and_fingerprint_not_content(self):
         payload = {"params": {"result": {"value": {"logs": ["x" * 500]}}}}
         stub = payload_stub(payload, "terminal_at_insert:failed_transaction")
