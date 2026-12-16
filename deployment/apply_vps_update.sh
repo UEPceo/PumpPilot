@@ -142,6 +142,24 @@ if [[ -L "$BACKUP_DIR" ]]; then
 fi
 install -d -m 700 "$BACKUP_DIR"
 chmod 700 "$BACKUP_DIR"
+# Rotate pre-deploy backups before the disk preflight so rotation can rescue
+# a disk that old backups filled (2026-12-16: six unrotated copies, 25 GB).
+# Keep room for the backup this run is about to write: prune to KEEP-1 now
+# (the newest existing backup always survives, so a failed dump still leaves
+# one verified copy), then to KEEP after the new backup verifies.
+# shellcheck source=deployment/backup_rotation.sh
+source "$ROOT/deployment/backup_rotation.sh"
+BACKUP_KEEP_COUNT="${PUMPPILOT_BACKUP_KEEP_COUNT:-2}"
+BACKUP_MAX_GIB="${PUMPPILOT_BACKUP_MAX_GIB:-20}"
+if [[ ! "$BACKUP_KEEP_COUNT" =~ ^[0-9]+$ ]] || (( BACKUP_KEEP_COUNT < 2 || BACKUP_KEEP_COUNT > 10 )); then
+  echo "ERROR: PUMPPILOT_BACKUP_KEEP_COUNT must be an integer between 2 and 10." >&2
+  exit 1
+fi
+if [[ ! "$BACKUP_MAX_GIB" =~ ^[0-9]+$ ]] || (( BACKUP_MAX_GIB < 1 || BACKUP_MAX_GIB > 200 )); then
+  echo "ERROR: PUMPPILOT_BACKUP_MAX_GIB must be an integer between 1 and 200." >&2
+  exit 1
+fi
+prune_pumppilot_backups "$BACKUP_DIR" "$((BACKUP_KEEP_COUNT - 1))" "$BACKUP_MAX_GIB"
 POSTGRES_CONTAINER_ID="$("${COMPOSE[@]}" ps -q postgres)"
 if [[ -z "$POSTGRES_CONTAINER_ID" ]]; then
   echo "ERROR: could not identify the running PostgreSQL container." >&2
@@ -211,6 +229,8 @@ if [[ ! -s "$BACKUP_FILE" ]] || ! "${COMPOSE[@]}" exec -T -i postgres pg_restore
   exit 1
 fi
 echo "Verified PostgreSQL backup: $BACKUP_FILE"
+# The new backup verified, so the full keep count and size cap now apply.
+prune_pumppilot_backups "$BACKUP_DIR" "$BACKUP_KEEP_COUNT" "$BACKUP_MAX_GIB"
 
 # Check the 5 GiB reserve is still intact before releasing it. A failed check
 # leaves migrations untouched; EXIT cleanup releases only the reserve file.
