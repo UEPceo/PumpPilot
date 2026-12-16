@@ -1217,7 +1217,7 @@ async def fetch_strategy_evidence_rows(
         )]
     if prior_mints:
         supplies = [dict(row) for row in await conn.fetch(
-            """SELECT mint, provider_id, supply_raw::text AS supply_raw
+            """SELECT DISTINCT mint, provider_id, supply_raw::text AS supply_raw
                FROM collector_mint_authority_observations WHERE mint = ANY($1::text[])""",
             prior_mints,
         )]
@@ -1235,13 +1235,18 @@ async def fetch_strategy_evidence_rows(
             """SELECT e.slot, e.relation, e.actor_wallet, e.signature, e.event_index,
                       d.token_delta_raw::text AS token_delta_raw, d.balance_status,
                       d.direction_consistent,
-                      (SELECT COUNT(DISTINCT s.provider_id)
-                         FROM collector_decoded_event_sources s
+                      (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
                         WHERE s.signature=e.signature AND s.event_index=e.event_index
                           AND s.program_id=e.program_id AND s.slot=e.slot
                           AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
-                          AND s.relation=e.relation AND s.provider_id=ANY($4::text[])
-                      ) AS provider_count
+                          AND s.relation=e.relation AND s.provider_id=($4::text[])[1]
+                      ))::int
+                      + (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id AND s.slot=e.slot
+                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation AND s.provider_id=($4::text[])[2]
+                      ))::int AS provider_count
                FROM collector_decoded_events e
                LEFT JOIN collector_event_balance_deltas d
                  ON d.signature=e.signature AND d.event_index=e.event_index
@@ -1268,14 +1273,20 @@ async def fetch_strategy_evidence_rows(
         fetched["window_deltas"] = deltas[:EVENT_ROW_LIMIT]
         flows = [dict(row) for row in await conn.fetch(
             """SELECT f.actor_wallet, f.direction, f.attribution_status, f.observed_at, f.signature,
-                      (SELECT COUNT(DISTINCT s.provider_id)
-                         FROM collector_decoded_event_sources s
+                      (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
                         WHERE s.signature=f.signature AND s.event_index=f.event_index
-                          AND s.program_id=f.program_id AND s.provider_id=ANY($4::text[])
+                          AND s.program_id=f.program_id AND s.provider_id=($4::text[])[1]
                           AND s.slot=f.slot AND s.mint=f.token_mint
                           AND s.actor_wallet=f.actor_wallet
                           AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
-                      ) AS provider_count
+                      ))::int
+                      + (EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                        WHERE s.signature=f.signature AND s.event_index=f.event_index
+                          AND s.program_id=f.program_id AND s.provider_id=($4::text[])[2]
+                          AND s.slot=f.slot AND s.mint=f.token_mint
+                          AND s.actor_wallet=f.actor_wallet
+                          AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END
+                      ))::int AS provider_count
                FROM collector_capital_flow_events f
                WHERE f.token_mint=$1 AND f.observed_at >= $2 AND f.observed_at <= $3
                ORDER BY f.observed_at LIMIT $5""",
