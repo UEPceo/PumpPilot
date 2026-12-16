@@ -306,6 +306,10 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
         # LIMIT shrinks by what earlier statuses already counted.
         limits = [args[-1] for _sql, args in conn.calls]
         self.assertEqual(limits, [101, 94, 101, 98, 94, 101])
+        # Expired rows age by expiry time, everything else by receipt.
+        self.assertIn("last_decode_attempt_at <", conn.calls[-1][0])
+        for sql, _args in conn.calls[:-1]:
+            self.assertIn("received_at <", sql)
 
     async def test_backlog_probe_stops_at_cap_across_statuses(self):
         policy = retention_policy_from_env({})
