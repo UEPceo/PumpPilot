@@ -2480,18 +2480,18 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     if not classic_spl:
         raise web.HTTPConflict(text="position_exit_quote_transfer_fee_unverified")
 
-    from .jupiter_route_quotes import JUPITER_PAIR_LOCK, _request_interval, fetch_order_quote
+    from .jupiter_route_quotes import JUPITER_PAIR_LOCK, fetch_order_quote, wait_for_jupiter_request_turn
     timeout = ClientTimeout(total=10)
     try:
         async with JUPITER_PAIR_LOCK:
             # Rate-limit before measuring freshness; count only the actual provider
             # request and do not spend the exit quote's 3-second budget sleeping after it.
-            await asyncio.sleep(_request_interval())
+            await wait_for_jupiter_request_turn()
             quote_started_at = datetime.now(timezone.utc)
             async with ClientSession(timeout=timeout) as session:
                 quote = await fetch_order_quote(
                     session, mint, WRAPPED_SOL_MINT, str(token_amount_raw),
-                    throttle_after=False,
+                    throttle_after=False, pace_request=False,
                 )
     except Exception as exc:
         raise web.HTTPBadGateway(text=f"position_exit_quote_unavailable:{type(exc).__name__}") from exc

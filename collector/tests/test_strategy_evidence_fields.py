@@ -12,6 +12,7 @@ import base64
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from unittest.mock import AsyncMock
 
 from collector.strategy_evidence import (
     apply_strategy_evidence,
@@ -651,7 +652,7 @@ def test_ladder_uses_quoted_sizes_only_and_caches(monkeypatch):
             raise JupiterQuoteError("jupiter_no_route_or_quote_error")
         return {"out_amount": "100", "price_impact_pct": {1: "0.4", 2: "0.9", 3: "1.5"}[multiple]}
 
-    monkeypatch.setattr("collector.sell_depth._request_interval", lambda: 0)
+    monkeypatch.setattr("collector.sell_depth.wait_for_jupiter_request_turn", AsyncMock())
     monkeypatch.setattr("collector.sell_depth.fetch_order_quote", fake_quote)
     first = asyncio.run(quote_sell_depth_ladder("mint", 50_000_000, 1_000))
     second = asyncio.run(quote_sell_depth_ladder("mint", 50_000_000, 1_500))
@@ -670,7 +671,7 @@ def test_ladder_buy_failure_does_not_invent_depth(monkeypatch):
         calls.append(input_mint)
         raise JupiterQuoteError("jupiter_upstream_unavailable")
 
-    monkeypatch.setattr("collector.sell_depth._request_interval", lambda: 0)
+    monkeypatch.setattr("collector.sell_depth.wait_for_jupiter_request_turn", AsyncMock())
     monkeypatch.setattr("collector.sell_depth.fetch_order_quote", fake_quote)
     assert asyncio.run(quote_sell_depth_ladder("mint", 50_000_000, 2_000)) is None
     assert calls == [SOL_MINT]

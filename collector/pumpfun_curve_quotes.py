@@ -602,7 +602,16 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                     )
                                 priority = None
                                 priority_error = None
+                                if fee_evidence is None:
+                                    # Net quote is withheld without fee evidence,
+                                    # so priority samples would be discarded.
+                                    # Save one background slot per provider.
+                                    priority_error = (
+                                        "priority_fee_skipped_fee_evidence_unavailable"
+                                    )
                                 try:
+                                    if fee_evidence is None:
+                                        raise RuntimeError(priority_error)
                                     from .pumpswap_quotes import fetch_dual_rpc_priority_fee_quote
                                     rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
                                     rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
@@ -615,8 +624,9 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                         reference_slot=state.slot,
                                     )
                                 except Exception as priority_exc:
-                                    priority_error = _safe_fee_error_code(priority_exc)
-                                    outcome = priority_error
+                                    if fee_evidence is not None:
+                                        priority_error = _safe_fee_error_code(priority_exc)
+                                        outcome = priority_error
                                 await persist_quote(
                                     pool, state, QUOTE_SIZE_SOL, fee_evidence,
                                     fee_evidence_error=fee_error,
