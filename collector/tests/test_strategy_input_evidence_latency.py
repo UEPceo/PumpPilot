@@ -201,7 +201,7 @@ def test_fetch_rows_bounded_concurrency_and_equivalence() -> None:
 
 
 def test_candles_section_is_bounded_index_probes() -> None:
-    # 2026-12-16 slow-section log: candles=4440 ms of total_ms=4509, most
+    # Candles bounded-probe guard. 2026-12-16 slow-section log: candles=4440 ms of total_ms=4509, most
     # mints past the 15 s budget. DISTINCT ON over the mint's whole snapshot
     # history (067 is pair-led, no skip scan) plus a mint-led candle scan
     # heap-fetching interleaved pairs. Now: materialised 30-minute slice
