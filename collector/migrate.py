@@ -31,9 +31,92 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("paper_strategy_observations", "calibration_mode"),
 )
 
+ORDINARY_STATEMENT_TIMEOUT = "30s"
+LONG_STATEMENT_TIMEOUT = "30min"
+
+# Transactional migrations whose cost is proportional to the rows already
+# present when they first apply, on tables fed by ingestion or observation
+# that can hold millions of rows by then: a validated CHECK/FK addition
+# (PostgreSQL scans the whole table), a primary-key rebuild, or a
+# non-concurrent index build. The ordinary 30-second budget cannot cover
+# those on a populated install (2026-12-16 VPS deploy: 077 cancelled at
+# 30 s validating its CHECK over 4.6 M raw-notification rows), so they run
+# with the same 30-minute server-side limit as concurrent index builds,
+# scoped with SET LOCAL so the ordinary budget returns at commit.
+#
+# Not listed: migrations that only create new tables (and indexes on them,
+# still empty), metadata-only ADD COLUMN without a validated constraint,
+# and changes to small control/ledger tables bounded by trades rather than
+# ingestion. Listing an already-recorded migration is harmless: recorded
+# migrations never re-run, so the older entries only protect installs
+# restored from a backup older than the migration itself.
+LONG_RUNNING_MIGRATIONS = frozenset({
+    # Non-concurrent index builds on collector_raw_notifications.
+    "002_raw_retry_state.sql",
+    "005_retry_exhaustion.sql",
+    # Validated CHECK / primary-key rebuild on wallet funding links.
+    "024_onchain_transfer_evidence.sql",
+    # Validated CHECK additions on ingestion-grown observation tables.
+    "032_ohlcv_provider_identity.sql",
+    "038_exact_quote_in_capital_flow_status.sql",
+    "044_pumpfun_curve_net_quote_payload.sql",
+    "046_pump_fee_evidence_failure_reason.sql",
+    "047_retry_exhaustion_reason.sql",
+    "049_shadow_ohlcv_label_provenance.sql",
+    "054_jupiter_unsigned_order_transactions.sql",
+    "057_mint_extension_controls.sql",
+    "062_raw_notification_expired_status.sql",
+    "068_paper_calibration_mode.sql",
+    # Foreign-key validation plus index build on pumpfun_curve_quotes.
+    "042_pump_fee_quote_link.sql",
+    # Non-concurrent index builds on decoded events / wallet graph evidence.
+    "051_candidate_discovery_supporting_indexes.sql",
+    # CHECK-validated column on collector_raw_notifications, plus a
+    # non-concurrent index on collector_pump_trade_events.
+    "077_yellowstone_transaction_index.sql",
+    # Non-concurrent index build on collector_pump_trade_events.
+    "078_pump_trade_event_fee_recipient.sql",
+})
+
 
 def concurrent_index_name(migration_name: str) -> str | None:
     return CONCURRENT_INDEX_MIGRATIONS.get(migration_name)
+
+
+def is_long_running_migration(migration_name: str) -> bool:
+    return migration_name in LONG_RUNNING_MIGRATIONS
+
+
+def statement_timeout_for(migration_name: str) -> str:
+    """Server-side statement budget for one transactional migration."""
+    if is_long_running_migration(migration_name):
+        return LONG_STATEMENT_TIMEOUT
+    return ORDINARY_STATEMENT_TIMEOUT
+
+
+async def apply_transactional_migration(
+    conn: asyncpg.Connection, migration_name: str, sql: str,
+) -> None:
+    """Apply one ordinary migration and record it in the same transaction.
+
+    Long-running migrations raise statement_timeout with SET LOCAL, so the
+    30-minute budget dies with the transaction and the ordinary 30-second
+    budget is back in force for the next migration either way.
+    """
+    async with conn.transaction():
+        if is_long_running_migration(migration_name):
+            print(
+                f"applying {migration_name} with {LONG_STATEMENT_TIMEOUT} "
+                "statement_timeout (large-table migration)",
+                flush=True,
+            )
+            await conn.execute(
+                f"SET LOCAL statement_timeout = '{LONG_STATEMENT_TIMEOUT}'"
+            )
+        await conn.execute(sql)
+        await conn.execute(
+            "INSERT INTO schema_migrations(version) VALUES($1)", migration_name
+        )
 
 
 async def apply_concurrent_index(
@@ -60,14 +143,14 @@ async def apply_concurrent_index(
 
     # Ordinary migrations stay on a 30-second budget. These indexes scan the
     # large raw and decoded tables and need a separate server-side limit.
-    await conn.execute("SET statement_timeout = '30min'")
+    await conn.execute(f"SET statement_timeout = '{LONG_STATEMENT_TIMEOUT}'")
     try:
         if index_state is not None and not index_state["is_valid"]:
             await conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {index_name}")
         print(f"building {index_name}; large tables can take several minutes", flush=True)
         await conn.execute(sql)
     finally:
-        await conn.execute("SET statement_timeout = '30s'")
+        await conn.execute(f"SET statement_timeout = '{ORDINARY_STATEMENT_TIMEOUT}'")
 
     is_valid = await conn.fetchval(
         """
@@ -106,14 +189,17 @@ async def main() -> None:
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     root = Path(__file__).with_name("migrations")
     # PostgreSQL statement_timeout below bounds ordinary SQL. The asyncpg
-    # client timeout is disabled so a concurrent index can use its 30-minute
-    # server-side limit without being cut off at 30 seconds.
+    # client timeout is disabled so a concurrent index or a long-running
+    # large-table migration can use its 30-minute server-side limit without
+    # being cut off at 30 seconds.
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=None)
     try:
         async with pool.acquire() as conn:
             await conn.fetchval("SELECT pg_advisory_lock($1)", 731984205)
             try:
-                await conn.execute("SET statement_timeout = '30s'")
+                await conn.execute(
+                    f"SET statement_timeout = '{ORDINARY_STATEMENT_TIMEOUT}'"
+                )
                 await conn.execute("""
                 CREATE TABLE IF NOT EXISTS schema_migrations (
                     version TEXT PRIMARY KEY,
@@ -136,11 +222,7 @@ async def main() -> None:
                             "INSERT INTO schema_migrations(version) VALUES($1)", path.name
                         )
                     else:
-                        async with conn.transaction():
-                            await conn.execute(sql)
-                            await conn.execute(
-                                "INSERT INTO schema_migrations(version) VALUES($1)", path.name
-                            )
+                        await apply_transactional_migration(conn, path.name, sql)
                     print(f"applied {path.name}", flush=True)
                 for migration_name, index_name in CONCURRENT_INDEX_MIGRATIONS.items():
                     recorded = await conn.fetchval(

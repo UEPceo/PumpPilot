@@ -1,0 +1,113 @@
+"""Long-running migration classification and statement_timeout handling.
+
+Regression cover for the 2026-12-16 VPS deploy failure: migration 077
+validates a CHECK over collector_raw_notifications, which scans the whole
+table and cannot finish inside the ordinary 30-second statement budget on
+a populated install. Large-table transactional migrations must run with
+the 30-minute budget, scoped so the ordinary budget returns afterwards.
+"""
+import unittest
+from pathlib import Path
+
+from collector.migrate import (
+    CONCURRENT_INDEX_MIGRATIONS,
+    LONG_RUNNING_MIGRATIONS,
+    LONG_STATEMENT_TIMEOUT,
+    ORDINARY_STATEMENT_TIMEOUT,
+    apply_transactional_migration,
+    is_long_running_migration,
+    statement_timeout_for,
+)
+
+MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
+
+
+class _FakeTransaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeConnection:
+    def __init__(self):
+        self.executed = []
+
+    def transaction(self):
+        return _FakeTransaction()
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+        return "OK"
+
+
+class LongRunningClassificationTests(unittest.TestCase):
+    def test_yellowstone_and_fee_recipient_migrations_are_long_running(self):
+        self.assertTrue(is_long_running_migration("077_yellowstone_transaction_index.sql"))
+        self.assertTrue(is_long_running_migration("078_pump_trade_event_fee_recipient.sql"))
+        self.assertEqual(
+            statement_timeout_for("077_yellowstone_transaction_index.sql"),
+            LONG_STATEMENT_TIMEOUT,
+        )
+        self.assertEqual(
+            statement_timeout_for("078_pump_trade_event_fee_recipient.sql"),
+            LONG_STATEMENT_TIMEOUT,
+        )
+
+    def test_new_table_migrations_stay_on_ordinary_budget(self):
+        for name in (
+            "079_runtime_trade_event_journal.sql",
+            "080_jito_tip_floor_observations.sql",
+            "082_runtime_trade_event_mirror_state.sql",
+        ):
+            self.assertFalse(is_long_running_migration(name), name)
+            self.assertEqual(statement_timeout_for(name), ORDINARY_STATEMENT_TIMEOUT)
+
+    def test_long_running_entries_exist_and_never_overlap_concurrent(self):
+        for name in LONG_RUNNING_MIGRATIONS:
+            self.assertTrue((MIGRATIONS_DIR / name).is_file(), name)
+        self.assertFalse(
+            LONG_RUNNING_MIGRATIONS & CONCURRENT_INDEX_MIGRATIONS.keys()
+        )
+
+
+class ApplyTransactionalMigrationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_long_running_migration_raises_timeout_locally_first(self):
+        conn = _FakeConnection()
+        await apply_transactional_migration(
+            conn, "077_yellowstone_transaction_index.sql", "ALTER TABLE t ADD c INT;"
+        )
+        self.assertEqual(
+            conn.executed[0],
+            (f"SET LOCAL statement_timeout = '{LONG_STATEMENT_TIMEOUT}'", ()),
+        )
+        self.assertEqual(conn.executed[1], ("ALTER TABLE t ADD c INT;", ()))
+        self.assertEqual(
+            conn.executed[2],
+            (
+                "INSERT INTO schema_migrations(version) VALUES($1)",
+                ("077_yellowstone_transaction_index.sql",),
+            ),
+        )
+        self.assertEqual(len(conn.executed), 3)
+
+    async def test_ordinary_migration_keeps_default_budget(self):
+        conn = _FakeConnection()
+        await apply_transactional_migration(
+            conn, "079_runtime_trade_event_journal.sql", "CREATE TABLE t (id INT);"
+        )
+        self.assertEqual(
+            conn.executed,
+            [
+                ("CREATE TABLE t (id INT);", ()),
+                (
+                    "INSERT INTO schema_migrations(version) VALUES($1)",
+                    ("079_runtime_trade_event_journal.sql",),
+                ),
+            ],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
