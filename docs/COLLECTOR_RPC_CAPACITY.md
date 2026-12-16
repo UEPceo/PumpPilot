@@ -162,11 +162,11 @@ before changing anything:
 
 Only then lower one provider's interval in a small step, re-observe 429s
 and queue pressure, and keep the other provider unchanged as a control.
-Coordination note: PR #450 (provider-B `getBlock` hydration, still draft
-at the time of writing) would change the calls-per-signature arithmetic
-for provider B if it lands; re-derive the paired ceiling from its measured
-slots/minute before combining it with any pacing change. This PR does not
-duplicate or pre-empt it.
+Coordination note: provider-B `getBlock` hydration has since landed
+(disabled by default; see "Provider-B getBlock hydration" below). It changes
+the calls-per-signature arithmetic for provider B only when enabled;
+re-derive the paired ceiling from its measured slots/minute before combining
+it with any pacing change.
 
 
 ## Provider alternatives checked on 11 December 2026
@@ -276,6 +276,86 @@ Interpretation:
 References:
 - [Solana getBlock method](https://solana.com/developers/docs/rpc/http/getblock)
 - [Solana public RPC endpoints and shared limits](https://solana.com/es/rpc)
+
+## Provider-B getBlock hydration (disabled by default)
+
+Rebuild of draft PR #450 on current main. When
+`COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED=true`, provider B's decode view
+may come from one bounded `getBlock` per slot instead of one `getTransaction`
+per signature. Provider A is untouched, provenance is unchanged, and the
+2-of-2 quorum compares the same raw payload shape as before: the extracted
+view is exactly `getTransaction`-shaped, with no extra keys.
+
+Safety and quota behaviour:
+
+- **Fail-closed fallback.** Any doubt — RPC/transport error, HTTP 429/5xx,
+  RPC -32005 (node behind), oversized response, missing or duplicated
+  signature, incomplete metadata, missing loaded addresses for
+  address-table transactions — returns to the existing `getTransaction`
+  path for that signature. No candidate is lost and no gate is weakened.
+- **One attempt, no inline retry.** A failed heavy call does not burn a
+  second provider slot while a decode worker waits. HTTP 429 and RPC
+  -32005 record the shared provider cooldown (same precedent as
+  `slot_coverage`), then fallback; `getTransaction` keeps its own
+  defer-to-pending-retry behaviour.
+- **Charged as decode work.** The call goes through the existing per-provider
+  slot scheduler as `priority="decode"`, `caller="decode_get_block"`,
+  because it replaces decode `getTransaction` calls for the slot; queueing
+  it as background would stall the decode workers waiting on it behind the
+  4:1 decode/background ratio. The audit `getBlock` in `slot_coverage`
+  stays background. Pacing, cooldown and the paired ceiling are unchanged:
+  this feature spends the same slot budget, it does not raise it.
+- **Bounded memory.** At most `COLLECTOR_PROVIDER_B_BLOCK_CACHE_MAX_BLOCKS`
+  blocks (default 4) are cached for
+  `COLLECTOR_PROVIDER_B_BLOCK_CACHE_TTL_SECONDS` (default 30 s), responses
+  are capped at `COLLECTOR_PROVIDER_B_BLOCK_MAX_RESPONSE_MB` (default
+  16 MiB), estimated resident memory is capped at 48 MiB, concurrent
+  candidates in one slot share a single flight, and a failing slot is
+  negative-cached for
+  `COLLECTOR_PROVIDER_B_BLOCK_NEGATIVE_CACHE_SECONDS` (default 5 s) so
+  every candidate in it does not burn its own heavy attempt before falling
+  back. Out-of-range configuration fails startup instead of being clamped.
+- **Alchemy is never used for this.** A `getBlock` costs 40 CU; Alchemy
+  stays dispute/witness-only inside its measured budget. No endpoint
+  rotation or limit evasion is involved.
+
+Expected arithmetic (to be replaced by VPS measurement, not a promise): if
+an average of *k* decoded candidates share each fetched slot, provider B
+spends roughly `1/k` decode slots per signature instead of 1, so B stops
+being the paired bottleneck whenever *k* > 1 and the binding constraint
+moves to provider A and the decode queue. The cost is bandwidth: full blocks
+are megabytes where `getTransaction` is kilobytes, so
+`response_bytes_total` against the provider's data cap (official public
+endpoint: 100 MB per 30 s, shared) is the number that decides whether this
+stays on.
+
+Measurement: the diagnostics loop emits a `block_hydration` line per window
+with `block_fetches`, `slots_covered`, `signatures_served`, `cache_serves`,
+`singleflight_joins`, `negative_cache_hits`,
+`get_transaction_calls_saved_estimate` (signatures served minus block
+fetches), `extraction_rejected`, `http_429_events`, `rpc_behind_events`,
+`oversized_responses`, `response_bytes_total`, average/max fetch latency
+(excluding slot-queue wait, which `rpc_capacity` reports per caller) and
+`fallbacks` by reason. Read it with:
+
+```bash
+cd /opt/PumpPilot
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs --since=15m collector 2>&1 | grep 'block_hydration'
+```
+
+Staged activation on the VPS, one step at a time, after the
+`PAPER_RUNTIME_LATENCY.md` stages: (1) deploy with the flag off and confirm
+no `block_hydration` activity and unchanged `rpc_capacity`; (2) run the
+feasibility probe above on a longer sample; (3) set
+`COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED=true` in `deployment/.env`,
+recreate only the collector, and watch `block_hydration` plus provider-B
+`rpc_capacity` (429 events, cooldown, decode slot wait) and
+`decode_queue_pressure` for at least one busy window. Rollback is setting
+the flag back to `false` and recreating the collector; no state migration
+is involved. Stop/roll back on 429/cooldown growth, oversized-response
+dominance, fallback rate above roughly half of served signatures, response
+bytes approaching the provider data cap, Alchemy CU growth (false A/B
+disputes), or queue-age regression.
 
 ## Yellowstone stream capacity telemetry
 

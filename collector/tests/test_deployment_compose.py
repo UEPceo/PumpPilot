@@ -48,6 +48,13 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
             # stop` SIGKILLs the worker before the decode queue drains.
             "stop_grace_period: 200s",
             "TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-1}",
+            # Provider-B getBlock hydration stays opt-in and disabled by
+            # default until staged VPS measurement.
+            "COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED: ${COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED:-false}",
+            "COLLECTOR_PROVIDER_B_BLOCK_MAX_RESPONSE_MB: ${COLLECTOR_PROVIDER_B_BLOCK_MAX_RESPONSE_MB:-16}",
+            "COLLECTOR_PROVIDER_B_BLOCK_CACHE_MAX_BLOCKS: ${COLLECTOR_PROVIDER_B_BLOCK_CACHE_MAX_BLOCKS:-4}",
+            "COLLECTOR_PROVIDER_B_BLOCK_CACHE_TTL_SECONDS: ${COLLECTOR_PROVIDER_B_BLOCK_CACHE_TTL_SECONDS:-30}",
+            "COLLECTOR_PROVIDER_B_BLOCK_NEGATIVE_CACHE_SECONDS: ${COLLECTOR_PROVIDER_B_BLOCK_NEGATIVE_CACHE_SECONDS:-5}",
         )
         for setting in expected:
             with self.subTest(setting=setting):
