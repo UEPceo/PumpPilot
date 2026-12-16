@@ -25,6 +25,12 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "085_decoded_events_observed_covering_index.sql": "idx_decoded_events_observed_covering",
     "086_curve_quotes_quorum_observed_index.sql": "idx_curve_quotes_quorum_observed",
     "087_market_snapshots_observed_index.sql": "idx_market_snapshots_observed",
+    "088_decoded_events_signature_index.sql": "idx_decoded_events_signature_event",
+    "089_launch_checkpoints_mint_index.sql": "idx_launch_checkpoints_mint_captured",
+    "090_mint_authority_provider_latest_index.sql": "idx_mint_authority_mint_provider_latest",
+    "091_holder_sample_provider_latest_index.sql": "idx_holder_sample_mint_provider_latest",
+    "092_balance_deltas_mint_time_index.sql": "idx_balance_deltas_mint_observed",
+    "093_graph_evidence_edge_provider_index.sql": "idx_wallet_graph_evidence_edge_provider",
 }
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),

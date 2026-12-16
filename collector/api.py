@@ -3515,19 +3515,40 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             """SELECT creator,created_at,created_slot,decoder_version,completeness
                FROM token_launches WHERE mint=$1""", mint,
         )
+        # Exact two-branch form of "prefer a fresh SOL-quoted snapshot, else
+        # the latest": the boolean-expression ORDER BY forced sorting every
+        # snapshot of the mint (6.1 GB table) per candidate. Each branch is
+        # a bounded newest-first index probe; branch priority preserves the
+        # original ordering semantics.
         market = await conn.fetchrow(
-            """SELECT pair_address,target_is_base,quote_token_address,price_native::text,
-                      liquidity_quote::text,price_usd::text,liquidity_usd::text,
-                      volume_m5_usd::text,volume_h1_usd::text,
-                      buys_m5,sells_m5,observed_at,source
-               FROM collector_market_snapshots
-               WHERE token_mint=$1 AND target_is_base=TRUE
-                 AND observed_at <= now()
-               ORDER BY (
-                   quote_token_address='So11111111111111111111111111111111111111112'
+            """WITH fresh AS (
+                 SELECT pair_address,target_is_base,quote_token_address,price_native::text,
+                        liquidity_quote::text,price_usd::text,liquidity_usd::text,
+                        volume_m5_usd::text,volume_h1_usd::text,
+                        buys_m5,sells_m5,observed_at,source,0 AS branch
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND quote_token_address='So11111111111111111111111111111111111111112'
                    AND price_native IS NOT NULL AND liquidity_quote IS NOT NULL
                    AND observed_at >= now()-interval '75 seconds'
-               ) DESC, observed_at DESC,snapshot_id DESC LIMIT 1""", mint,
+                   AND observed_at <= now()
+                 ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+               ), latest AS (
+                 SELECT pair_address,target_is_base,quote_token_address,price_native::text,
+                        liquidity_quote::text,price_usd::text,liquidity_usd::text,
+                        volume_m5_usd::text,volume_h1_usd::text,
+                        buys_m5,sells_m5,observed_at,source,1 AS branch
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND observed_at <= now()
+                 ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+               )
+               SELECT pair_address,target_is_base,quote_token_address,price_native,
+                      liquidity_quote,price_usd,liquidity_usd,
+                      volume_m5_usd,volume_h1_usd,
+                      buys_m5,sells_m5,observed_at,source
+               FROM (SELECT * FROM fresh UNION ALL SELECT * FROM latest) ranked
+               ORDER BY branch LIMIT 1""", mint,
         )
         checkpoint = await conn.fetchrow(
             """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
@@ -3581,16 +3602,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         )
         candles = await conn.fetch(
             """WITH latest_pairs AS (
-                 SELECT pair_address,liquidity_usd,observed_at,
-                        row_number() OVER (PARTITION BY pair_address
-                          ORDER BY observed_at DESC) AS rn
+                 SELECT DISTINCT ON (pair_address)
+                        pair_address,liquidity_usd,observed_at
                  FROM collector_market_snapshots
                  WHERE token_mint=$1 AND target_is_base=TRUE
                    AND price_usd>0 AND liquidity_usd>0
                    AND observed_at>=now()-interval '30 minutes'
+                 ORDER BY pair_address,observed_at DESC
                ), best_pair AS (
                  SELECT pair_address FROM latest_pairs
-                 WHERE rn=1
                  ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
                  LIMIT 1
                )
@@ -3604,22 +3624,42 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
         )
         authority_rows = await conn.fetch(
-            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,mint_authority,
-                      freeze_authority,supply_raw::text,decimals,initialized,
-                      token_2022_extensions_present,account_data_len,
-                      permanent_delegate,transfer_hook_present,default_frozen,
-                      non_transferable,transfer_fee_bps,extensions_parse_status
-               FROM collector_mint_authority_observations
-               WHERE mint=$1 AND provider_id=ANY($2::text[])
-               ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
+            """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
+                      latest.mint_authority,latest.freeze_authority,latest.supply_raw,
+                      latest.decimals,latest.initialized,
+                      latest.token_2022_extensions_present,latest.account_data_len,
+                      latest.permanent_delegate,latest.transfer_hook_present,
+                      latest.default_frozen,latest.non_transferable,
+                      latest.transfer_fee_bps,latest.extensions_parse_status
+               FROM unnest($2::text[]) AS wanted(provider_id)
+               JOIN LATERAL (
+                 SELECT provider_id,slot,observed_at,owner_program,mint_authority,
+                        freeze_authority,supply_raw::text AS supply_raw,decimals,initialized,
+                        token_2022_extensions_present,account_data_len,
+                        permanent_delegate,transfer_hook_present,default_frozen,
+                        non_transferable,transfer_fee_bps,extensions_parse_status
+                 FROM collector_mint_authority_observations
+                 WHERE mint=$1 AND provider_id=wanted.provider_id
+                 ORDER BY observed_at DESC LIMIT 1
+               ) latest ON TRUE
+               ORDER BY latest.provider_id""", mint, list(provider_ids),
         )
         holder_rows = await conn.fetch(
-            """SELECT DISTINCT ON (provider_id) provider_id,slot,observed_at,owner_program,supply_raw::text,
-                      account_count,top10_account_balance_pct::text,mapped_owner_count,
-                      mapped_account_count,owner_mapping_coverage_pct::text,accounts
-               FROM collector_holder_sample_observations
-               WHERE mint=$1 AND provider_id=ANY($2::text[])
-               ORDER BY provider_id,observed_at DESC""", mint, list(provider_ids),
+            """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
+                      latest.supply_raw,latest.account_count,latest.top10_account_balance_pct,
+                      latest.mapped_owner_count,latest.mapped_account_count,
+                      latest.owner_mapping_coverage_pct,latest.accounts
+               FROM unnest($2::text[]) AS wanted(provider_id)
+               JOIN LATERAL (
+                 SELECT provider_id,slot,observed_at,owner_program,supply_raw::text AS supply_raw,
+                        account_count,top10_account_balance_pct::text AS top10_account_balance_pct,
+                        mapped_owner_count,mapped_account_count,
+                        owner_mapping_coverage_pct::text AS owner_mapping_coverage_pct,accounts
+                 FROM collector_holder_sample_observations
+                 WHERE mint=$1 AND provider_id=wanted.provider_id
+                 ORDER BY observed_at DESC LIMIT 1
+               ) latest ON TRUE
+               ORDER BY latest.provider_id""", mint, list(provider_ids),
         )
         raw_account_id = request.query.get("account_id", "")
         try:
@@ -3682,13 +3722,20 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                  AND observed_at >= now()-interval '5 minutes'
                  AND observed_at <= now()
-                 AND (SELECT COUNT(DISTINCT provider_id)
+                 AND EXISTS (SELECT 1
                       FROM collector_decoded_event_sources s
                       WHERE s.signature=f.signature AND s.event_index=f.event_index
                         AND s.program_id=f.program_id
-                        AND s.provider_id=ANY($3::text[]) AND s.slot=f.slot
+                        AND s.provider_id=($3::text[])[1] AND s.slot=f.slot
                         AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
-                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)=2""",
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)
+                 AND EXISTS (SELECT 1
+                      FROM collector_decoded_event_sources s
+                      WHERE s.signature=f.signature AND s.event_index=f.event_index
+                        AND s.program_id=f.program_id
+                        AND s.provider_id=($3::text[])[2] AND s.slot=f.slot
+                        AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
+                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)""",
             mint, launch["creator"] if launch else None, list(provider_ids),
         )
         holder_owners = []
