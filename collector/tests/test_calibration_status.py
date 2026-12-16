@@ -1,7 +1,51 @@
+import asyncio
 import unittest
 from pathlib import Path
 
-from collector.calibration_status import COUNT_SQL, unavailable_calibration
+from collector.calibration_status import (
+    DECODED_PROBE_SQL, GRAPH_PROBE_SQL, SIMPLE_COUNT_SQL,
+    fetch_calibration_counts, unavailable_calibration,
+)
+
+
+class FakeProbeConnection:
+    """Simulates the probe SQL over fixture rows, newest first.
+
+    ``decoded`` / ``graph`` are lists of booleans (dual-provider or not)
+    for every row in the calibration window, newest first. A probe with
+    bound B scans min(B, len(rows)) rows and reports the capped dual count
+    inside that slice, exactly like the MATERIALIZED recent CTE.
+    """
+
+    def __init__(self, decoded=(), graph=(), curve=0, market=0,
+                 fail_with=None):
+        self.decoded = list(decoded)
+        self.graph = list(graph)
+        self.curve = curve
+        self.market = market
+        self.fail_with = fail_with
+        self.calls = []
+
+    async def fetchrow(self, sql, *args, timeout=None):
+        self.calls.append((sql, args, timeout))
+        if self.fail_with is not None:
+            raise self.fail_with
+        if sql is SIMPLE_COUNT_SQL:
+            return {"curve_quotes": min(self.curve, args[1]),
+                    "market_snapshots": min(self.market, args[2])}
+        rows = self.decoded if sql is DECODED_PROBE_SQL else self.graph
+        cap, bound = args[2], args[3]
+        scanned = min(bound, len(rows))
+        return {"scanned": scanned,
+                "dual_count": min(cap, sum(rows[:scanned]))}
+
+
+def run_counts(conn, decoded_cap=11, graph_cap=6, curve_cap=4, market_cap=3):
+    return asyncio.run(fetch_calibration_counts(
+        conn, "2026-12-04T00:00:00+00:00", ["publicnode", "solana-public"],
+        decoded_cap=decoded_cap, graph_cap=graph_cap,
+        curve_cap=curve_cap, market_cap=market_cap,
+    ))
 
 
 class CalibrationStatusTests(unittest.TestCase):
@@ -24,26 +68,72 @@ class CalibrationStatusTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown_calibration_unavailable_reason"):
             unavailable_calibration("all_clear", started=False)
 
-    def test_count_query_is_capped_and_filters_the_configured_pair(self):
-        self.assertIn("LIMIT $3", COUNT_SQL)
-        self.assertIn("LIMIT $4", COUNT_SQL)
-        self.assertIn("LIMIT $5", COUNT_SQL)
-        self.assertIn("LIMIT $6", COUNT_SQL)
-        self.assertIn("provider_quorum IS TRUE", COUNT_SQL)
+    def test_probe_sql_is_bounded_materialised_and_pair_filtered(self):
+        # The unbounded newest-first form materialised ~124k dual matches
+        # before LIMIT on the VPS (15.5 s vs 3 s budget, 2026-12-16). The
+        # slice must be materialised with its own LIMIT so no plan can
+        # scan past the bound.
+        for sql in (DECODED_PROBE_SQL, GRAPH_PROBE_SQL):
+            self.assertIn("AS MATERIALIZED", sql)
+            self.assertIn("ORDER BY observed_at DESC\n  LIMIT $4", sql)
+            self.assertIn("LIMIT $3", sql)
+            self.assertIn("observed_at >= $1", sql)
+            self.assertNotIn("COUNT(DISTINCT", sql)
+            self.assertEqual(sql.count("s.provider_id = ($2::text[])[1]"), 1)
+            self.assertEqual(sql.count("s.provider_id = ($2::text[])[2]"), 1)
+        self.assertIn("provider_quorum IS TRUE", SIMPLE_COUNT_SQL)
+        self.assertEqual(SIMPLE_COUNT_SQL.count("ORDER BY observed_at DESC"), 2)
 
-    def test_dual_provider_is_two_exists_probes_not_a_correlated_count(self):
-        # COUNT(DISTINCT provider_id) per event with no ordering took 19.3 s
-        # on the VPS against the 3 s budget (2026-12-16), so ready could
-        # never become true. Both configured providers must be probed
-        # explicitly; that is exactly distinct=2 over the configured pair.
-        self.assertNotIn("COUNT(DISTINCT", COUNT_SQL)
-        self.assertEqual(COUNT_SQL.count("s.provider_id = ($2::text[])[1]"), 2)
-        self.assertEqual(COUNT_SQL.count("s.provider_id = ($2::text[])[2]"), 2)
+    def test_dense_dual_coverage_reaches_cap_in_first_bound(self):
+        conn = FakeProbeConnection(
+            decoded=[True] * 5000, graph=[True] * 500, curve=99, market=99,
+        )
+        counts = run_counts(conn)
+        self.assertEqual(counts, {"decoded_events": 11, "graph_edges": 6,
+                                  "curve_quotes": 4, "market_snapshots": 3})
+        probe_bounds = [args[3] for sql, args, _ in conn.calls
+                        if sql is not SIMPLE_COUNT_SQL]
+        self.assertEqual(probe_bounds, [88, 48])  # cap x8, no widening
 
-    def test_counts_scan_newest_first_so_the_cap_is_reached_early(self):
-        self.assertEqual(COUNT_SQL.count("ORDER BY e.observed_at DESC"), 2)
-        self.assertEqual(COUNT_SQL.count("ORDER BY observed_at DESC"), 2)
-        self.assertEqual(COUNT_SQL.count("observed_at >= $1"), 4)
+    def test_exact_count_when_window_fits_in_first_bound(self):
+        conn = FakeProbeConnection(
+            decoded=[True, False, True, True], graph=[False, True],
+            curve=2, market=1,
+        )
+        counts = run_counts(conn)
+        self.assertEqual(counts, {"decoded_events": 3, "graph_edges": 1,
+                                  "curve_quotes": 2, "market_snapshots": 1})
+
+    def test_widening_recovers_exact_count_under_scarce_recent_dual(self):
+        # Newest 88 rows have no dual coverage; the cap is only reached
+        # deeper in the window. Widening must find the exact capped count,
+        # identical to the unbounded count.
+        decoded = [False] * 200 + [True] * 50
+        conn = FakeProbeConnection(decoded=decoded, graph=[True] * 10)
+        counts = run_counts(conn)
+        self.assertEqual(counts["decoded_events"], 11)
+        bounds = [args[3] for sql, args, _ in conn.calls
+                  if sql is DECODED_PROBE_SQL]
+        self.assertEqual(bounds, [88, 352])
+
+    def test_widening_to_whole_window_gives_exact_under_cap_count(self):
+        decoded = [False] * 200 + [True] * 5
+        conn = FakeProbeConnection(decoded=decoded, graph=[True] * 10)
+        counts = run_counts(conn)
+        self.assertEqual(counts["decoded_events"], 5)
+
+    def test_unprovable_count_fails_closed_instead_of_undercounting(self):
+        # Window larger than the widest bound with the cap never reached:
+        # returning the slice count would understate the window, so the
+        # result must be None (caller serves ready=false).
+        decoded = [False] * 6_000_000
+        conn = FakeProbeConnection(decoded=decoded, graph=[True] * 10)
+        self.assertIsNone(run_counts(conn))
+
+    def test_timeout_propagates_for_fail_closed_mapping(self):
+        conn = FakeProbeConnection(fail_with=TimeoutError("slow"))
+        with self.assertRaises(TimeoutError):
+            run_counts(conn)
 
     def test_calibration_indexes_are_registered_concurrent_migrations(self):
         collector = Path(__file__).resolve().parents[1]
