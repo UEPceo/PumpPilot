@@ -77,7 +77,11 @@ and verify cursor advance with no blocking gap; (5)
 `PAPER_RUNTIME_WAKEUP_ENABLED=true` on collector and daemon, then lower
 `PAPER_RUNTIME_WAKEUP_THROTTLE_MS` only while API/DB load and sync
 duration stay measured and bounded; (6) processed stream remains
-advisory only. Stop/roll back a stage on feed gaps, entry freezes,
+advisory only; (7) provider-B `getBlock` hydration
+(`COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED`, default `false`) only after
+the feasibility probe and with `block_hydration` diagnostics watched
+against provider-B 429/cooldown and response-byte budget — see
+`docs/COLLECTOR_RPC_CAPACITY.md`. Stop/roll back a stage on feed gaps, entry freezes,
 429/cooldown growth, Alchemy CU growth, or queue-age regression.
 
 The block `transaction_index` is ordering metadata from the Yellowstone

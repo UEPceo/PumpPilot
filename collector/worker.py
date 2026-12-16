@@ -65,7 +65,11 @@ from .raw_retention import (
     retention_settings_from_env,
 )
 from .migrate import assert_required_schema
-from .provider_pair import TIEBREAKER_ENDPOINT_LABEL, configured_tiebreaker_id
+from .provider_pair import (
+    TIEBREAKER_ENDPOINT_LABEL,
+    configured_provider_ids,
+    configured_tiebreaker_id,
+)
 from .yellowstone_stream_metrics import YELLOWSTONE_STREAM_METRICS, YellowstoneStreamWindow
 from .jito_region_probe import load_jito_region_probe_config, probe_jito_regions
 from .jito_tip_policy import (
@@ -76,6 +80,11 @@ from .jito_tip_policy import (
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
 from .decode_config import load_decode_throughput_config
+from .provider_b_block_hydration import (
+    block_hydration_metrics_snapshot as _block_hydration_metrics_snapshot,
+    fetch_block_transaction as _fetch_block_transaction,
+    load_block_hydration_config,
+)
 from .rpc_rate_limit import (
     wait_for_provider_slot as _wait_for_provider_slot,
     record_provider_rate_limit as _record_provider_rate_limit,
@@ -108,6 +117,11 @@ PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QU
 PENDING_RETRY_QUEUE_LOW_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK", "0.25"))
 PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "900"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
+# Provider-B getBlock hydration (rebuild of draft #450): disabled by default,
+# fail-closed config. When enabled, provider B's decode view may come from one
+# bounded getBlock per slot instead of one getTransaction per signature; any
+# doubt falls back to getTransaction. See docs/COLLECTOR_RPC_CAPACITY.md.
+_BLOCK_HYDRATION_CONFIG = load_block_hydration_config()
 RECONNECT_MAX_SECONDS = 30
 # A slotNotification a few slots below the high-water mark is normal on a
 # public RPC: reconnects land on a different load-balanced backend node, and
@@ -526,7 +540,36 @@ async def mark_raw_notification_classified(
         )
 
 
-async def fetch_transaction(session: aiohttp.ClientSession, provider: Provider, signature: str):
+async def fetch_transaction(
+    session: aiohttp.ClientSession, provider: Provider, signature: str,
+    slot: int | None = None,
+):
+    # Only the configured provider B may hydrate via getBlock, and only when
+    # the operator enabled it. Provider A remains getTransaction/Yellowstone
+    # evidence; provenance and the A/B comparison are unchanged. A None from
+    # the block path always falls through to the getTransaction path below,
+    # so flag-off and fallback behaviour are identical to before.
+    if _BLOCK_HYDRATION_CONFIG.enabled and slot is not None:
+        provider_ids = configured_provider_ids()
+        if len(provider_ids) == 2 and provider.provider_id == provider_ids[1]:
+            block_transaction = await _fetch_block_transaction(
+                session, provider, signature, slot,
+                wait_for_slot=_wait_for_provider_slot,
+                record_rate_limit=_record_provider_rate_limit,
+                config=_BLOCK_HYDRATION_CONFIG,
+                timeout_seconds=HTTP_TIMEOUT_SECONDS,
+                commitment=COMMITMENT,
+            )
+            if block_transaction is not None:
+                LOG.debug(
+                    "getBlock hydrated provider=%s slot=%s signature=%s",
+                    provider.provider_id, slot, signature[:10],
+                )
+                return block_transaction
+            LOG.info(
+                "getBlock fallback to getTransaction provider=%s slot=%s signature=%s",
+                provider.provider_id, slot, signature[:10],
+            )
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getTransaction",
         "params": [signature, {
@@ -1015,6 +1058,7 @@ async def fetch_transactions_from_providers(
     session: aiohttp.ClientSession, preferred: Provider,
     providers: dict[str, Provider] | None, signature: str,
     prehydrated: dict[str, dict] | None = None,
+    slot: int | None = None,
 ) -> list[tuple[Provider, dict]]:
     """Hydrate a signature once per burst and short cache window, retaining provenance.
 
@@ -1050,7 +1094,9 @@ async def fetch_transactions_from_providers(
                     transaction = supplied.get(item.provider_id)
                     if transaction is not None:
                         return item, transaction
-                    return item, await fetch_transaction(session, item, signature)
+                    return item, await fetch_transaction(
+                        session, item, signature, slot=slot,
+                    )
 
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results
@@ -1176,6 +1222,7 @@ async def decode_and_persist(
     hydration_started = time.monotonic()
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
+        slot=slot,
     )
     hydration_ms = (time.monotonic() - hydration_started) * 1000.0
     expected_sources = len(providers) if providers else 1
@@ -1464,6 +1511,7 @@ def validate_startup_config() -> None:
     """
     _validate_provider_rate_limit_config()
     load_decode_throughput_config()
+    load_block_hydration_config()
     load_publicnode_yellowstone_config()
     validate_pump_curve_quote_size_config()
     validate_pumpswap_quote_size_config()
@@ -2606,6 +2654,33 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 item["dequeue_age_seconds_max"], MAX_PENDING_DECODE,
                 DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS,
                 DECODE_QUEUE_FRESH_PER_OLDEST,
+            )
+        hydration = _block_hydration_metrics_snapshot(reset=True)
+        if hydration["block_fetches"] or hydration["signatures_served"] \
+                or hydration["fallbacks"]:
+            fetches = hydration["block_fetches"]
+            avg_fetch_ms = (
+                hydration["fetch_latency_ms_total"] / fetches if fetches else 0.0
+            )
+            LOG.info(
+                "block_hydration enabled=%s block_fetches=%s slots_covered=%s "
+                "signatures_served=%s cache_serves=%s singleflight_joins=%s "
+                "negative_cache_hits=%s "
+                "get_transaction_calls_saved_estimate=%s "
+                "extraction_rejected=%s http_429_events=%s "
+                "rpc_behind_events=%s oversized_responses=%s "
+                "response_bytes_total=%s avg_fetch_latency_ms=%.2f "
+                "max_fetch_latency_ms=%.2f fallbacks=%s",
+                _BLOCK_HYDRATION_CONFIG.enabled, fetches,
+                hydration["slots_covered"], hydration["signatures_served"],
+                hydration["cache_serves"], hydration["singleflight_joins"],
+                hydration["negative_cache_hits"],
+                hydration["get_transaction_calls_saved_estimate"],
+                hydration["extraction_rejected"], hydration["http_429_events"],
+                hydration["rpc_behind_events"],
+                hydration["oversized_responses"],
+                hydration["response_bytes_total"], avg_fetch_ms,
+                hydration["fetch_latency_ms_max"], hydration["fallbacks"],
             )
 
 
