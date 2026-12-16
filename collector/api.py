@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import secrets
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -95,6 +96,34 @@ def _network_fee_object_complete(value) -> bool:
         except (TypeError, ValueError):
             return False
     return True
+
+
+# The closed-trade cohort is identical for every candidate of an account in
+# a daemon cycle (20 mints), yet the evidence handler re-read it per mint.
+# Cache per account for a short TTL: closed trades change at most when a
+# position closes, and 60 s of cohort staleness cannot authorize anything
+# the uncached read would not (cohort only labels strategy history; entry
+# gates re-check live state at the ledger). Failures are never cached.
+_COHORT_CACHE_TTL_SECONDS = 60.0
+_cohort_cache: dict[uuid.UUID, tuple[float, list[dict]]] = {}
+
+
+async def _fetch_cohort_rows(conn, account_id: uuid.UUID) -> list[dict]:
+    now = time.monotonic()
+    cached = _cohort_cache.get(account_id)
+    if cached is not None and now - cached[0] < _COHORT_CACHE_TTL_SECONDS:
+        return cached[1]
+    rows = [dict(row) for row in await conn.fetch(
+        """SELECT p.realized_net_pnl_sol::text AS net_pnl_sol,
+                  (EXTRACT(EPOCH FROM p.closed_at)*1000)::BIGINT AS closed_at_ms
+           FROM paper_positions p
+           JOIN paper_edge_outcomes o ON o.position_id=p.position_id
+           WHERE p.account_id=$1 AND p.status='closed' AND p.closed_at IS NOT NULL
+           ORDER BY p.closed_at,p.position_id LIMIT 5000""",
+        account_id,
+    )]
+    _cohort_cache[account_id] = (now, rows)
+    return rows
 
 
 def _derive_paper_strategy_cohort(rows: list[dict]) -> dict:
@@ -3672,15 +3701,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         )
         if paper_account is None:
             raise web.HTTPNotFound(text="paper account not found")
-        cohort_rows = await conn.fetch(
-            """SELECT p.realized_net_pnl_sol::text AS net_pnl_sol,
-                      (EXTRACT(EPOCH FROM p.closed_at)*1000)::BIGINT AS closed_at_ms
-               FROM paper_positions p
-               JOIN paper_edge_outcomes o ON o.position_id=p.position_id
-               WHERE p.account_id=$1 AND p.status='closed' AND p.closed_at IS NOT NULL
-               ORDER BY p.closed_at,p.position_id LIMIT 5000""",
-            requested_account_id,
-        )
+        cohort_rows = await _fetch_cohort_rows(conn, requested_account_id)
         route_quote = await conn.fetchrow(
             """SELECT quote_provider,observed_at,quote_size_lamports,
                       buy_out_amount_raw::text,buy_router,buy_route_labels,

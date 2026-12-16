@@ -61,6 +61,13 @@ services:
       - autovacuum_vacuum_cost_limit=2000
       - -c
       - jit=off
+      # Per-query attribution for DB-load diagnosis; the extension itself is
+      # created by migration 096. Changing this requires recreating the
+      # postgres container (shared_preload_libraries is postmaster-level).
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-pumppilot}
       POSTGRES_USER: ${POSTGRES_USER:-pumppilot}

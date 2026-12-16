@@ -120,3 +120,19 @@ reads hit, so expect evidence timeouts during its rewrite).
 Retention policy for these observation tables is a separate front: without
 it they will bloat again, just more slowly with the autovacuum settings
 above. `VACUUM FULL` is the one-off reclaim, not the fix for growth.
+
+## pg_stat_statements
+
+`shared_preload_libraries=pg_stat_statements` is set in the Compose postgres
+command and migration 096 creates the extension. It needs a postgres
+container recreate to take effect (postmaster-level setting); until then the
+extension exists but its view errors. After recreating, attribute load with:
+
+```bash
+docker exec pumppilot-postgres-1 psql -U pumppilot -d pumppilot -At -c \
+  "SELECT round(total_exec_time), calls, left(query, 120)
+   FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 15;"
+# reset counters before a measurement window:
+docker exec pumppilot-postgres-1 psql -U pumppilot -d pumppilot -At -c \
+  "SELECT pg_stat_statements_reset();"
+```

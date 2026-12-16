@@ -31,6 +31,8 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "091_holder_sample_provider_latest_index.sql": "idx_holder_sample_mint_provider_latest",
     "092_balance_deltas_mint_time_index.sql": "idx_balance_deltas_mint_observed",
     "093_graph_evidence_edge_provider_index.sql": "idx_wallet_graph_evidence_edge_provider",
+    "094_raw_expired_attempt_index.sql": "idx_collector_raw_expired_attempt",
+    "095_paper_decisions_account_time_index.sql": "idx_paper_decisions_account_observed",
 }
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),
