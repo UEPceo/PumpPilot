@@ -38,11 +38,17 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
             "COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK: ${COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK:-0.60}",
             "COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK: ${COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK:-0.25}",
             "COLLECTOR_PENDING_MAX_AGE_SECONDS: ${COLLECTOR_PENDING_MAX_AGE_SECONDS:-900}",
-            # PR #356: pending rows expire (48 h) and the retry batch is 20.
-            # The expiry knobs from deployment/.env.example must reach the
-            # container, otherwise only the code defaults ever apply.
-            "COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-48}",
-            "COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-250}",
+            # Retention knobs from deployment/.env.example must reach the
+            # container, otherwise only the code defaults ever apply. Every
+            # status is bounded, including failed_transaction (2026-12-16
+            # disk incident); cycles repeat batches within a time budget.
+            "COLLECTOR_RAW_RETENTION_HOURS: ${COLLECTOR_RAW_RETENTION_HOURS:-48}",
+            "COLLECTOR_RAW_RETENTION_BATCH: ${COLLECTOR_RAW_RETENTION_BATCH:-1000}",
+            "COLLECTOR_FAILED_RETENTION_HOURS: ${COLLECTOR_FAILED_RETENTION_HOURS:-48}",
+            "COLLECTOR_EXPIRED_RETENTION_HOURS: ${COLLECTOR_EXPIRED_RETENTION_HOURS:-6}",
+            "COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS: ${COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS:-30}",
+            "COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-24}",
+            "COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-1000}",
             "COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-180}",
             # P2-10: must stay above the 180 s shutdown grace, or `docker
             # stop` SIGKILLs the worker before the decode queue drains.
