@@ -4,6 +4,27 @@ use crate::behavior::{assess_with_behaviour, LaunchBehaviour, TraderCohort};
 use crate::market::{detect_pattern, position_size_with_costs, Candle, Pattern};
 use crate::TokenSnapshot;
 
+/// Unified execution assessment state (audit layer 5), recomputed in
+/// Rust from per-component origins; the collector's entry_allowed is
+/// never trusted. InsufficientEvidence (any mandatory component
+/// unknown, or assessment missing/malformed) blocks entry as Watch and
+/// cannot be cleared by calibration exemption or learner edge.
+/// Policy-zero (declared Jito policy) is distinct from unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionAssessmentState {
+    Observed,
+    PartiallyVerified,
+    Executable,
+    Rejected,
+    InsufficientEvidence,
+}
+
+impl ExecutionAssessmentState {
+    pub fn blocks_entry(self) -> bool {
+        matches!(self, Self::InsufficientEvidence | Self::Rejected)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExecutionReadiness {
     pub provider_count: u8,
@@ -24,6 +45,8 @@ pub struct ExecutionReadiness {
     pub minimum_net_edge_fraction: Option<f64>,
     pub estimated_entry_impact_pct: Option<f64>,
     pub estimated_exit_impact_pct: Option<f64>,
+    pub assessment_state: ExecutionAssessmentState,
+    pub assessment_unknown_components: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -258,9 +281,13 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
     // invented edge number, and it can only ever produce
     // EnterPaperResearch (see research_mode below). When the mode is off,
     // or an edge value exists, this path is unreachable.
-    let calibration_exempt =
-        x.calibration_mode_allowed && gross_edge.is_none() && cost_measured_ok;
-    if x.execution.sell_quote_fresh && quote_age_ok && depth_ok && impact_ok && (cost_ok || calibration_exempt) {
+    let assessment_blocks = x.execution.assessment_state.blocks_entry();
+    if assessment_blocks {
+        reasons.push("insufficient_execution_evidence");
+    }
+    let calibration_exempt = !assessment_blocks
+        && x.calibration_mode_allowed && gross_edge.is_none() && cost_measured_ok;
+    if !assessment_blocks && x.execution.sell_quote_fresh && quote_age_ok && depth_ok && impact_ok && (cost_ok || calibration_exempt) {
         stages += 1;
         score += 15;
         if calibration_exempt {
@@ -557,7 +584,7 @@ mod tests {
             execution:ExecutionReadiness{provider_count:2,matching_provider_count:2,mismatched_provider_count:0,
                 provider_agreement_coverage_pct:Some(100.0),slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
                 sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),expected_gross_edge_fraction:Some(0.05),minimum_net_edge_fraction:Some(0.005),
-                estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0)},
+                estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0),assessment_state:crate::strategy::ExecutionAssessmentState::Executable,assessment_unknown_components:Vec::new()},
             account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
                 max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
             strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),

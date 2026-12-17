@@ -244,8 +244,8 @@ class HotSetRouterTests(unittest.TestCase):
     def test_hot_set_capacity_constants(self):
         # Authority refresh sustains ~2 mints/min against a 120 s freshness
         # bound: 2/min x 120 s = 4 simultaneously fresh mints.
-        self.assertEqual(HOT_SET_MAX, 4)
-        self.assertEqual(HOT_LEASE_MINUTES, 5)
+        self.assertEqual(HOT_SET_MAX, 2)
+        self.assertEqual(HOT_LEASE_MINUTES, 8)
 
     def test_router_sql_shape_sticky_then_score_fill_capped(self):
         sql = HOT_ROUTER_SQL

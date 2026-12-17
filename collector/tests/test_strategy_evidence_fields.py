@@ -887,6 +887,10 @@ def _quorum_route_quote(**overrides):
         "network_fee_total_lamports": 60_000,
         "network_fees_complete": True,
         "transfer_fee_complete": True,
+        "buy_network_fees": {"signature_fee_lamports": 5000,
+                             "priority_fee_lamports": 25000},
+        "sell_network_fees": {"signature_fee_lamports": 5000,
+                              "priority_fee_lamports": 25000},
     }
     quote.update(overrides)
     return quote
@@ -920,8 +924,9 @@ def test_execution_quorum_and_cost_complete_quorum():
     assert fields["mismatched_provider_count"] == 0
     assert fields["provider_agreement_coverage_pct"] == 100.0
     assert fields["slot_gap_detected"] is False
-    # 1 - 99/100 route loss + 60_000/100_000_000 fees + 0.01 slippage reserve.
-    assert fields["round_trip_cost_fraction"] == pytest.approx(0.0206)
+    # route loss + fees + ex-ante failure (2 legs x ceil(0.1/0.9*30_000)
+    # = 6_668) + 0.01 slippage reserve.
+    assert fields["round_trip_cost_fraction"] == pytest.approx(0.02066668)
     assert fields["minimum_net_edge_fraction"] == 0.01
     assert fields["expected_gross_edge_fraction"] is None
     assert fields["edge_estimate_status"] == "uncalibrated_no_closed_cohort"
@@ -996,7 +1001,7 @@ def test_execution_cost_zero_route_loss_when_sell_exceeds_buy():
     cost = jupiter_round_trip_cost_fraction(
         _quorum_route_quote(sell_out_amount_raw="101000000")
     )
-    assert cost == pytest.approx(0.0006 + 0.01)
+    assert cost == pytest.approx(0.0006 + 0.00006668 + 0.01)
 
 
 def test_execution_cost_none_when_quote_stale():

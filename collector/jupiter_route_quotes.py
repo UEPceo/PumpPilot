@@ -22,9 +22,12 @@ import aiohttp
 import asyncpg
 
 from .jupiter_gateway import (
-    PRIORITY_BACKGROUND, PRIORITY_ENTRY, JupiterGateway, JupiterRateLimited,
+    PRIORITY_BACKGROUND, PRIORITY_ENTRY, PRIORITY_ROUTE,
+    JupiterGateway, JupiterRateLimited,
 )
-from .mint_authorities import TOKEN_PROGRAM, observe_mint_with_quorum
+from .mint_authorities import (
+    TOKEN_PROGRAM, fresh_authority_from_store, observe_mint_with_quorum,
+)
 
 LOG = logging.getLogger("pumppilot.jupiter_route_quotes")
 JUPITER_ORDER_URL = "https://api.jup.ag/swap/v2/order"
@@ -34,10 +37,10 @@ PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 QUOTEABLE_LAUNCH_PROGRAM_IDS = (PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID)
 QUOTE_SIZE_SOL = Decimal(os.getenv("JUPITER_QUOTE_SIZE_SOL", "0.03"))
 POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
-# Hot set is 4 mints; a 10-mint batch spends most Jupiter turns on
+# Hot set is 3 mints; a larger batch spends most Jupiter turns on
 # candidates that cannot validate evidence this cycle and delays the
 # next hot refresh past the 120 s route-quote bound.
-BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "6"))))
+BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "4"))))
 KEYLESS_INTERVAL_SECONDS = 2.1
 API_KEY_INTERVAL_SECONDS = max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
 JUPITER_PAIR_LOCK = asyncio.Lock()
@@ -475,7 +478,8 @@ _QUOTE_FAILURE_BACKOFF: dict[str, float] = {}
 # set aged past the adapter bound, so the set was never fresh at once.
 # Mints with no quote yet are the most overdue. The 30 s NOT EXISTS guard
 # and the request pacing/budgets are unchanged.
-QUOTE_CANDIDATE_SQL = """SELECT COALESCE(l.mint,c.mint) AS mint FROM paper_candidate_queue c
+QUOTE_CANDIDATE_SQL = """SELECT COALESCE(l.mint,c.mint) AS mint,
+          c.candidate_state AS candidate_state FROM paper_candidate_queue c
    LEFT JOIN token_launches l ON l.mint=c.mint
    LEFT JOIN LATERAL (
      SELECT MAX(q.observed_at) AS latest_quote_at
@@ -524,12 +528,21 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                     token_started = time.monotonic()
                     try:
                         stage_started = time.monotonic()
-                        authority = await observe_mint_with_quorum(pool, session, providers, mint)
+                        # Reuse token-risk's fresh dual observation when
+                        # present; re-observing quorum here saturated the
+                        # shared background RPC budget (2026-12-17).
+                        authority = await fresh_authority_from_store(
+                            pool, mint, [p.provider_id for p in providers])
+                        if authority is None:
+                            authority = await observe_mint_with_quorum(pool, session, providers, mint)
                         authority_ms = (time.monotonic() - stage_started) * 1000
                         stage_started = time.monotonic()
                         observation = await fetch_round_trip_quote(
                             session, mint, quote_lamports,
-                            gateway=JupiterGateway(pool), priority=PRIORITY_BACKGROUND)
+                            gateway=JupiterGateway(pool),
+                            priority=(PRIORITY_ROUTE
+                                      if row["candidate_state"] == "awaiting_engine_input"
+                                      else PRIORITY_BACKGROUND))
                         quote_ms = (time.monotonic() - stage_started) * 1000
                         apply_mint_authority_assessment(observation, authority)
                         stage_started = time.monotonic()
@@ -550,7 +563,9 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         cycle_failed = True
                         break
                     except Exception as exc:
-                        _QUOTE_FAILURE_BACKOFF[mint] = time.monotonic() + 300
+                        # 60 s, not 300: a 5 min backoff excluded a hot mint for
+                        # its whole lease after one transient failure.
+                        _QUOTE_FAILURE_BACKOFF[mint] = time.monotonic() + 60
                         cycle_failed = True
                         reason = str(exc).lower()
                         if "429" in reason or "rate_limit" in reason or "rate limited" in reason:

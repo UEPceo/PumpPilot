@@ -127,6 +127,25 @@ def _require_live_broadcast_approval(confirm: bool) -> None:
         raise LiveExecutionError("live_broadcast_not_approved")
 
 
+async def _persist_attempt_cost(conn, attempt, *, execution_id, leg, wallet) -> bool:
+    """Adapt + persist the attempt-cost manifest; True iff complete.
+
+    Incomplete evidence stays all_in_cost_complete=False and nothing
+    is stored as zero cost.
+    """
+    from .all_in_cost_model import (
+        AttemptCostError, attempt_cost_from_reconcile, persist_attempt_cost,
+    )
+    try:
+        manifest = attempt_cost_from_reconcile(
+            attempt, trade_id=str(execution_id), attempt_id=str(execution_id),
+            leg=leg or "unknown", wallet=wallet)
+    except AttemptCostError:
+        return False
+    await persist_attempt_cost(conn, manifest)
+    return True
+
+
 async def _broadcast_live(session, rpc_a, rpc_b, signed_b64, signature, *,
                           wallet, simulation, permit: LiveSubmissionPermit):
     from solders.transaction import VersionedTransaction
@@ -892,9 +911,12 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
         )
         if attempt["attempt_status"] == "confirmed_failure":
+            cost_complete = await _persist_attempt_cost(
+                conn, attempt, execution_id=eid, leg=unsigned_plan["leg"],
+                wallet=unsigned_plan["wallet"])
             failure_evidence = {
                 **attempt, "venue": unsigned_plan["venue"], "leg": unsigned_plan["leg"],
-                "all_in_cost_complete": False,
+                "all_in_cost_complete": cost_complete,
             }
             await append_execution_event(
                 conn, eid, "provider_finalized", "rpc_a",
@@ -920,9 +942,12 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 "status": "failed_on_chain", "execution_id": str(eid),
                 "signature": signature, "broadcasted": True,
                 "network_fee_lamports": attempt["network_fee_lamports"],
-                "all_in_cost_complete": False, "paper_fill_created": False,
+                "all_in_cost_complete": cost_complete, "paper_fill_created": False,
                 "live_enabled": False,
             }
+        cost_complete = await _persist_attempt_cost(
+            conn, attempt, execution_id=eid, leg=unsigned_plan["leg"],
+            wallet=unsigned_plan["wallet"])
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
             input_mint=unsigned_plan["input_mint"], output_mint=unsigned_plan["output_mint"],
@@ -938,7 +963,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
             "minimum_output_raw": str(reconciled["minimum_output_raw"]),
             "dual_rpc_reconciled": True, "venue": unsigned_plan["venue"],
-            "leg": unsigned_plan["leg"], "all_in_cost_complete": False,
+            "leg": unsigned_plan["leg"], "all_in_cost_complete": cost_complete,
         }
         await append_execution_event(
             conn, eid, "provider_finalized", "rpc_a",
@@ -1034,8 +1059,11 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
             tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
         )
         if attempt["attempt_status"] == "confirmed_failure":
+            cost_complete = await _persist_attempt_cost(
+                conn, attempt, execution_id=execution_id,
+                leg=execution.get("leg"), wallet=execution["wallet"])
             failure_evidence = {**attempt, "recovered_after_restart": True,
-                                "all_in_cost_complete": False}
+                                "all_in_cost_complete": cost_complete}
             await append_execution_event(
                 conn, execution_id, "provider_finalized", "rpc_a",
                 {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
@@ -1064,9 +1092,12 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                 "status": "failed_on_chain", "execution_id": str(execution_id),
                 "signature": signature, "recovered": True, "rebroadcasted": False,
                 "network_fee_lamports": attempt["network_fee_lamports"],
-                "all_in_cost_complete": False, "paper_fill_created": False,
+                "all_in_cost_complete": cost_complete, "paper_fill_created": False,
                 "live_enabled": False,
             }
+        cost_complete = await _persist_attempt_cost(
+            conn, attempt, execution_id=execution_id,
+            leg=execution.get("leg"), wallet=execution["wallet"])
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
             input_mint=execution["input_mint"], output_mint=execution["output_mint"],
@@ -1085,7 +1116,7 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         "actual_output_amount_raw": str(reconciled["actual_output_amount_raw"]),
         "minimum_output_raw": str(reconciled["minimum_output_raw"]),
         "dual_rpc_reconciled": True, "recovered_after_restart": True,
-        "all_in_cost_complete": False,
+        "all_in_cost_complete": cost_complete,
     }
     if status not in {"broadcast", "unknown", "finalized"}:
         return {"status": "recovery_state_not_supported", "stored_status": status,

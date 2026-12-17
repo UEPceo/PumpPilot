@@ -170,3 +170,48 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
             "initialized": a["initialized"] if agreement else None,
             "token_2022_extensions_present": any(x["token_2022_extensions_present"] for x in observations),
             "failure_reasons": failures}
+
+
+async def fresh_authority_from_store(pool, mint: str, provider_ids,
+                                     max_age_seconds: int = 90) -> dict | None:
+    """Reuse a fresh dual-provider authority observation from the store.
+
+    Token-risk already refreshes hot mints every cycle; the route-quote
+    loop re-observing quorum per mint doubled background RPC demand
+    (2 grants/provider/mint) and saturated the ~8/min/provider
+    background budget shared with slot coverage (2026-12-17). Returns
+    the same shape as observe_mint_with_quorum, or None when no fresh
+    agreeing pair exists (caller then observes live, fail-closed).
+    """
+    ids = list(provider_ids)
+    if len(ids) != 2 or ids[0] == ids[1]:
+        return None
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT provider_id,slot,owner_program,mint_authority,
+                      freeze_authority,supply_raw::text AS supply_raw,decimals,
+                      initialized,token_2022_extensions_present
+               FROM collector_mint_authority_observations
+               WHERE mint=$1 AND provider_id=ANY($2::text[])
+                 AND observed_at >= now() - ($3::int * interval '1 second')""",
+            mint, ids, max_age_seconds)
+    by_provider = {row["provider_id"]: dict(row) for row in rows}
+    if set(by_provider) != set(ids):
+        return None
+    a, b = by_provider[ids[0]], by_provider[ids[1]]
+    agreement = all(a[key] == b[key] for key in (
+        "owner_program", "mint_authority", "freeze_authority",
+        "supply_raw", "decimals", "initialized"))
+    slot_spread = abs(int(a["slot"]) - int(b["slot"]))
+    if not agreement or slot_spread > 32:
+        return None
+    return {"status": "available", "provider_count": 2, "agreement": True,
+            "slot_spread": slot_spread,
+            "mint_authority": a["mint_authority"],
+            "freeze_authority": a["freeze_authority"],
+            "owner_program": a["owner_program"],
+            "supply_raw": a["supply_raw"], "decimals": a["decimals"],
+            "initialized": a["initialized"],
+            "token_2022_extensions_present": any(
+                x["token_2022_extensions_present"] for x in (a, b)),
+            "failure_reasons": [], "source": "fresh_store_reuse"}

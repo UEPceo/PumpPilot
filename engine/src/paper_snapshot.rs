@@ -403,7 +403,7 @@ pub struct PaperEdgeHistoryPage {
 }
 
 /// Versioned durable learner snapshot envelope, as served by
-/// `GET /internal/v1/paper/accounts/{account_id}/learner-snapshot`.
+/// `GET /internal/v1/paper/accounts/{account_id, manifest_digest: "a".repeat(64) }/learner-snapshot`.
 /// `snapshot_json` is the opaque versioned runtime snapshot document
 /// (see `AdaptiveNetEdgeRuntime::snapshot_json`); the envelope repeats
 /// the resume cursor and the net-edge count so the client can cross-check
@@ -1615,6 +1615,16 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
             || closed_at_ms.fract() != 0.0 || closed_at_ms <= 0.0 {
             return Err("invalid_edge_history_key_or_timestamp".into());
         }
+        // Learning gate: only sealed outcome v2 rows are consumed.
+        if number(row, "outcome_version")? != 2.0 {
+            return Err("unsealed_outcome_version".into());
+        }
+        let manifest_digest = string(row, "manifest_digest")?;
+        if manifest_digest.len() != 64
+            || !manifest_digest.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("unsealed_outcome_manifest_missing".into());
+        }
         let net_return_fraction = number(row, "net_return_fraction")?;
         if !(-1.0..=10.0).contains(&net_return_fraction) {
             return Err("invalid_edge_history_net_return".into());
@@ -1686,6 +1696,7 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
         }
         outcomes.push(crate::edge_optimizer::ClosedTradeOutcome {
             key, position_id, net_return_fraction, closed_at_ms: closed_at_ms as u64,
+            manifest_digest,
         });
     }
     if outcomes.len() > limit {
@@ -2381,8 +2392,8 @@ mod tests {
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":2,"has_more":true,"next_cursor":2,
             "outcomes":[
-              {"outcome_id":1,"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000},
-              {"outcome_id":2,"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","closed_at_ms":2000}
+              {"outcome_id":1,"position_id":"closed-1","regime":2,"setup":17,"net_return_fraction":"0.0125","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","opened_at_ms":900,"closed_at_ms":1000},
+              {"outcome_id":2,"position_id":"closed-2","regime":2,"setup":17,"net_return_fraction":"-0.004","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","closed_at_ms":2000}
             ]}"#;
         let page = parse_edge_history_page(body).unwrap();
         assert_eq!(page.outcomes.len(), 2);
@@ -2398,7 +2409,7 @@ mod tests {
             r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
                 "limit":1,"has_more":false,"next_cursor":1,
                 "outcomes":[{{"outcome_id":1,"position_id":"indicator-closed-1","regime":2,"setup":17,
-                "net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000,
+                "net_return_fraction":"0.0125","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","opened_at_ms":900,"closed_at_ms":1000,
                 "indicator_features":{{"version":1,"regime":2,"values":[{}]}}}}]}}"#,
             values
         );
@@ -2416,7 +2427,7 @@ mod tests {
         let body = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":1,"has_more":false,"next_cursor":1,
             "outcomes":[{"outcome_id":1,"position_id":"indicator-bad","regime":2,"setup":17,
-            "net_return_fraction":"0.0125","opened_at_ms":900,"closed_at_ms":1000,
+            "net_return_fraction":"0.0125","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","opened_at_ms":900,"closed_at_ms":1000,
             "indicator_features":{"version":1,"regime":2,"values":[0.5]}}]}"#;
         assert!(parse_edge_history_page(body).is_err());
     }
@@ -2425,14 +2436,14 @@ mod tests {
         // Cursor must be the last outcome_id of the page.
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":2,"has_more":true,"next_cursor":9,
-            "outcomes":[{"outcome_id":1,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1}]}"#;
+            "outcomes":[{"outcome_id":1,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","closed_at_ms":1}]}"#;
         assert!(parse_edge_history_page(body).is_err());
         // Outcome ids must be strictly increasing within a page.
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":2,"has_more":false,"next_cursor":1,
             "outcomes":[
-              {"outcome_id":2,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1},
-              {"outcome_id":1,"position_id":"y","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":2}]}"#;
+              {"outcome_id":2,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","closed_at_ms":1},
+              {"outcome_id":1,"position_id":"y","regime":2,"setup":17,"net_return_fraction":"0.1","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","closed_at_ms":2}]}"#;
         assert!(parse_edge_history_page(body).is_err());
         // A page that claims more rows cannot be empty.
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
@@ -2442,8 +2453,8 @@ mod tests {
         let body = r#"{ "reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":1,"has_more":false,"next_cursor":2,
             "outcomes":[
-              {"outcome_id":1,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":1},
-              {"outcome_id":2,"position_id":"y","regime":2,"setup":17,"net_return_fraction":"0.1","closed_at_ms":2}]}"#;
+              {"outcome_id":1,"position_id":"x","regime":2,"setup":17,"net_return_fraction":"0.1","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","closed_at_ms":1},
+              {"outcome_id":2,"position_id":"y","regime":2,"setup":17,"net_return_fraction":"0.1","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","closed_at_ms":2}]}"#;
         assert!(parse_edge_history_page(body).is_err());
     }
 
@@ -2563,7 +2574,7 @@ mod tests {
     #[test] fn validates_persisted_profit_score_against_net_return() {
         let valid = r#"{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes",
             "limit":500,"has_more":false,"next_cursor":1,"outcomes":[{
-            "outcome_id":1,"position_id":"closed-1","regime":1,"setup":7,"net_return_fraction":"0.05",
+            "outcome_id":1,"position_id":"closed-1","regime":1,"setup":7,"net_return_fraction":"0.05","outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "profit_score":88,"closed_at_ms":1700000000000,"indicator_features":null}]}"#;
         assert!(parse_edge_history_page(valid).is_ok());
         let invalid = valid.replace("\"profit_score\":88", "\"profit_score\":87");

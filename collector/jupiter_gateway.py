@@ -6,7 +6,7 @@ with no priority between exit quotes, fresh entry quotes, sell-depth
 ladders and background polling, and no shared 429 cooldown.
 
 This module reserves request turns in Postgres so both processes share
-one rate, one priority order (exit > fresh entry > ladder > background)
+one rate, one priority order (exit > fresh entry > hot route quote > ladder > background)
 and one 429 cooldown. Grants are decided at slot time among waiting
 tickets, never reserved far ahead, so an exit quote arriving while
 background sleeps still wins the next slot. Without a pool (CLI
@@ -24,13 +24,18 @@ LOG = logging.getLogger("pumppilot.jupiter_gateway")
 
 PRIORITY_EXIT = 0
 PRIORITY_ENTRY = 1
-PRIORITY_LADDER = 2
-PRIORITY_BACKGROUND = 3
+# Hot route quotes are entry evidence with a 120 s freshness bound;
+# sell-depth ladders for the whole candidate list previously outranked
+# them and starved execution_readiness (2026-12-17).
+PRIORITY_ROUTE = 2
+PRIORITY_LADDER = 3
+PRIORITY_BACKGROUND = 4
 
 KEYLESS_INTERVAL_SECONDS = 2.1
 DEFAULT_DEADLINES = {
     PRIORITY_EXIT: 15.0,
     PRIORITY_ENTRY: 15.0,
+    PRIORITY_ROUTE: 20.0,
     PRIORITY_LADDER: 20.0,
     PRIORITY_BACKGROUND: 30.0,
 }

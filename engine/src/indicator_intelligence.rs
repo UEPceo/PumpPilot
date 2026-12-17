@@ -280,7 +280,7 @@ impl AdaptiveIndicatorLearner {
     /// (same `assess` for any feature vector, same `recorded_count`).
     /// Buckets keep insertion order; the document is deterministic.
     pub fn snapshot_json(&self) -> String {
-        let mut out = String::from("{\"version\":1,\"last_closed_at_ms\":");
+        let mut out = format!("{{\"version\":{},\"last_closed_at_ms\":", LEARNER_SNAPSHOT_VERSION);
         out.push_str(&self.last_closed_at_ms().to_string());
         out.push_str(",\"buckets\":[");
         for (index, bucket) in self.buckets.iter().enumerate() {
@@ -470,7 +470,7 @@ mod tests {
         );
         assert_eq!(restored.snapshot_json(), document);
         assert!(AdaptiveIndicatorLearner::restore_snapshot_json(
-            &document.replacen("\"version\":1", "\"version\":2", 1)
+            &document.replacen("\"version\":2", "\"version\":3", 1)
         ).is_err());
         // A weight outside the clamp range was never produced by record_closed.
         let tampered = document.replacen("\"weights\":[", "\"weights\":[99.0,", 1);

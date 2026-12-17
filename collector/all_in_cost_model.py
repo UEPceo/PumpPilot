@@ -49,6 +49,8 @@ class TradeAttemptCosts:
     total_network_fee_lamports: int
     jito_tip_paid_lamports: int
     realized_attempt_cost_lamports: int
+    success_cost_lamports: int
+    failed_cost_lamports: int
     rent_deposit_lamports: int
     rent_refund_lamports: int
     rent_still_locked_lamports: int
@@ -81,6 +83,9 @@ def _canonical_sha256(value: dict[str, Any]) -> str:
     except (TypeError, ValueError):
         raise AttemptCostError("attempt_evidence_not_canonicalizable") from None
     return hashlib.sha256(encoded).hexdigest()
+
+
+canonical_sha256 = _canonical_sha256
 
 
 def validate_attempt_cost(raw: Any) -> AttemptCost:
@@ -217,6 +222,12 @@ def aggregate_trade_attempt_costs(attempts: Iterable[dict[str, Any]]) -> tuple[T
                 sum(x.total_network_fee_lamports for x in rows)
                 + sum(x.jito_tip_paid_lamports for x in rows)
             ),
+            success_cost_lamports=sum(
+                x.total_network_fee_lamports + x.jito_tip_paid_lamports
+                for x in rows if x.status == "confirmed_success"),
+            failed_cost_lamports=sum(
+                x.total_network_fee_lamports
+                for x in rows if x.status == "confirmed_failure"),
             rent_deposit_lamports=rent_deposit,
             rent_refund_lamports=rent_refund,
             rent_still_locked_lamports=max(0, rent_deposit - rent_refund),
@@ -269,29 +280,42 @@ def apply_all_in_attempt_costs(
     return result
 
 
-def ex_ante_failure_cost_lamports(
-    *, base_fee_lamports: int, priority_fee_lamports: int,
-    jito_tip_lamports: int | None, failure_probability: float,
-    expected_attempts: float = 1.0,
-) -> int:
-    """Expected failure-cost component for entry cost (audit 2.3).
+# Declared prior for ex-ante failure cost. q is a declared prior, not
+# a measurement: it must be replaced by the measured landed-failure
+# rate once sealed manifests exist, and its identity travels with the
+# cost so stale priors are auditable. Absent prior -> unknown cost,
+# never q=0 silently.
+DECLARED_FAILURE_PRIOR = {
+    "q": 0.10,
+    "prior_id": "declared_failure_prior_v1",
+    "source": "declared_prior",
+}
 
-    Unknown Jito tip is not zero: caller must pass an explicit policy
-    value. Probability/attempts are bounded; result is rounded up so
-    the estimate never understates by truncation.
+
+def ex_ante_failure_cost_lamports(
+    *, signature_fee_lamports: int, priority_fee_lamports: int,
+    prior: dict | None = None,
+) -> int:
+    """Geometric ex-ante failure cost: q/(1-q) * (signature+priority).
+
+    Expected landed failures before one success. Jito tip is excluded
+    (rolled back on landed failure); rent is excluded (refundable /
+    resolved at seal). q must come from a declared prior object.
     """
     import math
-    for name, value in (("base_fee", base_fee_lamports),
-                        ("priority_fee", priority_fee_lamports),
-                        ("jito_tip", jito_tip_lamports)):
+    for name, value in (("signature_fee", signature_fee_lamports),
+                        ("priority_fee", priority_fee_lamports)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise AttemptCostError(f"ex_ante_{name}_unknown_or_invalid")
-    if not 0.0 <= failure_probability <= 1.0:
+    if not isinstance(prior, dict) or prior.get("source") != "declared_prior" \
+            or not prior.get("prior_id"):
+        raise AttemptCostError("ex_ante_failure_prior_undeclared")
+    q = prior.get("q")
+    if isinstance(q, bool) or not isinstance(q, (int, float)) \
+            or not math.isfinite(q) or not 0.0 <= q < 1.0:
         raise AttemptCostError("ex_ante_failure_probability_invalid")
-    if not 1.0 <= expected_attempts <= 10.0:
-        raise AttemptCostError("ex_ante_expected_attempts_invalid")
-    per_attempt = base_fee_lamports + priority_fee_lamports + jito_tip_lamports
-    return math.ceil(per_attempt * failure_probability * expected_attempts)
+    return math.ceil(q / (1.0 - q)
+                     * (signature_fee_lamports + priority_fee_lamports))
 
 
 def reconcile_closed_outcome(
@@ -302,3 +326,120 @@ def reconcile_closed_outcome(
     applied = apply_all_in_attempt_costs(
         {trade_id: gross_pnl_lamports}, attempt_manifest)[trade_id]
     return {"trade_id": trade_id, **applied}
+
+
+def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
+                                attempt_id: str, leg: str,
+                                wallet: str) -> dict:
+    """Adapt reconcile_dual_finalized_attempts output to a manifest row.
+
+    Binds trade/attempt/leg/wallet/signature, requires complete
+    dual-RPC evidence and a non-null observation time, seals with the
+    canonical digest and round-trips through validate_attempt_cost.
+    Incomplete evidence raises; it is never stored as zero cost.
+    """
+    if not isinstance(reconciled, dict):
+        raise AttemptCostError("reconciled_attempt_missing")
+    if reconciled.get("attempt_cost_evidence_complete") is not True:
+        raise AttemptCostError("attempt_cost_evidence_incomplete")
+    if not reconciled.get("observed_at"):
+        raise AttemptCostError("observed_at_missing")
+    if not reconciled.get("signature"):
+        raise AttemptCostError("attempt_signature_missing")
+    manifest = {
+        "trade_id": trade_id, "attempt_id": attempt_id,
+        "leg": leg, "wallet": wallet,
+        "signature": reconciled["signature"],
+        "status": reconciled.get("status") or reconciled.get("attempt_status"),
+        "slot": reconciled.get("slot") or reconciled.get("finalized_slot"),
+        "observed_at": reconciled["observed_at"],
+        "provider_count": reconciled.get("provider_count"),
+        "provider_agreement": reconciled.get("provider_agreement"),
+        "dual_rpc_reconciled": reconciled.get("dual_rpc_reconciled"),
+        "attempt_cost_evidence_complete": True,
+        "meta_fee_lamports": reconciled.get("meta_fee_lamports"),
+        "meta_fee_source": reconciled.get("meta_fee_source"),
+        "priority_fee_lamports": reconciled.get("priority_fee_lamports"),
+        "priority_fee_source": reconciled.get("priority_fee_source"),
+        "jito_tip_paid_lamports": reconciled.get("jito_tip_paid_lamports"),
+        "jito_tip_evidence_complete": reconciled.get("jito_tip_evidence_complete"),
+        "jito_tip_source": reconciled.get("jito_tip_source"),
+        "rent_deposit_lamports": reconciled.get("rent_deposit_lamports"),
+        "rent_refund_lamports": reconciled.get("rent_refund_lamports"),
+        "rent_evidence_complete": reconciled.get("rent_evidence_complete"),
+        "rent_source": reconciled.get("rent_source"),
+        "transaction_error": reconciled.get("transaction_error"),
+        "prior_rent_balance_lamports": reconciled.get("prior_rent_balance_lamports", 0),
+    }
+    manifest["evidence_sha256"] = _canonical_sha256(manifest)
+    validate_attempt_cost(manifest)
+    return manifest
+
+
+async def persist_attempt_cost(conn, manifest: dict) -> None:
+    """Persist one validated attempt manifest; immutable once stored."""
+    parsed = validate_attempt_cost(manifest)
+    await conn.execute(
+        """INSERT INTO paper_attempt_costs
+             (trade_id,attempt_id,status,manifest,evidence_sha256,
+              realized_cost_lamports,signature,leg)
+           VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8)
+           ON CONFLICT(trade_id,attempt_id) DO NOTHING""",
+        parsed.trade_id, parsed.attempt_id, parsed.status,
+        json.dumps(manifest, sort_keys=True), parsed.evidence_sha256,
+        parsed.total_network_fee_lamports + parsed.jito_tip_paid_lamports,
+        manifest.get("signature"), manifest.get("leg"))
+
+
+def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
+                             attempt_manifest: Iterable[dict],
+                             expected_attempt_ids: Iterable[str],
+                             rent_loss_lamports: int,
+                             entry_notional_lamports: int) -> dict:
+    """Seal outcome v2 for one closed trade.
+
+    net = gross - success_cost - failed_cost - rent_loss, where
+    success_cost is meta fee + tip on confirmed successes and
+    failed_cost is meta fee on landed failures (not-landed = 0).
+    Sealing requires the attempt set to be exactly the expected set
+    (completeness proof) and rent resolved: still-locked rent must be
+    declared as proven rent_loss, never silently deducted or ignored.
+    """
+    attempts = list(attempt_manifest)
+    totals = aggregate_trade_attempt_costs(attempts)
+    if len(totals) != 1 or totals[0].trade_id != trade_id:
+        raise AttemptCostError("sealed_manifest_trade_mismatch")
+    expected = set(expected_attempt_ids)
+    actual = {a["attempt_id"] for a in attempts}
+    if not expected or actual != expected:
+        raise AttemptCostError("sealed_manifest_attempt_set_incomplete")
+    signatures = [a.get("signature") for a in attempts]
+    if len(set(signatures)) != len(signatures) or None in signatures:
+        raise AttemptCostError("sealed_manifest_duplicate_signature")
+    total = totals[0]
+    if rent_loss_lamports != total.rent_still_locked_lamports:
+        raise AttemptCostError("sealed_manifest_rent_unresolved")
+    if entry_notional_lamports <= 0:
+        raise AttemptCostError("sealed_manifest_notional_invalid")
+    net = (gross_pnl_lamports - total.success_cost_lamports
+           - total.failed_cost_lamports - rent_loss_lamports)
+    sealed = {
+        "schema_version": 2, "trade_id": trade_id,
+        "attempt_count": total.attempts,
+        "success_count": total.landed_successes,
+        "failed_count": total.landed_failures,
+        "not_landed_count": total.confirmed_not_landed,
+        "gross_lamports": gross_pnl_lamports,
+        "success_cost_lamports": total.success_cost_lamports,
+        "failed_cost_lamports": total.failed_cost_lamports,
+        "rent_deposit_lamports": total.rent_deposit_lamports,
+        "rent_refund_lamports": total.rent_refund_lamports,
+        "rent_loss_lamports": rent_loss_lamports,
+        "net_lamports": net,
+        "entry_notional_lamports": entry_notional_lamports,
+        "net_return_fraction": net / entry_notional_lamports,
+        "attempt_evidence_sha256": sorted(
+            a["evidence_sha256"] for a in attempts),
+    }
+    sealed["manifest_digest"] = _canonical_sha256(sealed)
+    return sealed

@@ -502,6 +502,65 @@ impl PaperLedgerClient {
         );
         self.send("POST", "/internal/v1/paper/position-directive", body.as_bytes()).map(|_| ())
     }
+    /// Create (idempotently) the durable exit intent for one exit
+    /// decision before any quote/close attempt (audit 2.2). The
+    /// intent idempotency key is the close request key, so record_exit
+    /// advances exactly this intent in its transaction.
+    pub fn create_exit_intent(
+        &self, account_id: &str, position_id: &str, mint: &str,
+        reason: &str, requested_fraction: f64, idempotency_key: &str,
+    ) -> Result<(), PaperLedgerClientError> {
+        if account_id.is_empty() || position_id.is_empty() || mint.is_empty()
+            || reason.is_empty() || idempotency_key.is_empty()
+            || idempotency_key.len() > 160
+            || !requested_fraction.is_finite()
+            || requested_fraction <= 0.0 || requested_fraction > 1.0 {
+            return Err(PaperLedgerClientError("invalid exit intent".into()));
+        }
+        let body = format!(
+            "{{\"exit_intent_id\":\"{}\",\"account_id\":\"{}\",\"position_id\":\"{}\",\"mint\":\"{}\",\"reason\":\"{}\",\"requested_fraction\":{},\"idempotency_key\":\"{}\"}}",
+            escape_json(idempotency_key), escape_json(account_id),
+            escape_json(position_id), escape_json(mint), escape_json(reason),
+            number(requested_fraction)?, escape_json(idempotency_key));
+        self.send("POST", "/internal/v1/paper/exit-intents", body.as_bytes()).map(|_| ())
+    }
+
+    /// Open exit intents for restart recovery: filled intents are
+    /// reconciled, pending ones resume through their exit paths.
+    pub fn open_exit_intents(&self, account_id: &str)
+        -> Result<Vec<(String, String, String)>, PaperLedgerClientError> {
+        let path = format!("/internal/v1/paper/accounts/{}/exit-intents/open", account_id);
+        let body = self.send("GET", &path, b"")?;
+        // Dependency-free extraction: rows are flat objects; split on
+        // exit_intent_id occurrences and read the sibling fields.
+        fn field(chunk: &str, key: &str) -> String {
+            let needle = format!("\"{key}\":\"");
+            match chunk.find(&needle) {
+                Some(start) => {
+                    let rest = &chunk[start + needle.len()..];
+                    rest.split('"').next().unwrap_or("").to_string()
+                }
+                None => String::new(),
+            }
+        }
+        let mut out = Vec::new();
+        for chunk in body.split("\"exit_intent_id\":\"").skip(1) {
+            let id = chunk.split('"').next().unwrap_or("").to_string();
+            if !id.is_empty() {
+                out.push((id, field(chunk, "state"), field(chunk, "position_id")));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn advance_exit_intent(&self, exit_intent_id: &str, target: &str)
+        -> Result<(), PaperLedgerClientError> {
+        let body = format!(
+            "{{\"exit_intent_id\":\"{}\",\"target\":\"{}\"}}",
+            escape_json(exit_intent_id), escape_json(target));
+        self.send("POST", "/internal/v1/paper/exit-intents/advance", body.as_bytes()).map(|_| ())
+    }
+
     /// Load durable ExitEngine state and the original position open timestamp.
     pub fn exit_engine_state(
         &self, account_id: &str, position_id: &str,
@@ -1374,7 +1433,7 @@ mod tests {
     #[test]
     fn runtime_rebuilds_learner_from_authenticated_persisted_history() {
         let outcomes = (0..40).map(|i| format!(
-            "{{\"outcome_id\":{},\"position_id\":\"restored-{i}\",\"regime\":1,\"setup\":7,\"net_return_fraction\":\"{}\",\"closed_at_ms\":{}}}",
+            "{{\"outcome_id\":{},\"position_id\":\"restored-{i}\",\"regime\":1,\"setup\":7,\"net_return_fraction\":\"{}\",\"outcome_version\":2,\"manifest_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"closed_at_ms\":{}}}",
             i + 1, if i % 2 == 0 { "0.019" } else { "0.021" }, i + 1
         )).collect::<Vec<_>>().join(",");
         let body = format!(
@@ -1422,7 +1481,7 @@ mod tests {
         fn outcome_row(id: u64) -> String {
             format!(
                 "{{\"outcome_id\":{id},\"position_id\":\"keyset-{id}\",\"regime\":1,\"setup\":7,\
-                 \"net_return_fraction\":\"{}\",\"closed_at_ms\":{id}}}",
+                 \"net_return_fraction\":\"{}\",\"outcome_version\":2,\"manifest_digest\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"closed_at_ms\":{id}}}",
                 if id % 2 == 0 { "0.019" } else { "0.021" }
             )
         }
