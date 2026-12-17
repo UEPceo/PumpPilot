@@ -888,7 +888,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(authority["data"]["default_frozen"], False)
         self.assertIs(authority["data"]["non_transferable"], False)
         self.assertEqual(authority["data"]["transfer_fee_pct"], 0.0)
-        self.assertIs(authority["data"]["creator_funding_cluster_detected"], False)  # residual-bound proof
+        self.assertIsNone(authority["data"]["creator_funding_cluster_detected"])
         self.assertIsNone(snapshot["creator_rug_rate"])
         self.assertEqual(authority["data"]["top10_account_balance_pct"], "25.0000")
         self.assertEqual(authority["data"]["holder_sample"]["provider_agreement_count"], 2)
