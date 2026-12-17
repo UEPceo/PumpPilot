@@ -99,3 +99,5 @@ class CostAdapterSealTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# CI retrigger: Android job flaky on unrelated change.
