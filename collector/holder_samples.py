@@ -21,21 +21,33 @@ class HolderSampleError(ValueError):
 
 _HOLDER_PROVIDER_FORBIDDEN_UNTIL: dict[str, float] = {}
 _HOLDER_PROVIDER_FORBIDDEN_FAILURES: dict[str, int] = {}
-# One 429/403 used to blind holder evidence for 15-60 min against a
-# 120 s freshness bound, so the hot set could never be fresh at once
-# (2026-12-17: both providers in cooldown). The method is rate-limited,
-# not forbidden: back off briefly and only for getTokenLargestAccounts.
-_HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS = 120
-_HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS = 600
+# 403 and 429 are different failures and need different budgets
+# (2026-12-17 production, hot set of 2): publicnode answers
+# getTokenLargestAccounts with 403 on every probe and has never produced
+# a holder row, while solana-public answers 429 at a probe rate of only
+# ~1/120 s. A 403/-32601 means the endpoint does not offer the method to
+# these credentials: probing it every 120 s cannot create freshness, it
+# only spends a background slot (and occasionally flips to a 429). Probe
+# a forbidden method rarely so a policy/credential change is still
+# detected. A 429 is a transient method limit: keep the short 120-600 s
+# backoff so a recovered provider can re-enter the 120 s freshness
+# window on the next observer cycles.
+_HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS = 900
+_HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS = 3600
+_HOLDER_PROVIDER_RATE_LIMITED_BASE_SECONDS = 120
+_HOLDER_PROVIDER_RATE_LIMITED_MAX_SECONDS = 600
 
 
-def _record_holder_provider_forbidden(provider_id: str) -> None:
+def _record_holder_provider_forbidden(provider_id: str, *, rate_limited: bool = False) -> None:
     failures = min(_HOLDER_PROVIDER_FORBIDDEN_FAILURES.get(provider_id, 0) + 1, 3)
     _HOLDER_PROVIDER_FORBIDDEN_FAILURES[provider_id] = failures
-    delay = min(
-        _HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS,
-        _HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS * (2 ** (failures - 1)),
-    )
+    if rate_limited:
+        base = _HOLDER_PROVIDER_RATE_LIMITED_BASE_SECONDS
+        cap = _HOLDER_PROVIDER_RATE_LIMITED_MAX_SECONDS
+    else:
+        base = _HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS
+        cap = _HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS
+    delay = min(cap, base * (2 ** (failures - 1)))
     _HOLDER_PROVIDER_FORBIDDEN_UNTIL[provider_id] = time.monotonic() + delay
 
 
@@ -115,12 +127,19 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
             _record_holder_provider_forbidden(provider.provider_id)
             raise HolderSampleError(f"holder_provider_http_{response.status}")
         if response.status == 429:
-            record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
-            # getTokenLargestAccounts is often limited on its own. Do not send it again
-            # on the next holder cycle while the shared provider cooldown is in effect.
             if method == "getTokenLargestAccounts":
-                _record_holder_provider_forbidden(provider.provider_id)
-            response.raise_for_status()
+                # Method-specific limit, not a provider limit: authority
+                # and decode calls on the same provider keep succeeding in
+                # the same cycle (2026-12-17 production). Recording the
+                # shared provider cooldown here froze every other caller
+                # (decode included) for 60 s after each holder probe,
+                # recurring every probe cycle. Back off only this method;
+                # if the limit really is provider-wide, the affected
+                # callers record the shared cooldown when they hit it.
+                _record_holder_provider_forbidden(provider.provider_id, rate_limited=True)
+            else:
+                record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
+            raise HolderSampleError("holder_provider_http_429")
         body = await response.json(content_type=None)
     if body.get("error"):
         error = body.get("error")
@@ -130,7 +149,7 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
             raise HolderSampleError("holder_provider_method_unsupported")
         if code in (429, -32005, -32029):
             if method == "getTokenLargestAccounts":
-                _record_holder_provider_forbidden(provider.provider_id)
+                _record_holder_provider_forbidden(provider.provider_id, rate_limited=True)
             else:
                 record_provider_rate_limit(provider.provider_id, None)
             raise HolderSampleError("holder_provider_http_429")

@@ -149,6 +149,18 @@ PROVIDER_LOG_STALENESS_SECONDS = max(
     60.0, float(os.getenv("COLLECTOR_PROVIDER_LOG_STALENESS_SECONDS", "300"))
 )
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "180")))
+# Authority/holder evidence must be <=120 s old at the adapter. A cycle
+# that sleeps the full refresh interval *after* spending ~45 s of
+# background RPC grants has a ~105 s period, and a 90 s due threshold
+# then quantizes re-selection to every other cycle, so samples age past
+# 120 s between refreshes. Bound the cycle period to 90 s and mark
+# evidence due at 55 s: a due hot mint is re-selected on the next cycle
+# and its replacement sample lands while the previous one is still
+# inside the freshness window. RPC spend stays bounded by the due
+# threshold (2 hot mints x 3 grants/provider per ~90 s), not by the
+# polling period.
+TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS = 90.0
+TOKEN_RISK_DUE_AGE_SECONDS = 55
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "1"))))
 # Deferred mint/holder enrichment for freshly decoded `created` events. The
 # decode hot path only enqueues the mint (never awaits RPC); a dedicated
@@ -2415,6 +2427,14 @@ async def refresh_deferred_token_risk(
     here: the token-risk observer loop re-selects the mint while its coverage
     is missing or stale. Only a raised exception consumes a retry; after the
     last attempt the mint is left to the observer loop.
+
+    Holder sampling is deliberately not spent here. The
+    getTokenLargestAccounts budget is the scarcest evidence budget
+    (403/429 on both free providers, 2026-12-17): a freshly created
+    non-hot mint must not consume the one probe a provider allows and
+    re-arm its method cooldown ahead of the hot set. The observer loop
+    (hot tier first) is the only holder spender; this path refreshes
+    mint authority only.
     """
     last_result: dict = {
         "mint": mint,
@@ -2423,7 +2443,9 @@ async def refresh_deferred_token_risk(
     }
     for attempt in range(1, DEFERRED_TOKEN_RISK_MAX_ATTEMPTS + 1):
         try:
-            return await observe_token_risk_for_mint(pool, session, providers, mint)
+            return await observe_token_risk_for_mint(
+                pool, session, providers, mint, include_holders=False,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2471,13 +2493,19 @@ async def deferred_token_risk_loop(pool, session, providers: list[Provider]) -> 
             _DEFERRED_TOKEN_RISK_QUEUE.task_done()
 
 
-async def observe_token_risk_for_mint(pool, session, providers: list[Provider], mint: str) -> dict:
+async def observe_token_risk_for_mint(
+    pool, session, providers: list[Provider], mint: str, *, include_holders: bool = True,
+) -> dict:
     """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample."""
     authority = await observe_mint_with_quorum(pool, session, providers, mint)
     if authority.get("status") != "available":
         return {"mint": mint, "authority_status": authority.get("status", "partial"),
                 "holder_status": "blocked_by_authority_quorum",
                 "authority_failure_reasons": authority.get("failure_reasons", [])}
+    if not include_holders:
+        return {"mint": mint, "authority_status": authority.get("status"),
+                "holder_status": "reserved_for_token_risk_observer",
+                "holder_failure_reasons": []}
     holders = await observe_holder_sample_with_quorum(
         pool, session, providers, mint,
         authority["owner_program"], authority["supply_raw"],
@@ -2487,15 +2515,23 @@ async def observe_token_risk_for_mint(pool, session, providers: list[Provider], 
             "holder_failure_reasons": holders.get("failure_reasons", [])}
 
 
-TOKEN_RISK_CANDIDATE_SQL = """WITH authority AS (
+# $3 is the configured provider pair. Legacy rows from retired providers
+# (helius/chainstack in production) must not count toward the quorum or
+# mask a missing configured provider, and freshness is judged on the
+# OLDEST configured-provider row (MIN), not the newest: the adapter
+# requires both rows <=120 s old, so MAX hid a stale second provider
+# behind a fresh first one and the mint stopped being due.
+TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
     SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
-           MAX(observed_at) AS authority_latest_at
+           MIN(observed_at) AS authority_oldest_at
     FROM collector_mint_authority_observations
+    WHERE provider_id = ANY($3::text[])
     GROUP BY mint
 ), holders AS (
     SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
-           MAX(observed_at) AS latest_at
+           MIN(observed_at) AS oldest_at
     FROM collector_holder_sample_observations
+    WHERE provider_id = ANY($3::text[])
     GROUP BY mint
 ), recent_sources AS (
     SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score
@@ -2526,27 +2562,50 @@ LEFT JOIN authority a ON a.mint=r.mint
 LEFT JOIN holders h ON h.mint=r.mint
 WHERE (
     COALESCE(a.provider_count,0)<2
-    OR a.authority_latest_at < now()-interval '90 seconds'
+    OR a.authority_oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
     OR COALESCE(h.provider_count,0)<2
-    OR h.latest_at < now()-interval '90 seconds'
+    OR h.oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
 )
--- Oldest-due-first within each state priority: score-first ordering kept
--- re-refreshing the top-scored mint while the rest of the hot set aged
--- past the 120 s adapter bound, so the set was never fresh at once.
--- Mints with no authority observation yet are the most overdue.
-ORDER BY r.priority ASC,a.authority_latest_at ASC NULLS FIRST,r.score DESC,r.last_seen DESC
+-- Oldest-due-first within each state priority, judged on whichever of
+-- authority/holders is staler: ordering by authority alone starved a
+-- mint whose authority kept refreshing while its holder sample failed
+-- (provider method cooldown), so top10 stayed missing while the mint
+-- sorted behind fresher-holder candidates. Score-first ordering also
+-- kept re-refreshing the top-scored mint while the rest of the hot set
+-- aged past the 120 s adapter bound. Missing evidence is most overdue.
+ORDER BY r.priority ASC,
+         LEAST(COALESCE(a.authority_oldest_at,'-infinity'::timestamptz),
+               COALESCE(h.oldest_at,'-infinity'::timestamptz)) ASC,
+         r.score DESC,r.last_seen DESC
 LIMIT $1"""
+
+
+def token_risk_sleep_seconds(cycle_elapsed_seconds: float) -> float:
+    """Sleep that bounds the observer period, not just the idle gap.
+
+    Sleeping the full refresh interval after a long cycle made the
+    period ~105 s in production; combined with the due threshold the
+    hot set was re-selected only every other cycle and aged past the
+    120 s freshness bound. The configured interval still caps idle
+    sleep when cycles are fast (e.g. holder method in cooldown, so no
+    RPC is spent), so this never polls or spends faster than configured
+    in that case.
+    """
+    remaining = TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS - max(0.0, cycle_elapsed_seconds)
+    return min(float(TOKEN_RISK_REFRESH_SECONDS), max(5.0, remaining))
 
 
 async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> None:
     """Prioritize active strategy candidates, then backfill other recently traded mints."""
     semaphore = asyncio.Semaphore(2)
     while True:
+        cycle_started_at = time.monotonic()
         try:
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
                     TOKEN_RISK_CANDIDATE_SQL,
                     TOKEN_RISK_BATCH_SIZE, list(QUOTE_MINTS),
+                    [provider.provider_id for provider in providers],
                 )
             async def refresh(mint: str) -> None:
                 async with semaphore:
@@ -2566,7 +2625,7 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
             raise
         except Exception as exc:
             LOG.warning("token risk observer cycle failed error_type=%s", type(exc).__name__)
-        await asyncio.sleep(TOKEN_RISK_REFRESH_SECONDS)
+        await asyncio.sleep(token_risk_sleep_seconds(time.monotonic() - cycle_started_at))
 
 
 async def supervise_background_tasks(

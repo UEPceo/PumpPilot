@@ -285,9 +285,12 @@ class DeferredTokenRiskTests(unittest.IsolatedAsyncioTestCase):
     async def test_deferred_loop_drains_queue_and_releases_mint(self):
         refreshed = asyncio.Event()
 
-        async def observe_and_signal(*args):
+        seen_kwargs = {}
+
+        async def observe_and_signal(*args, **kwargs):
+            seen_kwargs.update(kwargs)
             refreshed.set()
-            return {"authority_status": "available", "holder_status": "available"}
+            return {"authority_status": "available", "holder_status": "reserved_for_token_risk_observer"}
 
         with patch(
             "collector.worker.observe_token_risk_for_mint",
@@ -304,6 +307,9 @@ class DeferredTokenRiskTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.gather(task, return_exceptions=True)
         self.assertNotIn(MINT, worker._DEFERRED_TOKEN_RISK_PENDING)
         self.assertTrue(worker._DEFERRED_TOKEN_RISK_QUEUE.empty())
+        # Deferred enrichment must not spend the holder-method budget
+        # ahead of the hot set; the observer loop is the only spender.
+        self.assertEqual(seen_kwargs, {"include_holders": False})
 
     def test_token_risk_observer_sql_covers_recent_created_mints(self):
         # The observer is the backstop for any mint the deferred queue drops:
@@ -313,8 +319,8 @@ class DeferredTokenRiskTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("received_at >= now()-interval '2 hours'", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("COALESCE(a.provider_count,0)<2", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("COALESCE(h.provider_count,0)<2", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("a.authority_latest_at < now()-interval '90 seconds'", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("h.latest_at < now()-interval '90 seconds'", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("a.authority_oldest_at < now()-interval '55 seconds'", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("h.oldest_at < now()-interval '55 seconds'", TOKEN_RISK_CANDIDATE_SQL)
 
     async def test_token_risk_observer_loop_still_covers_the_mint(self):
         conn = FakeConnection()

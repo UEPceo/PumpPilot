@@ -41,13 +41,17 @@ class SharedRpcLimiterObserverTests(unittest.IsolatedAsyncioTestCase):
         wait.assert_awaited_once_with("helius", priority="background", caller="mint_authorities")
         record.assert_called_once_with("helius", "4")
 
-    async def test_holder_sample_rpc_records_429_cooldown(self):
+    async def test_holder_sample_rpc_429_backs_off_method_not_provider(self):
+        # getTokenLargestAccounts is limited on its own on the free
+        # providers while authority/decode on the same provider keep
+        # succeeding; recording the shared cooldown froze every caller
+        # for 60 s after each holder probe.
         with patch("collector.holder_samples.wait_for_provider_slot", new=AsyncMock()) as wait, \
              patch("collector.holder_samples.record_provider_rate_limit") as record:
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(HolderSampleError):
                 await holder_rpc(_Session(), self.provider, "getTokenLargestAccounts", ["mint"])
         wait.assert_awaited_once_with("helius", priority="background", caller="holder_samples")
-        record.assert_called_once_with("helius", "4")
+        record.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -95,7 +95,8 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
         self.assertEqual(session.calls, 1)
         self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_FAILURES["chainstack"], 1)
-        self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_UNTIL["chainstack"], 1120)
+        # 403 = method not offered to these credentials: probe rarely.
+        self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_UNTIL["chainstack"], 1900)
 
     async def test_largest_accounts_429_cools_down_without_a_second_request(self):
         class Response:
@@ -119,12 +120,35 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.holder_samples.time.monotonic", return_value=1000), patch(
             "collector.holder_samples.wait_for_provider_slot", new=AsyncMock()
         ), patch("collector.holder_samples.record_provider_rate_limit") as global_limit:
-            with self.assertRaisesRegex(RuntimeError, "http_429"):
+            with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_429"):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
             with self.assertRaisesRegex(HolderSampleError, "holder_provider_method_cooldown"):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
         self.assertEqual(session.calls, 1)
-        global_limit.assert_called_once_with("solana-public", "1")
+        # A method-specific 429 must not freeze decode/authority on the
+        # same provider; only this method backs off (120 s).
+        global_limit.assert_not_called()
+        self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_UNTIL["solana-public"], 1120)
+
+    async def test_multiple_accounts_429_still_records_shared_provider_cooldown(self):
+        class Response:
+            status = 429
+            headers = {"Retry-After": "7"}
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+        class Session:
+            def post(self, *args, **kwargs): return Response()
+        provider = SimpleNamespace(
+            provider_id="solana-public", http_url="https://api.mainnet-beta.solana.com", bearer_token="",
+        )
+        with patch("collector.holder_samples.wait_for_provider_slot", new=AsyncMock()), patch(
+            "collector.holder_samples.record_provider_rate_limit"
+        ) as global_limit:
+            with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_429"):
+                await _rpc(session=Session(), provider=provider, method="getMultipleAccounts",
+                           params=[["acct"], {"encoding": "base64"}])
+        global_limit.assert_called_once_with("solana-public", "7")
+        self.assertNotIn("solana-public", _HOLDER_PROVIDER_FORBIDDEN_UNTIL)
 
     async def test_holder_provider_cooldown_expires_and_success_resets_failure_count(self):
         class Response:

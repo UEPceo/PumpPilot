@@ -36,6 +36,18 @@ LAMPORTS_PER_SOL = 1_000_000_000
 POLL_SECONDS = max(5, int(os.getenv("PUMPFUN_CURVE_QUOTE_POLL_SECONDS", "20")))
 BATCH_LIMIT = max(1, min(30, int(os.getenv("PUMPFUN_CURVE_QUOTE_BATCH", "2"))))
 QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_REFRESH_SECONDS", "180")))
+# Hot candidates (awaiting_engine_input, capped at 2) need the curve
+# quote inside the envelope's 120 s component-age bound; the generic
+# 180 s refresh made a fresh curve component a coin flip and the loop
+# selected by oldest attempt across all launches, so hot mints waited
+# behind background launches. Hot mints are selected first and refresh
+# at 90 s: worst case 2 mints x ~4 background grants/provider per
+# 90 s ~= 5.3 grants/min/provider of the ~8/min background share, and
+# the decision-boundary endpoint records its fetch here too so the
+# loop does not duplicate it. Never above 90: 120 s bound minus fetch
+# and envelope assembly time.
+HOT_QUOTE_REFRESH_SECONDS = max(
+    60, min(90, int(os.getenv("PUMPFUN_CURVE_HOT_QUOTE_REFRESH_SECONDS", "90"))))
 QUOTE_RETRY_BASE_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_BASE_SECONDS", "300")))
 QUOTE_RETRY_MAX_SECONDS = max(QUOTE_RETRY_BASE_SECONDS, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_MAX_SECONDS", "1800")))
 QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPFUN_CURVE_QUOTE_SIZE_SOL", "0.03"))
@@ -456,8 +468,8 @@ async def persist_quote(
             )
 
 
-async def _record_quote_poll_result(
-    pool: asyncpg.Pool, mint: str, result: str,
+async def record_quote_poll_result(
+    pool: asyncpg.Pool, mint: str, result: str, *, hot: bool = False,
 ) -> None:
     """Persist per-mint due time and bounded exponential backoff."""
     rate_limited = result in {
@@ -481,10 +493,14 @@ async def _record_quote_poll_result(
                      pump_quote_poll_state.consecutive_failures,3)), $5::int)
                  END*interval '1 second',
                  last_result=$2,updated_at=now()""",
-            mint, result, QUOTE_REFRESH_SECONDS,
+            mint, result,
+            HOT_QUOTE_REFRESH_SECONDS if hot else QUOTE_REFRESH_SECONDS,
             QUOTE_RETRY_BASE_SECONDS if rate_limited else 120,
             QUOTE_RETRY_MAX_SECONDS,
         )
+
+
+_record_quote_poll_result = record_quote_poll_result
 
 
 def validate_quote_size_config() -> None:
@@ -500,6 +516,140 @@ def validate_quote_size_config() -> None:
         raise RuntimeError("PUMPFUN_CURVE_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
 
 
+async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str) -> str:
+    """Fetch and persist one quorum curve/PumpSwap quote; return outcome code.
+
+    Shared by the background quote loop and the decision-boundary
+    fresh-quote endpoint, so both producers are byte-identical:
+    dual-RPC curve state, dual-RPC fee schedule, dual-RPC priority
+    fee, explicit Jito policy-zero. Graduated curves persist a
+    PumpSwap quote instead. Failures return a safe outcome code and
+    persist nothing new (fail-closed); CancelledError propagates.
+    """
+    outcome = "ok"
+    try:
+        state = await fetch_quorum_curve(session, mint)
+        if state.complete:
+            from .pumpswap_quotes import (
+                fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
+                persist_pumpswap_quote, fetch_dual_rpc_priority_fee_quote,
+            )
+            rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
+            rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+            bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
+            bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+            snapshot = await fetch_pumpswap_snapshot(
+                session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b,
+            )
+            quote_lamports = int(
+                (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(
+                    rounding=ROUND_CEILING
+                )
+            )
+            priority = None
+            priority_error = None
+            try:
+                priority = await fetch_dual_rpc_priority_fee_quote(
+                    session, rpc_a=rpc_a, rpc_b=rpc_b,
+                    bearer_a=bearer_a, bearer_b=bearer_b,
+                    writable_accounts=[
+                        snapshot.pool_address,
+                        snapshot.pool.base_vault,
+                        snapshot.pool.quote_vault,
+                    ],
+                    reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
+                )
+            except Exception as priority_exc:
+                priority_error = _safe_fee_error_code(priority_exc)
+                outcome = priority_error
+            quote = quote_pumpswap_round_trip(
+                snapshot, quote_lamports,
+                buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE, sell_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
+                buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
+                sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
+                buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            )
+            quote = replace(
+                quote,
+                priority_fee_cu_price_micro_lamports=(
+                    priority["price_micro_lamports_per_cu"] if priority else None
+                ),
+                priority_fee_compute_unit_limit=(
+                    priority["compute_unit_limit"] if priority else 1_400_000
+                ),
+                priority_fee_common_samples=(
+                    priority["common_samples"] if priority else 0
+                ),
+                priority_fee_latest_common_slot=(
+                    priority["latest_common_slot"] if priority else None
+                ),
+                priority_fee_error=priority_error,
+            )
+            async with pool.acquire() as conn:
+                async with conn.transaction():
+                    await persist_pumpswap_quote(conn, snapshot, quote)
+        else:
+            fee_evidence = None
+            fee_error = None
+            try:
+                fee_evidence = await fetch_bonding_curve_fee_schedule(
+                    session, curve_state=state,
+                )
+            except Exception as fee_exc:
+                fee_error = _safe_fee_error_code(fee_exc)
+                outcome = fee_error
+                LOG.warning(
+                    "pump_fee_schedule_unavailable mint=%s reason=%s",
+                    mint[:10], fee_error,
+                )
+            priority = None
+            priority_error = None
+            if fee_evidence is None:
+                # Net quote is withheld without fee evidence,
+                # so priority samples would be discarded.
+                # Save one background slot per provider.
+                priority_error = (
+                    "priority_fee_skipped_fee_evidence_unavailable"
+                )
+            try:
+                if fee_evidence is None:
+                    raise RuntimeError(priority_error)
+                from .pumpswap_quotes import fetch_dual_rpc_priority_fee_quote
+                rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
+                rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
+                bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
+                bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
+                priority = await fetch_dual_rpc_priority_fee_quote(
+                    session, rpc_a=rpc_a, rpc_b=rpc_b,
+                    bearer_a=bearer_a, bearer_b=bearer_b,
+                    writable_accounts=[state.address],
+                    reference_slot=state.slot,
+                )
+            except Exception as priority_exc:
+                if fee_evidence is not None:
+                    priority_error = _safe_fee_error_code(priority_exc)
+                    outcome = priority_error
+            await persist_quote(
+                pool, state, QUOTE_SIZE_SOL, fee_evidence,
+                fee_evidence_error=fee_error,
+                priority_fee_lamports=(
+                    priority["priority_fee_lamports"] if priority else None
+                ),
+                priority_fee_provenance=priority,
+                priority_fee_error=priority_error,
+            )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        outcome = _safe_fee_error_code(exc)
+        LOG.warning(
+            "pump_curve_quote_unavailable mint=%s reason=%s",
+            mint[:10], outcome,
+        )
+    return outcome
+
+
 async def quote_loop(pool: asyncpg.Pool) -> None:
     validate_quote_size_config()
     timeout = aiohttp.ClientTimeout(total=12)
@@ -513,142 +663,28 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT l.mint FROM token_launches l
+                        """SELECT l.mint,
+                                  COALESCE(c.candidate_state='awaiting_engine_input',FALSE) AS is_hot
+                           FROM token_launches l
                            LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
+                           LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
                            WHERE l.program_id=$1 AND l.completeness<>'invalid'
                              AND (p.mint IS NULL OR p.next_attempt_at<=now())
-                           ORDER BY p.last_attempt_at ASC NULLS FIRST,
+                           ORDER BY is_hot DESC,
+                                    p.last_attempt_at ASC NULLS FIRST,
                                     l.created_record_at DESC
                            LIMIT $2""",
                         PUMP_PROGRAM_ID, BATCH_LIMIT,
                     )
 
-                async def observe(mint: str) -> None:
+                async def observe(mint: str, is_hot: bool) -> None:
                     async with semaphore:
-                        outcome = "ok"
-                        try:
-                            state = await fetch_quorum_curve(session, mint)
-                            if state.complete:
-                                from .pumpswap_quotes import (
-                                    fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
-                                    persist_pumpswap_quote, fetch_dual_rpc_priority_fee_quote,
-                                )
-                                rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
-                                rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
-                                bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
-                                bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
-                                snapshot = await fetch_pumpswap_snapshot(
-                                    session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
-                                    bearer_a=bearer_a, bearer_b=bearer_b,
-                                )
-                                quote_lamports = int(
-                                    (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(
-                                        rounding=ROUND_CEILING
-                                    )
-                                )
-                                priority = None
-                                priority_error = None
-                                try:
-                                    priority = await fetch_dual_rpc_priority_fee_quote(
-                                        session, rpc_a=rpc_a, rpc_b=rpc_b,
-                                        bearer_a=bearer_a, bearer_b=bearer_b,
-                                        writable_accounts=[
-                                            snapshot.pool_address,
-                                            snapshot.pool.base_vault,
-                                            snapshot.pool.quote_vault,
-                                        ],
-                                        reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
-                                    )
-                                except Exception as priority_exc:
-                                    priority_error = _safe_fee_error_code(priority_exc)
-                                    outcome = priority_error
-                                quote = quote_pumpswap_round_trip(
-                                    snapshot, quote_lamports,
-                                    buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE, sell_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
-                                    buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
-                                    sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
-                                    buy_jito_tip_raw=0, sell_jito_tip_raw=0,
-                                )
-                                quote = replace(
-                                    quote,
-                                    priority_fee_cu_price_micro_lamports=(
-                                        priority["price_micro_lamports_per_cu"] if priority else None
-                                    ),
-                                    priority_fee_compute_unit_limit=(
-                                        priority["compute_unit_limit"] if priority else 1_400_000
-                                    ),
-                                    priority_fee_common_samples=(
-                                        priority["common_samples"] if priority else 0
-                                    ),
-                                    priority_fee_latest_common_slot=(
-                                        priority["latest_common_slot"] if priority else None
-                                    ),
-                                    priority_fee_error=priority_error,
-                                )
-                                async with pool.acquire() as conn:
-                                    async with conn.transaction():
-                                        await persist_pumpswap_quote(conn, snapshot, quote)
-                            else:
-                                fee_evidence = None
-                                fee_error = None
-                                try:
-                                    fee_evidence = await fetch_bonding_curve_fee_schedule(
-                                        session, curve_state=state,
-                                    )
-                                except Exception as fee_exc:
-                                    fee_error = _safe_fee_error_code(fee_exc)
-                                    outcome = fee_error
-                                    LOG.warning(
-                                        "pump_fee_schedule_unavailable mint=%s reason=%s",
-                                        mint[:10], fee_error,
-                                    )
-                                priority = None
-                                priority_error = None
-                                if fee_evidence is None:
-                                    # Net quote is withheld without fee evidence,
-                                    # so priority samples would be discarded.
-                                    # Save one background slot per provider.
-                                    priority_error = (
-                                        "priority_fee_skipped_fee_evidence_unavailable"
-                                    )
-                                try:
-                                    if fee_evidence is None:
-                                        raise RuntimeError(priority_error)
-                                    from .pumpswap_quotes import fetch_dual_rpc_priority_fee_quote
-                                    rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
-                                    rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
-                                    bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
-                                    bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
-                                    priority = await fetch_dual_rpc_priority_fee_quote(
-                                        session, rpc_a=rpc_a, rpc_b=rpc_b,
-                                        bearer_a=bearer_a, bearer_b=bearer_b,
-                                        writable_accounts=[state.address],
-                                        reference_slot=state.slot,
-                                    )
-                                except Exception as priority_exc:
-                                    if fee_evidence is not None:
-                                        priority_error = _safe_fee_error_code(priority_exc)
-                                        outcome = priority_error
-                                await persist_quote(
-                                    pool, state, QUOTE_SIZE_SOL, fee_evidence,
-                                    fee_evidence_error=fee_error,
-                                    priority_fee_lamports=(
-                                        priority["priority_fee_lamports"] if priority else None
-                                    ),
-                                    priority_fee_provenance=priority,
-                                    priority_fee_error=priority_error,
-                                )
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:
-                            outcome = _safe_fee_error_code(exc)
-                            LOG.warning(
-                                "pump_curve_quote_unavailable mint=%s reason=%s",
-                                mint[:10], outcome,
-                            )
-                        await _record_quote_poll_result(pool, mint, outcome)
+                        outcome = await observe_curve_mint(pool, session, mint)
+                        await record_quote_poll_result(
+                            pool, mint, outcome, hot=is_hot)
 
-                await asyncio.gather(*(observe(row["mint"]) for row in rows))
+                await asyncio.gather(*(
+                    observe(row["mint"], bool(row["is_hot"])) for row in rows))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

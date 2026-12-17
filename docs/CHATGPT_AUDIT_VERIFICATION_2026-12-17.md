@@ -343,3 +343,111 @@ campos; cada uno tiene productor real una vez corregidos offset,
 alcance y cooldown. La concentración de holders sigue incluyendo la
 vault de la curva (decisión del operador pendiente, sin tocar
 umbrales).
+
+## Parte 7 — semántica de execution readiness por venue (2026-12-17 tarde)
+
+Producción: hot=2, blockers `execution_readiness` 2/2, con
+`jupiter_route_quote_unavailable reason=jupiter_no_route_or_quote_error`
+en ambos mints hot. Los candidatos son mints en bonding curve de
+Pump.fun, donde Jupiter no cotiza hasta graduar.
+
+Causa raíz: el componente `execution_readiness` del envelope tenía un
+único productor, la route quote de Jupiter (`collector_jupiter_route_quotes`),
+así que para el venue exacto que selecciona la cola de candidatos el
+componente era `missing` por construcción. El productor interno de
+curva ya existía y persistía quotes netas dual-RPC
+(`pumpfun_curve_quotes.net_quote_payload`: reservas quorum byte-idénticas
+de ambos proveedores, fee schedule dual-RPC con transfer fees
+Token-2022, priority fee dual-RPC, Jito policy-zero explícito), pero
+nada lo cableaba al envelope; solo se usaba tras una decisión Enter
+para el intent localnet, inalcanzable sin componente. Lo mismo
+aplicaba a los campos derivados: sell-depth era solo ladder Jupiter
+(5 turnos quemados en mints sin ruta), el sell quote del checkpoint
+era solo Jupiter, y el refresh de frescura ≤3 s en el boundary de
+decisión era solo Jupiter. Además el loop de quotes de curva
+seleccionaba por intento más antiguo entre todos los launches con
+refresh de 180 s, contra un bound de edad de componente de 120 s.
+
+Decisión de semántica (mismos umbrales en todos los venues; cambia el
+productor, no la barra):
+
+- **Jupiter** (graduados / ruteados a PumpSwap): sin cambios. Route
+  quote fresca ≤120 s, ladder 1x/2x/3x/5x, fees completas, refresh
+  ≤3 s en el boundary.
+- **Pump bonding curve**: prueba ejecutabilidad el estado de curva
+  quorum dual-RPC no graduado y quote SOL, con net round trip de
+  tamaño exacto y fee schedule completo (protocol/creator/lp/block0 +
+  transfer fees), costes de cadena completos (signature + priority
+  dual-RPC + Jito `not_routed_in_paper`, rent ATA conocido como
+  requisito de caja recuperable, no como coste, igual que PumpSwap),
+  sell-depth recomputada determinísticamente desde las mismas
+  reservas quorum a 1x/2x/3x/5x con el mismo cap de impacto de 2 pp
+  que la ladder, coste round-trip con la misma fórmula que Jupiter
+  (route loss neta + cadena + expectativa de fallo ex-ante + reserva
+  2×50 bps) y refresh ≤3 s desde el mismo productor dual-RPC en el
+  boundary (`paper-curve-round-trip-quote`, throttle 90 s/mint para
+  no quemar el share background: ~4 grants/proveedor por fetch).
+  `execution_ready` sigue `false` y el componente `partial`: no se
+  construye ni simula transacción, igual que con Jupiter quote-only.
+  Fila stale (>120 s), graduada, no-SOL, sin quorum, con fees
+  incompletas o aritmética inconsistente ⇒ componente `missing`.
+- **PumpSwap interno**: no es productor del envelope. Su payload
+  persistido no lleva impactos ni reservas, así que impacto
+  entrada/salida y sell-depth no se pueden probar desde él sin
+  inventar números. Sigue siendo el gate independiente de
+  economía/identidad de ruta para el intent localnet; el componente
+  tipado de un mint graduado viene de Jupiter ruteando a ese pool, y
+  si Jupiter no puede rutearlo el componente queda `missing`
+  (fail-closed), nunca sintetizado desde la quote PumpSwap.
+
+Cableado: nuevo `collector/execution_venue.py` (validación fail-closed
+de la fila, coste, depth desde reservas); `api.py` lee la última quote
+de curva como sección del envelope, selecciona venue
+Jupiter-fresco → curva, no gasta ladder Jupiter en mints de curva y
+alimenta checkpoint sell-quote/depth desde la curva cuando Jupiter no
+prueba; el loop de curva prioriza mints hot con refresh de 90 s y el
+observe se extrae a `observe_curve_mint` compartido con el endpoint
+de boundary; el daemon cae al quote de curva cuando el de Jupiter
+falla, con la misma attestation para replay en import localnet. El
+validador con manifiesto `collector/execution_readiness.py` sigue sin
+productor en producción y no se confunde con este componente: nadie
+marca `execution_ready`.
+
+Verificación esperada tras desplegar: en mints hot en curva,
+`hot_evidence_gaps` deja de nombrar `execution_readiness` como
+componente faltante (pasa a `partial` con `venue=pump_bonding_curve`),
+desaparecen los `jupiter_no_route_or_quote_error` como causa de
+blocker hot y las ladders Jupiter para esos mints, y los blockers
+restantes pasan a ser gates reales (frescura ≤3 s en el boundary,
+depth ≥2, coste, edge sin calibrar/calibración, resto de evidencia).
+Sin LIVE, sin flags rápidos, sin bajar umbrales.
+
+## Parte 8 — Slot coverage nunca ejecutó; holders sin método en el par gratuito
+
+Producción tras #595: `slot_coverage_cycle_failed
+error_type=PostgresSyntaxError` en 7/7 ciclos y
+`collector_mint_slot_coverage` con 0 filas. La SQL de selección usaba
+`AS o(offset)` y OFFSET es palabra reservada en PostgreSQL. Corregido
+el alias a `slot_offset`, con trampas secundarias cerradas: pending
+obsoletos fuera de la ventana de retry (900 s) nunca terminales con
+backfill `DO NOTHING` (ahora revival acotado de `received_at`), recheck
+que quemaba dual getBlock por ciclo (ahora recheck DB-only con pares
+dual-verificados en memoria; la completitud sigue exigiendo terminal
+dual de todos los pares) y `block_unavailable` silencioso que consumía
+el batch (ahora persistido con log, sin degradar filas completas).
+Mismo presupuesto ≤4 getBlock/proveedor/min.
+
+Holders: `getTokenLargestAccounts` no está disponible en el par
+gratuito actual — publicnode responde 403 siempre y solana-public 429
+ya a ~1 probe/120 s; cero filas holder frescas, la más nueva legacy de
+hace ~11,5 días. Ninguna cadencia crea frescura ≤120 s sin método.
+Arreglo fail-closed: separar 403/-32601 (probe 900–3.600 s) de 429
+(backoff del método sin cooldown global del proveedor, que envenenaba
+decode), SQL de candidatos con MIN de frescura y filtro al par
+configurado, periodo token-risk ≤90 s hot-first y vía deferred sin
+gastar presupuesto holder. Derivar top10 de eventos decodificados no
+es válido (transferencias SPL fuera de pump no se decodifican).
+Decisión del operador pendiente: proveedor con el método habilitado
+(Alchemy C: ~2,3 M CU/mes para 2 hot/90 s, dentro del tope duro 5 M,
+pero exige segundo proveedor que acuerde) y semántica de acuerdo
+entre proveedores. Concentración incluyendo vault y umbrales intactos.

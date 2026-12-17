@@ -45,8 +45,12 @@ class HotEvidenceClosureTests(unittest.TestCase):
     def test_slot_coverage_backfills_missing_raw_rows(self):
         source = (ROOT / "collector/slot_coverage.py").read_text()
         self.assertIn("slot_coverage_getblock_backfill", source)
+        # Backfill creates missing rows and revives stale non-terminal
+        # ones (bounded); a plain DO NOTHING left evicted pairs pending
+        # forever (2026-12-17).
         self.assertIn(
-            "ON CONFLICT (provider_id, signature, program_id) DO NOTHING", source)
+            "ON CONFLICT (provider_id, signature, program_id) DO UPDATE", source)
+        self.assertIn("STALE_PENDING_REFRESH_SECONDS", source)
 
     def test_hot_evidence_gaps_log_names_fields_and_ages(self):
         source = (ROOT / "collector/api.py").read_text()
