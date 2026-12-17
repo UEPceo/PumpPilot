@@ -256,3 +256,59 @@ class HolderExternalConfigTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(holder_sample_cost("helius"), 2)
         self.assertEqual(holder_monthly_cap("alchemy"), 3_000_000)
         self.assertEqual(holder_monthly_cap("helius"), 200_000)
+
+
+class HolderDriftAndBackoffTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from collector import holder_samples as hs
+        hs._HOLDER_PROVIDER_FORBIDDEN_UNTIL.clear()
+        hs._HOLDER_PROVIDER_FORBIDDEN_FAILURES.clear()
+        hs._HOLDER_PROVIDER_COOLDOWN_REASON.clear()
+        hs._HOLDER_MINT_BACKOFF_UNTIL.clear()
+        hs._HOLDER_MINT_BACKOFF_FAILURES.clear()
+        hs._HOLDER_MINT_BACKOFF_REASON.clear()
+
+    async def test_balance_drift_uses_largest_snapshot_amounts(self):
+        from collector.holder_samples import fetch_holder_sample, _b58encode
+        mint_raw = bytes([7]) + bytes(31)
+        mint = _b58encode(mint_raw)
+        raw = bytearray(165)
+        raw[0:32] = mint_raw
+        raw[32:64] = bytes([9]) + bytes(31)
+        raw[64:72] = (900).to_bytes(8, "little")  # vault traded since largest snapshot
+        raw[108] = 1
+        account = {"owner": TOKEN_PROGRAM,
+                   "data": [base64.b64encode(raw).decode(), "base64"]}
+        responses = [
+            {"context": {"slot": 100},
+             "value": [{"address": "acct", "amount": "1000"}]},
+            {"context": {"slot": 104}, "value": [account]},
+        ]
+        provider = SimpleNamespace(provider_id="alchemy", http_url="https://x", bearer_token="")
+        with patch("collector.holder_samples._rpc", new=AsyncMock(side_effect=responses)):
+            sample = await fetch_holder_sample(object(), provider, mint, TOKEN_PROGRAM, "10000")
+        self.assertEqual(sample["accounts"][0]["amount_raw"], "1000")
+        self.assertEqual(sample["accounts"][0]["mapped_amount_raw"], "900")
+        self.assertEqual(sample["balance_drift_accounts"], 1)
+        self.assertEqual(sample["top10_account_balance_pct"], "10.0000")
+
+    async def test_cooldown_reason_is_concrete_and_precharge(self):
+        import os, time
+        from collector import holder_samples as hs
+        hs._HOLDER_PROVIDER_FORBIDDEN_UNTIL["helius"] = time.monotonic() + 120
+        hs._HOLDER_PROVIDER_COOLDOWN_REASON["helius"] = "http_429"
+        env = {
+            "SOLANA_PROVIDER_C_ID": "alchemy",
+            "SOLANA_PROVIDER_C_HTTP": "https://example.invalid/v2/key",
+            "SOLANA_PROVIDER_D_ID": "helius",
+            "SOLANA_PROVIDER_D_HTTP": "https://example.invalid/?api-key=key",
+        }
+        with patch.dict(os.environ, env, clear=False), patch(
+            "collector.holder_samples._charge_holder_budget", new=AsyncMock()
+        ) as charge:
+            result = await hs.observe_holder_sample_external(
+                object(), object(), "mint", TOKEN_PROGRAM, "1000")
+        charge.assert_not_awaited()
+        self.assertEqual(result["failure_reasons"], [
+            {"provider_id": "helius",
+             "reason": "holder_provider_method_cooldown:http_429"}])

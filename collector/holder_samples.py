@@ -130,6 +130,14 @@ class HolderSampleError(ValueError):
 
 _HOLDER_PROVIDER_FORBIDDEN_UNTIL: dict[str, float] = {}
 _HOLDER_PROVIDER_FORBIDDEN_FAILURES: dict[str, int] = {}
+_HOLDER_PROVIDER_COOLDOWN_REASON: dict[str, str] = {}
+# Per-mint failure backoff: a sample that keeps failing for the same
+# reason must not re-charge both providers every token-risk cycle.
+# 60 s, 120 s, 240 s, capped 300 s; success clears it. The pre-charge
+# cooldown check below means a provider in method cooldown costs zero.
+_HOLDER_MINT_BACKOFF_UNTIL: dict[str, float] = {}
+_HOLDER_MINT_BACKOFF_FAILURES: dict[str, int] = {}
+_HOLDER_MINT_BACKOFF_REASON: dict[str, str] = {}
 # 403 and 429 are different failures and need different budgets
 # (2026-12-17 production, hot set of 2): publicnode answers
 # getTokenLargestAccounts with 403 on every probe and has never produced
@@ -147,7 +155,8 @@ _HOLDER_PROVIDER_RATE_LIMITED_BASE_SECONDS = 120
 _HOLDER_PROVIDER_RATE_LIMITED_MAX_SECONDS = 600
 
 
-def _record_holder_provider_forbidden(provider_id: str, *, rate_limited: bool = False) -> None:
+def _record_holder_provider_forbidden(provider_id: str, *, rate_limited: bool = False,
+                                      reason: str = "unknown", retry_after: float | None = None) -> None:
     failures = min(_HOLDER_PROVIDER_FORBIDDEN_FAILURES.get(provider_id, 0) + 1, 3)
     _HOLDER_PROVIDER_FORBIDDEN_FAILURES[provider_id] = failures
     if rate_limited:
@@ -157,7 +166,14 @@ def _record_holder_provider_forbidden(provider_id: str, *, rate_limited: bool = 
         base = _HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS
         cap = _HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS
     delay = min(cap, base * (2 ** (failures - 1)))
+    if retry_after is not None and retry_after > delay:
+        delay = min(cap, retry_after)
     _HOLDER_PROVIDER_FORBIDDEN_UNTIL[provider_id] = time.monotonic() + delay
+    _HOLDER_PROVIDER_COOLDOWN_REASON[provider_id] = reason
+    LOG.warning(
+        "holders_provider_cooldown provider=%s reason=%s delay_seconds=%s failures=%s",
+        provider_id, reason, int(delay), failures,
+    )
 
 
 def _safe_failure_reason(error: Exception) -> str:
@@ -226,14 +242,18 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
     )
     if denied_until is not None:
         if now < denied_until:
-            raise HolderSampleError("holder_provider_method_cooldown")
+            cause = _HOLDER_PROVIDER_COOLDOWN_REASON.get(provider.provider_id, "unknown")
+            raise HolderSampleError(f"holder_provider_method_cooldown:{cause}")
         _HOLDER_PROVIDER_FORBIDDEN_UNTIL.pop(provider.provider_id, None)
+        _HOLDER_PROVIDER_COOLDOWN_REASON.pop(provider.provider_id, None)
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     await wait_for_provider_slot(provider.provider_id, priority="background", caller="holder_samples")
     async with session.post(provider.http_url, json=request, headers=headers) as response:
         if response.status in (401, 403):
-            _record_holder_provider_forbidden(provider.provider_id)
+            if method == "getTokenLargestAccounts":
+                _record_holder_provider_forbidden(
+                    provider.provider_id, reason=f"http_{response.status}")
             raise HolderSampleError(f"holder_provider_http_{response.status}")
         if response.status == 429:
             if method == "getTokenLargestAccounts":
@@ -245,7 +265,14 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
                 # recurring every probe cycle. Back off only this method;
                 # if the limit really is provider-wide, the affected
                 # callers record the shared cooldown when they hit it.
-                _record_holder_provider_forbidden(provider.provider_id, rate_limited=True)
+                retry_after = response.headers.get("Retry-After")
+                try:
+                    retry_after_seconds = float(retry_after) if retry_after else None
+                except (TypeError, ValueError):
+                    retry_after_seconds = None
+                _record_holder_provider_forbidden(
+                    provider.provider_id, rate_limited=True, reason="http_429",
+                    retry_after=retry_after_seconds)
             else:
                 record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
             raise HolderSampleError("holder_provider_http_429")
@@ -254,11 +281,13 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
         error = body.get("error")
         code = error.get("code") if isinstance(error, dict) else None
         if code == -32601:
-            _record_holder_provider_forbidden(provider.provider_id)
+            if method == "getTokenLargestAccounts":
+                _record_holder_provider_forbidden(provider.provider_id, reason="rpc_-32601")
             raise HolderSampleError("holder_provider_method_unsupported")
         if code in (429, -32005, -32029):
             if method == "getTokenLargestAccounts":
-                _record_holder_provider_forbidden(provider.provider_id, rate_limited=True)
+                _record_holder_provider_forbidden(
+                    provider.provider_id, rate_limited=True, reason=f"rpc_{code}")
             else:
                 record_provider_rate_limit(provider.provider_id, None)
             raise HolderSampleError("holder_provider_http_429")
@@ -268,6 +297,7 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
         raise HolderSampleError("missing_rpc_context")
     if method == "getTokenLargestAccounts":
         _HOLDER_PROVIDER_FORBIDDEN_FAILURES.pop(provider.provider_id, None)
+        _HOLDER_PROVIDER_COOLDOWN_REASON.pop(provider.provider_id, None)
     return result
 
 
@@ -278,6 +308,13 @@ async def fetch_holder_sample(session, provider, mint: str, owner_program: str, 
     values = largest.get("value")
     if not isinstance(slot, int) or not isinstance(values, list) or not values:
         raise HolderSampleError("largest_accounts_unavailable")
+    # Alchemy's enhanced variant may return far more than 20 accounts;
+    # the sample is the 20 largest by amount, sorted here defensively
+    # instead of trusting provider order.
+    def _amount_key(item):
+        amount = item.get("amount") if isinstance(item, dict) else None
+        return int(amount) if isinstance(amount, str) and amount.isdigit() else -1
+    values = sorted(values, key=_amount_key, reverse=True)
     rows = []
     for item in values[:20]:
         if not isinstance(item, dict) or not isinstance(item.get("address"), str):
@@ -297,11 +334,22 @@ async def fetch_holder_sample(session, provider, mint: str, owner_program: str, 
         raise HolderSampleError("holder_mapping_slot_mismatch")
     if not isinstance(accounts, list) or len(accounts) != len(rows):
         raise HolderSampleError("holder_mapping_count_mismatch")
+    # The largest-accounts response is the single-slot snapshot and its
+    # amounts are authoritative for top10. getMultipleAccounts lands a
+    # few slots later, and the bonding-curve vault (usually the largest
+    # account) changes balance on every trade, so exact balance
+    # equality rejected honest samples in production
+    # (largest_account_balance_mismatch, 2026-12-17). The mapping call
+    # only has to prove owner, mint and program for each sampled
+    # account; drift is recorded, never silently substituted.
     parsed = []
+    drift_accounts = 0
     for row, account in zip(rows, accounts):
         parsed_row = parse_token_account(mint, owner_program, row["address"], account)
         if parsed_row["amount_raw"] != row["amount_raw"]:
-            raise HolderSampleError("largest_account_balance_mismatch")
+            drift_accounts += 1
+            parsed_row["mapped_amount_raw"] = parsed_row["amount_raw"]
+        parsed_row["amount_raw"] = row["amount_raw"]
         parsed.append(parsed_row)
     supply = int(supply_raw)
     if supply <= 0:
@@ -319,6 +367,8 @@ async def fetch_holder_sample(session, provider, mint: str, owner_program: str, 
         "mapped_owner_count": len(owner_totals), "mapped_account_count": len(parsed),
         "owner_mapping_coverage_pct": "100.0000",
         "accounts": parsed,
+        "balance_drift_accounts": drift_accounts,
+        "mapping_slot": mapped_slot,
     }
 
 
@@ -466,6 +516,27 @@ async def observe_holder_sample_external(pool, session, mint: str,
         )
         return {"status": "partial", "provider_count": 0, "failure_reasons": failures}
     providers = [HolderProvider(pid, url, kind) for pid, url, kind in configured]
+    now = time.monotonic()
+    backoff_until = _HOLDER_MINT_BACKOFF_UNTIL.get(mint)
+    if backoff_until is not None and now < backoff_until:
+        reason = _HOLDER_MINT_BACKOFF_REASON.get(mint, "unknown")
+        return {"status": "partial", "provider_count": 0,
+                "failure_reasons": [{"provider_id": providers[0].provider_id,
+                                     "reason": f"holders_sample_backoff:{reason}"}]}
+    # A provider in method cooldown cannot agree, so charging either
+    # provider would burn budget with no possible progress.
+    cooldown_failures = []
+    for provider in providers:
+        denied_until = _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
+        if denied_until is not None and now < denied_until:
+            cause = _HOLDER_PROVIDER_COOLDOWN_REASON.get(provider.provider_id, "unknown")
+            cooldown_failures.append({
+                "provider_id": provider.provider_id,
+                "reason": f"holder_provider_method_cooldown:{cause}",
+            })
+    if cooldown_failures:
+        return {"status": "partial", "provider_count": 0,
+                "failure_reasons": cooldown_failures}
     failures = []
     for provider in providers:
         if not await _charge_holder_budget(pool, provider):
@@ -478,6 +549,24 @@ async def observe_holder_sample_external(pool, session, mint: str,
     result = await observe_holder_sample_with_quorum(
         pool, session, providers, mint, owner_program, supply_raw,
     )
+    if result.get("status") == "available":
+        _HOLDER_MINT_BACKOFF_UNTIL.pop(mint, None)
+        _HOLDER_MINT_BACKOFF_FAILURES.pop(mint, None)
+        _HOLDER_MINT_BACKOFF_REASON.pop(mint, None)
+    else:
+        failure_count = min(_HOLDER_MINT_BACKOFF_FAILURES.get(mint, 0) + 1, 4)
+        _HOLDER_MINT_BACKOFF_FAILURES[mint] = failure_count
+        delay = min(300, 60 * (2 ** (failure_count - 1)))
+        _HOLDER_MINT_BACKOFF_UNTIL[mint] = time.monotonic() + delay
+        reasons = result.get("failure_reasons") or []
+        _HOLDER_MINT_BACKOFF_REASON[mint] = (
+            reasons[0].get("reason", "disagreement") if reasons
+            else (result.get("disagreement_reason") or "disagreement")
+        )
+        LOG.warning(
+            "holders_sample_backoff mint=%s reason=%s delay_seconds=%s failures=%s",
+            mint[:10], _HOLDER_MINT_BACKOFF_REASON[mint], delay, failure_count,
+        )
     if result.get("provider_count") == 2:
         if result.get("status") == "available":
             LOG.info(
