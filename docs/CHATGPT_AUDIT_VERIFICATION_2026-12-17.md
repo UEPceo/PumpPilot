@@ -253,3 +253,56 @@ completeness_after=complete` en los primeros ciclos,
 `hot_eligibility eligible_complete>0`, `awaiting_engine_input>0`
 sostenido y hot `evidence_validated>0` cuando el set reúna
 frescura simultánea.
+
+### Parte 6 — launch repair: ciclos en TimeoutError (#594)
+
+Producción tras #593 (main `b3849e27`, migración 106): solo 3 filas
+en `launch_repair_progress`, una `paging` parada en 2 páginas/2.000
+firmas, una `origin_reached` sin `completeness_after=complete`, y
+`launch_repair_cycle_failed error_type=TimeoutError` cada ~70 s
+(poll 60 s + ~10 s de trabajo), con 1 grant/min de
+`launch_repair_signatures` y `eligible_complete=0` sostenido.
+
+Causa raíz: la espera del scheduler RPC no tiene timeout, así que el
+`TimeoutError` venía del timeout HTTP total compartido de 8 s
+(`COLLECTOR_HTTP_TIMEOUT_SECONDS`, dimensionado para
+`getTransaction`): una página `getSignaturesForAddress` de 1.000
+firmas en el proveedor B gratuito lo supera de forma rutinaria. El
+progreso solo se persistía cuando el intento completo retornaba, de
+modo que la primera página completada se perdía, el cursor nunca
+avanzaba y cada ciclo repetía la misma página. Además, una excepción
+en un mint mataba el ciclo entero y dejaba al resto del batch sin
+intento, y un decode de origen transitorio (`pending` /
+`transaction_unavailable`) se marcaba `exhausted` igual que un
+origen terminal sin create.
+
+Arreglo: presupuesto HTTP propio para la página de firmas (30 s por
+defecto; el pacing es por grants, así que no sube la tasa contra el
+proveedor), presupuesto explícito de espera de slot background
+(45 s, difiere al siguiente poll), fallos de transporte devueltos
+como `unresolved` con motivo concreto (`http_timeout`,
+`slot_wait_timeout`, `http_<status>`, `rate_limited`) conservando
+las páginas completadas, persistencia del progreso por página en
+cuanto completa, aislamiento por mint (`launch_repair_mint_failed`
++ cooldown corto, el batch sigue), y resultado del decode de origen
+nombrado con `decode_status`: transitorio reintenta tras cooldown
+corto, solo el terminal sin launch completo marca `exhausted`
+(`origin_<decode_status>_not_complete_launch`), y un decode que
+lanza se registra como `origin_decode_failed_<tipo>`. Migración 107
+añade índice concurrente `(mint, slot, event_index)` para la sonda
+de ancla, que antes escaneaba y ordenaba todos los eventos del mint
+bajo el `command_timeout` de 10 s del pool.
+
+Presupuesto con números: el share background es ~8 grants/min por
+proveedor (40 slots/min, ratio decode:background 4:1); repair usa
+como máximo 2 mints × 2 páginas = 4 grants/min, la mitad. Una
+historia de 20.000 firmas sin ancla son 20 páginas = 10 polls
+(~10 min) por mint en paralelo; con ancla temprana, normalmente un
+poll. El timeout HTTP de 30 s no consume grants extra: solo deja
+terminar el slot ya concedido.
+
+Verificación esperada tras desplegar: `launch_repair_progress`
+avanzando páginas cada poll sin `launch_repair_cycle_failed`,
+`launch_repair_attempt ... completeness_after=complete
+decode_status=decoded`, `hot_eligibility eligible_complete>0` y
+`hot_after>0`.

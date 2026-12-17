@@ -10,7 +10,11 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from collector.candidate_discovery import HOT_ELIGIBILITY_COUNTS_SQL
-from collector.worker import Provider, _page_mint_signatures
+from collector.worker import (
+    LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS,
+    Provider,
+    _page_mint_signatures,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -39,10 +43,15 @@ class _FakeSession:
     def __init__(self, pages):
         self.pages = list(pages)
         self.requests = []
+        self.timeouts = []
 
-    def post(self, url, json=None, headers=None):
+    def post(self, url, json=None, headers=None, timeout=None):
         self.requests.append(json)
-        return _FakeResponse(self.pages.pop(0))
+        self.timeouts.append(timeout)
+        page = self.pages.pop(0)
+        if isinstance(page, BaseException):
+            raise page
+        return _FakeResponse(page)
 
 
 def _provider():
@@ -121,6 +130,57 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             session.requests[0]["params"][1]["before"], "anchorSig")
 
+    async def test_http_timeout_preserves_completed_pages(self):
+        # Production freeze: page 1 succeeded, page 2 exceeded the
+        # shared 8 s session timeout, the exception killed the cycle
+        # and page 1 was never persisted, so the cursor never moved.
+        full = [
+            {"signature": f"sig{i}", "slot": 9000 - i, "err": None}
+            for i in range(1000)
+        ]
+        session = _FakeSession([full, TimeoutError()])
+        persisted = []
+
+        async def on_page(page_progress):
+            persisted.append(page_progress)
+
+        with patch(
+            "collector.worker._wait_for_provider_slot",
+            new=AsyncMock(return_value=None),
+        ):
+            progress = await _page_mint_signatures(
+                session, _provider(), "Mint111", before=None,
+                oldest=None, on_page=on_page)
+        self.assertEqual(progress["status"], "unresolved")
+        self.assertEqual(progress["reason"], "http_timeout")
+        self.assertEqual(progress["pages"], 1)
+        self.assertEqual(progress["scanned"], 1000)
+        self.assertEqual(progress["cursor"], "sig999")
+        self.assertEqual(len(persisted), 1)
+        self.assertEqual(persisted[0]["cursor"], "sig999")
+        self.assertEqual(persisted[0]["scanned"], 1000)
+        # The signatures page carries its own HTTP budget, wider
+        # than the 8 s decode session timeout.
+        self.assertGreater(LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS, 8)
+        self.assertEqual(
+            session.timeouts[0].total,
+            LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS)
+
+    async def test_slot_wait_timeout_defers_with_progress_intact(self):
+        session = _FakeSession([])
+        with patch(
+            "collector.worker._wait_for_provider_slot",
+            new=AsyncMock(side_effect=TimeoutError()),
+        ):
+            progress = await _page_mint_signatures(
+                session, _provider(), "Mint111",
+                before="cursorSig", oldest=("cursorSig", 700))
+        self.assertEqual(progress["status"], "unresolved")
+        self.assertEqual(progress["reason"], "slot_wait_timeout")
+        self.assertEqual(progress["cursor"], "cursorSig")
+        self.assertEqual(progress["pages"], 0)
+        self.assertEqual(session.requests, [])
+
     def test_repair_loop_registered_and_bounded(self):
         source = (ROOT / "collector/worker.py").read_text()
         self.assertIn('"launch-repair-loop"', source)
@@ -130,6 +190,13 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("launch_repair_progress", source)
         self.assertIn("anchor_signature", source)
         self.assertIn("(q.candles_1m_count>=35) DESC", source)
+        # Per-mint isolation and named origin outcomes: one mint's
+        # failure must not kill the cycle, and a transient decode
+        # must not be marked exhausted.
+        self.assertIn("launch_repair_mint_failed", source)
+        self.assertIn("origin_decode_transient_", source)
+        self.assertIn("origin_decode_failed_", source)
+        self.assertIn("on_page=persist_page", source)
 
     def test_eligibility_counts_name_each_condition(self):
         for field in (
