@@ -34,12 +34,22 @@ HOLDER_METHOD_COSTS = {
     "alchemy": {"getTokenLargestAccounts": 20, "getMultipleAccounts": 20},
     "helius": {"getTokenLargestAccounts": 1, "getMultipleAccounts": 1},
     # Ankr free: 500 credits per Solana call, 200M credits/month.
+    # (Solana mainnet turned out Premium-only in the Ankr panel,
+    # 403 verified 2026-12-17; kept for completeness.)
     "ankr": {"getTokenLargestAccounts": 500, "getMultipleAccounts": 500},
+    # SolanaTracker free: 500k credits/month, 5 req/s, standard calls
+    # 1 credit; getTokenLargestAccounts shares a 1/s method bucket.
+    "solanatracker": {"getTokenLargestAccounts": 1, "getMultipleAccounts": 1},
+    # OrbitFlare free: mainnet 10 RPS, no card, no monthly cap;
+    # internal units (1 per call) with a prudent self-imposed cap.
+    "orbitflare": {"getTokenLargestAccounts": 1, "getMultipleAccounts": 1},
 }
 HOLDER_CAP_ENV = {
     "alchemy": ("HOLDERS_ALCHEMY_MONTHLY_CU_CAP", 3_000_000),
     "helius": ("HOLDERS_HELIUS_MONTHLY_CREDIT_CAP", 200_000),
     "ankr": ("HOLDERS_ANKR_MONTHLY_CREDIT_CAP", 100_000_000),
+    "solanatracker": ("HOLDERS_SOLANATRACKER_MONTHLY_CREDIT_CAP", 400_000),
+    "orbitflare": ("HOLDERS_ORBITFLARE_MONTHLY_UNIT_CAP", 400_000),
 }
 # Agreement tolerance: the two samples are taken seconds apart and the
 # bonding-curve vault (usually the largest account) changes balance on

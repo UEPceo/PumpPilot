@@ -1,4 +1,4 @@
-# Holders duales Alchemy + Helius (set hot)
+# Holders duales Alchemy + proveedor D (set hot)
 
 Decisión del operador, 17 dic 2026: la muestra de holders
 (`getTokenLargestAccounts`, top-20 cuentas) se produce con dos
@@ -113,3 +113,54 @@ sin decaimiento, dejando muy pocos intentos conjuntos.
   acuerdo dual sin bajar el fail-closed.
 
 <!-- ci retrigger: android flaky, no android changes -->
+
+## SolanaTracker como proveedor D (17 dic, noche)
+
+Ankr quedó descartado: Solana Mainnet es Premium en su panel y el
+endpoint responde 403 («API key is not allowed to access blockchain»,
+verificado en la VPS). Helius sigue 429 desde la IP de la VPS.
+
+SolanaTracker Free: 500.000 créditos/mes, 5 req/s, llamadas estándar
+1 crédito y `getTokenLargestAccounts` en un bucket de método de 1/s
+compartido. Coste por muestra: 2 créditos (largest + multipleAccounts);
+a cadencia plena ~115k créditos/mes. Cap prudente por defecto:
+`HOLDERS_SOLANATRACKER_MONTHLY_CREDIT_CAP=400000` (bajo los 500k
+gratuitos). El pacing D existente (intervalo mínimo 5 s) y el gate de
+scan (≥20 s entre largest del mismo proveedor, 1 en vuelo) respetan
+5 req/s y el bucket largest de 1/s con holgura.
+
+Env exactos en `deployment/.env` de la VPS (clave solo ahí, nunca en
+repo ni chat):
+
+```
+SOLANA_PROVIDER_D_ID=solanatracker
+SOLANA_PROVIDER_D_KIND=solanatracker
+SOLANA_PROVIDER_D_HTTP=<endpoint del dashboard SolanaTracker>
+```
+
+Verificación: `holders_usage provider=solanatracker kind=solanatracker
+sample_cost=2 ... cap=400000`, `holders_dual_agreement` y
+`hot_evidence_gaps` sin `token_snapshot.top10_holder_pct`.
+
+## OrbitFlare como proveedor D (elección del operador)
+
+El operador no quiere verificar cuenta en SolanaTracker. Alternativa
+elegida: **OrbitFlare Free**, mainnet 10 RPS sin tarjeta ni límite
+mensual, `getTokenLargestAccounts` documentado. Coste interno por
+muestra: 2 unidades (largest + multipleAccounts, 1 por llamada);
+a cadencia plena ~130k unidades/mes. Cap prudente autoimpuesto:
+`HOLDERS_ORBITFLARE_MONTHLY_UNIT_CAP=400000`. El pacing D existente
+(intervalo mínimo 5 s) y el gate de scan (≥20 s entre largest, 1 en
+vuelo) quedan muy por debajo de 10 RPS.
+
+Env exactos en `deployment/.env` de la VPS (license key solo ahí):
+
+```
+SOLANA_PROVIDER_D_ID=orbitflare
+SOLANA_PROVIDER_D_KIND=orbitflare
+SOLANA_PROVIDER_D_HTTP=<endpoint dashboard con license key>
+```
+
+Verificación: `holders_usage provider=orbitflare kind=orbitflare
+sample_cost=2 ... cap=400000`, `holders_dual_agreement` y
+`hot_evidence_gaps` sin `token_snapshot.top10_holder_pct`.
