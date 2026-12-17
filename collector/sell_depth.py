@@ -22,10 +22,12 @@ from decimal import Decimal, InvalidOperation, ROUND_DOWN
 
 import aiohttp
 
+from .jupiter_gateway import PRIORITY_LADDER, JupiterGateway, JupiterRateLimited
 from .jupiter_route_quotes import (
     JUPITER_PAIR_LOCK, SOL_MINT, fetch_order_quote, wait_for_jupiter_request_turn,
 )
 
+_gateway: JupiterGateway | None = None
 LOG = logging.getLogger("pumppilot.sell_depth")
 
 # Engine route-impact cap, in percentage points. Distinct from the depth
@@ -305,6 +307,7 @@ async def _run_ladder(key: tuple, mint: str, position_lamports: int, now_ms: int
 async def quote_sell_depth_ladder(
     mint: str, position_lamports: int, now_ms: int,
     *, wait_seconds: float = DEFAULT_LADDER_WAIT_SECONDS,
+    gateway: JupiterGateway | None = None,
 ) -> list | None:
     """Quote 1x/2x/3x/5x sells. Cache a mint+size for a short TTL. Fail closed.
 
@@ -315,6 +318,9 @@ async def quote_sell_depth_ladder(
     background and populates the cache; missing depth stays missing
     (ratio None), never inferred.
     """
+    global _gateway
+    if gateway is not None:
+        _gateway = gateway
     if not isinstance(mint, str) or not mint or not isinstance(position_lamports, int) or position_lamports <= 0:
         return None
     if isinstance(now_ms, bool) or not isinstance(now_ms, int):
@@ -360,8 +366,10 @@ async def quote_sell_depth_ladder(
 
 async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:
     timeout = aiohttp.ClientTimeout(total=4, connect=2)
+    gateway = _gateway
+    if gateway is not None:
+        return await _fetch_ladder_gateway(mint, position_lamports, timeout, gateway)
     async with JUPITER_PAIR_LOCK:
-        # Pacing reservation before the first request stays outside batch age.
         await wait_for_jupiter_request_turn()
         started = time.monotonic()
         async with aiohttp.ClientSession(timeout=timeout) as session:
@@ -401,3 +409,55 @@ async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:
         if elapsed_ms > DEPTH_BATCH_MAX_MS:
             return None
         return quotes
+
+
+async def _fetch_ladder_gateway(mint, position_lamports, timeout, gateway):
+    """Ladder legs reserve gateway turns at ladder priority; exit/entry
+    quotes interleave between legs. Abort remaining legs on 429 or when
+    projected batch age would exceed the freshness bound."""
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        try:
+            buy = await fetch_order_quote(
+                session, SOL_MINT, mint, str(position_lamports),
+                throttle_after=False, gateway=gateway,
+                priority=PRIORITY_LADDER, caller="ladder_buy")
+        except JupiterRateLimited:
+            return None
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("sell depth buy quote failed error_type=%s", type(exc).__name__)
+            return None
+        started = time.monotonic()
+        token_out = buy.get("out_amount") if isinstance(buy, dict) else None
+        if not isinstance(token_out, str) or not token_out.isdigit() or int(token_out) <= 0:
+            return None
+        base_tokens = int(token_out)
+        quotes = []
+        for index, multiple in enumerate(DEPTH_MULTIPLES):
+            remaining_legs = len(DEPTH_MULTIPLES) - index
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if elapsed_ms + remaining_legs * 2100 > DEPTH_BATCH_MAX_MS:
+                return None
+            raw_tokens = base_tokens * multiple
+            if raw_tokens <= 0 or raw_tokens > 2**64 - 1:
+                quotes.append({"multiple": multiple, "successful": False})
+                continue
+            try:
+                sell = await fetch_order_quote(
+                    session, mint, SOL_MINT, str(raw_tokens),
+                    throttle_after=False, gateway=gateway,
+                    priority=PRIORITY_LADDER, caller="ladder_sell")
+            except JupiterRateLimited:
+                return None
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("sell depth sell quote failed error_type=%s", type(exc).__name__)
+                quotes.append({"multiple": multiple, "successful": False})
+                continue
+            age_ms = int((time.monotonic() - started) * 1000)
+            quotes.append(_quote_view(multiple, sell, position_lamports, age_ms))
+    if int((time.monotonic() - started) * 1000) > DEPTH_BATCH_MAX_MS:
+        return None
+    return quotes

@@ -21,6 +21,9 @@ from urllib.parse import urlencode
 import aiohttp
 import asyncpg
 
+from .jupiter_gateway import (
+    PRIORITY_BACKGROUND, PRIORITY_ENTRY, JupiterGateway, JupiterRateLimited,
+)
 from .mint_authorities import TOKEN_PROGRAM, observe_mint_with_quorum
 
 LOG = logging.getLogger("pumppilot.jupiter_route_quotes")
@@ -31,7 +34,10 @@ PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 QUOTEABLE_LAUNCH_PROGRAM_IDS = (PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID)
 QUOTE_SIZE_SOL = Decimal(os.getenv("JUPITER_QUOTE_SIZE_SOL", "0.03"))
 POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
-BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
+# Hot set is 4 mints; a 10-mint batch spends most Jupiter turns on
+# candidates that cannot validate evidence this cycle and delays the
+# next hot refresh past the 120 s route-quote bound.
+BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "6"))))
 KEYLESS_INTERVAL_SECONDS = 2.1
 API_KEY_INTERVAL_SECONDS = max(0.1, float(os.getenv("JUPITER_REQUEST_INTERVAL_SECONDS", "1.1")))
 JUPITER_PAIR_LOCK = asyncio.Lock()
@@ -227,7 +233,10 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
                             output_mint: str, amount: str, *,
                             taker: str | None = None,
                             throttle_after: bool = True,
-                            pace_request: bool = True) -> dict:
+                            pace_request: bool = True,
+                            gateway: JupiterGateway | None = None,
+                            priority: int = PRIORITY_BACKGROUND,
+                            caller: str = "route_quote") -> dict:
     if not amount.isdigit() or int(amount) <= 0:
         raise JupiterQuoteError("quote_amount_invalid")
     params = {"inputMint": input_mint, "outputMint": output_mint, "amount": amount}
@@ -244,10 +253,22 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
         headers["x-api-key"] = api_key
     url = JUPITER_ORDER_URL + "?" + urlencode(params)
     if pace_request:
-        await wait_for_jupiter_request_turn()
+        if gateway is not None:
+            await gateway.acquire(priority, caller)
+        else:
+            await wait_for_jupiter_request_turn()
     async with session.get(url, headers=headers) as response:
         if response.status == 429:
-            raise JupiterQuoteError("jupiter_rate_limited")
+            retry_after = None
+            raw_retry = response.headers.get("Retry-After")
+            if raw_retry:
+                try:
+                    retry_after = float(raw_retry)
+                except ValueError:
+                    retry_after = None
+            if gateway is not None:
+                await gateway.record_rate_limit(retry_after)
+            raise JupiterRateLimited(retry_after)
         if response.status >= 500:
             raise JupiterQuoteError("jupiter_upstream_unavailable")
         response.raise_for_status()
@@ -305,31 +326,7 @@ def apply_mint_authority_assessment(observation: dict, authority: dict) -> dict:
     return observation
 
 
-async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
-                                 quote_size_lamports: int) -> dict:
-    # Serialize quote pairs in this process and wait before starting the next
-    # pair. The wait is outside observed_at, so the 3-second freshness budget
-    # measures the actual BUY/SELL acquisition rather than rate-limit spacing.
-    # A public key is sufficient to ask Jupiter to assemble an unsigned order.
-    # No private key, signing, /execute call or broadcast is performed here.
-    taker = paper_taker_pubkey()
-    async with JUPITER_PAIR_LOCK:
-        # Reserve pacing before observed_at so any due wait stays outside
-        # the quote-age budget; no wait is inserted when none is due.
-        await wait_for_jupiter_request_turn()
-        buy = await fetch_order_quote(
-            session, SOL_MINT, mint, str(quote_size_lamports), taker=taker,
-            pace_request=False,
-        )
-        sell = await fetch_order_quote(
-            session, mint, SOL_MINT, buy["out_amount"],
-            taker=taker, throttle_after=False,
-        )
-        # Freshness gates judge exitability, so age is measured from the
-        # sell leg response. Timestamping at buy start made every keyless
-        # pair older than the 1.5 s rugpull gate by construction (2.1 s
-        # pacing between legs), regardless of how fresh the sell quote was.
-        observed_at = datetime.now(timezone.utc)
+def _round_trip_observation(mint, quote_size_lamports, buy, sell, observed_at):
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
     network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports", "jito_tip_lamports")
@@ -355,6 +352,49 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
         "transfer_fee_complete": False, "execution_ready": False,
         "status": "partial", "missing": missing,
     }
+
+
+async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
+                                 quote_size_lamports: int, *,
+                                 gateway: JupiterGateway | None = None,
+                                 priority: int = PRIORITY_BACKGROUND) -> dict:
+    # Serialize quote pairs in this process and wait before starting the next
+    # pair. The wait is outside observed_at, so the 3-second freshness budget
+    # measures the actual BUY/SELL acquisition rather than rate-limit spacing.
+    # A public key is sufficient to ask Jupiter to assemble an unsigned order.
+    # No private key, signing, /execute call or broadcast is performed here.
+    taker = paper_taker_pubkey()
+    # With the shared gateway each leg reserves its own turn by priority
+    # and exit quotes can interleave between legs; without it the legacy
+    # in-process pair lock serializes the pair.
+    if gateway is not None:
+        buy = await fetch_order_quote(
+            session, SOL_MINT, mint, str(quote_size_lamports), taker=taker,
+            gateway=gateway, priority=priority, caller="round_trip_buy",
+        )
+        sell = await fetch_order_quote(
+            session, mint, SOL_MINT, buy["out_amount"],
+            taker=taker, throttle_after=False,
+            gateway=gateway, priority=priority, caller="round_trip_sell",
+        )
+        observed_at = datetime.now(timezone.utc)
+        return _round_trip_observation(mint, quote_size_lamports, buy, sell, observed_at)
+    async with JUPITER_PAIR_LOCK:
+        await wait_for_jupiter_request_turn()
+        buy = await fetch_order_quote(
+            session, SOL_MINT, mint, str(quote_size_lamports), taker=taker,
+            pace_request=False,
+        )
+        sell = await fetch_order_quote(
+            session, mint, SOL_MINT, buy["out_amount"],
+            taker=taker, throttle_after=False,
+        )
+        # Freshness gates judge exitability, so age is measured from the
+        # sell leg response. Timestamping at buy start made every keyless
+        # pair older than the 1.5 s rugpull gate by construction (2.1 s
+        # pacing between legs), regardless of how fresh the sell quote was.
+        observed_at = datetime.now(timezone.utc)
+    return _round_trip_observation(mint, quote_size_lamports, buy, sell, observed_at)
 
 
 async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int:
@@ -487,7 +527,9 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         authority = await observe_mint_with_quorum(pool, session, providers, mint)
                         authority_ms = (time.monotonic() - stage_started) * 1000
                         stage_started = time.monotonic()
-                        observation = await fetch_round_trip_quote(session, mint, quote_lamports)
+                        observation = await fetch_round_trip_quote(
+                            session, mint, quote_lamports,
+                            gateway=JupiterGateway(pool), priority=PRIORITY_BACKGROUND)
                         quote_ms = (time.monotonic() - stage_started) * 1000
                         apply_mint_authority_assessment(observation, authority)
                         stage_started = time.monotonic()
@@ -501,6 +543,12 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         )
                     except asyncio.CancelledError:
                         raise
+                    except JupiterRateLimited:
+                        # Shared cooldown is recorded in the gateway;
+                        # continuing the batch only burns quota.
+                        cycle_rate_limited = True
+                        cycle_failed = True
+                        break
                     except Exception as exc:
                         _QUOTE_FAILURE_BACKOFF[mint] = time.monotonic() + 300
                         cycle_failed = True
