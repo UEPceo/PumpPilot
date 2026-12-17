@@ -1359,6 +1359,8 @@ fn realistic_negative_round_trip_quote() -> JupiterRoundTripQuote {
         sell_signature_fee_lamports: Some(5_000),
         sell_priority_fee_lamports: Some(1_000),
         sell_rent_fee_lamports: Some(0),
+        buy_jito_tip_lamports: Some(0),
+        sell_jito_tip_lamports: Some(0),
     }
 }
 

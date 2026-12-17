@@ -208,6 +208,11 @@ def parse_order_quote(payload: dict, expected_input: str, *, require_transaction
         "signature_fee_lamports": _optional_lamports(payload, "signatureFeeLamports"),
         "priority_fee_lamports": _optional_lamports(payload, "prioritizationFeeLamports"),
         "rent_fee_lamports": _optional_lamports(payload, "rentFeeLamports"),
+        # PAPER never routes Jito bundles; declare the policy zero
+        # explicitly instead of leaving the tip unknown (silent zero in
+        # entry, permanently incomplete exit network fees).
+        "jito_tip_lamports": 0,
+        "jito_policy": "not_routed_in_paper",
         "gasless": payload.get("gasless") if isinstance(payload.get("gasless"), bool) else None,
         "signature_fee_payer": payload.get("signatureFeePayer"),
         "priority_fee_payer": payload.get("prioritizationFeePayer"),
@@ -327,7 +332,7 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
         observed_at = datetime.now(timezone.utc)
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
-    network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
+    network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports", "jito_tip_lamports")
     network_fees_complete = all(buy[key] is not None and sell[key] is not None for key in network_fee_fields)
     network_fee_total = (
         sum(buy[key] + sell[key] for key in network_fee_fields)
@@ -354,12 +359,12 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
 
 async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int:
     buy, sell = observation["buy"], observation["sell"]
-    buy_network_fees = {key: buy[key] for key in (
-        "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports",
+    buy_network_fees = {key: buy.get(key) for key in (
+        "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports", "jito_tip_lamports", "jito_policy",
         "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
     )}
-    sell_network_fees = {key: sell[key] for key in (
-        "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports",
+    sell_network_fees = {key: sell.get(key) for key in (
+        "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports", "jito_tip_lamports", "jito_policy",
         "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
     )}
     async with pool.acquire() as conn:
@@ -425,6 +430,32 @@ def validate_quote_size_config() -> None:
 
 _QUOTE_FAILURE_BACKOFF: dict[str, float] = {}
 
+# Hot tier first, then oldest-due-first by last quote age: score-first
+# ordering kept re-quoting the top-scored mint while the rest of the hot
+# set aged past the adapter bound, so the set was never fresh at once.
+# Mints with no quote yet are the most overdue. The 30 s NOT EXISTS guard
+# and the request pacing/budgets are unchanged.
+QUOTE_CANDIDATE_SQL = """SELECT COALESCE(l.mint,c.mint) AS mint FROM paper_candidate_queue c
+   LEFT JOIN token_launches l ON l.mint=c.mint
+   LEFT JOIN LATERAL (
+     SELECT MAX(q.observed_at) AS latest_quote_at
+     FROM collector_jupiter_route_quotes q
+     WHERE q.mint=c.mint
+   ) latest_quote ON TRUE
+   WHERE c.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+     AND (l.mint IS NULL OR (l.completeness<>'invalid' AND l.program_id=ANY($2::text[])))
+     AND NOT EXISTS (
+       SELECT 1 FROM collector_jupiter_route_quotes q
+       WHERE q.mint=c.mint
+         AND q.observed_at > now()-interval '30 seconds'
+     )
+   ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
+                 WHEN c.candidate_state='awaiting_evidence' THEN 1
+                 ELSE 2 END,
+            latest_quote.latest_quote_at ASC NULLS FIRST,
+            c.preselection_score DESC NULLS LAST,
+            c.last_seen_at DESC LIMIT $1"""
+
 async def quote_loop(pool: asyncpg.Pool, providers) -> None:
     validate_quote_size_config()
     quote_lamports = int(QUOTE_SIZE_SOL * Decimal(1_000_000_000))
@@ -439,25 +470,11 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        # Hot tier first, same rule as OHLCV/snapshot: the
-                        # adapter needs a route quote <=120 s old, but
-                        # selection was newest-launch-first across every
-                        # launch, so ready candidates rarely held a fresh
-                        # quote in the same cycle as their other evidence.
-                        """SELECT COALESCE(l.mint,c.mint) AS mint FROM paper_candidate_queue c
-                           LEFT JOIN token_launches l ON l.mint=c.mint
-                           WHERE c.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
-                             AND (l.mint IS NULL OR (l.completeness<>'invalid' AND l.program_id=ANY($2::text[])))
-                             AND NOT EXISTS (
-                               SELECT 1 FROM collector_jupiter_route_quotes q
-                               WHERE q.mint=c.mint
-                                 AND q.observed_at > now()-interval '30 seconds'
-                             )
-                           ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
-                                         WHEN c.candidate_state='awaiting_evidence' THEN 1
-                                         ELSE 2 END,
-                                    c.preselection_score DESC NULLS LAST,
-                                    c.last_seen_at DESC LIMIT $1""",
+                        # Hot tier first, oldest quote first (see
+                        # QUOTE_CANDIDATE_SQL): the adapter needs a route
+                        # quote <=120 s old, and ready candidates must hold
+                        # it in the same cycle as their other evidence.
+                        QUOTE_CANDIDATE_SQL,
                         BATCH_LIMIT, list(QUOTEABLE_LAUNCH_PROGRAM_IDS),
                     )
                 for row in rows:

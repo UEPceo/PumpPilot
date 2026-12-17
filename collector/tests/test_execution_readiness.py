@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import json
 import unittest
 from datetime import datetime, timezone
 
@@ -17,6 +20,172 @@ def ata_for(token_program):
 
 
 ATA = ata_for(TOKEN_PROGRAM)
+VENUE_ID = "pump_fun"
+POOL_ID = "test-pool-account-address"
+VENUE_PROGRAM = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+
+
+def canonical_digest(domain, value):
+    """Independent implementation of the manifest serialisation spec."""
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(
+        f"pumppilot.execution_readiness.v1:{domain}\n".encode("utf-8") + encoded
+    ).hexdigest()
+
+
+def data_digest(label):
+    return hashlib.sha256(label.encode("utf-8")).hexdigest()
+
+
+def manifest_accounts(direction, leg_payload, phase):
+    simulation = leg_payload["simulation"]
+    token_raw = simulation[f"{phase}_token_raw"]
+    quote = simulation[f"{phase}_quote_lamports"]
+    token_program_id = (
+        TOKEN_2022_PROGRAM
+        if leg_payload["fee_schedule"]["token_program"] == "token_2022"
+        else TOKEN_PROGRAM
+    )
+    accounts = [
+        {"address": OWNER, "owner": "11111111111111111111111111111111",
+         "lamports": quote, "data_sha256": data_digest("owner-account")},
+        {"address": POOL_ID, "owner": VENUE_PROGRAM,
+         "lamports": 700_000_000 - quote,
+         "data_sha256": data_digest(f"pool:{token_raw}:{quote}")},
+        {"address": MINT, "owner": token_program_id, "lamports": 1_462_000,
+         "data_sha256": data_digest("mint-account")},
+    ]
+    ata_exists = not (
+        direction == "buy" and phase == "pre"
+        and leg_payload["ata"]["state"] == "create"
+    )
+    if ata_exists:
+        accounts.append({
+            "address": leg_payload["ata"]["address"], "owner": token_program_id,
+            "lamports": 2_039_280, "data_sha256": data_digest(f"ata:{token_raw}"),
+        })
+    return sorted(accounts, key=lambda account: account["address"])
+
+
+def build_manifest(payload):
+    """Attach a real verifiable manifest and rewrite every claimed digest
+    from it, following the serialisation spec in execution_readiness."""
+    manifest_legs = {}
+    token_program_id = (
+        TOKEN_2022_PROGRAM
+        if payload["buy"]["fee_schedule"]["token_program"] == "token_2022"
+        else TOKEN_PROGRAM
+    )
+    program_ids = sorted([VENUE_PROGRAM, token_program_id])
+    for direction in ("buy", "sell"):
+        leg_payload = payload[direction]
+        simulation = leg_payload["simulation"]
+        schedule = leg_payload["fee_schedule"]
+        tx_bytes = f"pumppilot-test-{direction}-unsigned-transaction".encode("utf-8")
+        tx_digest = hashlib.sha256(tx_bytes).hexdigest()
+        route = {
+            "direction": direction,
+            "venue_id": VENUE_ID,
+            "pool_id": POOL_ID,
+            "program_ids": list(program_ids),
+            "mint": MINT,
+            "owner": OWNER,
+            "expected_token_delta_raw": leg_payload["expected_token_delta_raw"],
+            "expected_quote_delta_lamports": leg_payload["expected_quote_delta_lamports"],
+            "expected_transfer_fee_raw": leg_payload["expected_transfer_fee_raw"],
+            "ata_address": leg_payload["ata"]["address"],
+            "token_program": schedule["token_program"],
+        }
+        route_digest = canonical_digest("route", route)
+        pre_accounts = manifest_accounts(direction, leg_payload, "pre")
+        post_accounts = manifest_accounts(direction, leg_payload, "post")
+        manifest_schedule = {
+            "token_program": schedule["token_program"],
+            "protocol_fee_bps": schedule["protocol_fee_bps"],
+            "creator_fee_bps": schedule["creator_fee_bps"],
+            "lp_fee_bps": schedule["lp_fee_bps"],
+            "block0_fee_bps": schedule["block0_fee_bps"],
+            "protocol_fee_lamports": schedule["protocol_fee_lamports"],
+            "creator_fee_lamports": schedule["creator_fee_lamports"],
+            "lp_fee_lamports": schedule["lp_fee_lamports"],
+            "block0_fee_lamports": schedule["block0_fee_lamports"],
+            "source_slot": schedule["source_slot"],
+            "provider_ids": sorted(schedule["provider_ids"]),
+            "token_fee_epoch": schedule.get("token_fee_epoch"),
+            "transfer_fee_basis_points": schedule.get("transfer_fee_basis_points", 0),
+            "transfer_fee_max_raw": schedule.get("transfer_fee_max_raw", 0),
+        }
+        schedule_digest = canonical_digest("fee_schedule", manifest_schedule)
+        leg_payload["transaction_sha256"] = tx_digest
+        simulation["transaction_sha256"] = tx_digest
+        leg_payload["route_fingerprint_sha256"] = route_digest
+        simulation["route_fingerprint_sha256"] = route_digest
+        simulation["pre_state_sha256"] = canonical_digest("account_state", pre_accounts)
+        simulation["post_state_sha256"] = canonical_digest("account_state", post_accounts)
+        schedule["account_digest"] = schedule_digest
+        simulation["fee_schedule_digest"] = schedule_digest
+        if schedule["token_program"] == "token_2022":
+            schedule["transfer_fee_config_digest"] = canonical_digest(
+                "transfer_fee_config",
+                {
+                    "token_program": "token_2022",
+                    "token_fee_epoch": manifest_schedule["token_fee_epoch"],
+                    "transfer_fee_basis_points": manifest_schedule["transfer_fee_basis_points"],
+                    "transfer_fee_max_raw": manifest_schedule["transfer_fee_max_raw"],
+                },
+            )
+        manifest_legs[direction] = {
+            "transaction_bytes_base64": base64.b64encode(tx_bytes).decode("ascii"),
+            "route": route,
+            "pre_accounts": pre_accounts,
+            "post_accounts": post_accounts,
+            "fee_schedule": manifest_schedule,
+        }
+    context = {
+        "cluster": payload["cluster"],
+        "genesis_hash": payload["genesis_hash"],
+        "mint": MINT,
+        "owner": OWNER,
+        "session_id": payload["buy"]["simulation"]["stateful_session_id"],
+    }
+    context_digest = canonical_digest("stateful_context", context)
+    transitions = []
+    for index, direction in enumerate(("buy", "sell")):
+        simulation = payload[direction]["simulation"]
+        transitions.append({
+            "index": index,
+            "direction": direction,
+            "transaction_sha256": payload[direction]["transaction_sha256"],
+            "pre_state_sha256": simulation["pre_state_sha256"],
+            "post_state_sha256": simulation["post_state_sha256"],
+            "pre_token_raw": simulation["pre_token_raw"],
+            "post_token_raw": simulation["post_token_raw"],
+            "pre_quote_lamports": simulation["pre_quote_lamports"],
+            "post_quote_lamports": simulation["post_quote_lamports"],
+        })
+        simulation["stateful_context_sha256"] = context_digest
+    trace = {
+        "session_id": context["session_id"],
+        "mode": "sequential_fork",
+        "transitions": transitions,
+    }
+    trace_digest = canonical_digest("stateful_trace", trace)
+    for direction in ("buy", "sell"):
+        payload[direction]["simulation"]["stateful_trace_sha256"] = trace_digest
+    payload["manifest"] = {
+        "version": 1,
+        "venue": {
+            "venue_id": VENUE_ID,
+            "pool_id": POOL_ID,
+            "program_ids": list(program_ids),
+        },
+        "context": context,
+        "trace": trace,
+        "legs": manifest_legs,
+    }
+    return payload
 
 
 def leg(direction):
@@ -114,7 +283,7 @@ def leg(direction):
 
 
 def evidence():
-    return {
+    return build_manifest({
         "cluster": "mainnet-beta",
         "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
         "providers": [
@@ -125,7 +294,7 @@ def evidence():
         "owner": OWNER,
         "buy": leg("buy"),
         "sell": leg("sell"),
-    }
+    })
 
 
 class ExecutionReadinessTests(unittest.TestCase):
@@ -196,6 +365,7 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["buy"]["simulation"]["token_transfer_fee_raw"] = 100
         payload["sell"]["expected_transfer_fee_raw"] = 90
         payload["sell"]["simulation"]["token_transfer_fee_raw"] = 90
+        build_manifest(payload)
         result = self.assess(payload)
         self.assertTrue(result.execution_ready)
 
@@ -275,6 +445,7 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload["buy"]["ata"]["state"] = "create"
         payload["buy"]["ata"]["rent_lamports"] = 2_039_280
         payload["buy"]["simulation"]["rent_lamports"] = 2_039_280
+        build_manifest(payload)
         result = self.assess(payload)
         self.assertTrue(result.execution_ready)
         self.assertEqual(result.buy_all_in_fees_lamports, 2_149_280)
@@ -336,6 +507,135 @@ class ExecutionReadinessTests(unittest.TestCase):
         payload = evidence()
         payload["sell"]["simulation"]["provider_ids"] = ["rpc-a.example", "other.example"]
         self.assertIn("sell_simulation_provider_identity_mismatch", self.assess(payload).reasons)
+
+    def test_synthetic_coherent_hashes_without_manifest_never_ready(self):
+        # The old P0 fixture shape: every digest is a coherent hex string
+        # ("a" * 64) with no material to reconstruct it from.
+        payload = evidence()
+        del payload["manifest"]
+        for side in ("buy", "sell"):
+            payload[side]["transaction_sha256"] = HASH
+            payload[side]["route_fingerprint_sha256"] = HASH
+            payload[side]["fee_schedule"]["account_digest"] = HASH
+            simulation = payload[side]["simulation"]
+            simulation["transaction_sha256"] = HASH
+            simulation["route_fingerprint_sha256"] = HASH
+            simulation["stateful_context_sha256"] = HASH
+            simulation["stateful_trace_sha256"] = HASH
+            simulation["pre_state_sha256"] = HASH
+            simulation["post_state_sha256"] = HASH
+            simulation["fee_schedule_digest"] = HASH
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn(
+            "execution_manifest_missing_or_version_unsupported", result.reasons
+        )
+
+    def test_manifest_tampered_transaction_byte_is_rejected(self):
+        payload = evidence()
+        raw = bytearray(base64.b64decode(
+            payload["manifest"]["legs"]["buy"]["transaction_bytes_base64"]
+        ))
+        raw[0] ^= 0x01
+        payload["manifest"]["legs"]["buy"]["transaction_bytes_base64"] = (
+            base64.b64encode(bytes(raw)).decode("ascii")
+        )
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("buy_manifest_transaction_digest_mismatch", result.reasons)
+
+    def test_manifest_tampered_account_is_rejected(self):
+        payload = evidence()
+        for account in payload["manifest"]["legs"]["buy"]["post_accounts"]:
+            if account["address"] == OWNER:
+                account["lamports"] += 1
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("buy_manifest_post_state_digest_mismatch", result.reasons)
+
+        payload = evidence()
+        payload["manifest"]["legs"]["sell"]["pre_accounts"][0]["data_sha256"] = HASH
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("sell_manifest_pre_state_digest_mismatch", result.reasons)
+
+    def test_manifest_tampered_amount_is_rejected(self):
+        # Coherent leg-level amount change that the manifest does not back.
+        payload = evidence()
+        payload["sell"]["simulation"]["post_quote_lamports"] += 1
+        payload["sell"]["expected_quote_delta_lamports"] += 1
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("sell_manifest_route_binding_mismatch", result.reasons)
+
+        # Amount changed only inside the trace manifest.
+        payload = evidence()
+        payload["manifest"]["trace"]["transitions"][1]["post_quote_lamports"] += 1
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("manifest_trace_transition_binding_mismatch", result.reasons)
+
+    def test_round_trip_quote_balance_discontinuity_is_rejected(self):
+        payload = evidence()
+        payload["sell"]["simulation"]["pre_quote_lamports"] -= 1
+        payload["sell"]["simulation"]["post_quote_lamports"] -= 1
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("round_trip_quote_balance_discontinuity", result.reasons)
+
+    def test_manifest_venue_pool_program_binding_is_required(self):
+        payload = evidence()
+        del payload["manifest"]["venue"]
+        self.assertIn(
+            "manifest_venue_binding_missing", self.assess(payload).reasons
+        )
+
+        payload = evidence()
+        payload["manifest"]["legs"]["sell"]["route"]["pool_id"] = "other-pool"
+        self.assertIn(
+            "sell_manifest_route_binding_mismatch", self.assess(payload).reasons
+        )
+
+        payload = evidence()
+        payload["manifest"]["venue"]["program_ids"] = [VENUE_PROGRAM]
+        self.assertIn(
+            "buy_manifest_route_program_binding_mismatch",
+            self.assess(payload).reasons,
+        )
+
+    def test_manifest_fee_schedule_digest_is_reconstructed(self):
+        payload = evidence()
+        payload["buy"]["fee_schedule"]["account_digest"] = "c" * 64
+        payload["buy"]["simulation"]["fee_schedule_digest"] = "c" * 64
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("buy_manifest_fee_schedule_digest_mismatch", result.reasons)
+
+    def test_manifest_jito_bundle_digest_is_reconstructed(self):
+        payload = evidence()
+        bundle_bytes = b"pumppilot-test-jito-bundle"
+        payload["buy"]["jito_tip_policy"] = {
+            "mode": "bundle", "explicit": True,
+            "bundle_sha256": hashlib.sha256(bundle_bytes).hexdigest(),
+        }
+        payload["buy"]["simulation"]["jito_tip_lamports"] = 1_000
+        # No bundle material in the manifest: fail closed.
+        result = self.assess(payload)
+        self.assertFalse(result.execution_ready)
+        self.assertIn("buy_manifest_jito_bundle_bytes_missing", result.reasons)
+        payload["manifest"]["legs"]["buy"]["jito_bundle_bytes_base64"] = (
+            base64.b64encode(bundle_bytes).decode("ascii")
+        )
+        result = self.assess(payload)
+        self.assertTrue(result.execution_ready)
+        self.assertEqual(result.buy_all_in_fees_lamports, 111_000)
+
+    def test_complete_valid_manifest_is_ready(self):
+        payload = evidence()
+        self.assertIn("manifest", payload)
+        result = self.assess(payload)
+        self.assertTrue(result.execution_ready)
+        self.assertEqual(result.reasons, ())
 
 
 if __name__ == "__main__":

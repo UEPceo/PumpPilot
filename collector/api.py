@@ -4212,11 +4212,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     if ordered_candles:
         ordered_candles = ordered_candles[suffix_start:]
     # Component provenance must describe when the source data was observed,
-    # not when the newest candle interval opened. The oldest fetch timestamp in
-    # the included window is conservative: it proves every candle is at least
-    # this recent, while the per-row decoder independently checks each fetch.
+    # not when the newest candle interval opened: the newest fetch in the
+    # window is when this candle set was last observed. Using the oldest
+    # fetch aged the component out whenever any closed (immutable) candle
+    # had been fetched earlier, even with a fresh poll. This does not mask
+    # stale rows: candle_fetches_fresh below still requires every fetch
+    # <=900 s and the newest opened_at <=240 s for status=available, and
+    # the Rust decoder independently rejects any per-row fetch >900 s.
     candle_observed_ms = (
-        min(int(row["fetched_at"].timestamp() * 1000) for row in ordered_candles)
+        max(int(row["fetched_at"].timestamp() * 1000) for row in ordered_candles)
         if ordered_candles else None
     )
     candle_gaps = [

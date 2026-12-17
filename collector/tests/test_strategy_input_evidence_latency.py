@@ -310,3 +310,14 @@ def test_account_risk_cached_and_coalesced_per_account() -> None:
         api._account_risk_cache.pop(account_id, None)
         api._account_risk_inflight.pop(account_id, None)
     assert calls == 1
+
+
+def test_ohlcv_provenance_is_newest_fetch_with_per_row_bounds() -> None:
+    # observed_at_ms is when the candle set was last observed (newest
+    # fetch), not the oldest fetch in the window; the per-row bounds that
+    # keep stale rows fail-closed stay in place (every fetch <=900 s,
+    # newest opened_at <=240 s; the Rust decoder also rejects >900 s).
+    assert "max(int(row[\"fetched_at\"].timestamp() * 1000) for row in ordered_candles)" in API
+    assert "min(int(row[\"fetched_at\"].timestamp() * 1000) for row in ordered_candles)" not in API
+    assert "0 <= (now - row[\"fetched_at\"]).total_seconds() <= 900" in API
+    assert "0 <= (now - ordered_candles[-1][\"candle_opened_at\"]).total_seconds() <= 240" in API

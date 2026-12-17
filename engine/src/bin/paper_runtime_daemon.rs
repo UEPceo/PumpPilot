@@ -10,7 +10,7 @@ use pumppilot_engine::curve_mirror::{CurveEvent, CurveMirror};
 use pumppilot_engine::pump_trade_event::PumpTradeEvent;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, UdpSocket};
@@ -757,17 +757,29 @@ fn process_local_validator_roundtrips(
         let mut build = match adapt_collector_strategy_input_with_max_age(
             envelope, &pair.mint, snapshot_clock_ms, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS,
         ) {
-            Ok(value) if value.missing_evidence.is_empty() => value,
-            Ok(value) => {
-                eprintln!("paper_runtime_local_roundtrip_missing_strategy_evidence mint={} missing={:?}",
-                    pair.mint, value.missing_evidence);
-                continue;
-            }
+            Ok(value) => value,
             Err(error) => {
                 eprintln!("paper_runtime_local_roundtrip_strategy_input_rejected mint={} error={error:?}", pair.mint);
                 continue;
             }
         };
+        // Replay the decision-boundary fresh quote attested in the intent
+        // envelope, then apply learner/calibration exemptions, BEFORE the
+        // missing-evidence check. Previously the check ran first against
+        // the stored poller quote age, so import was unreachable even for
+        // intents the candidate path had authorized (2026-12-17 audit).
+        if let Some(attestation) = json_raw_value(&pair.strategy_input_envelope, "fresh_quote_attestation") {
+            let sell_output = json_field(attestation, "sell_output_lamports")
+                .and_then(|v| v.parse::<u64>().ok());
+            let age_ms = json_field(attestation, "age_ms")
+                .and_then(|v| v.parse::<u64>().ok());
+            let impact = json_field(attestation, "sell_price_impact_pct")
+                .and_then(|v| v.parse::<f64>().ok());
+            if let (Some(sell_output), Some(age_ms), Some(impact)) = (sell_output, age_ms, impact) {
+                build.refresh_rugpull_sell_quote(sell_output, age_ms, impact);
+                build.refresh_execution_sell_quote(age_ms);
+            }
+        }
         let regime = analyze_indicators(&build.input.candles)
             .map(|analysis| analysis.regime as u8).unwrap_or(0);
         let key = SetupKey { regime, setup: adaptive_setup_bucket(&build.input.candles) };
@@ -777,6 +789,11 @@ fn process_local_validator_roundtrips(
         // could never become a PAPER position (2026-12-17 audit).
         build.apply_learner_edge(runtime.learner_edge_for(key));
         build.apply_calibration_mode(calibration_mode_enabled);
+        if !build.missing_evidence.is_empty() {
+            eprintln!("paper_runtime_local_roundtrip_missing_strategy_evidence mint={} missing={:?}",
+                pair.mint, build.missing_evidence);
+            continue;
+        }
         let strategy_evidence = format!(
             "{{\"decision_digest\":\"{}\",\"strategy_input_envelope\":{},\"buy_signature\":\"{}\",\"sell_signature\":\"{}\",\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}}}}",
             pair.decision_digest, pair.strategy_input_envelope,
@@ -980,6 +997,15 @@ fn parse_pumpswap_round_trip_quote(
         Some("false") => false,
         _ => return None,
     };
+    // The collector producer always emits cash_requirements_complete and
+    // both rent deposits (dataclass asdict); absence/null is a legacy
+    // payload and keeps the pre-field behaviour in the assessment.
+    let cash_requirements_complete = match json_field(quote, "cash_requirements_complete") {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        Some("null") | None => None,
+        _ => return None,
+    };
     Some(PumpswapRoundTripQuote {
         quote_input_raw: field_u64("quote_input_raw")?,
         buy_base_gross_raw: field_u64("buy_base_gross_raw")?,
@@ -1003,6 +1029,9 @@ fn parse_pumpswap_round_trip_quote(
         sell_priority_fee_raw: field_u64_opt("sell_priority_fee_raw"),
         buy_jito_tip_raw: field_u64_opt("buy_jito_tip_raw"),
         sell_jito_tip_raw: field_u64_opt("sell_jito_tip_raw"),
+        buy_rent_deposit_raw: field_u64_opt("buy_rent_deposit_raw"),
+        sell_rent_deposit_raw: field_u64_opt("sell_rent_deposit_raw"),
+        cash_requirements_complete,
         costs_complete,
         execution_ready,
         quote_age_ms: now.saturating_sub(observed_at_ms),
@@ -1474,7 +1503,7 @@ fn process_candidate_preselection(
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
-            let source_envelope = source_envelopes.get(mint).cloned()
+            let mut source_envelope = source_envelopes.get(mint).cloned()
                 .unwrap_or_else(|| Err("candidate_strategy_input_prefetch_missing".into()))
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
             // Do not spend Jupiter rate-limit capacity on candidates that the
@@ -1517,6 +1546,18 @@ fn process_candidate_preselection(
                                 // refreshed and execution kept judging the
                                 // stored poller quote against 3 s.
                                 build.refresh_execution_sell_quote(age_ms);
+                                // Persist the decision-boundary fresh quote
+                                // in the envelope copy that backs the
+                                // intent, so localnet import can replay
+                                // the exact refresh instead of judging the
+                                // stored poller quote age (2026-12-17
+                                // audit: import was unreachable).
+                                if source_envelope.ends_with('}') {
+                                    source_envelope.pop();
+                                    source_envelope.push_str(&format!(
+                                        ",\"fresh_quote_attestation\":{{\"sell_output_lamports\":{},\"age_ms\":{},\"sell_price_impact_pct\":{}}}}}", 
+                                        quote.sell_output_lamports, age_ms, quote.sell_price_impact_pct));
+                                }
                             }
                             Err(_) => {
                                 eprintln!("paper_runtime_preselection_rugpull_quote_unavailable mint={}",
@@ -2268,6 +2309,79 @@ fn load_position_exit_quotes(
     quotes
 }
 
+/// Deterministic idempotency key for one exit intent. A timestamped key
+/// made every retry a brand-new ledger operation: if the first close
+/// committed but its response was lost, the next cycle would close again.
+/// The key now identifies the intent itself -- position (readable prefix
+/// plus a hash of the full id, so truncated prefixes cannot collide),
+/// reason and close fraction -- so TP1 (take_profit, 5000 bps) and the
+/// later full close (10000 bps) are distinct operations, while a retry of
+/// the same intent reuses the key and replays/conflicts in the ledger
+/// instead of double-closing. State version is deliberately excluded: it
+/// advances on peak/TP-flag persists, so a retry after those writes would
+/// mint a new key for the same intent.
+fn exit_idempotency_key(
+    kind: &str, position_id: &str, reason: &str, close_fraction: f64,
+) -> String {
+    let close_bps = (close_fraction * 10_000.0).round() as u64;
+    let hash = position_id.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    });
+    let prefix = position_id.chars().take(48).collect::<String>();
+    format!("{kind}-{prefix}-{hash:016x}-{reason}-{close_bps}")
+}
+
+/// Persist a close, treating an idempotency conflict on the deterministic
+/// key as a replay of an already-committed close (commit succeeded, the
+/// response was lost, and the retry carries a fresher quote, so the
+/// ledger fingerprint differs and it answers conflict instead of replay).
+/// The local book is then restored from the ledger -- the authoritative
+/// state -- and the replay is accepted only if the restored position
+/// actually reflects this close (closed for a full exit, reduced for a
+/// partial). Anything else keeps the original error and fails closed.
+fn close_persisted_replay_aware(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    book: &mut PaperBook,
+    request: PaperCloseRequest,
+) -> Result<(), String> {
+    let position_id = request.position_id.clone();
+    let close_fraction = request.close_fraction;
+    let quantity_before = book.position(&position_id)
+        .map(|position| position.remaining_token_quantity);
+    match book.close_persisted(client, account_id, request) {
+        Ok(_) => Ok(()),
+        Err(error) if error.contains("paper_idempotency_conflict")
+            || error.contains("idempotency_key_conflict")
+            || error.contains("recovered_idempotency_key_requires_ledger_replay") =>
+        {
+            let restored = PaperBook::restore_persisted(client, account_id)
+                .map_err(|restore_error| format!("{error}:exit_replay_restore:{restore_error}"))?;
+            let reflected = match (restored.position(&position_id), quantity_before) {
+                (Some(position), Some(before)) => {
+                    if close_fraction >= 1.0 {
+                        position.closed || position.remaining_token_quantity <= 1e-12
+                    } else {
+                        position.closed
+                            || position.remaining_token_quantity < before - 1e-12
+                    }
+                }
+                _ => false,
+            };
+            if !reflected {
+                return Err(error);
+            }
+            eprintln!(
+                "paper_runtime_exit_replay_reconciled position_id={} close_fraction={:.4}",
+                position_id, close_fraction
+            );
+            *book = restored;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn execute_review_exit_if_ready(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -2284,10 +2398,8 @@ fn execute_review_exit_if_ready(
     if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
     let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
     let exit_price = proceeds_sol / quantity;
-    let fees = quote.signature_fee_lamports as u128
-        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128
-        + quote.jito_tip_lamports.ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())? as u128;
-    let fee_fraction = fees as f64 / (quote.out_amount_lamports as f64 * (1.0 - 0.005));
+    let fee_fraction = paper_exit_quote_fee_fraction(&quote)
+        .ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())?;
     // The quoted proceeds already include route impact. Keep a separate 50 bps
     // execution-variance reserve without charging route impact a second time.
     let slippage_fraction = 0.005;
@@ -2296,10 +2408,13 @@ fn execute_review_exit_if_ready(
     } else {
         PaperExitReason::SignalReversal
     };
-    let suffix = now_ms();
-    let prefix = position.position_id.chars().take(72).collect::<String>();
+    // Review exit is always a full close of this position; the key does
+    // not carry the (possibly changing) review reason, so a retry after a
+    // lost response replays the same intent.
     let request = PaperCloseRequest {
-        idempotency_key: format!("review-exit-{prefix}-{suffix}"),
+        idempotency_key: exit_idempotency_key(
+            "review-exit", &position.position_id, "full", 1.0,
+        ),
         position_id: position.position_id.clone(),
         exit_reason: Some(exit_reason),
         exit_quote_price: exit_price,
@@ -2309,7 +2424,7 @@ fn execute_review_exit_if_ready(
         fee_fraction,
         slippage_fraction,
     };
-    book.close_persisted(client, account_id, request)
+    close_persisted_replay_aware(client, account_id, book, request)
         .map_err(|error| format!("review_exit_ledger_persist:{error}"))?;
     Ok(true)
 }
@@ -2443,22 +2558,17 @@ fn execute_exit_engine_if_ready(
         None => return Ok(false),
     };
     let out_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
-    let fees = quote.signature_fee_lamports as u128
-        + quote.priority_fee_lamports as u128 + quote.rent_fee_lamports as u128;
-    let fee_denominator = out_sol * (1.0 - 0.005);
-    if !fee_denominator.is_finite() || fee_denominator <= 0.0 {
-        return Err("exit_engine_invalid_quote_fee_denominator".into());
-    }
-    let fee_fraction = fees as f64 / (fee_denominator * 1_000_000_000.0);
+    // Includes the declared Jito tip; for a partial close the quote (and
+    // its per-transaction tip) is for the partial quantity only.
+    let fee_fraction = paper_exit_quote_fee_fraction(&quote)
+        .ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())?;
     if !fee_fraction.is_finite() || fee_fraction < 0.0 || fee_fraction > 1.0 {
         return Err("exit_engine_invalid_quote_fee_fraction".into());
     }
     let close_price = out_sol / quoted_position.remaining_token_quantity;
     let request = PaperCloseRequest {
-        idempotency_key: format!(
-            "exit-engine-{}-{}",
-            position.position_id.chars().take(64).collect::<String>(),
-            now_ms(),
+        idempotency_key: exit_idempotency_key(
+            "exit-engine", &position.position_id, paper_reason.as_str(), close_fraction,
         ),
         position_id: position.position_id.clone(),
         exit_reason: Some(paper_reason),
@@ -2469,7 +2579,7 @@ fn execute_exit_engine_if_ready(
         fee_fraction,
         slippage_fraction: 0.005,
     };
-    book.close_persisted(client, account_id, request)
+    close_persisted_replay_aware(client, account_id, book, request)
         .map_err(|error| format!("exit_engine_close_persist:{error}"))?;
     if reason == pumppilot_engine::exit_engine::ExitReason::FirstTakeProfit {
         // Commit the fill first. GET also derives this flag from persisted TP fills,
@@ -2729,11 +2839,16 @@ fn persist_and_apply_market_directives(
                 // The quote covers only the requested reduction, so derive unit price
                 // from that same partial quantity (not the whole remaining position).
                 let exit_price = gross_proceeds_sol / requested_token_quantity;
-                let network_fee_lamports = exit_quote.signature_fee_lamports as u128
-                    + exit_quote.priority_fee_lamports as u128
-                    + exit_quote.rent_fee_lamports as u128;
-                let fee_fraction = network_fee_lamports as f64
-                    / (exit_quote.out_amount_lamports as f64 * (1.0 - 0.005));
+                // Includes the declared Jito tip of the partial-quantity
+                // quote; paper_exit_quote_model_eligible above already
+                // required the tip to be declared.
+                let fee_fraction = match paper_exit_quote_fee_fraction(&exit_quote) {
+                    Some(value) => value,
+                    None => {
+                        eprintln!("paper_partial_exit_blocked=jito_tip_unknown position_id={}", position_id);
+                        continue;
+                    }
+                };
                 // The route output already embeds price impact; apply only the independent 50 bps reserve.
                 let slippage_fraction = 0.005;
                 exit_quote.age_ms = quote_age_with_elapsed_ms(
@@ -3171,6 +3286,9 @@ mod tests {
         assert_eq!(quote.trading_net_return_bps, -53);
         assert_eq!(quote.buy_network_fee_raw, Some(5_000));
         assert_eq!(quote.sell_network_fee_raw, Some(5_000));
+        // Legacy fixture without cash/rent fields parses as undeclared.
+        assert_eq!(quote.cash_requirements_complete, None);
+        assert_eq!(quote.buy_rent_deposit_raw, None);
         assert!(!quote.costs_complete);
         assert!(!quote.execution_ready);
         assert_eq!(quote.quote_age_ms, 60_000);
@@ -3200,6 +3318,15 @@ mod tests {
         let missing_costs_flag = pumpswap_quote_fixture(now - 60_000)
             .replace(",\"costs_complete\":false", "");
         assert!(parse_pumpswap_round_trip_quote(&missing_costs_flag, now).is_none());
+        // Declared cash/rent fields are parsed through.
+        let with_cash = pumpswap_quote_fixture(now - 60_000).replace(
+            r#""costs_complete":false"#,
+            r#""costs_complete":false,"cash_requirements_complete":false,"buy_rent_deposit_raw":2039280,"sell_rent_deposit_raw":null"#,
+        );
+        let with_cash = parse_pumpswap_round_trip_quote(&with_cash, now).unwrap();
+        assert_eq!(with_cash.cash_requirements_complete, Some(false));
+        assert_eq!(with_cash.buy_rent_deposit_raw, Some(2_039_280));
+        assert_eq!(with_cash.sell_rent_deposit_raw, None);
         let quoted = pumpswap_quote_fixture(now - 60_000)
             .replace("\"sell_quote_net_raw\":99470150", "\"sell_quote_net_raw\":\"99470150\"")
             .replace("\"trading_net_pnl_raw\":-529850", "\"trading_net_pnl_raw\":\"-529850\"");
@@ -4266,6 +4393,26 @@ fn pump_curve_localnet_assessment(
     if json_field(chain_costs, "complete")? != "false" {
         return None;
     }
+    // Cash/rent gate: the curve producer always emits
+    // cash_requirements_complete (currently false, ATA rent unmeasured),
+    // so a declared-incomplete cash requirement is eligible only with
+    // both ATA rent deposits proven zero. A legacy payload without the
+    // field keeps the previous behaviour.
+    match json_field(chain_costs, "cash_requirements_complete") {
+        Some("true") => {}
+        Some("false") => {
+            let rent_zero = |key: &str| {
+                json_field(chain_costs, key)
+                    .and_then(|value| value.parse::<u64>().ok()) == Some(0)
+            };
+            if !rent_zero("buy_ata_rent_deposit_lamports")
+                || !rent_zero("sell_ata_rent_deposit_lamports") {
+                return None;
+            }
+        }
+        Some("null") | None => {}
+        _ => return None,
+    }
     let buy_gross = json_field(net_quote, "buy_tokens_gross_raw")?.parse::<u64>().ok()?;
     let tokens_received = json_field(net_quote, "tokens_received_raw")?.parse::<u64>().ok()?;
     let tokens_delivered = json_field(net_quote, "tokens_delivered_to_curve_raw")?.parse::<u64>().ok()?;
@@ -4325,7 +4472,7 @@ mod candidate_queue_json_tests {
     use super::{
         adaptive_setup_bucket, candidate_objects, json_field, stale_strategy_input_observation,
         pump_curve_localnet_assessment, pump_curve_localnet_intent_eligible,
-        FreshPositionExitQuote, compare_exit_quote_priority,
+        FreshPositionExitQuote, compare_exit_quote_priority, exit_idempotency_key,
     };
     use pumppilot_engine::paper_execution::PaperPosition;
     use pumppilot_engine::paper_snapshot::JupiterPositionExitQuote;
@@ -4482,6 +4629,57 @@ mod candidate_queue_json_tests {
         assert!(assessment.contains(r#""chain_costs":{"complete":false"#));
         assert!(pump_curve_localnet_intent_eligible(r#"{ "action":"EnterPaperResearch" }"#));
         assert!(!pump_curve_localnet_intent_eligible(r#"{ "action":"Watch" }"#));
+    }
+
+    #[test]
+    fn exit_idempotency_keys_are_deterministic_and_distinguish_partial_from_full() {
+        // Same intent, retried after a lost response: identical key, so
+        // the ledger replays/conflicts instead of closing twice.
+        let tp1 = exit_idempotency_key("exit-engine", "pos-1", "take_profit", 0.50);
+        assert_eq!(tp1, exit_idempotency_key("exit-engine", "pos-1", "take_profit", 0.50));
+        // TP1 50% vs the later full close must not collide.
+        assert_ne!(tp1, exit_idempotency_key("exit-engine", "pos-1", "take_profit", 1.0));
+        assert_ne!(tp1, exit_idempotency_key("exit-engine", "pos-1", "trailing_stop", 1.0));
+        assert_ne!(tp1, exit_idempotency_key("exit-engine", "pos-2", "take_profit", 0.50));
+        assert_ne!(tp1, exit_idempotency_key("review-exit", "pos-1", "full", 1.0));
+        // Long ids sharing the readable prefix still differ via the hash,
+        // and keys stay within the ledger's 128-char bound.
+        let long_a = format!("{}-a", "x".repeat(120));
+        let long_b = format!("{}-b", "x".repeat(120));
+        let key_a = exit_idempotency_key("exit-engine", &long_a, "stop_loss", 1.0);
+        let key_b = exit_idempotency_key("exit-engine", &long_b, "stop_loss", 1.0);
+        assert_ne!(key_a, key_b);
+        assert!(key_a.len() <= 128 && tp1.len() <= 128);
+    }
+
+    #[test]
+    fn pump_curve_localnet_assessment_gates_declared_incomplete_cash() {
+        let base = r#"{
+            "source":"pumpfun_bonding_curve_onchain_rpc",
+            "curve_address":"11111111111111111111111111111111",
+            "slot":123,"quote_size_lamports":100000000,
+            "provider_quorum":true,"fee_schedule_complete":true,
+            "execution_ready":false,"observed_at_ms":1000,
+            "net_quote":{"venue":"pump_bonding_curve","quote_input_lamports":100000000,
+                "buy_tokens_gross_raw":200000000,"tokens_received_raw":199000000,
+                "tokens_delivered_to_curve_raw":198000000,"sell_quote_net_lamports":80000000,
+                "execution_ready":false,
+                "chain_costs":{"complete":false,"cash_requirements_complete":false,
+                    "buy_ata_rent_deposit_lamports":null,
+                    "sell_ata_rent_deposit_lamports":null}}
+        }"#;
+        // Declared incomplete cash with unmeasured rent: not eligible.
+        assert!(pump_curve_localnet_assessment(base, 2000).is_none());
+        // Both rent deposits proven zero: eligible.
+        let zero_rent = base
+            .replace(r#""buy_ata_rent_deposit_lamports":null"#, r#""buy_ata_rent_deposit_lamports":0"#)
+            .replace(r#""sell_ata_rent_deposit_lamports":null"#, r#""sell_ata_rent_deposit_lamports":0"#);
+        assert!(pump_curve_localnet_assessment(&zero_rent, 2000).is_some());
+        // Declared complete cash: eligible.
+        let complete = base.replace(
+            r#""cash_requirements_complete":false"#, r#""cash_requirements_complete":true"#,
+        );
+        assert!(pump_curve_localnet_assessment(&complete, 2000).is_some());
     }
 
     #[test]

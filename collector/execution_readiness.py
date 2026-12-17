@@ -3,11 +3,61 @@
 This module does not simulate or execute transactions. It validates evidence produced
 by a transaction simulator and independent RPC observers. Missing, stale, conflicting,
 or internally inconsistent evidence always keeps execution_ready false.
+
+Verifiable manifest (required, fail-closed)
+-------------------------------------------
+Coherent-looking hashes are not evidence: a synthetic payload whose digests merely
+match a hex regex must never become execution_ready. The evidence must therefore
+carry ``evidence["manifest"]`` (version 1) with the material every digest is
+reconstructed from, and each claimed digest must equal the reconstruction:
+
+- ``manifest["venue"]``: ``{"venue_id", "pool_id", "program_ids"}`` binding the
+  venue, pool and program IDs both legs must route through.
+- ``manifest["context"]``: cluster, genesis hash, mint, owner and stateful
+  session id; reconstructs ``stateful_context_sha256``.
+- ``manifest["trace"]``: session id, mode and the two ordered transitions
+  (index, direction, transaction/state digests, token and quote balances);
+  reconstructs ``stateful_trace_sha256``.
+- ``manifest["legs"][direction]``:
+  - ``transaction_bytes_base64``: the exact unsigned transaction bytes;
+    ``transaction_sha256`` is the plain SHA-256 of those bytes.
+  - ``route``: direction, venue/pool/program IDs, mint, owner, expected token
+    and quote deltas, expected transfer fee, ATA address and token program;
+    reconstructs ``route_fingerprint_sha256``.
+  - ``pre_accounts`` / ``post_accounts``: account manifests of
+    ``{"address", "owner", "lamports", "data_sha256"}`` entries; reconstruct
+    ``pre_state_sha256`` / ``post_state_sha256``. The owner, ATA and pool
+    accounts must be present (ATA pre-BUY only when it already exists), the
+    owner account lamports must equal the leg's quote balances, and BUY
+    post-accounts must equal SELL pre-accounts exactly.
+  - ``fee_schedule``: the canonical fee-schedule fields (token program, fee
+    bps and lamports per component, source slot, provider IDs, token fee
+    epoch and transfer-fee parameters); reconstructs the fee schedule
+    ``account_digest`` and, for Token-2022, ``transfer_fee_config_digest``.
+  - ``jito_bundle_bytes_base64``: required iff the tip policy is a bundle;
+    reconstructs ``bundle_sha256`` as the plain SHA-256 of those bytes.
+
+Canonical serialisation for every reconstructed digest except the plain
+transaction/bundle byte hashes: SHA-256 over
+``b"pumppilot.execution_readiness.v1:<domain>\\n"`` followed by the UTF-8 JSON
+encoding with sorted keys and ``(",", ":")`` separators, where account lists
+are first sorted by address and restricted to the four account fields above.
+Domains: ``account_state``, ``route``, ``fee_schedule``,
+``transfer_fee_config``, ``stateful_context`` and ``stateful_trace``.
+
+Reconstruction proves internal consistency only; it does NOT prove the
+manifest came from a genuine simulator/RPC producer. Producer authenticity
+(HMAC-signed evidence or a typed in-process producer object that cannot be
+forged from plain dicts) remains a hard requirement before any producer is
+connected to this gate. No production caller invokes this module today.
 """
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import json
 import re
 from typing import Any
 
@@ -224,6 +274,290 @@ def _check_tip_policy(policy: Any, simulated_tip: int) -> None:
         raise ExecutionEvidenceError("jito_tip_policy_unknown")
 
 
+_TOKEN_PROGRAM_IDS = {
+    "spl_token": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    "token_2022": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+}
+_MANIFEST_MAX_TX_BYTES = 8_192
+_FEE_SCHEDULE_MANIFEST_FIELDS = (
+    "token_program",
+    "protocol_fee_bps", "creator_fee_bps", "lp_fee_bps", "block0_fee_bps",
+    "protocol_fee_lamports", "creator_fee_lamports",
+    "lp_fee_lamports", "block0_fee_lamports",
+    "source_slot",
+)
+
+
+def _canonical_digest(domain: str, value: Any) -> str:
+    try:
+        encoded = json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        raise ExecutionEvidenceError(f"manifest_{domain}_not_canonicalisable") from None
+    return hashlib.sha256(
+        f"pumppilot.execution_readiness.v1:{domain}\n".encode("utf-8") + encoded
+    ).hexdigest()
+
+
+def _manifest_bytes(value: Any, name: str) -> bytes:
+    if not isinstance(value, str) or not value:
+        raise ExecutionEvidenceError(f"{name}_missing")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        raise ExecutionEvidenceError(f"{name}_invalid_base64") from None
+    if not raw or len(raw) > _MANIFEST_MAX_TX_BYTES:
+        raise ExecutionEvidenceError(f"{name}_size_invalid")
+    if base64.b64encode(raw).decode("ascii") != value:
+        raise ExecutionEvidenceError(f"{name}_noncanonical_base64")
+    return raw
+
+
+def _manifest_accounts(value: Any, name: str) -> list[dict[str, Any]]:
+    if not isinstance(value, list) or not value:
+        raise ExecutionEvidenceError(f"{name}_missing")
+    accounts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise ExecutionEvidenceError(f"{name}_entry_invalid")
+        address, owner = entry.get("address"), entry.get("owner")
+        data_digest = entry.get("data_sha256")
+        if not isinstance(address, str) or not address or address in seen:
+            raise ExecutionEvidenceError(f"{name}_address_invalid_or_duplicate")
+        if not isinstance(owner, str) or not owner:
+            raise ExecutionEvidenceError(f"{name}_owner_invalid")
+        if not isinstance(data_digest, str) or not _SHA256.fullmatch(data_digest):
+            raise ExecutionEvidenceError(f"{name}_data_digest_invalid")
+        seen.add(address)
+        accounts.append({
+            "address": address,
+            "owner": owner,
+            "lamports": _integer(entry.get("lamports"), f"{name}_lamports"),
+            "data_sha256": data_digest,
+        })
+    return sorted(accounts, key=lambda account: account["address"])
+
+
+def _check_manifest_accounts_binding(
+    accounts: list[dict[str, Any]], *, name: str, owner: str, quote_lamports: int,
+    ata_address: str, ata_required: bool, token_program: str, pool_id: str,
+) -> None:
+    by_address = {account["address"]: account for account in accounts}
+    owner_account = by_address.get(owner)
+    if owner_account is None:
+        raise ExecutionEvidenceError(f"{name}_owner_account_missing")
+    if owner_account["lamports"] != quote_lamports:
+        raise ExecutionEvidenceError(f"{name}_owner_lamports_quote_mismatch")
+    if pool_id not in by_address:
+        raise ExecutionEvidenceError(f"{name}_pool_account_missing")
+    ata_account = by_address.get(ata_address)
+    if ata_account is None:
+        if ata_required:
+            raise ExecutionEvidenceError(f"{name}_ata_account_missing")
+    elif ata_account["owner"] != _TOKEN_PROGRAM_IDS[token_program]:
+        raise ExecutionEvidenceError(f"{name}_ata_account_owner_mismatch")
+
+
+def _check_manifest_leg(
+    manifest_leg: Any, leg: dict[str, Any], *, direction: str, mint: str,
+    owner: str, venue: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    if not isinstance(manifest_leg, dict):
+        raise ExecutionEvidenceError(f"{direction}_manifest_leg_missing")
+    simulation = leg["simulation"]
+    schedule = leg["fee_schedule"]
+
+    tx_bytes = _manifest_bytes(
+        manifest_leg.get("transaction_bytes_base64"),
+        f"{direction}_manifest_transaction_bytes",
+    )
+    if hashlib.sha256(tx_bytes).hexdigest() != leg.get("transaction_sha256"):
+        raise ExecutionEvidenceError(f"{direction}_manifest_transaction_digest_mismatch")
+
+    route = manifest_leg.get("route")
+    if not isinstance(route, dict) or "route_fingerprint_sha256" in route:
+        raise ExecutionEvidenceError(f"{direction}_manifest_route_missing_or_circular")
+    expected_route = {
+        "direction": direction,
+        "venue_id": venue["venue_id"],
+        "pool_id": venue["pool_id"],
+        "mint": mint,
+        "owner": owner,
+        "expected_token_delta_raw": leg.get("expected_token_delta_raw"),
+        "expected_quote_delta_lamports": leg.get("expected_quote_delta_lamports"),
+        "expected_transfer_fee_raw": leg.get("expected_transfer_fee_raw"),
+        "ata_address": leg["ata"].get("address"),
+        "token_program": schedule.get("token_program"),
+    }
+    for field, expected in expected_route.items():
+        if route.get(field) != expected:
+            raise ExecutionEvidenceError(f"{direction}_manifest_route_binding_mismatch")
+    route_programs = route.get("program_ids")
+    if (not isinstance(route_programs, list)
+            or sorted(route_programs) != sorted(venue["program_ids"])
+            or len(set(route_programs)) != len(route_programs)):
+        raise ExecutionEvidenceError(f"{direction}_manifest_route_program_binding_mismatch")
+    if _canonical_digest("route", route) != leg.get("route_fingerprint_sha256"):
+        raise ExecutionEvidenceError(f"{direction}_manifest_route_fingerprint_mismatch")
+
+    pre_accounts = _manifest_accounts(
+        manifest_leg.get("pre_accounts"), f"{direction}_manifest_pre_accounts",
+    )
+    post_accounts = _manifest_accounts(
+        manifest_leg.get("post_accounts"), f"{direction}_manifest_post_accounts",
+    )
+    if _canonical_digest("account_state", pre_accounts) != simulation.get("pre_state_sha256"):
+        raise ExecutionEvidenceError(f"{direction}_manifest_pre_state_digest_mismatch")
+    if _canonical_digest("account_state", post_accounts) != simulation.get("post_state_sha256"):
+        raise ExecutionEvidenceError(f"{direction}_manifest_post_state_digest_mismatch")
+    ata_address = leg["ata"]["address"]
+    _check_manifest_accounts_binding(
+        pre_accounts, name=f"{direction}_manifest_pre_accounts", owner=owner,
+        quote_lamports=simulation["pre_quote_lamports"], ata_address=ata_address,
+        ata_required=leg["ata"].get("state") == "existing",
+        token_program=schedule["token_program"], pool_id=venue["pool_id"],
+    )
+    _check_manifest_accounts_binding(
+        post_accounts, name=f"{direction}_manifest_post_accounts", owner=owner,
+        quote_lamports=simulation["post_quote_lamports"], ata_address=ata_address,
+        ata_required=True, token_program=schedule["token_program"],
+        pool_id=venue["pool_id"],
+    )
+
+    manifest_schedule = manifest_leg.get("fee_schedule")
+    if not isinstance(manifest_schedule, dict) or "account_digest" in manifest_schedule:
+        raise ExecutionEvidenceError(f"{direction}_manifest_fee_schedule_missing_or_circular")
+    for field in _FEE_SCHEDULE_MANIFEST_FIELDS:
+        if manifest_schedule.get(field) != schedule.get(field):
+            raise ExecutionEvidenceError(f"{direction}_manifest_fee_schedule_binding_mismatch")
+    if manifest_schedule.get("token_fee_epoch") != schedule.get("token_fee_epoch"):
+        raise ExecutionEvidenceError(f"{direction}_manifest_fee_schedule_binding_mismatch")
+    for field in ("transfer_fee_basis_points", "transfer_fee_max_raw"):
+        if manifest_schedule.get(field) != schedule.get(field, 0):
+            raise ExecutionEvidenceError(f"{direction}_manifest_fee_schedule_binding_mismatch")
+    manifest_providers = manifest_schedule.get("provider_ids")
+    if (not isinstance(manifest_providers, list)
+            or sorted(manifest_providers) != sorted(schedule.get("provider_ids") or [])):
+        raise ExecutionEvidenceError(f"{direction}_manifest_fee_schedule_binding_mismatch")
+    if _canonical_digest("fee_schedule", manifest_schedule) != schedule.get("account_digest"):
+        raise ExecutionEvidenceError(f"{direction}_manifest_fee_schedule_digest_mismatch")
+    if schedule.get("token_program") == "token_2022":
+        transfer_config = {
+            "token_program": "token_2022",
+            "token_fee_epoch": manifest_schedule.get("token_fee_epoch"),
+            "transfer_fee_basis_points": manifest_schedule.get("transfer_fee_basis_points"),
+            "transfer_fee_max_raw": manifest_schedule.get("transfer_fee_max_raw"),
+        }
+        if (_canonical_digest("transfer_fee_config", transfer_config)
+                != schedule.get("transfer_fee_config_digest")):
+            raise ExecutionEvidenceError(
+                f"{direction}_manifest_transfer_fee_config_digest_mismatch"
+            )
+
+    tip_policy = leg.get("jito_tip_policy") or {}
+    if tip_policy.get("mode") == "bundle":
+        bundle_bytes = _manifest_bytes(
+            manifest_leg.get("jito_bundle_bytes_base64"),
+            f"{direction}_manifest_jito_bundle_bytes",
+        )
+        if hashlib.sha256(bundle_bytes).hexdigest() != tip_policy.get("bundle_sha256"):
+            raise ExecutionEvidenceError(f"{direction}_manifest_jito_bundle_digest_mismatch")
+    elif manifest_leg.get("jito_bundle_bytes_base64") is not None:
+        raise ExecutionEvidenceError(f"{direction}_manifest_jito_bundle_unexpected")
+    return pre_accounts, post_accounts
+
+
+def _check_manifest(evidence: dict[str, Any], *, mint: str, owner: str) -> None:
+    """Reconstruct every claimed digest from the manifest; fail closed.
+
+    Runs after the structural leg/round-trip checks so their reasons keep
+    priority; reaching here with no manifest (e.g. synthetic coherent hashes)
+    is still never ready.
+    """
+    manifest = evidence.get("manifest")
+    if not isinstance(manifest, dict) or manifest.get("version") != 1:
+        raise ExecutionEvidenceError("execution_manifest_missing_or_version_unsupported")
+    venue = manifest.get("venue")
+    if not isinstance(venue, dict):
+        raise ExecutionEvidenceError("manifest_venue_binding_missing")
+    venue_id, pool_id, program_ids = (
+        venue.get("venue_id"), venue.get("pool_id"), venue.get("program_ids"),
+    )
+    if (not isinstance(venue_id, str) or not venue_id
+            or not isinstance(pool_id, str) or not pool_id
+            or not isinstance(program_ids, list) or not program_ids
+            or any(not isinstance(item, str) or not item for item in program_ids)
+            or len(set(program_ids)) != len(program_ids)):
+        raise ExecutionEvidenceError("manifest_venue_binding_missing_or_invalid")
+
+    buy_leg, sell_leg = evidence["buy"], evidence["sell"]
+    buy_sim, sell_sim = buy_leg["simulation"], sell_leg["simulation"]
+
+    context = manifest.get("context")
+    if not isinstance(context, dict) or "stateful_context_sha256" in context:
+        raise ExecutionEvidenceError("manifest_context_missing_or_circular")
+    expected_context = {
+        "cluster": evidence.get("cluster"),
+        "genesis_hash": evidence.get("genesis_hash"),
+        "mint": mint,
+        "owner": owner,
+        "session_id": buy_sim.get("stateful_session_id"),
+    }
+    for field, expected in expected_context.items():
+        if context.get(field) != expected:
+            raise ExecutionEvidenceError("manifest_context_binding_mismatch")
+    if _canonical_digest("stateful_context", context) != buy_sim.get("stateful_context_sha256"):
+        raise ExecutionEvidenceError("manifest_context_digest_mismatch")
+
+    manifest_legs = manifest.get("legs")
+    if not isinstance(manifest_legs, dict):
+        raise ExecutionEvidenceError("manifest_legs_missing")
+    _buy_pre, buy_post = _check_manifest_leg(
+        manifest_legs.get("buy"), buy_leg, direction="buy", mint=mint,
+        owner=owner, venue=venue,
+    )
+    sell_pre, _sell_post = _check_manifest_leg(
+        manifest_legs.get("sell"), sell_leg, direction="sell", mint=mint,
+        owner=owner, venue=venue,
+    )
+    if buy_post != sell_pre:
+        raise ExecutionEvidenceError("manifest_round_trip_account_state_discontinuity")
+
+    trace = manifest.get("trace")
+    if not isinstance(trace, dict) or "stateful_trace_sha256" in trace:
+        raise ExecutionEvidenceError("manifest_trace_missing_or_circular")
+    if (trace.get("session_id") != buy_sim.get("stateful_session_id")
+            or trace.get("mode") != "sequential_fork"):
+        raise ExecutionEvidenceError("manifest_trace_binding_mismatch")
+    transitions = trace.get("transitions")
+    if not isinstance(transitions, list) or len(transitions) != 2:
+        raise ExecutionEvidenceError("manifest_trace_transitions_missing")
+    for index, (direction, leg, simulation) in enumerate((
+        ("buy", buy_leg, buy_sim), ("sell", sell_leg, sell_sim),
+    )):
+        transition = transitions[index]
+        if not isinstance(transition, dict):
+            raise ExecutionEvidenceError("manifest_trace_transition_invalid")
+        expected_transition = {
+            "index": index,
+            "direction": direction,
+            "transaction_sha256": leg.get("transaction_sha256"),
+            "pre_state_sha256": simulation.get("pre_state_sha256"),
+            "post_state_sha256": simulation.get("post_state_sha256"),
+            "pre_token_raw": simulation.get("pre_token_raw"),
+            "post_token_raw": simulation.get("post_token_raw"),
+            "pre_quote_lamports": simulation.get("pre_quote_lamports"),
+            "post_quote_lamports": simulation.get("post_quote_lamports"),
+        }
+        for field, expected in expected_transition.items():
+            if transition.get(field) != expected:
+                raise ExecutionEvidenceError("manifest_trace_transition_binding_mismatch")
+    if _canonical_digest("stateful_trace", trace) != buy_sim.get("stateful_trace_sha256"):
+        raise ExecutionEvidenceError("manifest_trace_digest_mismatch")
+
+
 def _check_leg(
     leg: Any, *, direction: str, now: datetime, max_age_ms: int,
     expected_mint: str, expected_owner: str, expected_provider_ids: set[str],
@@ -364,7 +698,9 @@ def assess_execution_readiness(
     """Return readiness only for complete, fresh, dual-observed simulated legs.
 
     This is an evidence validator, not a simulator. It must only receive simulation
-    output generated from the exact unsigned transaction bytes being assessed.
+    output generated from the exact unsigned transaction bytes being assessed,
+    together with the verifiable manifest described in the module docstring.
+    Reconstruction does not authenticate the producer (see module docstring).
     """
     current = now or datetime.now(timezone.utc)
     if current.tzinfo is None:
@@ -415,6 +751,10 @@ def assess_execution_readiness(
             raise ExecutionEvidenceError("round_trip_sell_quantity_not_exact_buy_output")
         if sell_token_in != buy_token_out:
             raise ExecutionEvidenceError("round_trip_token_balance_discontinuity")
+        buy_quote_out = _integer(buy_sim.get("post_quote_lamports"), "buy_post_quote")
+        sell_quote_in = _integer(sell_sim.get("pre_quote_lamports"), "sell_pre_quote")
+        if sell_quote_in != buy_quote_out:
+            raise ExecutionEvidenceError("round_trip_quote_balance_discontinuity")
         if buy_sim.get("post_state_sha256") != sell_sim.get("pre_state_sha256"):
             raise ExecutionEvidenceError("round_trip_account_state_discontinuity")
         for direction, simulation in (("buy", buy_sim), ("sell", sell_sim)):
@@ -435,6 +775,9 @@ def assess_execution_readiness(
                 raise ExecutionEvidenceError("round_trip_token_2022_fee_config_changed")
         # Transfer taxes are raw token units; they are validated on each leg but
         # deliberately not added to lamport cost totals.
+        # Last gate: every claimed digest must reconstruct from the verifiable
+        # manifest. Synthetic but coherent hashes without one never pass.
+        _check_manifest(evidence, mint=mint, owner=owner)
         return ExecutionReadiness(
             True, True, (), buy_cost, sell_cost,
         )

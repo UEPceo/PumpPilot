@@ -25,6 +25,67 @@ CANDIDATE_LOOKBACK_MINUTES = 10
 # and the strategy's own exitability stage is untouched.
 SELL_QUOTE_MAX_AGE_MS = 30_000
 EXCLUDED_QUOTE_MINTS = tuple(QUOTE_MINTS)
+# Hot set (awaiting_engine_input) cap: the token-risk/authority refresh
+# sustains ~2 mints/min and the adapter needs authority evidence <=120 s
+# old, so at most 2/min x 120 s = 4 mints can hold simultaneously fresh
+# evidence. A larger hot set only churns which mints are stale. Members
+# keep their slot for a 5-minute lease (hot_since_at) instead of being
+# re-ranked by score every 10 s discovery cycle, so producers can finish
+# refreshing one provable set before it rotates.
+HOT_SET_MAX = 4
+HOT_LEASE_MINUTES = 5
+
+# Runs in the discovery transaction after the per-cycle upsert, which
+# overwrites candidate_state from assess_candidate every cycle; the lease
+# survives because the upsert never touches hot_since_at. Sticky members
+# (lease still valid, either awaiting state) rank first by hot_since_at
+# ASC, remaining slots fill by preselection_score DESC from the awaiting
+# pool, and every other awaiting row is demoted to awaiting_evidence with
+# its lease cleared. Blocked/expired rows are never promoted or demoted
+# here. Promotion stamps hot_since_at=now() only when it was NULL or the
+# lease had expired, so a sticky member's lease is not renewed by merely
+# surviving a cycle. This queue cannot authorize an entry; Rust gates
+# still judge the real evidence.
+HOT_ROUTER_SQL = """WITH eligible AS (
+    SELECT mint,preselection_score,last_seen_at,hot_since_at,
+           CASE WHEN hot_since_at IS NOT NULL
+                     AND hot_since_at >= now()-($2::int*interval '1 minute')
+                THEN 0 ELSE 1 END AS tier
+    FROM paper_candidate_queue
+    WHERE candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+), ranked AS (
+    SELECT mint,ROW_NUMBER() OVER (
+             ORDER BY tier ASC,
+                      (CASE WHEN tier=0 THEN hot_since_at END) ASC NULLS LAST,
+                      (CASE WHEN tier=1 THEN preselection_score END) DESC NULLS LAST,
+                      last_seen_at DESC,mint ASC
+           ) AS rn
+    FROM eligible
+), hot AS (
+    SELECT mint FROM ranked WHERE rn <= $1::int
+), promoted AS (
+    UPDATE paper_candidate_queue q
+    SET candidate_state='awaiting_engine_input',
+        hot_since_at=CASE WHEN q.hot_since_at IS NULL
+                               OR q.hot_since_at < now()-($2::int*interval '1 minute')
+                          THEN now() ELSE q.hot_since_at END,
+        updated_at=now()
+    WHERE q.mint IN (SELECT mint FROM hot)
+      AND (q.candidate_state<>'awaiting_engine_input'
+           OR q.hot_since_at IS NULL
+           OR q.hot_since_at < now()-($2::int*interval '1 minute'))
+    RETURNING q.mint
+)
+UPDATE paper_candidate_queue q
+SET candidate_state='awaiting_evidence',hot_since_at=NULL,updated_at=now()
+WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+  AND q.mint NOT IN (SELECT mint FROM hot)
+  AND (q.candidate_state<>'awaiting_evidence' OR q.hot_since_at IS NOT NULL)"""
+
+
+async def route_hot_candidates(conn) -> None:
+    """Cap awaiting_engine_input at HOT_SET_MAX with lease stickiness."""
+    await conn.execute(HOT_ROUTER_SQL, HOT_SET_MAX, HOT_LEASE_MINUTES)
 
 
 def is_candidate_mint(mint: str) -> bool:
@@ -338,19 +399,15 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                 )
                 count += 1
             await expire_stale_candidates(conn)
-            # Hot-tier router: the six-condition conjunction (35 candles,
-            # complete launch, 8 dual flows, fresh snapshot, graph) is
-            # practically unreachable for the mints discovery sees, so the
-            # hot refreshes keyed on awaiting_engine_input never fired and
-            # evidence could never become fresh (2026-12-17 follow-up).
-            # This queue cannot authorize an entry; promote the top-scored
-            # awaiting_evidence set so producers refresh a small provable
-            # hot set. Rust gates still judge the real evidence.
-            await conn.execute(
-                """UPDATE paper_candidate_queue SET candidate_state='awaiting_engine_input',updated_at=now()
-                   WHERE mint IN (SELECT mint FROM paper_candidate_queue
-                                  WHERE candidate_state='awaiting_evidence'
-                                  ORDER BY preselection_score DESC,last_seen_at DESC LIMIT 8)""")
+            # Hot-tier router (see HOT_ROUTER_SQL): the six-condition
+            # conjunction (35 candles, complete launch, 8 dual flows,
+            # fresh snapshot, graph) is practically unreachable for the
+            # mints discovery sees, so the hot refreshes keyed on
+            # awaiting_engine_input never fired and evidence could never
+            # become fresh (2026-12-17 follow-up). Keep a small provable
+            # hot set producers can actually keep fresh: at most
+            # HOT_SET_MAX members, sticky for HOT_LEASE_MINUTES.
+            await route_hot_candidates(conn)
         return count
 
 

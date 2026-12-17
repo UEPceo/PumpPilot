@@ -2480,7 +2480,7 @@ async def observe_token_risk_for_mint(pool, session, providers: list[Provider], 
 
 TOKEN_RISK_CANDIDATE_SQL = """WITH authority AS (
     SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
-           MAX(observed_at) AS latest_at
+           MAX(observed_at) AS authority_latest_at
     FROM collector_mint_authority_observations
     GROUP BY mint
 ), holders AS (
@@ -2517,11 +2517,15 @@ LEFT JOIN authority a ON a.mint=r.mint
 LEFT JOIN holders h ON h.mint=r.mint
 WHERE (
     COALESCE(a.provider_count,0)<2
-    OR a.latest_at < now()-interval '90 seconds'
+    OR a.authority_latest_at < now()-interval '90 seconds'
     OR COALESCE(h.provider_count,0)<2
     OR h.latest_at < now()-interval '90 seconds'
 )
-ORDER BY r.priority ASC,r.score DESC,r.last_seen DESC
+-- Oldest-due-first within each state priority: score-first ordering kept
+-- re-refreshing the top-scored mint while the rest of the hot set aged
+-- past the 120 s adapter bound, so the set was never fresh at once.
+-- Mints with no authority observation yet are the most overdue.
+ORDER BY r.priority ASC,a.authority_latest_at ASC NULLS FIRST,r.score DESC,r.last_seen DESC
 LIMIT $1"""
 
 

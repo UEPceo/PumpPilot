@@ -506,6 +506,13 @@ pub struct JupiterRoundTripQuote {
     pub sell_signature_fee_lamports: Option<u64>,
     pub sell_priority_fee_lamports: Option<u64>,
     pub sell_rent_fee_lamports: Option<u64>,
+    /// Explicit Jito tip per leg. `Some(0)` is a declared no-bundle policy
+    /// (PAPER does not route Jito bundles); `None` on both legs is a legacy
+    /// producer that has not declared a tip policy yet and is governed by
+    /// `network_fees_complete` as before -- never silently read as zero.
+    /// Exactly one leg present is asymmetric evidence and fails closed.
+    pub buy_jito_tip_lamports: Option<u64>,
+    pub sell_jito_tip_lamports: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -534,6 +541,53 @@ pub struct JupiterPositionExitQuote {
 /// current quote-only adapter and becomes true only for a built, simulated route.
 pub fn paper_exit_quote_execution_ready(quote: &JupiterPositionExitQuote) -> bool {
     !quote.quote_only && quote.execution_ready
+}
+
+/// Total explicit network cost of a Jupiter round trip, or `None` when any
+/// component is unknown. Signature/priority/rent must be present on both
+/// legs and the producer must flag `network_fees_complete`. A declared Jito
+/// tip (including an explicit zero for the no-bundle PAPER policy) is
+/// charged; a tip declared on only one leg is incomplete evidence. Both
+/// legs absent keeps the legacy producer behaviour documented on
+/// `JupiterRoundTripQuote`: the producer flag governs, no zero is invented.
+fn jupiter_round_trip_fee_lamports(quote: &JupiterRoundTripQuote) -> Option<u128> {
+    if !quote.network_fees_complete {
+        return None;
+    }
+    let fees = [
+        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
+        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
+        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
+    ];
+    if fees.iter().any(Option::is_none) {
+        return None;
+    }
+    let mut total: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+    match (quote.buy_jito_tip_lamports, quote.sell_jito_tip_lamports) {
+        (Some(buy_tip), Some(sell_tip)) => total += buy_tip as u128 + sell_tip as u128,
+        (None, None) => {}
+        _ => return None,
+    }
+    Some(total)
+}
+
+/// Fee fraction of an exact-quantity PAPER exit quote: signature, priority,
+/// rent and the declared Jito tip over the quoted proceeds net of the
+/// 50 bps execution-variance reserve. `None` when the tip is undeclared --
+/// an unknown transport cost is never treated as zero. Partial exits must
+/// use this too: their quote is for the partial quantity, so the full
+/// per-transaction tip belongs in the partial fee fraction.
+pub fn paper_exit_quote_fee_fraction(quote: &JupiterPositionExitQuote) -> Option<f64> {
+    let tip = quote.jito_tip_lamports?;
+    if quote.out_amount_lamports == 0 {
+        return None;
+    }
+    let fees = quote.signature_fee_lamports as u128
+        + quote.priority_fee_lamports as u128
+        + quote.rent_fee_lamports as u128
+        + tip as u128;
+    let fraction = fees as f64 / (quote.out_amount_lamports as f64 * (1.0 - 0.005));
+    if fraction.is_finite() && fraction >= 0.0 { Some(fraction) } else { None }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -569,12 +623,8 @@ pub fn assess_jupiter_round_trip_quote(
     if !route_return_pct.is_finite() {
         return Err("invalid_jupiter_round_trip_return".into());
     }
-    let fees = [
-        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
-        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
-        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
-    ];
-    let fees_complete = fees.iter().all(Option::is_some) && quote.network_fees_complete;
+    let fee_lamports_total = jupiter_round_trip_fee_lamports(quote);
+    let fees_complete = fee_lamports_total.is_some();
     let mut reasons = Vec::new();
     if quote.age_ms > 20_000 { reasons.push("quote_stale"); }
     if !quote.token_decimals_verified || quote.token_decimals.is_none() {
@@ -589,8 +639,7 @@ pub fn assess_jupiter_round_trip_quote(
     if quote.buy_price_impact_pct.abs() > 2.0 || quote.sell_price_impact_pct.abs() > 2.0 {
         reasons.push("route_impact_exceeds_limit");
     }
-    let stressed_net_return_pct = if fees_complete {
-        let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+    let stressed_net_return_pct = if let Some(fee_lamports) = fee_lamports_total {
         let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
         Some(route_return_pct - fee_drag - 1.0
             - quote.buy_price_impact_pct.abs() - quote.sell_price_impact_pct.abs())
@@ -700,13 +749,7 @@ pub fn jupiter_round_trip_cost_fraction(
         || !quote.network_fees_complete {
         return None;
     }
-    let fees = [
-        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
-        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
-        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
-    ];
-    if fees.iter().any(Option::is_none) { return None; }
-    let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+    let fee_lamports = jupiter_round_trip_fee_lamports(quote)?;
     let fee_fraction = fee_lamports as f64 / notional_lamports;
     // Do not credit an instantaneous route gain. A real round trip is a cost.
     let route_loss_fraction = (1.0 - quote.sell_output_lamports as f64 / quote.buy_input_raw as f64)
@@ -754,12 +797,8 @@ pub fn assess_jupiter_round_trip_quote_model(
     if !route_return_pct.is_finite() {
         return Err("invalid_jupiter_round_trip_return".into());
     }
-    let fees = [
-        quote.buy_signature_fee_lamports, quote.buy_priority_fee_lamports,
-        quote.buy_rent_fee_lamports, quote.sell_signature_fee_lamports,
-        quote.sell_priority_fee_lamports, quote.sell_rent_fee_lamports,
-    ];
-    let fees_complete = fees.iter().all(Option::is_some) && quote.network_fees_complete;
+    let fee_lamports_total = jupiter_round_trip_fee_lamports(quote);
+    let fees_complete = fee_lamports_total.is_some();
     let mut reasons = Vec::new();
     if quote.age_ms > 3_000 { reasons.push("quote_stale"); }
     if !quote.token_decimals_verified || quote.token_decimals.is_none()
@@ -781,8 +820,7 @@ pub fn assess_jupiter_round_trip_quote_model(
     // Charge explicit network fees once, then add a separate 50 bps adverse
     // fill reserve to each leg. Never subtract reported price impact a second time.
     // The reserve is 1.0 percentage point in total (50 bps on each leg).
-    let stressed_net_return_pct = if fees_complete {
-        let fee_lamports: u128 = fees.iter().map(|value| value.unwrap() as u128).sum();
+    let stressed_net_return_pct = if let Some(fee_lamports) = fee_lamports_total {
         let fee_drag = fee_lamports as f64 / quote.buy_input_raw as f64 * 100.0;
         Some(route_return_pct - fee_drag - 1.0)
     } else { None };
@@ -860,6 +898,20 @@ pub struct PumpswapRoundTripQuote {
     pub sell_priority_fee_raw: Option<u64>,
     pub buy_jito_tip_raw: Option<u64>,
     pub sell_jito_tip_raw: Option<u64>,
+    /// ATA rent deposits per leg, when the producer measured them. Rent is
+    /// recoverable cash locked until account close, not an economic loss,
+    /// so it is not added to the round-trip cost fraction; but eligibility
+    /// requires the cash requirement to be known (see
+    /// `pumpswap_cash_requirements_satisfied`).
+    pub buy_rent_deposit_raw: Option<u64>,
+    pub sell_rent_deposit_raw: Option<u64>,
+    /// Producer's cash-completeness flag. The collector producer
+    /// (`collector/pumpswap_quotes.py`, dataclass `asdict`) always emits
+    /// this field plus both rent fields, so `Some(false)` with unproven
+    /// rent fails closed. `None` only occurs for legacy payloads that
+    /// predate the field; those keep the previous behaviour (documented
+    /// here rather than silently breaking stored quotes).
+    pub cash_requirements_complete: Option<bool>,
     pub costs_complete: bool,
     pub execution_ready: bool,
     pub quote_age_ms: u64,
@@ -891,6 +943,22 @@ pub struct PumpswapPaperQuoteModelAssessment {
 /// loss measured at the quote size is a conservative bound only for a fill
 /// no larger than the quote input, so a larger modeled notional is
 /// unmeasured and returns None. Returns None when the quote cannot be measured.
+/// Cash/rent gate for PumpSwap eligibility. Satisfied when the producer
+/// declares cash requirements complete, or when both rent deposits are
+/// proven zero (no ATA creation cash needed). A declared-incomplete cash
+/// requirement with unknown or non-zero rent is not satisfied: the entry
+/// would lock unmeasured cash. Legacy payloads without the field
+/// (`None`) keep the pre-field behaviour, as documented on the struct.
+pub fn pumpswap_cash_requirements_satisfied(quote: &PumpswapRoundTripQuote) -> bool {
+    match quote.cash_requirements_complete {
+        None | Some(true) => true,
+        Some(false) => {
+            quote.buy_rent_deposit_raw == Some(0)
+                && quote.sell_rent_deposit_raw == Some(0)
+        }
+    }
+}
+
 pub fn pumpswap_round_trip_cost_fraction(
     quote: &PumpswapRoundTripQuote,
     notional_lamports: f64,
@@ -907,7 +975,8 @@ pub fn pumpswap_round_trip_cost_fraction(
         quote.buy_priority_fee_raw, quote.sell_priority_fee_raw,
         quote.buy_jito_tip_raw, quote.sell_jito_tip_raw,
     ];
-    if !quote.costs_complete || execution_fees.iter().any(Option::is_none) {
+    if !quote.costs_complete || execution_fees.iter().any(Option::is_none)
+        || !pumpswap_cash_requirements_satisfied(quote) {
         return None;
     }
     let fee_lamports: u128 = execution_fees.iter()
@@ -1017,6 +1086,9 @@ pub fn assess_pumpswap_round_trip_quote_model(
     }
     if !execution_costs_complete {
         reasons.push("execution_costs_incomplete");
+    }
+    if !pumpswap_cash_requirements_satisfied(quote) {
+        reasons.push("cash_requirements_incomplete");
     }
     // A fixed slippage reserve is an additional adverse-fill allowance,
     // never a replacement for missing priority or bundle-tip estimates.
@@ -1283,6 +1355,8 @@ pub fn parse_jupiter_round_trip_quote(input: &str) -> Result<JupiterRoundTripQuo
         sell_signature_fee_lamports: fees(sell, "signature_fee_lamports")?,
         sell_priority_fee_lamports: fees(sell, "priority_fee_lamports")?,
         sell_rent_fee_lamports: fees(sell, "rent_fee_lamports")?,
+        buy_jito_tip_lamports: fees(buy, "jito_tip_lamports")?,
+        sell_jito_tip_lamports: fees(sell, "jito_tip_lamports")?,
     })
 }
 
@@ -1723,6 +1797,8 @@ mod tests {
             sell_signature_fee_lamports: Some(5_000),
             sell_priority_fee_lamports: Some(1_000),
             sell_rent_fee_lamports: Some(0),
+            buy_jito_tip_lamports: Some(0),
+            sell_jito_tip_lamports: Some(0),
         };
         let assessment = assess_jupiter_round_trip_quote(&quote).unwrap();
         assert!(assessment.paper_simulation_eligible);
@@ -1815,6 +1891,8 @@ mod tests {
             sell_signature_fee_lamports: Some(5_000),
             sell_priority_fee_lamports: Some(1_000),
             sell_rent_fee_lamports: Some(0),
+            buy_jito_tip_lamports: Some(0),
+            sell_jito_tip_lamports: Some(0),
         }
     }
 
@@ -1945,10 +2023,101 @@ mod tests {
             sell_priority_fee_raw: Some(2_000),
             buy_jito_tip_raw: Some(0),
             sell_jito_tip_raw: Some(0),
+            buy_rent_deposit_raw: Some(0),
+            sell_rent_deposit_raw: Some(0),
+            cash_requirements_complete: Some(true),
             costs_complete: true,
             execution_ready: false,
             quote_age_ms: age_ms,
         }
+    }
+
+    #[test]
+    fn jupiter_declared_jito_tip_is_charged_and_asymmetry_fails_closed() {
+        // Explicit zero tip (declared no-bundle policy) keeps the model
+        // eligible; a real tip is charged to the round-trip cost.
+        let mut quote = indicative_round_trip(99_500_000, 500);
+        let zero_tip_cost = jupiter_round_trip_cost_fraction(&quote, 100_000_000.0).unwrap();
+        quote.buy_jito_tip_lamports = Some(100_000);
+        quote.sell_jito_tip_lamports = Some(100_000);
+        let tipped_cost = jupiter_round_trip_cost_fraction(&quote, 100_000_000.0).unwrap();
+        assert!((tipped_cost - zero_tip_cost - 0.002).abs() < 1e-12);
+        // One leg declared, the other missing: incomplete evidence.
+        quote.sell_jito_tip_lamports = None;
+        assert!(jupiter_round_trip_cost_fraction(&quote, 100_000_000.0).is_none());
+        let model = assess_jupiter_round_trip_quote_model(
+            &quote, Some(0.08), Some(0.01), false,
+        ).unwrap();
+        assert!(!model.paper_model_eligible);
+        assert!(model.reasons.contains(&"network_fees_incomplete"));
+        // Legacy producer without the field on either leg: previous
+        // behaviour, governed by network_fees_complete, no invented zero.
+        quote.buy_jito_tip_lamports = None;
+        assert_eq!(
+            jupiter_round_trip_cost_fraction(&quote, 100_000_000.0).unwrap(),
+            zero_tip_cost,
+        );
+    }
+
+    #[test]
+    fn exit_fee_fraction_includes_declared_jito_tip() {
+        let body = r#"{"mint":"So11111111111111111111111111111111111111112",
+            "token_amount_raw":"2000000000","token_decimals":9,
+            "token_decimals_verified":true,"transfer_fee_complete":true,
+            "age_ms":100,"network_fees_complete":true,"quote_only":true,
+            "transaction_built":false,"simulated":false,"execution_ready":false,
+            "indicative_only":true,
+            "sell":{"in_amount":"2000000000","out_amount":"100000000",
+                "router":"jupiter","price_impact_pct":0.2,
+                "signature_fee_lamports":5000,"priority_fee_lamports":1000,
+                "rent_fee_lamports":2000,"jito_tip_lamports":92000}}"#;
+        let quote = parse_jupiter_position_exit_quote(body).unwrap();
+        // (5_000 + 1_000 + 2_000 + 92_000) / (100_000_000 * 0.995)
+        let expected = 100_000.0 / 99_500_000.0;
+        assert!((paper_exit_quote_fee_fraction(&quote).unwrap() - expected).abs() < 1e-15);
+        let mut undeclared = quote.clone();
+        undeclared.jito_tip_lamports = None;
+        assert!(paper_exit_quote_fee_fraction(&undeclared).is_none());
+    }
+
+    #[test]
+    fn pumpswap_cash_requirements_gate_rent_evidence() {
+        let notional = 100_000_000.0;
+        // Producer-declared incomplete cash with unknown rent: ineligible,
+        // cost unmeasured (the current collector producer emits exactly
+        // this shape until it measures ATA rent).
+        let mut unknown_rent = pumpswap_round_trip(60_000);
+        unknown_rent.cash_requirements_complete = Some(false);
+        unknown_rent.buy_rent_deposit_raw = None;
+        unknown_rent.sell_rent_deposit_raw = None;
+        let model = assess_pumpswap_round_trip_quote_model(
+            &unknown_rent, notional, Some(0.08), Some(0.01), false,
+        ).unwrap();
+        assert!(!model.paper_model_eligible);
+        assert!(model.reasons.contains(&"cash_requirements_incomplete"));
+        assert!(model.round_trip_cost_fraction.is_none());
+        // Non-zero rent without a complete-cash declaration also fails.
+        let mut nonzero_rent = pumpswap_round_trip(60_000);
+        nonzero_rent.cash_requirements_complete = Some(false);
+        nonzero_rent.buy_rent_deposit_raw = Some(2_039_280);
+        nonzero_rent.sell_rent_deposit_raw = Some(0);
+        assert!(!assess_pumpswap_round_trip_quote_model(
+            &nonzero_rent, notional, Some(0.08), Some(0.01), false,
+        ).unwrap().paper_model_eligible);
+        // Proven zero rent satisfies the gate even if the flag is false.
+        let mut zero_rent = pumpswap_round_trip(60_000);
+        zero_rent.cash_requirements_complete = Some(false);
+        assert!(assess_pumpswap_round_trip_quote_model(
+            &zero_rent, notional, Some(0.08), Some(0.01), false,
+        ).unwrap().paper_model_eligible);
+        // Legacy payload without the field keeps previous behaviour.
+        let mut legacy = pumpswap_round_trip(60_000);
+        legacy.cash_requirements_complete = None;
+        legacy.buy_rent_deposit_raw = None;
+        legacy.sell_rent_deposit_raw = None;
+        assert!(assess_pumpswap_round_trip_quote_model(
+            &legacy, notional, Some(0.08), Some(0.01), false,
+        ).unwrap().paper_model_eligible);
     }
 
     #[test]

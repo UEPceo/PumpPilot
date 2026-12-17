@@ -1,8 +1,10 @@
 import unittest
 
 from collector.candidate_discovery import (
+    HOT_LEASE_MINUTES, HOT_ROUTER_SQL, HOT_SET_MAX,
     assess_candidate, is_candidate_mint, block_stale_quote_asset_candidates,
     expire_stale_candidates, emit_candidate_wakeup, emit_trade_event_wakeup,
+    route_hot_candidates,
 )
 
 
@@ -236,6 +238,66 @@ class CandidateDiscoveryTests(unittest.TestCase):
             "PAPER_RUNTIME_WAKEUP_PORT":"70000",
         }, socket_factory=lambda *args: calls.append(args)))
         self.assertEqual(calls, [])
+
+
+class HotSetRouterTests(unittest.TestCase):
+    def test_hot_set_capacity_constants(self):
+        # Authority refresh sustains ~2 mints/min against a 120 s freshness
+        # bound: 2/min x 120 s = 4 simultaneously fresh mints.
+        self.assertEqual(HOT_SET_MAX, 4)
+        self.assertEqual(HOT_LEASE_MINUTES, 5)
+
+    def test_router_sql_shape_sticky_then_score_fill_capped(self):
+        sql = HOT_ROUTER_SQL
+        # Eligible pool is only the awaiting states: blocked/expired rows
+        # are never promoted or demoted by the router.
+        self.assertIn(
+            "candidate_state IN ('awaiting_engine_input','awaiting_evidence')", sql)
+        self.assertNotIn("'blocked'", sql)
+        self.assertNotIn("'expired'", sql)
+        # Sticky tier: lease still valid, oldest lease first.
+        self.assertIn("hot_since_at >= now()-($2::int*interval '1 minute')", sql)
+        self.assertIn("(CASE WHEN tier=0 THEN hot_since_at END) ASC NULLS LAST", sql)
+        # Fill tier by preselection score, sticky tier ranked ahead of it.
+        self.assertIn(
+            "(CASE WHEN tier=1 THEN preselection_score END) DESC NULLS LAST", sql)
+        self.assertLess(
+            sql.index("tier ASC"),
+            sql.index("(CASE WHEN tier=1 THEN preselection_score END)"),
+        )
+        # Total cap across both tiers.
+        self.assertIn("rn <= $1::int", sql)
+        # Promotion stamps the lease only when NULL or expired, so a
+        # surviving sticky member does not renew its lease each cycle.
+        self.assertIn("hot_since_at=CASE WHEN q.hot_since_at IS NULL", sql)
+        self.assertIn(
+            "OR q.hot_since_at < now()-($2::int*interval '1 minute')", sql)
+        self.assertIn("THEN now() ELSE q.hot_since_at END", sql)
+        # The rest of the awaiting pool is demoted and its lease cleared.
+        self.assertIn(
+            "SET candidate_state='awaiting_evidence',hot_since_at=NULL", sql)
+        self.assertIn("q.mint NOT IN (SELECT mint FROM hot)", sql)
+
+    def test_route_hot_candidates_passes_cap_and_lease(self):
+        class FakeConnection:
+            async def execute(self, sql, *args):
+                self.sql = sql
+                self.args = args
+
+        connection = FakeConnection()
+        import asyncio
+        asyncio.run(route_hot_candidates(connection))
+        self.assertEqual(connection.sql, HOT_ROUTER_SQL)
+        self.assertEqual(connection.args, (HOT_SET_MAX, HOT_LEASE_MINUTES))
+
+    def test_hot_lease_migration_adds_column_idempotently(self):
+        from pathlib import Path
+        migration = (
+            Path(__file__).resolve().parents[1]
+            / "migrations" / "101_candidate_hot_lease.sql"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ALTER TABLE paper_candidate_queue", migration)
+        self.assertIn("ADD COLUMN IF NOT EXISTS hot_since_at TIMESTAMPTZ", migration)
 
 
 if __name__ == "__main__":
