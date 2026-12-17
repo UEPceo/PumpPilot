@@ -84,7 +84,7 @@ class CandidateDiscoveryTests(unittest.TestCase):
         row = {
             "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
             "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
-            "candles_1m_count": 24, "launch_completeness": "complete",
+            "candles_1m_count": 40, "launch_completeness": "complete",
             "checkpoint_completeness": "complete",
             "creator_sold_supply_pct": "0", "related_wallet_sold_supply_pct": "0",
             "top1_holder_pct": "10", "top5_holder_pct": "25", "top10_holder_pct": "40",
@@ -114,7 +114,7 @@ class CandidateDiscoveryTests(unittest.TestCase):
         row = {
             "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
             "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
-            "candles_1m_count": 24, "launch_completeness": "complete",
+            "candles_1m_count": 40, "launch_completeness": "complete",
             "checkpoint_completeness": "complete",
             "creator_sold_supply_pct": "0", "related_wallet_sold_supply_pct": "0",
             "top1_holder_pct": "25", "top5_holder_pct": "55", "top10_holder_pct": "70",
@@ -133,7 +133,7 @@ class CandidateDiscoveryTests(unittest.TestCase):
         row = {
             "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
             "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
-            "candles_1m_count": 24, "launch_completeness": "complete",
+            "candles_1m_count": 40, "launch_completeness": "complete",
             "checkpoint_completeness": "complete",
             "creator_sold_supply_pct": "0", "related_wallet_sold_supply_pct": "0",
             "top1_holder_pct": "10", "top5_holder_pct": "25", "top10_holder_pct": "40",
@@ -152,7 +152,7 @@ class CandidateDiscoveryTests(unittest.TestCase):
         row = {
             "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
             "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
-            "candles_1m_count": 24, "launch_completeness": "complete",
+            "candles_1m_count": 40, "launch_completeness": "complete",
             "checkpoint_completeness": "complete",
             "creator_sold_supply_pct": "0", "related_wallet_sold_supply_pct": "0",
             "top1_holder_pct": "10", "top5_holder_pct": "25", "top10_holder_pct": "40",

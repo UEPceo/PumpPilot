@@ -84,7 +84,7 @@ def assess_candidate(row: dict) -> dict:
         missing.append("minimum_unique_buyers")
     else:
         score += 10
-    if int(row.get("candles_1m_count") or 0) < 20:
+    if int(row.get("candles_1m_count") or 0) < 35:
         missing.append("one_minute_candle_history")
     else:
         score += 15
@@ -195,7 +195,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  FROM recent r
                  JOIN collector_ohlcv_candles c ON c.token_mint=r.mint
                  WHERE c.timeframe_seconds=60
-                   AND c.candle_opened_at >= now()-interval '30 minutes'
+                   AND c.candle_opened_at >= now()-interval '45 minutes'
                  GROUP BY c.token_mint
                ),
                graph AS (

@@ -5062,7 +5062,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                ) g ON TRUE
                WHERE c.candidate_state<>'expired'
                  AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
-               ORDER BY c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
+               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
             limit, list(provider_ids),
         )
         counts = await conn.fetchrow(
