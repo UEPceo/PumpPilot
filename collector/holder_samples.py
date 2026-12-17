@@ -118,7 +118,7 @@ def holder_agreement(first: dict, second: dict) -> dict:
         "agreement": agreement,
         "reason": None if agreement else "holders_dual_disagreement:" + ",".join(reasons),
         "slot_spread": slot_spread,
-        "top10_account_balance_pct": str(max(top10_first, top10_second)) if agreement else None,
+        "top10_account_balance_pct": str(max(top10_first, top10_second).quantize(Decimal("0.0001"))) if agreement else None,
         "account_overlap": overlap,
     }
 
