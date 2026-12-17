@@ -9,10 +9,119 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
+import os
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from .provider_pair import configured_holder_providers, holder_provider_gap_reasons
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
+
+LOG = logging.getLogger("pumppilot.collector")
+
+# Dual external holder providers (operator decision 2026-12-17):
+# getTokenLargestAccounts is not offered by the free A/B pair
+# (publicnode 403, solana-public 429), so the hot set's holder sample
+# comes from Alchemy (provider C, already the tiebreaker) + Helius
+# (provider D), both free tiers, hot mints only.
+# Per-sample cost: Alchemy getTokenLargestAccounts 20 CU +
+# getMultipleAccounts 20 CU = 40 CU; Helius 1 + 1 = 2 credits.
+# At 2 hot mints refreshed every 90 s that is ~2.30M CU/month and
+# ~115k credits/month, inside the caps below and the shared Alchemy
+# monthly budget (SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET, default 5M).
+HOLDER_METHOD_COSTS = {
+    "alchemy": {"getTokenLargestAccounts": 20, "getMultipleAccounts": 20},
+    "helius": {"getTokenLargestAccounts": 1, "getMultipleAccounts": 1},
+}
+HOLDER_CAP_ENV = {
+    "alchemy": ("HOLDERS_ALCHEMY_MONTHLY_CU_CAP", 3_000_000),
+    "helius": ("HOLDERS_HELIUS_MONTHLY_CREDIT_CAP", 200_000),
+}
+# Agreement tolerance: the two samples are taken seconds apart and the
+# bonding-curve vault (usually the largest account) changes balance on
+# every trade, so exact account equality would reject honest samples.
+# Agreement = same owner program and supply, slot spread <= 32,
+# top10 pct within 0.50 percentage points, and at least 18 of the 20
+# sampled token accounts in common. The reported top10 is the larger
+# (more conservative) of the two. Anything else is a named
+# disagreement gap, fail-closed.
+HOLDER_SLOT_SPREAD_MAX = 32
+HOLDER_TOP10_TOLERANCE_PCT = Decimal("0.50")
+HOLDER_ACCOUNT_OVERLAP_MIN = 18
+_holder_budget_warning_month: dict[str, str] = {}
+
+
+@dataclass(frozen=True)
+class HolderProvider:
+    provider_id: str
+    http_url: str
+    kind: str
+    bearer_token: str | None = None
+
+
+def holder_monthly_cap(kind: str) -> int:
+    env_name, default = HOLDER_CAP_ENV[kind]
+    try:
+        return max(0, int(os.getenv(env_name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def holder_sample_cost(kind: str) -> int:
+    return sum(HOLDER_METHOD_COSTS[kind].values())
+
+
+def _account_addresses(accounts) -> set:
+    if isinstance(accounts, str):
+        try:
+            accounts = json.loads(accounts)
+        except ValueError:
+            return set()
+    if not isinstance(accounts, list):
+        return set()
+    return {
+        item.get("token_account") for item in accounts
+        if isinstance(item, dict) and isinstance(item.get("token_account"), str)
+    }
+
+
+def holder_agreement(first: dict, second: dict) -> dict:
+    """Dual-sample agreement verdict with documented tolerance.
+
+    Works for producer samples and persisted API rows alike (accounts may
+    be a list or a JSON string, top10 a Decimal-compatible string).
+    """
+    slot_spread = abs(int(first["slot"]) - int(second["slot"]))
+    try:
+        top10_first = Decimal(str(first["top10_account_balance_pct"]))
+        top10_second = Decimal(str(second["top10_account_balance_pct"]))
+    except (InvalidOperation, KeyError, TypeError, ValueError):
+        return {"agreement": False, "reason": "holders_top10_unparseable",
+                "slot_spread": slot_spread, "top10_account_balance_pct": None,
+                "account_overlap": 0}
+    overlap = len(_account_addresses(first.get("accounts"))
+                  & _account_addresses(second.get("accounts")))
+    reasons = []
+    if first.get("owner_program") != second.get("owner_program"):
+        reasons.append("owner_program")
+    if str(first.get("supply_raw")) != str(second.get("supply_raw")):
+        reasons.append("supply")
+    if slot_spread > HOLDER_SLOT_SPREAD_MAX:
+        reasons.append("slot_spread")
+    if abs(top10_first - top10_second) > HOLDER_TOP10_TOLERANCE_PCT:
+        reasons.append("top10_tolerance")
+    if overlap < HOLDER_ACCOUNT_OVERLAP_MIN:
+        reasons.append("account_overlap")
+    agreement = not reasons
+    return {
+        "agreement": agreement,
+        "reason": None if agreement else "holders_dual_disagreement:" + ",".join(reasons),
+        "slot_spread": slot_spread,
+        "top10_account_balance_pct": str(max(top10_first, top10_second)) if agreement else None,
+        "account_overlap": overlap,
+    }
+
 
 
 class HolderSampleError(ValueError):
@@ -256,16 +365,16 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
     if len(samples) != 2:
         return {"status": "partial", "provider_count": len(samples), "failure_reasons": failures}
     a, b = samples
-    same_accounts = a["accounts"] == b["accounts"]
-    same_supply = a["supply_raw"] == b["supply_raw"]
-    slot_spread = abs(a["slot"] - b["slot"])
-    agreement = same_accounts and same_supply and a["owner_program"] == b["owner_program"]
+    verdict = holder_agreement(a, b)
+    agreement = verdict["agreement"]
+    slot_spread = verdict["slot_spread"]
     fresh = all(0 <= (datetime.now(timezone.utc) - x["observed_at"]).total_seconds() <= 120 for x in samples)
     return {
-        "status": "available" if agreement and slot_spread <= 32 and fresh else "partial",
+        "status": "available" if agreement and fresh else "partial",
         "provider_count": 2, "agreement": agreement, "slot_spread": slot_spread,
+        "disagreement_reason": verdict["reason"],
         "fresh": fresh,
-        "top10_account_balance_pct": a["top10_account_balance_pct"] if agreement else None,
+        "top10_account_balance_pct": verdict["top10_account_balance_pct"],
         "account_count": a["account_count"] if agreement else 0,
         "mapped_owner_count": a["mapped_owner_count"] if agreement else 0,
         "owner_mapping_coverage_pct": a["owner_mapping_coverage_pct"] if agreement else None,
@@ -273,3 +382,113 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
         "accounts": a["accounts"] if agreement else [],
         "failure_reasons": failures,
     }
+
+
+async def _charge_holder_budget(pool, provider: HolderProvider) -> bool:
+    """Charge one sample (both methods) against the monthly cap.
+
+    The charge is recorded before the calls, so attempted usage is what
+    the cap enforces, and it survives restarts in
+    ``collector_holder_provider_usage`` (migration 109). Alchemy samples
+    additionally charge the shared tiebreaker CU budget and its
+    persistent recorder, so holder spend can never hide from the
+    provider-C meter. Returns False (named gap) when a cap would break.
+    """
+    cap = holder_monthly_cap(provider.kind)
+    cost = holder_sample_cost(provider.kind)
+    month = datetime.now(timezone.utc).strftime("%Y-%m")
+    async with pool.acquire() as conn:
+        used = await conn.fetchval(
+            """SELECT COALESCE(SUM(units_spent), 0)
+               FROM collector_holder_provider_usage
+               WHERE provider_id=$1 AND to_char(usage_day, 'YYYY-MM')=$2""",
+            provider.provider_id, month,
+        )
+        used = int(used or 0)
+        if used + cost > cap:
+            LOG.warning(
+                "holders_budget_exhausted provider=%s kind=%s used=%s cap=%s",
+                provider.provider_id, provider.kind, used, cap,
+            )
+            return False
+        if provider.kind == "alchemy":
+            from .alchemy_tiebreak import record_tiebreaker_cu, try_account_cus
+            if not try_account_cus(cost):
+                LOG.warning(
+                    "holders_budget_exhausted provider=%s kind=alchemy_shared_cu used=%s cap=%s",
+                    provider.provider_id, used, cap,
+                )
+                return False
+            for method, method_cost in HOLDER_METHOD_COSTS["alchemy"].items():
+                await record_tiebreaker_cu(method, method_cost)
+        for method, method_cost in HOLDER_METHOD_COSTS[provider.kind].items():
+            await conn.execute(
+                """INSERT INTO collector_holder_provider_usage
+                     (usage_day, provider_id, method, units_spent, call_count, updated_at)
+                   VALUES (CURRENT_DATE, $1, $2, $3, 1, now())
+                   ON CONFLICT (usage_day, provider_id, method) DO UPDATE SET
+                     units_spent = collector_holder_provider_usage.units_spent + EXCLUDED.units_spent,
+                     call_count = collector_holder_provider_usage.call_count + 1,
+                     updated_at = now()""",
+                provider.provider_id, method, method_cost,
+            )
+    total = used + cost
+    if cap > 0 and total >= cap * 0.5 and _holder_budget_warning_month.get(provider.kind) != month:
+        _holder_budget_warning_month[provider.kind] = month
+        LOG.warning(
+            "holders_budget_warning provider=%s kind=%s used=%s cap=%s percent=%s",
+            provider.provider_id, provider.kind, total, cap,
+            round(100 * total / cap, 1),
+        )
+    LOG.info(
+        "holders_usage provider=%s kind=%s sample_cost=%s month_used=%s cap=%s",
+        provider.provider_id, provider.kind, cost, total, cap,
+    )
+    return True
+
+
+async def observe_holder_sample_external(pool, session, mint: str,
+                                         owner_program: str, supply_raw: str) -> dict:
+    """Hot-set holder sample from Alchemy + Helius with dual agreement.
+
+    Exactly two configured providers are required: a missing key is a
+    named gap (``holder_provider_not_configured:<kind>``), never a
+    silent single-provider sample. Both samples are persisted with
+    their provider provenance even on disagreement; the verdict is
+    fail-closed (``partial``) unless :func:`holder_agreement` passes
+    and both samples are fresh (<=120 s).
+    """
+    configured = configured_holder_providers()
+    if len(configured) != 2:
+        failures = holder_provider_gap_reasons()
+        LOG.warning(
+            "holders_dual_unavailable mint=%s failures=%s", mint[:10], failures,
+        )
+        return {"status": "partial", "provider_count": 0, "failure_reasons": failures}
+    providers = [HolderProvider(pid, url, kind) for pid, url, kind in configured]
+    failures = []
+    for provider in providers:
+        if not await _charge_holder_budget(pool, provider):
+            failures.append({
+                "provider_id": provider.provider_id,
+                "reason": f"holders_monthly_cap_exhausted:{provider.kind}",
+            })
+    if failures:
+        return {"status": "partial", "provider_count": 0, "failure_reasons": failures}
+    result = await observe_holder_sample_with_quorum(
+        pool, session, providers, mint, owner_program, supply_raw,
+    )
+    if result.get("provider_count") == 2:
+        if result.get("status") == "available":
+            LOG.info(
+                "holders_dual_agreement mint=%s providers=%s slot_spread=%s top10=%s",
+                mint[:10], [p.provider_id for p in providers],
+                result.get("slot_spread"), result.get("top10_account_balance_pct"),
+            )
+        else:
+            LOG.warning(
+                "holders_dual_disagreement mint=%s providers=%s reason=%s slot_spread=%s",
+                mint[:10], [p.provider_id for p in providers],
+                result.get("disagreement_reason"), result.get("slot_spread"),
+            )
+    return result

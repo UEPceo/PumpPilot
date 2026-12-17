@@ -16,7 +16,13 @@ from datetime import date, datetime, timezone
 
 METHOD_GET_TRANSACTION = "getTransaction"
 METHOD_GET_SLOT = "getSlot"
-ALLOWED_METHODS = frozenset({METHOD_GET_TRANSACTION, METHOD_GET_SLOT})
+# Holder samples on provider C charge the same meter (migration 109).
+METHOD_GET_TOKEN_LARGEST_ACCOUNTS = "getTokenLargestAccounts"
+METHOD_GET_MULTIPLE_ACCOUNTS = "getMultipleAccounts"
+ALLOWED_METHODS = frozenset({
+    METHOD_GET_TRANSACTION, METHOD_GET_SLOT,
+    METHOD_GET_TOKEN_LARGEST_ACCOUNTS, METHOD_GET_MULTIPLE_ACCOUNTS,
+})
 
 
 async def record_cu(conn, *, method: str, cost: int, day: date | None = None) -> None:

@@ -92,3 +92,63 @@ def provider_pair_healthy(
     return set(healthy_provider_ids(
         feeds, provider_ids, now=now, max_age_seconds=max_age_seconds,
     )) == set(provider_ids)
+
+
+def configured_holder_providers(environ: Mapping[str, str] | None = None) -> tuple[tuple[str, str, str], ...]:
+    """External holder-sample providers: Alchemy (C) + Helius (D).
+
+    Returns ``((provider_id, http_url, kind), ...)`` for the providers that
+    are fully configured, in C-then-D order. ``kind`` is ``"alchemy"`` for
+    C and ``"helius"`` for D and selects the budget unit (CU vs credits).
+    Fail-closed per provider: missing/empty id, missing or non-HTTPS URL,
+    or an id colliding with the A/B pair or the other holder provider all
+    drop that provider. Callers must require exactly two entries; a single
+    configured provider is a named gap, never a silent fallback.
+    """
+    env = os.environ if environ is None else environ
+    pair_ids = set(configured_provider_ids(environ))
+    providers: list[tuple[str, str, str]] = []
+    seen: set[str] = set()
+    for suffix, kind in (("C", "alchemy"), ("D", "helius")):
+        provider_id = str(env.get(f"SOLANA_PROVIDER_{suffix}_ID", "")).strip()
+        http_url = str(env.get(f"SOLANA_PROVIDER_{suffix}_HTTP", "")).strip()
+        if not provider_id or not http_url or not http_url.startswith("https://"):
+            continue
+        if provider_id in pair_ids or provider_id in seen:
+            continue
+        seen.add(provider_id)
+        providers.append((provider_id, http_url, kind))
+    return tuple(providers)
+
+
+def configured_holder_provider_ids(environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Holder provider ids from ids alone (API service holds no RPC URLs).
+
+    The API only needs to know which persisted holder rows form the dual
+    sample; URLs/keys stay on the collector. Returns the C and D ids that
+    are set and do not collide with the A/B pair, C first.
+    """
+    env = os.environ if environ is None else environ
+    pair_ids = set(configured_provider_ids(environ))
+    ids: list[str] = []
+    for suffix in ("C", "D"):
+        provider_id = str(env.get(f"SOLANA_PROVIDER_{suffix}_ID", "")).strip()
+        if provider_id and provider_id not in pair_ids and provider_id not in ids:
+            ids.append(provider_id)
+    return tuple(ids)
+
+
+def holder_provider_gap_reasons(environ: Mapping[str, str] | None = None) -> list[dict]:
+    """Named gaps for holder providers that are not fully configured."""
+    env = os.environ if environ is None else environ
+    configured = {kind for _pid, _url, kind in configured_holder_providers(environ)}
+    reasons = []
+    for suffix, kind in (("C", "alchemy"), ("D", "helius")):
+        if kind in configured:
+            continue
+        provider_id = str(env.get(f"SOLANA_PROVIDER_{suffix}_ID", "")).strip() or kind
+        reasons.append({
+            "provider_id": provider_id,
+            "reason": f"holder_provider_not_configured:{kind}",
+        })
+    return reasons

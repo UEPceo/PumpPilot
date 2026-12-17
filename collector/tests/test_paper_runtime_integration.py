@@ -833,9 +833,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 [(mint, provider_a, 100, now), (mint, provider_b, 101, now)],
             )
             holder_accounts = [
-                {"token_account": "LargestTokenAccount111111111111111111111111",
+                {"token_account": f"LargestTokenAccount{index:02d}1111111111111111111111",
                  "owner": "HolderWallet11111111111111111111111111111",
-                 "amount_raw": "250000"}
+                 "amount_raw": "12500"}
+                for index in range(20)
             ]
             await conn.executemany(
                 """INSERT INTO collector_holder_sample_observations
@@ -843,9 +844,9 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     account_count,top10_account_balance_pct,mapped_owner_count,
                     mapped_account_count,owner_mapping_coverage_pct,accounts)
                    VALUES($1,$2,$3,$4,'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
-                          1000000,1,25.0,1,1,100.0,$5::jsonb)""",
-                [(mint, provider_a, 100, now, __import__("json").dumps(holder_accounts)),
-                 (mint, provider_b, 101, now, __import__("json").dumps(holder_accounts))],
+                          1000000,20,25.0,1,20,100.0,$5::jsonb)""",
+                [(mint, "alchemy", 100, now, __import__("json").dumps(holder_accounts)),
+                 (mint, "helius", 101, now, __import__("json").dumps(holder_accounts))],
             )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
@@ -855,6 +856,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": provider_a,
             "SOLANA_PROVIDER_B_ID": provider_b,
+            "SOLANA_PROVIDER_C_ID": "alchemy",
+            "SOLANA_PROVIDER_D_ID": "helius",
         }):
             response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(response.status, 200)

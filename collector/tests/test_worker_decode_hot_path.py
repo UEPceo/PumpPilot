@@ -2,7 +2,7 @@
 
 Regression tests for the brain batch-1 PR 4 (quorum mint/holder off the decode
 path). The decode worker used to run `observe_mint_with_quorum` (2x
-getAccountInfo) plus `observe_holder_sample_with_quorum` (2x
+getAccountInfo) plus `observe_holder_sample_external` (2x
 getTokenLargestAccounts + getMultipleAccounts per provider) inline for every
 `created` event: up to 8 RPC calls, ~6 s of pacing, on one of the two decode
 workers. Enrichment is now deferred: decode only enqueues the mint, a
@@ -165,7 +165,7 @@ class DecodeHotPathTests(unittest.IsolatedAsyncioTestCase):
                 "collector.worker.observe_mint_with_quorum", new=AsyncMock()
             ) as authority,
             patch(
-                "collector.worker.observe_holder_sample_with_quorum", new=AsyncMock()
+                "collector.worker.observe_holder_sample_external", new=AsyncMock()
             ) as holders,
         ):
             await decode_and_persist(
@@ -211,7 +211,7 @@ class DecodeHotPathTests(unittest.IsolatedAsyncioTestCase):
                 "collector.worker.observe_mint_with_quorum", new=AsyncMock()
             ) as authority,
             patch(
-                "collector.worker.observe_holder_sample_with_quorum", new=AsyncMock()
+                "collector.worker.observe_holder_sample_external", new=AsyncMock()
             ) as holders,
         ):
             await decode_and_persist(

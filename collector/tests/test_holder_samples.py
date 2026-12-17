@@ -193,3 +193,66 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HolderDualAgreementTests(unittest.TestCase):
+    def sample(self, slot=100, top10="79.0000", accounts=20, supply="1000000"):
+        return {
+            "slot": slot, "top10_account_balance_pct": top10,
+            "owner_program": TOKEN_PROGRAM, "supply_raw": supply,
+            "accounts": [
+                {"token_account": f"acct-{index}", "owner": "owner",
+                 "amount_raw": "1000"}
+                for index in range(accounts)
+            ],
+        }
+
+    def test_agreement_within_tolerance_reports_conservative_top10(self):
+        from collector.holder_samples import holder_agreement
+        verdict = holder_agreement(self.sample(), self.sample(slot=120, top10="79.4000"))
+        self.assertTrue(verdict["agreement"])
+        self.assertEqual(verdict["top10_account_balance_pct"], "79.4000")
+        self.assertEqual(verdict["slot_spread"], 20)
+
+    def test_disagreement_names_reason(self):
+        from collector.holder_samples import holder_agreement
+        verdict = holder_agreement(self.sample(), self.sample(top10="80.0000"))
+        self.assertFalse(verdict["agreement"])
+        self.assertIn("top10_tolerance", verdict["reason"])
+        verdict = holder_agreement(self.sample(), self.sample(slot=200))
+        self.assertIn("slot_spread", verdict["reason"])
+        verdict = holder_agreement(self.sample(), self.sample(supply="999"))
+        self.assertIn("supply", verdict["reason"])
+
+
+class HolderExternalConfigTests(unittest.IsolatedAsyncioTestCase):
+    async def test_missing_helius_key_is_named_gap_never_single_provider(self):
+        import os
+        from unittest.mock import patch as mock_patch
+        from collector.holder_samples import observe_holder_sample_external
+        env = {
+            "SOLANA_PROVIDER_A_ID": "publicnode",
+            "SOLANA_PROVIDER_B_ID": "solana-public",
+            "SOLANA_PROVIDER_C_ID": "alchemy",
+            "SOLANA_PROVIDER_C_HTTP": "https://example.invalid/v2/key",
+            "SOLANA_PROVIDER_D_ID": "helius",
+            "SOLANA_PROVIDER_D_HTTP": "",
+        }
+        with mock_patch.dict(os.environ, env, clear=False):
+            result = await observe_holder_sample_external(
+                object(), object(), "mint", TOKEN_PROGRAM, "1000",
+            )
+        self.assertEqual(result["status"], "partial")
+        self.assertEqual(result["provider_count"], 0)
+        self.assertEqual(
+            result["failure_reasons"],
+            [{"provider_id": "helius",
+              "reason": "holder_provider_not_configured:helius"}],
+        )
+
+    def test_sample_costs_and_caps(self):
+        from collector.holder_samples import holder_monthly_cap, holder_sample_cost
+        self.assertEqual(holder_sample_cost("alchemy"), 40)
+        self.assertEqual(holder_sample_cost("helius"), 2)
+        self.assertEqual(holder_monthly_cap("alchemy"), 3_000_000)
+        self.assertEqual(holder_monthly_cap("helius"), 200_000)

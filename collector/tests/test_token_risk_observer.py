@@ -23,7 +23,9 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         # (helius/chainstack) counted toward the quorum.
         self.assertIn("MIN(observed_at) AS authority_oldest_at", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("MIN(observed_at) AS oldest_at", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($3::text[])"), 2)
+        self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($3::text[])"), 1)
+        self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($4::text[])"), 1)
+        self.assertIn("r.priority=0 AND", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_mint_authority_observations", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_holder_sample_observations", TOKEN_RISK_CANDIDATE_SQL)
 
@@ -31,7 +33,7 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.worker.observe_mint_with_quorum", new=AsyncMock(return_value={
             "status": "partial", "provider_count": 1,
         })) as authority, patch(
-            "collector.worker.observe_holder_sample_with_quorum", new=AsyncMock()
+            "collector.worker.observe_holder_sample_external", new=AsyncMock()
         ) as holders:
             result = await observe_token_risk_for_mint(object(), object(), [], "mint")
         authority.assert_awaited_once()
@@ -39,16 +41,36 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["holder_status"], "blocked_by_authority_quorum")
 
     async def test_holder_sample_uses_verified_owner_program_and_supply(self):
-        pool, session, providers = object(), object(), ["a", "b"]
+        session, providers = object(), ["a", "b"]
+        conn = AsyncMock()
+        conn.fetchval = AsyncMock(return_value="awaiting_engine_input")
+        pool = unittest.mock.MagicMock()
+        pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+        pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
         with patch("collector.worker.observe_mint_with_quorum", new=AsyncMock(return_value={
             "status": "available", "owner_program": "token-program", "supply_raw": "1000",
         })), patch(
-            "collector.worker.observe_holder_sample_with_quorum",
+            "collector.worker.observe_holder_sample_external",
             new=AsyncMock(return_value={"status": "available"}),
         ) as holders:
             result = await observe_token_risk_for_mint(pool, session, providers, "mint")
-        holders.assert_awaited_once_with(pool, session, providers, "mint", "token-program", "1000")
+        holders.assert_awaited_once_with(pool, session, "mint", "token-program", "1000")
         self.assertEqual(result["holder_status"], "available")
+
+    async def test_holder_budget_reserved_for_hot_set(self):
+        conn = AsyncMock()
+        conn.fetchval = AsyncMock(return_value="awaiting_evidence")
+        pool = unittest.mock.MagicMock()
+        pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+        pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+        with patch("collector.worker.observe_mint_with_quorum", new=AsyncMock(return_value={
+            "status": "available", "owner_program": "token-program", "supply_raw": "1000",
+        })), patch(
+            "collector.worker.observe_holder_sample_external", new=AsyncMock(),
+        ) as holders:
+            result = await observe_token_risk_for_mint(pool, object(), ["a", "b"], "mint")
+        holders.assert_not_awaited()
+        self.assertEqual(result["holder_status"], "reserved_for_hot_set")
 
 
 if __name__ == "__main__":
@@ -70,7 +92,7 @@ class TokenRiskCadenceTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.worker.observe_mint_with_quorum", new=AsyncMock(return_value={
             "status": "available", "owner_program": "token-program", "supply_raw": "1000",
         })), patch(
-            "collector.worker.observe_holder_sample_with_quorum", new=AsyncMock(),
+            "collector.worker.observe_holder_sample_external", new=AsyncMock(),
         ) as holders:
             result = await observe_token_risk_for_mint(
                 object(), object(), ["a", "b"], "mint", include_holders=False,
