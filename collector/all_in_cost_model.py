@@ -250,6 +250,10 @@ def apply_all_in_attempt_costs(
     locked_map = {x.trade_id: x.rent_still_locked_lamports for x in totals}
     if set(cost_map) - set(gross_pnl_by_trade):
         raise AttemptCostError("costs_without_closed_trade_pnl")
+    # No silent zero: a closed trade without a complete attempt
+    # manifest has unknown failure cost, not zero failure cost.
+    if set(gross_pnl_by_trade) - set(cost_map):
+        raise AttemptCostError("closed_trade_attempt_manifest_missing")
     result = {}
     for trade_id, gross in gross_pnl_by_trade.items():
         realized_costs = cost_map.get(trade_id, 0)
@@ -263,3 +267,38 @@ def apply_all_in_attempt_costs(
             "net_after_realized_attempt_cost_lamports": gross - realized_costs,
         }
     return result
+
+
+def ex_ante_failure_cost_lamports(
+    *, base_fee_lamports: int, priority_fee_lamports: int,
+    jito_tip_lamports: int | None, failure_probability: float,
+    expected_attempts: float = 1.0,
+) -> int:
+    """Expected failure-cost component for entry cost (audit 2.3).
+
+    Unknown Jito tip is not zero: caller must pass an explicit policy
+    value. Probability/attempts are bounded; result is rounded up so
+    the estimate never understates by truncation.
+    """
+    import math
+    for name, value in (("base_fee", base_fee_lamports),
+                        ("priority_fee", priority_fee_lamports),
+                        ("jito_tip", jito_tip_lamports)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise AttemptCostError(f"ex_ante_{name}_unknown_or_invalid")
+    if not 0.0 <= failure_probability <= 1.0:
+        raise AttemptCostError("ex_ante_failure_probability_invalid")
+    if not 1.0 <= expected_attempts <= 10.0:
+        raise AttemptCostError("ex_ante_expected_attempts_invalid")
+    per_attempt = base_fee_lamports + priority_fee_lamports + jito_tip_lamports
+    return math.ceil(per_attempt * failure_probability * expected_attempts)
+
+
+def reconcile_closed_outcome(
+    *, trade_id: str, gross_pnl_lamports: int,
+    attempt_manifest: Iterable[dict[str, Any]],
+) -> dict[str, int | str]:
+    """ClosedTradeOutcome reconciliation with complete attempt manifest."""
+    applied = apply_all_in_attempt_costs(
+        {trade_id: gross_pnl_lamports}, attempt_manifest)[trade_id]
+    return {"trade_id": trade_id, **applied}
