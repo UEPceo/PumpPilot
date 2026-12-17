@@ -54,7 +54,15 @@ CACHE_TTL_MS = 10_000
 # None immediately, and a waiter that hits its deadline leaves the fetch
 # running in the background to populate the cache. Nothing is inferred;
 # a mint either has fresh quoted depth or it does not.
-MAX_LADDERS_IN_SYSTEM = 2
+# One ladder at a time: two concurrent ladders interleave legs at
+# ~4.2 s spacing, exceed DEPTH_BATCH_MAX_MS and abort after burning
+# turns without a ratio (2026-12-17 budget trace).
+MAX_LADDERS_IN_SYSTEM = 1
+# Re-fire throttle per mint+size: cache expiry alone re-fired a
+# 5-turn ladder every ~18-21 s/mint (~30 turns/min for hot=2,
+# saturating the 28.6/min keyless gateway). One ladder/min/mint
+# costs 10 turns/min and leaves room for route/entry turns.
+LADDER_MIN_REFIRE_SECONDS = 45.0
 LADDER_FETCH_TIMEOUT_SECONDS = 25.0
 DEFAULT_LADDER_WAIT_SECONDS = 12.0
 # 2026-12-17 follow-up: with the wait merely bounded by the envelope
@@ -82,6 +90,7 @@ _cache_lock = asyncio.Lock()
 _inflight: dict[tuple, asyncio.Task] = {}
 # key -> (mint, position_lamports, enqueued_monotonic, request_now_ms)
 _pending: dict[tuple, tuple[str, int, float, int]] = {}
+_last_ladder_started: dict[tuple, float] = {}
 _stats: dict[str, int] = {}
 
 
@@ -238,6 +247,7 @@ def _cached_ladder(key: tuple, now_ms: int) -> tuple[bool, list | None]:
 def _start_ladder_locked(key: tuple, mint: str, position_lamports: int, now_ms: int) -> asyncio.Task:
     """Create the fetch task; caller holds _cache_lock and checked admission."""
     _bump("admitted")
+    _last_ladder_started[key] = time.monotonic()
     task = asyncio.ensure_future(_run_ladder(key, mint, position_lamports, now_ms))
     _inflight[key] = task
     return task
@@ -336,6 +346,12 @@ async def quote_sell_depth_ladder(
             return payload
         task = _inflight.get(key)
         if task is None:
+            last_started = _last_ladder_started.get(key)
+            if last_started is not None and (
+                time.monotonic() - last_started < LADDER_MIN_REFIRE_SECONDS
+            ):
+                _bump("throttled")
+                return None
             if len(_inflight) >= MAX_LADDERS_IN_SYSTEM:
                 # Register bounded interest instead of dropping the mint:
                 # FIFO arrival order is candidate score order, and the

@@ -23,7 +23,7 @@ import asyncpg
 
 from .jupiter_gateway import (
     PRIORITY_BACKGROUND, PRIORITY_ENTRY, PRIORITY_ROUTE,
-    JupiterGateway, JupiterRateLimited,
+    JupiterGateway, JupiterGatewayError, JupiterRateLimited,
 )
 from .mint_authorities import (
     TOKEN_PROGRAM, fresh_authority_from_store, observe_mint_with_quorum,
@@ -510,6 +510,9 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
             cycle_started = time.monotonic()
             cycle_rate_limited = False
             cycle_failed = False
+            hot_failed = False
+            hot_seen = 0
+            background_done = 0
             rows = []
             try:
                 async with pool.acquire() as conn:
@@ -523,7 +526,20 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                     )
                 for row in rows:
                     mint = row["mint"]
-                    if _QUOTE_FAILURE_BACKOFF.get(mint, 0) > time.monotonic():
+                    is_hot = row["candidate_state"] == "awaiting_engine_input"
+                    if is_hot:
+                        hot_seen += 1
+                    elif background_done >= 1:
+                        # Background route quotes share the keyless
+                        # gateway with hot route/ladder turns; more
+                        # than one per cycle starves hot freshness
+                        # (2026-12-17 budget trace).
+                        continue
+                    # A mint that failed as background and was promoted
+                    # hot inside its 60 s backoff must not be skipped
+                    # for the whole minute; hot retries after ~15 s.
+                    backoff_until = _QUOTE_FAILURE_BACKOFF.get(mint, 0)
+                    if backoff_until > time.monotonic() + (45 if is_hot else 0):
                         continue
                     token_started = time.monotonic()
                     try:
@@ -533,8 +549,14 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         # shared background RPC budget (2026-12-17).
                         authority = await fresh_authority_from_store(
                             pool, mint, [p.provider_id for p in providers])
-                        if authority is None:
+                        if authority is None and is_hot:
                             authority = await observe_mint_with_quorum(pool, session, providers, mint)
+                        elif authority is None:
+                            # Background mints never spend RPC quorum
+                            # here; partial authority still yields a
+                            # partial (not missing) execution component.
+                            authority = {"status": "partial", "provider_count": 0,
+                                         "failure_reasons": []}
                         authority_ms = (time.monotonic() - stage_started) * 1000
                         stage_started = time.monotonic()
                         observation = await fetch_round_trip_quote(
@@ -548,6 +570,8 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         stage_started = time.monotonic()
                         quote_id = await persist_round_trip_quote(pool, observation)
                         persist_ms = (time.monotonic() - stage_started) * 1000
+                        if not is_hot:
+                            background_done += 1
                         LOG.info(
                             "jupiter_route_quote_completed mint=%s quote_id=%s authority_ms=%.1f "
                             "buy_sell_quote_ms=%.1f persist_ms=%.1f total_ms=%.1f",
@@ -561,12 +585,24 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         # continuing the batch only burns quota.
                         cycle_rate_limited = True
                         cycle_failed = True
+                        hot_failed = hot_failed or is_hot
                         break
+                    except JupiterGatewayError:
+                        # Global cooldown/timeout is not a mint failure:
+                        # no per-mint backoff, and background gateway
+                        # errors must not delay the next hot refresh.
+                        if is_hot:
+                            hot_failed = True
+                        LOG.debug("jupiter_route_quote_gateway mint=%s hot=%s",
+                                  mint[:10], is_hot)
                     except Exception as exc:
                         # 60 s, not 300: a 5 min backoff excluded a hot mint for
                         # its whole lease after one transient failure.
                         _QUOTE_FAILURE_BACKOFF[mint] = time.monotonic() + 60
-                        cycle_failed = True
+                        if is_hot:
+                            hot_failed = True
+                        else:
+                            background_done += 1
                         reason = str(exc).lower()
                         if "429" in reason or "rate_limit" in reason or "rate limited" in reason:
                             cycle_rate_limited = True
@@ -578,10 +614,17 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                 cycle_failed = True
                 LOG.warning("jupiter_route_quote_cycle_failed error=%s", type(exc).__name__)
             cycle_ms = (time.monotonic() - cycle_started) * 1000
-            next_delay = next_quote_poll_delay(
-                len(rows), BATCH_LIMIT, POLL_SECONDS, rate_limited=cycle_rate_limited,
-                cycle_failed=cycle_failed,
-            )
+            # The next hot refresh must not wait out a background
+            # failure: delay is decided by hot success (15 s) unless
+            # rate-limited. Without hot rows keep the old pacing.
+            if hot_seen and not hot_failed and not cycle_rate_limited:
+                next_delay = min(POLL_SECONDS, 15)
+            else:
+                next_delay = next_quote_poll_delay(
+                    len(rows), BATCH_LIMIT, POLL_SECONDS,
+                    rate_limited=cycle_rate_limited,
+                    cycle_failed=cycle_failed or hot_failed,
+                )
             LOG.info(
                 "jupiter_route_quote_cycle batch=%s batch_limit=%s rate_limited=%s "
                 "duration_ms=%.1f next_poll_seconds=%s",

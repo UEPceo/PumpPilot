@@ -255,6 +255,30 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
             or left["signatures"] != right["signatures"]):
         await _persist_coverage(pool, slot, provider_ids, False, "provider_block_disagreement")
         return
+    # Backfill raw rows a provider's websocket lost: dual-verified
+    # block identity proves the watched signature set, so creating
+    # the missing pending row only restores the decode work the
+    # notification would have created. Evidence requirements are
+    # unchanged: the row must still decode via dual-provider quorum
+    # before the slot can complete. Without this, one lost
+    # logsNotification condemned the slot (and every launch field
+    # gated on its coverage) permanently (2026-12-17).
+    if left["watched_pairs"]:
+        pairs = sorted(left["watched_pairs"])
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_raw_notifications
+                     (provider_id, signature, slot, program_id, raw_payload)
+                   SELECT p.provider_id, e.signature, $3, e.program_id,
+                          jsonb_build_object(
+                            'source', 'slot_coverage_getblock_backfill',
+                            'slot', $3)
+                   FROM unnest($1::text[], $2::text[]) AS e(signature, program_id)
+                   CROSS JOIN unnest($4::text[]) AS p(provider_id)
+                   ON CONFLICT (provider_id, signature, program_id) DO NOTHING""",
+                [pair[0] for pair in pairs], [pair[1] for pair in pairs],
+                slot, provider_ids,
+            )
     if not await _raw_pairs_terminal(pool, left["watched_pairs"], provider_ids):
         await _persist_coverage(pool, slot, provider_ids, False, "watched_notifications_not_terminal")
         return

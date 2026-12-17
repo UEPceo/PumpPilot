@@ -164,8 +164,9 @@ class JupiterGateway:
                                     " * interval '1 second'), updated_at=now(),"
                                     " grants_exit = grants_exit + ($2=0)::int,"
                                     " grants_entry = grants_entry + ($2=1)::int,"
-                                    " grants_ladder = grants_ladder + ($2=2)::int,"
-                                    " grants_background = grants_background + ($2=3)::int"
+                                    " grants_route = grants_route + ($2=2)::int,"
+                                    " grants_ladder = grants_ladder + ($2=3)::int,"
+                                    " grants_background = grants_background + ($2=4)::int"
                                     " WHERE id=1",
                                     interval, priority)
                                 await conn.execute(

@@ -165,3 +165,48 @@ Verificación esperada tras desplegar: hot `evidence_validated>0` y
 `strategy_evaluated>0` sostenidos, blockers pasando a gates de
 estrategia/demanda, intents creados/avanzados/reanudados sin freeze
 por quote transitoria, y `trades_opened>0` cuando un candidato pase.
+
+## Continuación parte 4 (tras #590, producción 17 dic ~14:15 CET)
+
+Producción con hot=2: `evidence_validated=0`, blockers
+`execution_readiness`/`incomplete_launch_behaviour_fields`/
+`incomplete_token_control_ownership_or_exit_risk_fields` 2/2,
+`ohlcv_history` 1/2. Causas trazadas campo a campo:
+
+1. **Bug CHECK gateway**: las clases de prioridad crecieron a cinco
+   (exit/entry/route/ladder/background = 0..4) pero la migración 102
+   dejó `CHECK (priority BETWEEN 0 AND 3)`: todo ticket background
+   reventaba con CheckViolation, fallaba el ciclo route-quote entero
+   y el poll pasaba siempre de 15 s a 60 s, dejando la quote hot sin
+   holgura contra su bound de 120 s. Contadores de grants además
+   desplazados una clase. Migración 105 + contadores corregidos.
+2. **Presupuesto Jupiter keyless** (28,6 turnos/min): route hot
+   4/min + ladder 1/min/mint 10/min + reserva entry cabe; el régimen
+   anterior (ladder re-disparada por cache ~30/min + background
+   route 5-10/min) ofrecía 41-45/min y las ladders concurrentes se
+   abortaban entre sí tras quemar turnos. Correcciones: máx. 1
+   ladder en sistema, throttle de re-disparo 45 s/mint, máx. 1 mint
+   background por ciclo route, autoridad background solo desde store
+   fresco, fallo background no retrasa el refresco hot, error de
+   gateway sin backoff por mint.
+3. **Slot coverage permanente**: `complete` exige fila raw terminal
+   de cada par watched en ambos proveedores, pero nadie creaba la
+   fila que un websocket perdió, y `pending` fuera de la ventana
+   retry de 900 s / `expired` / `decode_error` condenaban el slot.
+   Backfill de filas faltantes desde el getBlock dual ya verificado
+   (misma evidencia exigida: deben decodificar con quorum dual).
+4. **Hot imposible por score**: el router promovía mints con launch
+   `partial` (creator/created_slot/created_at NULL) cuyos campos de
+   behaviour exigen launch `complete` + slots cubiertos. Elegibilidad
+   hot ahora exige launch completo con slot y fecha.
+5. **Observabilidad**: log `hot_evidence_gaps` por mint hot con
+   componentes faltantes, campos tipados faltantes, edad de cada
+   componente y `missing_reason`, para nombrar el campo sin queries.
+
+Verificación esperada tras desplegar: `next_poll_seconds=15` en
+ciclos route con hot sano, gaps de quote hot <120 s sostenidos,
+`hot_evidence_gaps` nombrando el campo restante si lo hay, y hot
+`evidence_validated>0` sostenido cuando un mint completo reúna
+frescura simultánea. Palanca mínima si el grifo gratuito no basta:
+clave API gratuita de Jupiter (intervalo 1,1 s duplica turnos) —
+decisión del operador, no necesaria según el presupuesto anterior.
