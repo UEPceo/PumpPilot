@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 
 from collector.execution_venue import (
     CURVE_QUOTE_MAX_AGE_MS, SLIPPAGE_RESERVE_FRACTION,
-    curve_execution_data, curve_round_trip_cost_fraction,
+    curve_execution_data, curve_round_trip_cost_fraction, select_valid_curve_quote,
     curve_sell_depth_ratio,
 )
 from collector.pumpfun_curve_quotes import (
@@ -126,6 +126,19 @@ class CurveExecutionDataTests(unittest.TestCase):
             "execution_readiness.sell_quote_fresh",
             "execution_readiness.expected_gross_edge_fraction",
         ])
+
+    def test_select_valid_skips_priority_incomplete_newest_row(self):
+        incomplete = _row(observed_at=NOW - timedelta(seconds=5))
+        incomplete["net_quote_payload"] = _net_quote(priority_fee_provenance=None)
+        valid = _row(observed_at=NOW - timedelta(seconds=30))
+        row, data = select_valid_curve_quote(
+            [incomplete, valid], now=NOW, quorum_fields=_quorum())
+        self.assertIs(row, valid)
+        self.assertIsNotNone(data)
+        row, data = select_valid_curve_quote(
+            [incomplete], now=NOW, quorum_fields=_quorum())
+        self.assertIsNone(row)
+        self.assertIsNone(data)
 
     def test_cost_matches_jupiter_formula_components(self):
         net = _net_quote()
@@ -316,7 +329,7 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
         from pathlib import Path
         api_source = (
             Path(__file__).resolve().parents[1] / "api.py").read_text()
-        self.assertIn("curve_execution_data(", api_source)
+        self.assertIn("select_valid_curve_quote(", api_source)
         self.assertIn(
             "execution_venue != VENUE_PUMP_BONDING_CURVE", api_source)
         self.assertIn("paper-curve-round-trip-quote", api_source)

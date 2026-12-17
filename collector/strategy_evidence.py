@@ -435,6 +435,8 @@ def _related_wallets(evidence: dict, candidates: set[str]) -> set[str]:
         and isinstance(row.get("source"), str) and isinstance(row.get("destination"), str)
         and row.get("source") != row.get("destination")
     ]
+    excluded = {w for w in evidence.get("excluded_wallets") or [] if isinstance(w, str)}
+    links = [row for row in links if row["source"] not in excluded and row["destination"] not in excluded]
     sources = {row["source"] for row in links if row["destination"] == creator}
     related = {row["destination"] for row in links if row["source"] == creator}
     related |= {row["destination"] for row in links if row["source"] in sources}
@@ -484,7 +486,7 @@ def _funding_cluster(evidence: dict, concentration: dict | None) -> tuple[bool |
 
 
 def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool | None) -> float | None:
-    if detected is False:
+    if detected is not True:
         # Bound by total sold in the window: related sold cannot exceed
         # everything sold. Churn prevents a residual bound, not this one.
         created = evidence.get("created_at_ms"); now_ms = evidence.get("now_ms")
@@ -1597,6 +1599,7 @@ def build_evidence_input(
             "agreement": row.get("provider_agreement_count"),
         } for row in fetched.get("funding_links") or []],
         "funding_query_ok": bool(fetched.get("funding_query_ok")),
+        "excluded_wallets": [curve_quote.get("curve_address")] if isinstance(curve_quote, dict) else [],
         "graph_edges": [{
             "a": row.get("from_entity_id"),
             "b": row.get("to_entity_id"),
@@ -1636,8 +1639,10 @@ def _venue_sell_quote(route_quote, curve_quote, now_ms) -> dict:
     }
     if route_quote is not None:
         observed_ms = _ms(route_quote.get("observed_at"))
+        sell_out = _whole(route_quote.get("sell_out_amount_raw"))
         if (isinstance(now_ms, int) and isinstance(observed_ms, int)
-                and 0 <= now_ms - observed_ms <= QUOTE_FRESH_MS):
+                and 0 <= now_ms - observed_ms <= QUOTE_FRESH_MS
+                and sell_out is not None and sell_out > 0):
             return {
                 "sell_quote_out_raw": route_quote.get("sell_out_amount_raw"),
                 "sell_quote_impact_pct": route_quote.get("sell_price_impact_pct"),

@@ -88,3 +88,26 @@ expone `holder_gap_reason` cuando la muestra no está disponible.
    `token_snapshot.top10_holder_pct`.
 3. Sin clave Helius instalada: `holders_dual_unavailable` con
    `holder_provider_not_configured:helius` y ningún gasto Alchemy.
+
+## Rotación y 429 (17 dic, noche)
+
+Producción: `holders_dual_agreement=0` en 30 min. Alchemy no dio 429
+(`rate_limit_429_events=0`); el 429 es de Helius desde la IP de la VPS
+(la misma clave responde desde fuera) y el backoff por mint se atribuía
+mal a Alchemy en el log. El ritmo agregado no explica el 429; lo que sí
+hacía el código era lanzar los 2 mints hot en ráfaga y escalar cooldowns
+sin decaimiento, dejando muy pocos intentos conjuntos.
+
+- Token-risk rota **1 mint por ciclo de 40 s** (batch 1, periodo 40 s):
+  cada hot se refresca cada ~80 s, dentro de la frescura de 120 s, y
+  los largest por proveedor se escalonan en vez de salir en ráfaga.
+- Gate de scan por proveedor: un solo scan en vuelo y ≥20 s entre
+  largest del mismo proveedor (`HOLDERS_LARGEST_MIN_INTERVAL_SECONDS`).
+- Cooldown 429: 120/240 s con decaimiento del contador tras 30 min sin
+  fallos; backoff por mint con tope 120 s y atribución al proveedor real.
+- Ankr como proveedor D: registro de feed genérico `{kind}-holders` y
+  cap en compose; cambiar D a Ankr es solo env
+  (`SOLANA_PROVIDER_D_KIND=ankr` + URL con clave del operador). No es
+  imprescindible arquitectónicamente; sí operativamente si Helius sigue
+  429 desde la VPS tras la rotación, porque sin un D funcional no hay
+  acuerdo dual sin bajar el fail-closed.

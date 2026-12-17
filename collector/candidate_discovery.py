@@ -62,7 +62,7 @@ HOT_LEASE_MINUTES = 8
 # surviving a cycle. This queue cannot authorize an entry; Rust gates
 # still judge the real evidence.
 HOT_ROUTER_SQL = """WITH eligible AS (
-    SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,
+    SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
            CASE WHEN q.hot_since_at IS NOT NULL
                      AND q.hot_since_at >= now()-($2::int*interval '1 minute')
                 THEN 0 ELSE 1 END AS tier
@@ -79,6 +79,10 @@ HOT_ROUTER_SQL = """WITH eligible AS (
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (
              ORDER BY tier ASC,
+                      -- 5m window fields cannot close before created+5m;
+                      -- prefer mints old enough to validate (lease sticky
+                      -- members in tier 0 are unaffected).
+                      (CASE WHEN tier=1 AND created_at <= now()-interval '5 minutes' THEN 0 ELSE 1 END) ASC,
                       (CASE WHEN tier=0 THEN hot_since_at END) ASC NULLS LAST,
                       (CASE WHEN tier=1 THEN preselection_score END) DESC NULLS LAST,
                       last_seen_at DESC,mint ASC

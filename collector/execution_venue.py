@@ -398,3 +398,18 @@ def curve_sell_depth_ratio(row, position_lamports: int) -> float | None:
     if not passed:
         return 0.0
     return float(max(passed))
+
+
+def select_valid_curve_quote(rows, *, now: datetime, quorum_fields: dict):
+    """First (newest) curve row that passes full validation, or (None, None).
+
+    Selection must match validation: the newest persisted row can be
+    priority-incomplete (fee schedule complete, chain costs not) and
+    would otherwise mask an earlier fully valid row inside the 120 s
+    freshness window (production 2026-12-17, execution missing 1/2 hot).
+    """
+    for row in rows or []:
+        data = curve_execution_data(row, now=now, quorum_fields=quorum_fields)
+        if data is not None:
+            return row, data
+    return None, None
