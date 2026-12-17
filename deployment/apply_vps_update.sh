@@ -250,6 +250,15 @@ echo "Applying ordered migrations. Migration 052 builds its large index concurre
 echo "Rebuilding API, collector and PAPER runtime from main."
 "${COMPOSE[@]}" up -d --build --force-recreate api collector paper-runtime
 
+# The research daemon/worker pair lives in the research override and was
+# orphaned with a stale image by every deploy; recreate it from the same
+# main when its account is configured so intent execution/import code
+# matches the daemon that creates intents.
+if grep -q '^PAPER_RESEARCH_ACCOUNT_ID=..*' deployment/.env 2>/dev/null; then
+  echo "Recreating PAPER research daemon and localnet worker from main."
+  docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f deployment/docker-compose.research.yml --profile research --profile localnet up -d --build --force-recreate paper-runtime-research localnet-paper-worker-research
+fi
+
 # Explicit opt-in only. This worker broadcasts exclusively to its loopback
 # validator and still requires an unfrozen account plus a fresh signed intent.
 localnet_worker_enabled="$("${COMPOSE[@]}" --profile localnet config --format json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["services"]["localnet-paper-worker"]["environment"].get("PAPER_LOCALNET_WORKER_ENABLED","false")).lower())')"

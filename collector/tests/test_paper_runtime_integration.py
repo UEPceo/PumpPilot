@@ -921,7 +921,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """UPDATE collector_ohlcv_candles
-                   SET fetched_at=now()-interval '3 minutes'
+                   SET fetched_at=now()-interval '20 minutes'
                    WHERE token_mint=$1 AND timeframe_seconds=60""",
                 mint,
             )

@@ -1998,7 +1998,8 @@ fn process_candidate_preselection(
         );
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
-        let entry_candidate = paper_risk_budget_allowed && sizing_policy_allowed && pumpswap_localnet_intent_eligible(
+        let intent_creation_enabled = std::env::var("PAPER_LOCALNET_INTENT_CREATION_ENABLED").map(|v| v=="true"||v=="1").unwrap_or(false);
+        let entry_candidate = intent_creation_enabled && paper_risk_budget_allowed && sizing_policy_allowed && pumpswap_localnet_intent_eligible(
             &decision_json, &pumpswap_assessment_json,
         );
         // Strategy observations are not fills. Persist the final decision first,
@@ -2034,7 +2035,7 @@ fn process_candidate_preselection(
         // Pump curve is evaluated independently and remains a safe fallback
         // when PumpSwap economics or route identity do not pass. Prefer a
         // valid PumpSwap intent when both venues are independently eligible.
-        if paper_risk_budget_allowed && sizing_policy_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
+        if intent_creation_enabled && paper_risk_budget_allowed && sizing_policy_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
             match pump_curve_localnet_assessment(pumpfun_curve_quote, now_ms()) {
                 Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
                     client.record_localnet_candidate_intent(
@@ -3103,7 +3104,7 @@ mod tests {
             "pumpswap_quote_source_unverified"
         );
         assert_eq!(
-            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_001), now, true).reason,
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 120_001), now, true).reason,
             "pumpswap_quote_stale"
         );
         assert_eq!(
@@ -3111,7 +3112,7 @@ mod tests {
             "pumpswap_quote_observed_at_future"
         );
         // Exactly one refresh cycle old is still fresh route identity.
-        assert!(verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_000), now, true)
+        assert!(verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 120_000), now, true)
             .route_identity_verified);
     }
 

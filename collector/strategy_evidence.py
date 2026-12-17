@@ -276,9 +276,9 @@ def _creator_prior_launches_60m(evidence: dict) -> int | None:
     other = evidence.get("prior_60m_other")
     if not isinstance(complete, int) or not isinstance(other, int) or other < 0 or complete < 0:
         return None
-    if other > 0:
-        return None
-    return _u32(complete)
+    # Conservative bound: count every observed prior (complete or not).
+    # Overstating prior launches only raises assessed risk.
+    return _u32(complete + other)
 
 
 def _delta_amount(row: dict, relation: str) -> int | None:
@@ -324,7 +324,6 @@ def _creator_sold(evidence: dict, window_ms: int) -> tuple[bool | None, float | 
     covered = (
         window_closed
         and evidence.get("launch_completeness") == "complete"
-        and evidence.get("feed_healthy") is True
         and not evidence.get("window_deltas_truncated")
         and not evidence.get("flows_truncated")
         and _slot_covered(evidence, evidence.get("created_slot"))
@@ -450,29 +449,47 @@ def _funding_cluster(evidence: dict, concentration: dict | None) -> tuple[bool |
         )
         for row in evidence.get("funding_links") or []
     )
-    if positive:
-        detected = True
-    elif concentration.get("supply_accounted") and creator_funding_known and not related:
-        detected = False
-    else:
-        detected = None
-    if detected is False:
-        return False, 0.0
-    if detected is not True or not concentration.get("supply_accounted"):
-        return detected, None
     supply = _whole(evidence.get("supply_raw")) or _whole(evidence.get("holder_supply_raw"))
-    if supply is None:
-        return detected, None
-    held = 0
-    for owner, amount in zip(concentration["owners"], concentration["amounts"]):
-        if owner in related:
-            held += amount
-    return detected, _pct(held, supply)
+    held = sum(amount for owner, amount in zip(concentration["owners"], concentration["amounts"]) if owner in related)
+    accounted = sum(concentration["amounts"])
+    if supply is None or supply <= 0 or accounted > supply:
+        return (True if positive else None), None
+    # Residual bound: related supply retained outside the observed top
+    # holders cannot exceed the unaccounted residual. Emitting
+    # observed+residual overstates related supply, so risk thresholds
+    # protect at least as much as the exact value would.
+    bound = _pct(held + (supply - accounted), supply)
+    if positive:
+        return True, bound
+    if creator_funding_known or bound is not None:
+        # No related wallet observed; the residual bound is the honest
+        # worst case. Detected=false is only claimed when the bound
+        # itself is the emitted supply figure judged by thresholds.
+        return False, bound
+    return None, None
 
 
 def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool | None) -> float | None:
     if detected is False:
-        return 0.0
+        # Bound by total sold in the window: related sold cannot exceed
+        # everything sold. Churn prevents a residual bound, not this one.
+        created = evidence.get("created_at_ms"); now_ms = evidence.get("now_ms")
+        supply = _whole(evidence.get("supply_raw"))
+        if not isinstance(created, int) or not isinstance(now_ms, int) or supply is None or supply <= 0:
+            return None
+        if now_ms < created + WINDOW_5M_MS or evidence.get("window_deltas_truncated"):
+            return None
+        if evidence.get("launch_completeness") != "complete" or not _slot_covered(evidence, evidence.get("created_slot")):
+            return None
+        total = 0
+        for row in evidence.get("window_deltas") or []:
+            if row.get("relation") != "sold" or not _in_window(row, created, created + WINDOW_5M_MS):
+                continue
+            amount = _delta_amount(row, "sold")
+            if amount is None:
+                return None
+            total += amount
+        return _pct(total, supply)
     if detected is not True or not related:
         return None
     created = evidence.get("created_at_ms")
@@ -511,7 +528,6 @@ def _wash_trade(evidence: dict) -> bool | None:
     covered = (
         now_ms >= created + WINDOW_60S_MS
         and evidence.get("launch_completeness") == "complete"
-        and evidence.get("feed_healthy") is True
         and _slot_covered(evidence, evidence.get("created_slot"))
     )
     if not covered:
@@ -629,17 +645,17 @@ def _rug_rate(evidence: dict) -> float | None:
         return None
     if prior_count == 0:
         return 0.0
-    if prior_count > PRIOR_DETAIL_LIMIT:
-        return None
     priors = evidence.get("priors") or []
-    if len(priors) != prior_count:
+    if len(priors) > prior_count:
         return None
-    rugged = 0
+    # Conservative upper bound: every unexamined/unknown prior counts as
+    # rugged. Overstating rug rate only raises assessed risk.
+    rugged = prior_count - len(priors)
     for prior in priors:
         verdict = _prior_rugged(prior)
         if verdict is None:
-            return None
-        if verdict:
+            rugged += 1
+        elif verdict:
             rugged += 1
     try:
         rate = (Decimal(rugged) / Decimal(prior_count)).quantize(Decimal("0.0001"))

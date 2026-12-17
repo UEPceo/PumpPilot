@@ -21,7 +21,7 @@ from .rpc_rate_limit import record_provider_rate_limit, wait_for_provider_slot
 LOG = logging.getLogger("pumppilot.slot_coverage")
 POLL_SECONDS = max(30, int(os.getenv("COLLECTOR_SLOT_COVERAGE_POLL_SECONDS", "60")))
 BATCH_SIZE = max(1, min(4, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "2"))))
-LOOKBACK_MINUTES = max(5, min(60, int(os.getenv("COLLECTOR_SLOT_COVERAGE_LOOKBACK_MINUTES", "30"))))
+LOOKBACK_MINUTES = max(5, min(1440, int(os.getenv("COLLECTOR_SLOT_COVERAGE_LOOKBACK_MINUTES", "240"))))
 MAX_RESPONSE_BYTES = max(1, min(32, int(os.getenv("COLLECTOR_SLOT_COVERAGE_MAX_RESPONSE_MB", "8")))) * 1024 * 1024
 TERMINAL_STATUSES = ("decoded", "no_matching_instruction", "failed_transaction")
 
@@ -258,11 +258,14 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT DISTINCT created_slot
-                           FROM token_launches
-                           WHERE created_slot > 0
-                             AND created_at >= now() - ($1::int * interval '1 minute')
-                           ORDER BY created_slot DESC
+                        """SELECT l.created_slot FROM token_launches l
+                           LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
+                           WHERE l.created_slot > 0
+                             AND l.created_at >= now() - ($1::int * interval '1 minute')
+                           GROUP BY l.created_slot
+                           ORDER BY max(CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
+                                             WHEN c.candidate_state='awaiting_evidence' THEN 1 ELSE 2 END),
+                                    max(c.preselection_score) DESC NULLS LAST, l.created_slot DESC
                            LIMIT 12""",
                         LOOKBACK_MINUTES,
                     )

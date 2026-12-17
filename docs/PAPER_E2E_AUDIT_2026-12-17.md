@@ -64,3 +64,43 @@ together instead of fixing one layer at a time"). Funnel at audit start:
 - When a candidate passes: intent queued → claimed → journaled →
   imported; `trades_opened > 0`, calibration counters move once,
   learner receives the closed outcome.
+
+## Follow-up after #585 deploy (same day)
+
+Funnel moved to `missing_component-execution_readiness=20`,
+`incomplete_launch_behaviour_fields=20`, `ohlcv_history=19`,
+`token_control_and_ownership_risk=19`, `awaiting_engine_input=0`.
+Root causes were universe misalignment and measurement-impossibility
+proofs, not strategy gates:
+
+- Discovery's six-condition conjunction was practically unreachable
+  (complete launch never backfilled, 35 candles, 8 dual flows), so the
+  hot tier never fired. The router now promotes the top-8 scored
+  `awaiting_evidence` candidates to `awaiting_engine_input`; it still
+  cannot authorize an entry.
+- Route-quote producer only quoted `token_launches` mints while the
+  daemon evaluates queue mints; universes aligned, failures back off
+  5 minutes instead of head-of-line blocking.
+- Slot coverage was newest-launch-led with a 30-minute lookback, so a
+  candidate old enough for 35 candles had already left the window;
+  now queue-led with a 240-minute default lookback.
+- OHLCV: closed candles are immutable; freshness is now newest
+  `opened_at` ≤240 s plus fetch age ≤900 s, trimmed to the newest
+  contiguous suffix instead of rejecting on one historical gap.
+- Authority defaults in `.env.example` (batch 1/180 s) made a fresh
+  dual quorum mathematically impossible for more than one mint;
+  aligned to compose (2/60 s).
+- Completeness proofs that no real candidate could pass became
+  conservative bounds (value overstates risk, thresholds unchanged):
+  related supply ≤ observed + unaccounted residual; related sold ≤
+  total sold in window; prior launches count complete+partial;
+  rug rate counts unknown priors as rugged; historical creator/wash
+  proofs no longer require current feed health (slot coverage is the
+  historical proof). Wash false still requires perfect coverage.
+- Downstream: two daemons raced for the same mint and only the
+  research pair can complete, yet deploys never recreated it (stale
+  image). Intent creation is now gated
+  (`PAPER_LOCALNET_INTENT_CREATION_ENABLED`, default false, true only
+  in the research override), deploys recreate the research pair when
+  its account is configured, and PumpSwap quote age aligns to the
+  API's 120 s.
