@@ -110,7 +110,7 @@ def configured_holder_providers(environ: Mapping[str, str] | None = None) -> tup
     providers: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     d_kind = str(env.get("SOLANA_PROVIDER_D_KIND", "helius")).strip().lower()
-    if d_kind not in ("helius", "ankr"):
+    if d_kind not in ("helius", "ankr", "solanatracker"):
         d_kind = "helius"
     for suffix, kind in (("C", "alchemy"), ("D", d_kind)):
         provider_id = str(env.get(f"SOLANA_PROVIDER_{suffix}_ID", "")).strip()
@@ -147,7 +147,7 @@ def holder_provider_gap_reasons(environ: Mapping[str, str] | None = None) -> lis
     configured = {kind for _pid, _url, kind in configured_holder_providers(environ)}
     reasons = []
     d_kind = str(env.get("SOLANA_PROVIDER_D_KIND", "helius")).strip().lower()
-    if d_kind not in ("helius", "ankr"):
+    if d_kind not in ("helius", "ankr", "solanatracker"):
         d_kind = "helius"
     for suffix, kind in (("C", "alchemy"), ("D", d_kind)):
         if kind in configured:

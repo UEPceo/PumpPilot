@@ -250,12 +250,29 @@ class HolderExternalConfigTests(unittest.IsolatedAsyncioTestCase):
               "reason": "holder_provider_not_configured:helius"}],
         )
 
+    def test_solanatracker_kind_configures_provider_d(self):
+        from collector.provider_pair import configured_holder_providers
+        env = {
+            "SOLANA_PROVIDER_A_ID": "publicnode",
+            "SOLANA_PROVIDER_B_ID": "solana-public",
+            "SOLANA_PROVIDER_C_ID": "alchemy",
+            "SOLANA_PROVIDER_C_HTTP": "https://example.invalid/v2/key",
+            "SOLANA_PROVIDER_D_ID": "solanatracker",
+            "SOLANA_PROVIDER_D_KIND": "solanatracker",
+            "SOLANA_PROVIDER_D_HTTP": "https://example.invalid/rpc",
+        }
+        providers = configured_holder_providers(env)
+        self.assertEqual([kind for _pid, _url, kind in providers],
+                         ["alchemy", "solanatracker"])
+
     def test_sample_costs_and_caps(self):
         from collector.holder_samples import holder_monthly_cap, holder_sample_cost
         self.assertEqual(holder_sample_cost("alchemy"), 40)
         self.assertEqual(holder_sample_cost("helius"), 2)
+        self.assertEqual(holder_sample_cost("solanatracker"), 2)
         self.assertEqual(holder_monthly_cap("alchemy"), 3_000_000)
         self.assertEqual(holder_monthly_cap("helius"), 200_000)
+        self.assertEqual(holder_monthly_cap("solanatracker"), 400_000)
 
 
 class HolderDriftAndBackoffTests(unittest.IsolatedAsyncioTestCase):
