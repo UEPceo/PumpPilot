@@ -87,3 +87,29 @@ Production at verification time: `ready=true`,
   imported, `trades_opened>0`, calibration counters move once.
 
 CI retrigger: PostgreSQL integration failed once without annotations; verifying whether it reproduces.
+
+## Weakness program continuation (post-#587)
+
+Part 1 (#588, merge `07c5c794`): hot-set evidence cadence — slot
+coverage hot-first with batch 4 (12 hot slots in 3 min inside the
+5 min lease; the old 2/min needed 6 min and hot ordering was
+discarded by re-sorting), route-quote batch 10→6 so background turns
+stop starving hot refresh, daemon funnel split into `hot_funnel`
+vs all candidates — and the shared Jupiter gateway (migration 102):
+Postgres turn reservation across api/collector, priority
+exit > entry > ladder > background with aging, shared 429 cooldown
+honouring Retry-After, batch/ladder abort on 429, Jupiter env plumbed
+to api and collector.
+
+Part 2: durable exit intents (migration 103, state machine
+observed→exit_pending→submitted→filled_partial/filled→reconciled,
+idempotent create/advance, open-intent resume endpoint), attempt-cost
+manifest table, failure cost with no silent zero (closed trade
+without manifest is rejected), ex-ante failure-cost component, and
+the unified execution assessment enum with per-component origin
+(unknown mandatory ⇒ insufficient_evidence, no entry).
+
+Still plan, not implemented: Yellowstone fast lane (operator token
+decision), independent strategies and research hardening (need a
+closed cohort), holding via ExitEngine instead of instant localnet
+round trip (operator design decision).

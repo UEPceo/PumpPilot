@@ -3127,6 +3127,67 @@ async def internal_paper_exit_engine_state_update(request: web.Request) -> web.R
     return web.json_response({"persisted": True, "version": expected_version + 1})
 
 
+
+async def internal_paper_exit_intent_create(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    required = {"exit_intent_id", "account_id", "position_id", "mint",
+                "reason", "requested_fraction", "idempotency_key"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_exit_intent_fields")
+    from .exit_intents import create_exit_intent
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        fraction = Decimal(str(body["requested_fraction"]))
+        if not fraction.is_finite() or not Decimal(0) < fraction <= Decimal(1):
+            raise ValueError()
+        for key in ("exit_intent_id", "position_id", "mint", "reason", "idempotency_key"):
+            if not isinstance(body[key], str) or not 1 <= len(body[key]) <= 160:
+                raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_exit_intent_identity")
+    async with request.app[POOL_KEY].acquire() as conn:
+        row = await create_exit_intent(
+            conn, exit_intent_id=body["exit_intent_id"], account_id=account_id,
+            position_id=body["position_id"], mint=body["mint"],
+            reason=body["reason"], requested_fraction=fraction,
+            idempotency_key=body["idempotency_key"])
+    return web.json_response(_json_value(row))
+
+
+async def internal_paper_exit_intent_advance(request: web.Request) -> web.Response:
+    body = await _internal_json_body(request)
+    if not {"exit_intent_id", "target"} <= set(body) <= {
+            "exit_intent_id", "target", "filled_fraction", "error"}:
+        raise web.HTTPBadRequest(text="invalid_exit_intent_advance_fields")
+    from .exit_intents import ExitIntentError, advance_exit_intent
+    filled = None
+    if body.get("filled_fraction") is not None:
+        filled = Decimal(str(body["filled_fraction"]))
+        if not filled.is_finite() or not Decimal(0) <= filled <= Decimal(1):
+            raise web.HTTPBadRequest(text="invalid_exit_intent_filled_fraction")
+    async with request.app[POOL_KEY].acquire() as conn:
+        try:
+            row = await advance_exit_intent(
+                conn, exit_intent_id=body["exit_intent_id"],
+                target=body["target"], filled_fraction=filled,
+                error=body.get("error"))
+        except ExitIntentError as exc:
+            raise web.HTTPConflict(text=str(exc))
+    return web.json_response(_json_value(row))
+
+
+async def internal_paper_exit_intents_open(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_exit_intents_account")
+    from .exit_intents import open_exit_intents
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await open_exit_intents(conn, account_id)
+    return web.json_response({"exit_intents": _json_value(rows)})
+
 async def internal_paper_freeze(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     if set(body) != {"account_id", "reason"} or not isinstance(body["reason"], str):
@@ -5815,6 +5876,9 @@ def create_app(
     app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/exit-engine-state", internal_paper_exit_engine_state)
     app.router.add_post("/internal/v1/paper/exit-engine-state", internal_paper_exit_engine_state_update)
+    app.router.add_post("/internal/v1/paper/exit-intents", internal_paper_exit_intent_create)
+    app.router.add_post("/internal/v1/paper/exit-intents/advance", internal_paper_exit_intent_advance)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-intents/open", internal_paper_exit_intents_open)
     app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
     app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
     app.router.add_post("/internal/v1/live/kill-switch/engage", internal_live_kill_switch_engage)
