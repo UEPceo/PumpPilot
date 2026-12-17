@@ -125,6 +125,14 @@ def test_evidence_handler_parallel_bounded_and_timed() -> None:
     assert 'timings["sell_depth"]' in handler
     assert "EVIDENCE_ENVELOPE_BUDGET_SECONDS" in handler
     assert "wait_seconds=wait_seconds" in handler
+    # 2026-12-17: waiting the full budget per batch kept prefetch ~65 s;
+    # the ladder wait is capped short and background interest (FIFO =
+    # candidate score order) populates the cache for later cycles.
+    assert "LADDER_WAIT_CAP_SECONDS" in handler
+    sell_depth = (ROOT / "sell_depth.py").read_text(encoding="utf-8")
+    assert "LADDER_WAIT_CAP_SECONDS = 2.0" in sell_depth
+    assert "MAX_PENDING_INTEREST" in sell_depth
+    assert "sell_depth_ladder_stats" in sell_depth
     assert handler.index("quote_sell_depth_ladder") < handler.index(
         "strategy_input_evidence_slow"
     )

@@ -760,6 +760,95 @@ def test_ladder_admission_cap_returns_none_instead_of_queueing(monkeypatch):
     clear_depth_cache()
 
 
+def test_ladder_interest_queue_is_fifo_and_populates_cache(monkeypatch):
+    # 2026-12-17: waiting the full envelope budget per batch kept prefetch
+    # ~65 s/cycle. Mints beyond admission now register FIFO interest
+    # (arrival order = candidate score order) and the background fetch
+    # populates the cache; the envelope itself returns None immediately.
+    from collector.sell_depth import ladder_stats
+
+    clear_depth_cache()
+    release = {}
+    fetched = []
+
+    async def slow_ladder(mint, position_lamports):
+        fetched.append(mint)
+        await release["event"].wait()
+        return [{"multiple": 2, "successful": True, "age_ms": 0,
+                 "sell_impact_pct": "0.4", "buy_in_lamports": position_lamports,
+                 "sell_out_lamports": position_lamports}]
+
+    monkeypatch.setattr("collector.sell_depth._fetch_ladder", slow_ladder)
+
+    async def scenario():
+        release["event"] = asyncio.Event()
+        first = asyncio.ensure_future(quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 10_000, wait_seconds=0.05,
+        ))
+        second = asyncio.ensure_future(quote_sell_depth_ladder(
+            "mint-b", 50_000_000, 10_000, wait_seconds=0.05,
+        ))
+        assert await first is None
+        assert await second is None
+        # Admission full: interest queued in arrival (score) order.
+        assert await quote_sell_depth_ladder(
+            "mint-c", 50_000_000, 10_000, wait_seconds=5,
+        ) is None
+        assert await quote_sell_depth_ladder(
+            "mint-d", 50_000_000, 10_000, wait_seconds=5,
+        ) is None
+        assert ladder_stats()["queued"] == 2
+        release["event"].set()
+        await asyncio.sleep(0.1)
+        # Both queued mints were fetched in FIFO order after slots freed.
+        assert fetched == ["mint-a", "mint-b", "mint-c", "mint-d"]
+        cached = await quote_sell_depth_ladder(
+            "mint-c", 50_000_000, 10_500, wait_seconds=0.05,
+        )
+        assert cached is not None and cached[0]["multiple"] == 2
+        assert ladder_stats()["cache_hits"] >= 1
+
+    asyncio.run(scenario())
+    clear_depth_cache()
+
+
+def test_ladder_cache_anchored_at_completion_not_request(monkeypatch):
+    # A keyless ladder takes ~11 s; anchoring the cache entry at request
+    # time made it older than CACHE_TTL_MS on arrival, so background
+    # completion could never serve a later cycle. Completion anchoring
+    # keeps quote age exact: age_ms plus cache age, 15 s bound unchanged.
+    clear_depth_cache()
+
+    async def slow_ladder(mint, position_lamports):
+        await asyncio.sleep(0.2)
+        return [{"multiple": 1, "successful": True, "age_ms": 100,
+                 "sell_impact_pct": "0.4", "buy_in_lamports": position_lamports,
+                 "sell_out_lamports": position_lamports}]
+
+    monkeypatch.setattr("collector.sell_depth._fetch_ladder", slow_ladder)
+
+    async def scenario():
+        assert await quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 10_000, wait_seconds=0.01,
+        ) is None
+        await asyncio.sleep(0.3)
+        # 9 s after the request the entry is ~8.8 s old from completion:
+        # inside TTL, and the reported quote age stays truthful.
+        cached = await quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 19_000, wait_seconds=0.01,
+        )
+        assert cached is not None
+        assert 8_000 <= cached[0]["age_ms"] <= 10_000
+        # Beyond the 15 s freshness bound depth is missing again.
+        stale = await quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 30_000, wait_seconds=0.01,
+        )
+        assert stale is None
+
+    asyncio.run(scenario())
+    clear_depth_cache()
+
+
 # --- Fix #1: provider quorum + measured round-trip cost in execution_data ---
 # The API used to emit neither, so the Rust decoder's fail-closed fallbacks
 # blocked every candidate. These tests pin the fail-closed rules: only
