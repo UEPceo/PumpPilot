@@ -20,7 +20,12 @@ from .rpc_rate_limit import record_provider_rate_limit, wait_for_provider_slot
 
 LOG = logging.getLogger("pumppilot.slot_coverage")
 POLL_SECONDS = max(30, int(os.getenv("COLLECTOR_SLOT_COVERAGE_POLL_SECONDS", "60")))
-BATCH_SIZE = max(1, min(4, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "2"))))
+# Hot set is 4 mints x 3 launch-adjacent slots = 12 slots; at the old
+# 2 slots/min a full hot set needed 6 min > the 5 min hot lease, so
+# launch-behaviour fields could never complete for the whole set.
+# 4/min covers it in 3 min; getBlock is background-class RPC and the
+# scheduler still bounds total provider rate.
+BATCH_SIZE = max(1, min(8, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "4"))))
 LOOKBACK_MINUTES = max(5, min(1440, int(os.getenv("COLLECTOR_SLOT_COVERAGE_LOOKBACK_MINUTES", "240"))))
 MAX_RESPONSE_BYTES = max(1, min(32, int(os.getenv("COLLECTOR_SLOT_COVERAGE_MAX_RESPONSE_MB", "8")))) * 1024 * 1024
 TERMINAL_STATUSES = ("decoded", "no_matching_instruction", "failed_transaction")
@@ -35,22 +40,30 @@ def _key(value: Any) -> str | None:
 
 
 
-def prioritize_slots(slots: list[int], coverage_rows: list[dict]) -> list[int]:
-    """Visit uncovered slots first, then oldest incomplete/complete rows.
+def prioritize_slots(
+    slots: list[int], coverage_rows: list[dict],
+    hot_slots: set[int] | None = None,
+) -> list[int]:
+    """Hot-set slots first, then uncovered, then oldest incomplete/complete.
 
-    This prevents the newest two slots from monopolizing every polling cycle.
+    The SQL already ranks hot mints first, but reordering here by
+    uncovered/newest discarded that: hot launch slots (older, by
+    construction) starved behind every fresh launch. Within the hot
+    tier the uncovered-first rule still applies.
     """
     coverage = {int(row["slot"]): row for row in coverage_rows}
+    hot = hot_slots or set()
 
-    def order(slot: int) -> tuple[int, float, int]:
+    def order(slot: int) -> tuple[int, int, float, int]:
+        tier = 0 if slot in hot else 1
         row = coverage.get(slot)
         if row is None:
-            return (0, 0.0, -slot)
+            return (tier, 0, 0.0, -slot)
         seen = row.get("last_seen_at")
         seen_at = seen.timestamp() if seen is not None else 0.0
         if not row.get("complete"):
-            return (1, seen_at, -slot)
-        return (2, seen_at, -slot)
+            return (tier, 1, seen_at, -slot)
+        return (tier, 2, seen_at, -slot)
 
     return sorted(set(slots), key=order)
 
@@ -258,12 +271,15 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT l.created_slot FROM token_launches l
+                        """SELECT l.created_slot,
+                                  min(CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
+                                           WHEN c.candidate_state='awaiting_evidence' THEN 1 ELSE 2 END) AS priority
+                           FROM token_launches l
                            LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
                            WHERE l.created_slot > 0
                              AND l.created_at >= now() - ($1::int * interval '1 minute')
                            GROUP BY l.created_slot
-                           ORDER BY max(CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
+                           ORDER BY min(CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
                                              WHEN c.candidate_state='awaiting_evidence' THEN 1 ELSE 2 END),
                                     max(c.preselection_score) DESC NULLS LAST, l.created_slot DESC
                            LIMIT 12""",
@@ -274,6 +290,12 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
                     for row in rows for offset in (0, 1, 2)
                     if int(row["created_slot"]) > 0
                 }, reverse=True)
+                hot_slots = {
+                    int(row["created_slot"]) + offset
+                    for row in rows if int(row["priority"]) == 0
+                    for offset in (0, 1, 2)
+                    if int(row["created_slot"]) > 0
+                }
                 coverage_rows = []
                 if slots:
                     async with pool.acquire() as conn:
@@ -283,7 +305,7 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
                                WHERE slot = ANY($1::bigint[])""",
                             slots,
                         )]
-                slots = prioritize_slots(slots, coverage_rows)
+                slots = prioritize_slots(slots, coverage_rows, hot_slots)
                 processed = 0
                 for slot in slots:
                     if processed >= BATCH_SIZE:

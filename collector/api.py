@@ -2557,19 +2557,21 @@ async def internal_paper_position_exit_quote(request: web.Request) -> web.Respon
     if not classic_spl:
         raise web.HTTPConflict(text="position_exit_quote_transfer_fee_unverified")
 
-    from .jupiter_route_quotes import JUPITER_PAIR_LOCK, fetch_order_quote, wait_for_jupiter_request_turn
+    from .jupiter_gateway import PRIORITY_EXIT, JupiterGateway
+    from .jupiter_route_quotes import fetch_order_quote
     timeout = ClientTimeout(total=10)
     try:
-        async with JUPITER_PAIR_LOCK:
-            # Rate-limit before measuring freshness; count only the actual provider
-            # request and do not spend the exit quote's 3-second budget sleeping after it.
-            await wait_for_jupiter_request_turn()
-            quote_started_at = datetime.now(timezone.utc)
-            async with ClientSession(timeout=timeout) as session:
-                quote = await fetch_order_quote(
-                    session, mint, WRAPPED_SOL_MINT, str(token_amount_raw),
-                    throttle_after=False, pace_request=False,
-                )
+        # Exit quotes reserve the shared gateway at top priority; the
+        # wait stays outside the 3-second freshness budget.
+        gateway = JupiterGateway(request.app[POOL_KEY])
+        await gateway.acquire(PRIORITY_EXIT, "exit_quote")
+        quote_started_at = datetime.now(timezone.utc)
+        async with ClientSession(timeout=timeout) as session:
+            quote = await fetch_order_quote(
+                session, mint, WRAPPED_SOL_MINT, str(token_amount_raw),
+                throttle_after=False, pace_request=False,
+                gateway=gateway, priority=PRIORITY_EXIT, caller="exit_quote",
+            )
     except Exception as exc:
         raise web.HTTPBadGateway(text=f"position_exit_quote_unavailable:{type(exc).__name__}") from exc
     quote_age_ms = max(0, int((datetime.now(timezone.utc) - quote_started_at).total_seconds() * 1000))
@@ -2674,7 +2676,11 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
     try:
         timeout = ClientTimeout(total=10)
         async with ClientSession(timeout=timeout) as session:
-            observation = await fetch_round_trip_quote(session, mint, expected_size)
+            from .jupiter_gateway import PRIORITY_ENTRY, JupiterGateway
+            observation = await fetch_round_trip_quote(
+                session, mint, expected_size,
+                gateway=JupiterGateway(request.app[POOL_KEY]),
+                priority=PRIORITY_ENTRY)
         apply_mint_authority_assessment(observation, authority)
         quote_id = await persist_round_trip_quote(request.app[POOL_KEY], observation)
     except asyncio.CancelledError:
@@ -4419,8 +4425,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             ),
         )
         try:
+            from .jupiter_gateway import JupiterGateway
             sell_depth_quotes = await quote_sell_depth_ladder(
                 mint, position_lamports, now_ms, wait_seconds=wait_seconds,
+                gateway=JupiterGateway(request.app[POOL_KEY]),
             )
         except asyncio.CancelledError:
             raise
