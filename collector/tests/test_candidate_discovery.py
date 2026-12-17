@@ -280,15 +280,42 @@ class HotSetRouterTests(unittest.TestCase):
 
     def test_route_hot_candidates_passes_cap_and_lease(self):
         class FakeConnection:
+            def __init__(self):
+                self.calls = []
+
+            async def fetchrow(self, sql, *args):
+                self.calls.append(("fetchrow", sql, args))
+                return {
+                    "awaiting": 64, "eligible_complete": 0, "partial": 64,
+                    "partial_creator_slot_no_created_at": 0,
+                    "partial_missing_creator": 64,
+                    "partial_missing_slot": 64, "no_launch_row": 0,
+                    "candles_ge_35": 7, "candles_ge_35_complete": 0,
+                }
+
             async def execute(self, sql, *args):
+                self.calls.append(("execute", sql, args))
                 self.sql = sql
                 self.args = args
 
+            async def fetchval(self, sql, *args):
+                self.calls.append(("fetchval", sql, args))
+                return 0
+
         connection = FakeConnection()
         import asyncio
-        asyncio.run(route_hot_candidates(connection))
+        with self.assertLogs(
+            "pumppilot.candidate_discovery", level="INFO",
+        ) as logs:
+            asyncio.run(route_hot_candidates(connection))
         self.assertEqual(connection.sql, HOT_ROUTER_SQL)
         self.assertEqual(connection.args, (HOT_SET_MAX, HOT_LEASE_MINUTES))
+        # Eligibility funnel is logged even when eligible_complete=0.
+        self.assertTrue(any(
+            "hot_eligibility awaiting=64 eligible_complete=0" in line
+            and "hot_after=0" in line
+            for line in logs.output
+        ))
 
     def test_hot_lease_migration_adds_column_idempotently(self):
         from pathlib import Path
