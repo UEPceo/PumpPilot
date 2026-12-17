@@ -106,6 +106,7 @@ def clear_depth_cache() -> None:
     _cache.clear()
     _inflight.clear()
     _pending.clear()
+    _last_ladder_started.clear()
     _stats.clear()
 
 
