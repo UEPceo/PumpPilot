@@ -3430,22 +3430,48 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
             "configured_provider_pair_missing",
             started=True, started_at=_json_time(config["started_at"]),
         )
-    try:
-        counts = await fetch_calibration_counts(
-            conn, config["started_at"], provider_ids,
-            decoded_cap=int(config["required_decoded_events"]) + 1,
-            graph_cap=int(config["required_graph_edges"]) + 1,
-            curve_cap=int(config["required_curve_quotes"]) + 1,
-            market_cap=int(config["required_market_snapshots"]) + 1,
-            pool=pool,
-        )
-    except (asyncio.TimeoutError, asyncpg.QueryCanceledError):
-        counts = None
-    if counts is None:
-        return unavailable_calibration(
-            "calibration_counts_unavailable",
-            started=True, started_at=_json_time(config["started_at"]),
-        )
+    # Once calibration has completed, the duration and evidence counts are
+    # proven historical facts recorded by completed_at; re-proving them on
+    # every poll only burns the 3 s probe budget against live evidence
+    # traffic and made ready oscillate false under load (2026-12-17) even
+    # though nothing about the proof had changed. The live gate that must
+    # be re-evaluated every poll is dual-feed health, checked below.
+    # Counts are reported at their requirements: that is exactly what
+    # completion proved, never an estimate of current table contents.
+    if config["completed_at"] is not None:
+        counts = {
+            "decoded_events": int(config["required_decoded_events"]),
+            "graph_edges": int(config["required_graph_edges"]),
+            "curve_quotes": int(config["required_curve_quotes"]),
+            "market_snapshots": int(config["required_market_snapshots"]),
+        }
+    else:
+        counts_started = time.monotonic()
+        try:
+            counts = await fetch_calibration_counts(
+                conn, config["started_at"], provider_ids,
+                decoded_cap=int(config["required_decoded_events"]) + 1,
+                graph_cap=int(config["required_graph_edges"]) + 1,
+                curve_cap=int(config["required_curve_quotes"]) + 1,
+                market_cap=int(config["required_market_snapshots"]) + 1,
+                pool=pool,
+            )
+        except (asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+            LOG.warning(
+                "calibration_counts_unavailable error=%s elapsed_ms=%d",
+                type(exc).__name__,
+                int((time.monotonic() - counts_started) * 1000),
+            )
+            counts = None
+        if counts is None:
+            LOG.warning(
+                "calibration_counts_unprovable elapsed_ms=%d",
+                int((time.monotonic() - counts_started) * 1000),
+            )
+            return unavailable_calibration(
+                "calibration_counts_unavailable",
+                started=True, started_at=_json_time(config["started_at"]),
+            )
     provider_feeds = await conn.fetch(
         """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
            FROM collector_feeds
@@ -3475,6 +3501,11 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
     }
     ready = all(checks.values())
     reasons = [name for name, passed in checks.items() if not passed]
+    if not ready:
+        LOG.warning(
+            "learning_calibration_not_ready reasons=%s healthy_feeds=%d counts=%s",
+            ",".join(reasons), healthy_feeds, counts,
+        )
     if config["completed_at"] is not None:
         await conn.execute(
             "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
