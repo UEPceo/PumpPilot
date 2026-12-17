@@ -1033,3 +1033,25 @@ def test_execution_cost_none_when_quote_stale():
     fields = execution_quorum_and_costs(**inputs)
     assert fields["round_trip_cost_fraction"] is None
     assert fields["provider_count"] == 2
+
+
+def test_related_sold_bound_without_holders_and_curve_settlement_excluded(complete_evidence):
+    # No holder concentration: related supply/cluster stay unknown, but
+    # total sold in the closed 5m window bounds related sold.
+    no_holders = {**complete_evidence, "holder_accounts": None,
+                  "window_deltas": [{
+                      "actor": "anyone", "relation": "sold",
+                      "delta_complete": True, "token_delta": -50_000,
+                      "observed_at_ms": CREATED_MS + 120_000,
+                  }]}
+    fields = compute_strategy_evidence(no_holders)
+    assert fields["creator_funding_cluster_detected"] is None
+    assert fields["related_wallet_sold_supply_pct_5m"] == 5.0
+    # Curve settlement transfers are not funding links.
+    settled = {**complete_evidence, "excluded_wallets": ["curve-pda"],
+               "funding_links": [
+                   {"source": "curve-pda", "destination": "creator-wallet", "agreement": 2},
+                   {"source": "curve-pda", "destination": "h1", "agreement": 2},
+               ]}
+    fields = compute_strategy_evidence(settled)
+    assert fields["creator_funding_cluster_detected"] is False

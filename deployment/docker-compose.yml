@@ -240,6 +240,7 @@ services:
       SOLANA_PROVIDER_D_ID: ${SOLANA_PROVIDER_D_ID:-}
       SOLANA_PROVIDER_D_HTTP: ${SOLANA_PROVIDER_D_HTTP:-}
       SOLANA_PROVIDER_D_KIND: ${SOLANA_PROVIDER_D_KIND:-helius}
+      HOLDERS_ANKR_MONTHLY_CREDIT_CAP: ${HOLDERS_ANKR_MONTHLY_CREDIT_CAP:-100000000}
       HOLDERS_ALCHEMY_MONTHLY_CU_CAP: ${HOLDERS_ALCHEMY_MONTHLY_CU_CAP:-3000000}
       HOLDERS_HELIUS_MONTHLY_CREDIT_CAP: ${HOLDERS_HELIUS_MONTHLY_CREDIT_CAP:-200000}
       # Public Turnkey address only; no signer credentials are exposed to the collector.
@@ -307,8 +308,8 @@ services:
       # 2 mints/min x 3 background calls/provider fits the ~8/min
       # background share of the free RPC budget; score order keeps the
       # top ready candidates inside the 120 s adapter window.
-      TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-2}
-      TOKEN_RISK_REFRESH_SECONDS: ${TOKEN_RISK_REFRESH_SECONDS:-60}
+      TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-1}
+      TOKEN_RISK_REFRESH_SECONDS: ${TOKEN_RISK_REFRESH_SECONDS:-40}
       COLLECTOR_HTTP_TIMEOUT_SECONDS: "8"
     depends_on:
       migrate:

@@ -53,7 +53,7 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
             # P2-10: must stay above the 180 s shutdown grace, or `docker
             # stop` SIGKILLs the worker before the decode queue drains.
             "stop_grace_period: 200s",
-            "TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-2}",
+            "TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-1}",
             # Provider-B getBlock hydration stays opt-in and disabled by
             # default until staged VPS measurement.
             "COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED: ${COLLECTOR_PROVIDER_B_BLOCK_HYDRATION_ENABLED:-false}",

@@ -155,11 +155,19 @@ _HOLDER_MINT_BACKOFF_REASON: dict[str, str] = {}
 _HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS = 900
 _HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS = 3600
 _HOLDER_PROVIDER_RATE_LIMITED_BASE_SECONDS = 120
-_HOLDER_PROVIDER_RATE_LIMITED_MAX_SECONDS = 600
+_HOLDER_PROVIDER_RATE_LIMITED_MAX_SECONDS = 240
+_HOLDER_PROVIDER_FAILURE_DECAY_SECONDS = 1800
+_HOLDER_PROVIDER_LAST_FAILURE_AT: dict[str, float] = {}
+_HOLDER_SCAN_LOCKS: dict[str, asyncio.Lock] = {}
+_HOLDER_LARGEST_LAST_AT: dict[str, float] = {}
 
 
 def _record_holder_provider_forbidden(provider_id: str, *, rate_limited: bool = False,
                                       reason: str = "unknown", retry_after: float | None = None) -> None:
+    last_failure = _HOLDER_PROVIDER_LAST_FAILURE_AT.get(provider_id)
+    if last_failure is not None and time.monotonic() - last_failure > _HOLDER_PROVIDER_FAILURE_DECAY_SECONDS:
+        _HOLDER_PROVIDER_FORBIDDEN_FAILURES.pop(provider_id, None)
+    _HOLDER_PROVIDER_LAST_FAILURE_AT[provider_id] = time.monotonic()
     failures = min(_HOLDER_PROVIDER_FORBIDDEN_FAILURES.get(provider_id, 0) + 1, 3)
     _HOLDER_PROVIDER_FORBIDDEN_FAILURES[provider_id] = failures
     if rate_limited:
@@ -320,6 +328,22 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
 
 
 async def fetch_holder_sample(session, provider, mint: str, owner_program: str, supply_raw: str) -> dict:
+    # One scan in flight per provider: pacing grants are consumed before
+    # the HTTP connector is acquired, so two mints' scans could otherwise
+    # leave together and trip a concurrency limit on the largest method.
+    lock = _HOLDER_SCAN_LOCKS.setdefault(provider.provider_id, asyncio.Lock())
+    async with lock:
+        min_interval = max(0.0, float(os.getenv("HOLDERS_LARGEST_MIN_INTERVAL_SECONDS", "20")))
+        last = _HOLDER_LARGEST_LAST_AT.get(provider.provider_id)
+        if last is not None and min_interval > 0:
+            wait = min_interval - (time.monotonic() - last)
+            if wait > 0:
+                await asyncio.sleep(wait)
+        _HOLDER_LARGEST_LAST_AT[provider.provider_id] = time.monotonic()
+        return await _fetch_holder_sample_locked(session, provider, mint, owner_program, supply_raw)
+
+
+async def _fetch_holder_sample_locked(session, provider, mint: str, owner_program: str, supply_raw: str) -> dict:
     largest = await _rpc(session, provider, "getTokenLargestAccounts",
                          [mint, {"commitment": "confirmed"}])
     slot = largest["context"].get("slot")
@@ -538,9 +562,10 @@ async def observe_holder_sample_external(pool, session, mint: str,
     backoff_until = _HOLDER_MINT_BACKOFF_UNTIL.get(mint)
     if backoff_until is not None and now < backoff_until:
         reason = _HOLDER_MINT_BACKOFF_REASON.get(mint, "unknown")
+        backoff_provider, _, backoff_reason = reason.partition(":")
         return {"status": "partial", "provider_count": 0,
-                "failure_reasons": [{"provider_id": providers[0].provider_id,
-                                     "reason": f"holders_sample_backoff:{reason}"}]}
+                "failure_reasons": [{"provider_id": backoff_provider or providers[0].provider_id,
+                                     "reason": f"holders_sample_backoff:{backoff_reason or reason}"}]}
     # A provider in method cooldown cannot agree, so charging either
     # provider would burn budget with no possible progress.
     cooldown_failures = []
@@ -574,12 +599,12 @@ async def observe_holder_sample_external(pool, session, mint: str,
     else:
         failure_count = min(_HOLDER_MINT_BACKOFF_FAILURES.get(mint, 0) + 1, 4)
         _HOLDER_MINT_BACKOFF_FAILURES[mint] = failure_count
-        delay = min(300, 60 * (2 ** (failure_count - 1)))
+        delay = min(120, 60 * (2 ** (failure_count - 1)))
         _HOLDER_MINT_BACKOFF_UNTIL[mint] = time.monotonic() + delay
         reasons = result.get("failure_reasons") or []
         _HOLDER_MINT_BACKOFF_REASON[mint] = (
-            reasons[0].get("reason", "disagreement") if reasons
-            else (result.get("disagreement_reason") or "disagreement")
+            f"{reasons[0].get('provider_id', 'unknown')}:{reasons[0].get('reason', 'disagreement')}"
+            if reasons else (result.get("disagreement_reason") or "disagreement")
         )
         LOG.warning(
             "holders_sample_backoff mint=%s reason=%s delay_seconds=%s failures=%s",

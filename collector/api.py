@@ -48,7 +48,7 @@ from .strategy_evidence import (
 )
 from .execution_venue import (
     CURVE_QUOTE_SOURCE, VENUE_JUPITER, VENUE_PUMP_BONDING_CURVE,
-    curve_execution_data, curve_sell_depth_ratio,
+    curve_execution_data, select_valid_curve_quote, curve_sell_depth_ratio,
 )
 
 REFRESH_TTL_DAYS = 30
@@ -4120,7 +4120,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         # Latest dual-RPC bonding-curve quote: the execution producer
         # for pre-graduation mints Jupiter cannot route. Indexed by
         # pumpfun_curve_quotes_latest_idx (mint, observed_at DESC).
-        return await conn.fetchrow(
+        return await conn.fetch(
             """SELECT mint,curve_address,slot,virtual_token_reserves::text,
                       virtual_quote_reserves::text,real_token_reserves::text,
                       real_quote_reserves::text,token_total_supply::text,
@@ -4133,7 +4133,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND provider_quorum=TRUE AND fee_schedule_complete=TRUE
                  AND curve_complete=FALSE AND quote_mint IS NULL
                  AND net_quote_payload IS NOT NULL
-               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
+                 AND observed_at >= now() - interval '120 seconds'
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
         )
     async def _sec_feeds(conn):
         return await conn.fetch(
@@ -4183,7 +4184,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
 
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
-     holder_rows, cohort_rows, route_quote, curve_quote, feed_rows,
+     holder_rows, cohort_rows, route_quote, curve_quote_rows, feed_rows,
      account_risk) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
         _evidence_section(pool, slots, timings, "market", _sec_market),
@@ -4461,6 +4462,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         suffix_start = i - 1
     if ordered_candles:
         ordered_candles = ordered_candles[suffix_start:]
+    # Trim a stale-fetched prefix: one old fetch must not poison an
+    # otherwise fresh >=35 window (Rust rejects per-row fetch >900 s).
+    while len(ordered_candles) > 35 and (now - ordered_candles[0]["fetched_at"]).total_seconds() > 900:
+        ordered_candles = ordered_candles[1:]
     # Component provenance must describe when the source data was observed,
     # not when the newest candle interval opened: the newest fetch in the
     # window is when this candle set was last observed. Using the oldest
@@ -4560,13 +4565,22 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         max(0, int((now - route_quote["observed_at"]).total_seconds() * 1000))
         if route_quote is not None else None
     )
-    quote_is_fresh = route_quote is not None and quote_age_ms <= 120_000
+    quote_is_fresh = (
+        route_quote is not None and quote_age_ms <= 120_000
+        and bool(route_quote["network_fees_complete"])
+        and bool(route_quote["transfer_fee_complete"])
+        and str(route_quote["buy_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["buy_out_amount_raw"] or 0) > 0
+        and str(route_quote["sell_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["sell_out_amount_raw"] or 0) > 0
+    )
     graph_coverage_pct = (
         float(graph["provider_agreement_coverage_pct"])
         if graph is not None and int(graph["evidence_count"] or 0) > 0
         else None
     )
     execution_data = None
+    curve_quote = dict(curve_quote_rows[0]) if curve_quote_rows else None
     execution_venue = None
     execution_observed_at = None
     if quote_is_fresh:
@@ -4621,8 +4635,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         execution_venue = VENUE_JUPITER
         execution_observed_at = route_quote["observed_at"]
     else:
-        execution_data = curve_execution_data(
-            dict(curve_quote) if curve_quote is not None else None,
+        curve_quote, execution_data = select_valid_curve_quote(
+            [dict(row) for row in (curve_quote_rows or [])],
             now=now,
             quorum_fields=execution_quorum_and_costs(
                 feed_rows=feed_rows,

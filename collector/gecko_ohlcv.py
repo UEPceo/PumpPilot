@@ -268,7 +268,7 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                      GROUP BY p.mint,s.pair_address
                      UNION ALL
                      SELECT d.mint,s.pair_address,
-                            CASE WHEN d.action IN ('EnterPaper','EnterPaperResearch') THEN 1 ELSE 2 END,
+                            CASE WHEN d.action IN ('EnterPaper','EnterPaperResearch') THEN 2 ELSE 3 END,
                             max(d.observed_at) AS relevance
                      FROM paper_decisions d
                      JOIN LATERAL (
@@ -284,7 +284,7 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                        ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
                        LIMIT 1
                      ) s ON TRUE
-                     WHERE d.observed_at >= now()-interval '24 hours'
+                     WHERE d.observed_at >= now()-interval '30 minutes'
                      GROUP BY d.mint,s.pair_address,d.action
                      UNION ALL
                      -- Keep actively evaluated candidates' candle history fresh

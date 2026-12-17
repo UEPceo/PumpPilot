@@ -587,7 +587,7 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         cycle_failed = True
                         hot_failed = hot_failed or is_hot
                         break
-                    except JupiterGatewayError:
+                    except JupiterGatewayError as exc:
                         # Global cooldown/timeout is not a mint failure:
                         # no per-mint backoff, and background gateway
                         # errors must not delay the next hot refresh.
