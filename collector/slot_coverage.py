@@ -75,7 +75,8 @@ def prioritize_slots(
     return sorted(set(slots), key=order)
 
 
-def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
+def block_evidence(block: Any, program_ids: set[str],
+                   mint: str | None = None) -> dict | None:
     """Return canonical block identity and watched signature/program pairs."""
     if not isinstance(block, dict):
         return None
@@ -91,6 +92,7 @@ def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
 
     signatures: list[str] = []
     watched_pairs: set[tuple[str, str]] = set()
+    mint_pairs: set[tuple[str, str]] = set()
     for entry in transactions:
         if not isinstance(entry, dict):
             return None
@@ -128,6 +130,8 @@ def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
                     keys.update(key for key in (_key(item) for item in values) if key)
         for program_id in program_ids.intersection(keys):
             watched_pairs.add((signature, program_id))
+            if mint is not None and mint in keys:
+                mint_pairs.add((signature, program_id))
 
     if len(signatures) != len(set(signatures)):
         return None
@@ -136,6 +140,7 @@ def block_evidence(block: Any, program_ids: set[str]) -> dict | None:
         "parent_slot": parent_slot,
         "signatures": frozenset(signatures),
         "watched_pairs": frozenset(watched_pairs),
+        "mint_pairs": frozenset(mint_pairs),
     }
 
 
@@ -234,8 +239,40 @@ async def _persist_coverage(pool, slot: int, provider_ids: list[str],
         )
 
 
+async def _persist_mint_coverage(pool, mint: str, slot: int,
+                                 provider_ids: list[str], complete: bool,
+                                 gap_reason: str | None) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_mint_slot_coverage
+                 (mint, slot, observed_by, complete, first_seen_at,
+                  last_seen_at, gap_reason)
+               VALUES ($1,$2,$3,$4,now(),now(),$5)
+               ON CONFLICT(mint, slot) DO UPDATE SET
+                 observed_by=EXCLUDED.observed_by,
+                 complete=EXCLUDED.complete,
+                 last_seen_at=now(),
+                 gap_reason=EXCLUDED.gap_reason""",
+            mint, slot, provider_ids, complete, gap_reason,
+        )
+
+
 async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
-                     slot: int, program_ids: set[str]) -> None:
+                     slot: int, program_ids: set[str],
+                     mint: str | None = None) -> None:
+    """Verify one launch slot, optionally scoped to one mint.
+
+    Mint-scoped coverage is the reachable proof launch fields need:
+    dual getBlock agreement on block identity/signature set, plus every
+    watched transaction whose account keys touch the mint terminal from
+    both providers. Global coverage demanded every watched transaction
+    in the block terminal dual -- hundreds of unrelated Pump trades
+    against a ~32-40/min decode ceiling -- so it never completed once
+    (291/291 watched_notifications_not_terminal, 2026-12-17) and every
+    launch field gated on it stayed unknown. Mint-scoped pairs are
+    enumerable from the dual-verified block itself, so no mint-touching
+    transaction can hide: the negative proof is unchanged.
+    """
     provider_ids = [provider.provider_id for provider in providers]
     if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
         raise RuntimeError("slot_coverage_requires_two_independent_providers")
@@ -245,15 +282,22 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
     # must not erase a previously verified coverage record.
     if any(block is None for block in blocks):
         return
-    evidence = [block_evidence(block, program_ids) for block in blocks]
+    evidence = [block_evidence(block, program_ids, mint) for block in blocks]
+    persist = (
+        (lambda complete, reason: _persist_mint_coverage(
+            pool, mint, slot, provider_ids, complete, reason))
+        if mint is not None else
+        (lambda complete, reason: _persist_coverage(
+            pool, slot, provider_ids, complete, reason))
+    )
     if any(item is None for item in evidence):
-        await _persist_coverage(pool, slot, provider_ids, False, "block_shape_incomplete")
+        await persist(False, "block_shape_incomplete")
         return
     left, right = evidence
     if (left["blockhash"] != right["blockhash"]
             or left["parent_slot"] != right["parent_slot"]
             or left["signatures"] != right["signatures"]):
-        await _persist_coverage(pool, slot, provider_ids, False, "provider_block_disagreement")
+        await persist(False, "provider_block_disagreement")
         return
     # Backfill raw rows a provider's websocket lost: dual-verified
     # block identity proves the watched signature set, so creating
@@ -263,26 +307,28 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
     # before the slot can complete. Without this, one lost
     # logsNotification condemned the slot (and every launch field
     # gated on its coverage) permanently (2026-12-17).
-    if left["watched_pairs"]:
-        pairs = sorted(left["watched_pairs"])
+    pairs = sorted(left["mint_pairs"] if mint is not None else left["watched_pairs"])
+    if pairs:
         async with pool.acquire() as conn:
             await conn.execute(
                 """INSERT INTO collector_raw_notifications
                      (provider_id, signature, slot, program_id, raw_payload)
-                   SELECT p.provider_id, e.signature, $3, e.program_id,
+                   SELECT p.provider_id, e.signature, $3::bigint, e.program_id,
                           jsonb_build_object(
                             'source', 'slot_coverage_getblock_backfill',
-                            'slot', $3)
+                            'slot', $3::bigint)
                    FROM unnest($1::text[], $2::text[]) AS e(signature, program_id)
                    CROSS JOIN unnest($4::text[]) AS p(provider_id)
                    ON CONFLICT (provider_id, signature, program_id) DO NOTHING""",
                 [pair[0] for pair in pairs], [pair[1] for pair in pairs],
                 slot, provider_ids,
             )
-    if not await _raw_pairs_terminal(pool, left["watched_pairs"], provider_ids):
-        await _persist_coverage(pool, slot, provider_ids, False, "watched_notifications_not_terminal")
+    if not await _raw_pairs_terminal(pool, frozenset(pairs), provider_ids):
+        await persist(False, "watched_notifications_not_terminal")
         return
-    await _persist_coverage(pool, slot, provider_ids, True, None)
+    await persist(True, None)
+    LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s",
+             slot, (mint or "-")[:8], len(pairs))
 
 
 async def run_with_pool(pool, providers: list, registry: dict) -> None:
@@ -302,54 +348,40 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT l.created_slot,
-                                  min(CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
-                                           WHEN c.candidate_state='awaiting_evidence' THEN 1 ELSE 2 END) AS priority
-                           FROM token_launches l
-                           LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
-                           WHERE l.created_slot > 0
-                             AND l.created_at >= now() - ($1::int * interval '1 minute')
-                           GROUP BY l.created_slot
-                           ORDER BY min(CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
-                                             WHEN c.candidate_state='awaiting_evidence' THEN 1 ELSE 2 END),
-                                    max(c.preselection_score) DESC NULLS LAST, l.created_slot DESC
-                           LIMIT 12""",
-                        LOOKBACK_MINUTES,
+                        """SELECT c.mint, l.created_slot + o.offset AS slot,
+                                  CASE WHEN c.candidate_state='awaiting_engine_input'
+                                       THEN 0 ELSE 1 END AS priority,
+                                  cov.complete, cov.last_seen_at
+                           FROM paper_candidate_queue c
+                           JOIN token_launches l ON l.mint=c.mint
+                           CROSS JOIN (VALUES (0),(1),(2)) AS o(offset)
+                           LEFT JOIN collector_mint_slot_coverage cov
+                             ON cov.mint=c.mint
+                            AND cov.slot=l.created_slot + o.offset
+                           WHERE c.candidate_state IN
+                                   ('awaiting_engine_input','awaiting_evidence')
+                             AND l.completeness='complete'
+                             AND l.created_slot > 0
+                             AND (c.candidate_state='awaiting_engine_input'
+                                  OR l.created_at >= now()
+                                       - ($1::int * interval '1 minute'))
+                             AND COALESCE(cov.complete, FALSE) = FALSE
+                           ORDER BY priority,
+                                    cov.last_seen_at ASC NULLS FIRST,
+                                    c.preselection_score DESC NULLS LAST
+                           LIMIT $2""",
+                        LOOKBACK_MINUTES, BATCH_SIZE,
                     )
-                slots = sorted({
-                    int(row["created_slot"]) + offset
-                    for row in rows for offset in (0, 1, 2)
-                    if int(row["created_slot"]) > 0
-                }, reverse=True)
-                hot_slots = {
-                    int(row["created_slot"]) + offset
-                    for row in rows if int(row["priority"]) == 0
-                    for offset in (0, 1, 2)
-                    if int(row["created_slot"]) > 0
-                }
-                coverage_rows = []
-                if slots:
-                    async with pool.acquire() as conn:
-                        coverage_rows = [dict(row) for row in await conn.fetch(
-                            """SELECT slot, complete, last_seen_at
-                               FROM collector_slot_coverage
-                               WHERE slot = ANY($1::bigint[])""",
-                            slots,
-                        )]
-                slots = prioritize_slots(slots, coverage_rows, hot_slots)
-                # Complete coverage is historical: never re-cover it.
-                # Re-covering complete hot slots every cycle starved
-                # pre-warming the next cohort (2026-12-17).
-                complete_slots = {int(r["slot"]) for r in coverage_rows
-                                  if r.get("complete")}
-                slots = [slot for slot in slots if slot not in complete_slots]
-                processed = 0
-                for slot in slots:
-                    if processed >= BATCH_SIZE:
-                        break
-                    await cover_slot(pool, session, providers, slot, program_ids)
-                    processed += 1
+                for row in rows:
+                    await cover_slot(
+                        pool, session, providers, int(row["slot"]),
+                        program_ids, mint=row["mint"],
+                    )
                     await asyncio.sleep(0.5)
+                if rows:
+                    LOG.info("slot_coverage_cycle processed=%s hot=%s",
+                             len(rows),
+                             sum(1 for r in rows if int(r["priority"]) == 0))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

@@ -1652,7 +1652,16 @@ async def reprocess_pending(
                            -- fresh signature needs two, so claiming the pair first
                            -- recovers the most signal per slot without touching the
                            -- dual-provider requirement itself.
-                           ORDER BY CASE WHEN r.decode_status IN ('pending','transaction_unavailable')
+                           -- Mint launch-slot coverage pairs first: a handful
+                           -- of terminal decodes completes the negative proof
+                           -- every launch field waits on.
+                           ORDER BY CASE WHEN EXISTS (
+                                                SELECT 1 FROM collector_mint_slot_coverage cov
+                                                WHERE cov.slot=r.slot
+                                                  AND cov.complete=FALSE
+                                              )
+                                         THEN 0 ELSE 1 END,
+                                    CASE WHEN r.decode_status IN ('pending','transaction_unavailable')
                                               AND EXISTS (
                                                 SELECT 1 FROM collector_raw_notifications s
                                                 WHERE s.signature=r.signature

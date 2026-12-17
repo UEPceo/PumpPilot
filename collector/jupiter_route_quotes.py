@@ -593,8 +593,9 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         # errors must not delay the next hot refresh.
                         if is_hot:
                             hot_failed = True
-                        LOG.debug("jupiter_route_quote_gateway mint=%s hot=%s",
-                                  mint[:10], is_hot)
+                        LOG.warning(
+                            "jupiter_route_quote_gateway mint=%s hot=%s error=%s",
+                            mint[:10], is_hot, type(exc).__name__)
                     except Exception as exc:
                         # 60 s, not 300: a 5 min backoff excluded a hot mint for
                         # its whole lease after one transient failure.
@@ -606,8 +607,13 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         reason = str(exc).lower()
                         if "429" in reason or "rate_limit" in reason or "rate limited" in reason:
                             cycle_rate_limited = True
-                        LOG.debug("jupiter_route_quote_unavailable mint=%s error=%s",
-                                  mint[:10], type(exc).__name__)
+                        # Failures were debug-only while no route quote
+                        # persisted for a week; name the reason.
+                        LOG.warning(
+                            "jupiter_route_quote_unavailable mint=%s hot=%s "
+                            "error=%s reason=%s",
+                            mint[:10], is_hot, type(exc).__name__,
+                            str(exc)[:96])
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

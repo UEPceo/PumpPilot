@@ -11,6 +11,12 @@ import base64
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 MINT_BASE_SIZE = 82
+# Token-2022 pads every extensible account to the token-account length
+# (165) before the account-type byte, so mint TLV entries start at 166,
+# not right after the 82-byte base mint. Reading at 83 made every real
+# Pump mint (400+ bytes) "unparsed" and its controls permanently unknown
+# (2026-12-17 hot set).
+ACCOUNT_BASE_LENGTH = 165
 MINT_ACCOUNT_TYPE = 1
 
 # spl-token-2022 ExtensionType discriminants.
@@ -125,9 +131,15 @@ def parse_mint_extensions(owner_program: str, raw: bytes) -> dict:
         return _unknown()
     if len(raw) == MINT_BASE_SIZE:
         return _absent("token2022_no_extensions")
-    if raw[MINT_BASE_SIZE] != MINT_ACCOUNT_TYPE:
+    if len(raw) <= ACCOUNT_BASE_LENGTH:
         return _unknown()
-    extensions, ok = _walk_tlv(raw, MINT_BASE_SIZE + 1)
+    if raw[MINT_BASE_SIZE:ACCOUNT_BASE_LENGTH] != bytes(
+        ACCOUNT_BASE_LENGTH - MINT_BASE_SIZE
+    ):
+        return _unknown()
+    if raw[ACCOUNT_BASE_LENGTH] != MINT_ACCOUNT_TYPE:
+        return _unknown()
+    extensions, ok = _walk_tlv(raw, ACCOUNT_BASE_LENGTH + 1)
     if not ok:
         return _unknown()
     return _interpret(extensions)

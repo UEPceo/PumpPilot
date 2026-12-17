@@ -306,3 +306,40 @@ avanzando páginas cada poll sin `launch_repair_cycle_failed`,
 `launch_repair_attempt ... completeness_after=complete
 decode_status=decoded`, `hot_eligibility eligible_complete>0` y
 `hot_after>0`.
+
+## Parte 6: campos hot tras launch complete (2026-12-17 tarde)
+
+Con el set hot poblado (`eligible_complete=5`, `hot_after=2`), los
+campos faltantes tenían cuatro causas distintas, ninguna un gate de
+estrategia:
+
+1. **Token-2022 `unparsed` siempre**: el parser de extensiones leía el
+   account-type en el byte 82, pero Token-2022 rellena hasta 165 y el
+   TLV empieza en 166. Todo mint Pump real (400+ bytes) quedaba
+   `unparsed` y `permanent_delegate`/`transfer_hook_present`/
+   `default_frozen`/`non_transferable`/`transfer_fee_pct` eran
+   desconocidos para siempre. Corregido el offset con verificación de
+   padding a cero; los tests codificaban el layout erróneo.
+2. **Slot coverage global inalcanzable**: exigía terminal dual de
+   *todas* las transacciones vigiladas del bloque (cientos de trades
+   ajenos contra un techo decode de ~32-40/min): 291/291
+   `watched_notifications_not_terminal`, cero completas. Además el
+   backfill chocaba con `AmbiguousParameterError` (parámetro sin cast)
+   y el lookback de 240 min excluía mints hot antiguos. Nueva
+   cobertura **mint-scoped** (migración 108): acuerdo dual de
+   `getBlock` más terminal dual de solo las transacciones vigiladas
+   cuyas claves tocan el mint, enumerables desde el bloque
+   dual-verificado, así que ninguna transacción del mint puede
+   esconderse y la prueba negativa (creator no vendió, sin snipers,
+   sin wash) no se debilita. La cola decode prioriza esos pares.
+3. **Holders en cooldown largo**: un 403/429 de
+   `getTokenLargestAccounts` cegaba la evidencia 15-60 min contra una
+   frescura de 120 s. Cooldown 120-600 s y solo para ese método.
+4. **Route quotes invisibles**: ninguna quote persistida desde el
+   9 dic y los fallos eran `LOG.debug`. Ahora warning con motivo.
+
+Decisión de semántica: no se emiten cotas inventadas para estos
+campos; cada uno tiene productor real una vez corregidos offset,
+alcance y cooldown. La concentración de holders sigue incluyendo la
+vault de la curva (decisión del operador pendiente, sin tocar
+umbrales).

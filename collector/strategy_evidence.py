@@ -1283,8 +1283,12 @@ async def fetch_strategy_evidence_rows(
         if slots:
             fetched["slot_rows"] = [dict(row) for row in await _q("slot_rows", "fetch",
                 """SELECT slot, complete, observed_by FROM collector_slot_coverage
-                   WHERE slot = ANY($1::bigint[])""",
-                slots,
+                   WHERE slot = ANY($1::bigint[])
+                   UNION ALL
+                   SELECT slot, complete, observed_by
+                   FROM collector_mint_slot_coverage
+                   WHERE mint = $2 AND slot = ANY($1::bigint[])""",
+                slots, mint,
             )]
         if prior_mints:
             supplies = [dict(row) for row in await _q("prior_supplies", "fetch",
@@ -1480,7 +1484,10 @@ def build_evidence_input(
         observed = row.get("observed_by") or []
         if isinstance(observed, str):
             observed = [item.strip() for item in observed.strip("{}").split(",") if item.strip()]
-        slot_covered[int(row["slot"])] = bool(row.get("complete")) and providers.issubset(set(observed))
+        slot = int(row["slot"])
+        slot_covered[slot] = slot_covered.get(slot, False) or (
+            bool(row.get("complete")) and providers.issubset(set(observed))
+        )
     holder_accounts = None
     holder_supply = None
     if isinstance(holder_data, dict):
