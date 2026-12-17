@@ -35,6 +35,7 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "095_paper_decisions_account_time_index.sql": "idx_paper_decisions_account_observed",
     "099_market_snapshots_recent_pair_index.sql": "idx_market_snapshots_recent_pair",
     "100_ohlcv_candles_pair_covering_index.sql": "idx_ohlcv_candles_pair_covering",
+    "107_decoded_events_mint_slot_anchor_index.sql": "idx_decoded_events_mint_slot_anchor",
 }
 # DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
 # holding several drops cannot run as one multi-statement string either
