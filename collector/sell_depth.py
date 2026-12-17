@@ -15,6 +15,7 @@ displayed liquidity, and the result is never larger than a size that was quoted.
 from __future__ import annotations
 
 import asyncio
+import os
 import logging
 import time
 from decimal import Decimal, InvalidOperation, ROUND_DOWN
@@ -122,7 +123,16 @@ def intended_position_lamports(risk: dict | None) -> int | None:
         return None
     if current < 0 or max_exposure <= current:
         return None
-    size = min(equity * risk_fraction / stop, max_position, max_exposure - current)
+    # Probe depth at the size an entry would actually take: research
+    # sizing caps risk_fraction at 0.001 and the quote/notional size is
+    # PAPER_QUOTE_SIZE_SOL (0.03 default, calibration 30 trades/1 SOL).
+    # Probing the uncapped account formula measured depth against ~11x
+    # the real position and rejected candidates on ratio alone.
+    quote_cap = Decimal(os.getenv("PAPER_QUOTE_SIZE_SOL", "0.03"))
+    size = min(
+        equity * min(risk_fraction, Decimal("0.001")) / stop,
+        max_position, max_exposure - current, quote_cap,
+    )
     if size <= 0:
         return None
     lamports = int((size * Decimal(1_000_000_000)).to_integral_value(rounding=ROUND_DOWN))

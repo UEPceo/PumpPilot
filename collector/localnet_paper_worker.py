@@ -158,6 +158,11 @@ async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
         "--intent-id", str(intent["intent_id"]),
         "--route-fingerprint", intent["route_fingerprint_sha256"],
         "--round-trip-id", f"p0-{intent['intent_id'].hex}",
+        # Journaling is the worker's completion boundary. Waiting up to
+        # 180 s for the daemon import blocked the serial queue and let
+        # every other intent expire; the daemon imports asynchronously
+        # and the journaled pair stays available until it does.
+        "--execute-only",
     ]
     if intent["route_venue"] == "pumpswap":
         if not intent["pool_address"] or intent["bonding_curve_address"] is not None:
@@ -218,7 +223,7 @@ async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
         )
         return
     if (
-        result.get("status") != "P0_LOCALNET_LEDGER_ACCEPTED"
+        result.get("status") not in ("P0_LOCALNET_LEDGER_ACCEPTED", "P0_LOCALNET_BUY_SELL_JOURNALED")
         or result.get("intent_id") != str(intent["intent_id"])
         or result.get("account_id") != str(intent["account_id"])
         or result.get("mint") != intent["mint"]

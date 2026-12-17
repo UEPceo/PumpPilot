@@ -25,6 +25,7 @@ from .pump_fee_quote_integration import (
     fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
 )
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
+from .pumpswap_quotes import BASE_FEE_LAMPORTS_PER_SIGNATURE
 
 LOG = logging.getLogger("pumppilot.pumpfun_curve_quotes")
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -37,7 +38,7 @@ BATCH_LIMIT = max(1, min(30, int(os.getenv("PUMPFUN_CURVE_QUOTE_BATCH", "2"))))
 QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_REFRESH_SECONDS", "180")))
 QUOTE_RETRY_BASE_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_BASE_SECONDS", "300")))
 QUOTE_RETRY_MAX_SECONDS = max(QUOTE_RETRY_BASE_SECONDS, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_MAX_SECONDS", "1800")))
-QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPFUN_CURVE_QUOTE_SIZE_SOL", "0.1"))
+QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPFUN_CURVE_QUOTE_SIZE_SOL", "0.03"))
 MAX_RESPONSE_BYTES = 2_000_000
 
 
@@ -394,12 +395,13 @@ async def persist_quote(
                 try:
                     net_quote = quote_curve_net_round_trip(
                         state, quote_lamports, fee_evidence,
-                        buy_network_fee_lamports=None,
-                        sell_network_fee_lamports=None,
+                        buy_network_fee_lamports=BASE_FEE_LAMPORTS_PER_SIGNATURE,
+                        sell_network_fee_lamports=BASE_FEE_LAMPORTS_PER_SIGNATURE,
                         buy_priority_fee_lamports=priority_fee_lamports,
                         sell_priority_fee_lamports=priority_fee_lamports,
-                        buy_jito_tip_lamports=None,
-                        sell_jito_tip_lamports=None,
+                        # PAPER does not route Jito bundles: explicit zero.
+                        buy_jito_tip_lamports=0,
+                        sell_jito_tip_lamports=0,
                         priority_fee_provenance=priority_fee_provenance,
                         priority_fee_error=priority_fee_error,
                     )
@@ -562,7 +564,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                                     outcome = priority_error
                                 quote = quote_pumpswap_round_trip(
                                     snapshot, quote_lamports,
-                                    buy_network_fee_raw=None, sell_network_fee_raw=None,
+                                    buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE, sell_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
                                     buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                                     sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                                     buy_jito_tip_raw=0, sell_jito_tip_raw=0,

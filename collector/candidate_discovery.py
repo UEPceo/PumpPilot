@@ -102,9 +102,15 @@ def assess_candidate(row: dict) -> dict:
     except Exception:
         risk_valid = False
     blocked_reasons = []
-    if row.get("checkpoint_completeness") != "complete" or not risk_valid:
-        missing.append("complete_launch_risk_checkpoint")
-    else:
+    # Launch checkpoints are partial/censored by construction (milestone
+    # records with NULL risk fields, never promoted to complete), so
+    # requiring checkpoint_completeness='complete' plus checkpoint sell
+    # quote made awaiting_engine_input unreachable for every candidate and
+    # silently disabled every hot-tier refresh keyed on that state
+    # (2026-12-17 audit). Risk values still block when a producer supplies
+    # them; their absence is judged by the Rust rugpull gate on live
+    # holder/authority evidence, not by this router.
+    if risk_valid:
         creator_sold, related_sold, top1, top5, top10 = risk_values
         if creator_sold >= Decimal("3"):
             blocked_reasons.append("creator_distribution_detected")
@@ -116,22 +122,24 @@ def assess_candidate(row: dict) -> dict:
             missing.extend(blocked_reasons)
         else:
             score += 10
-    if row.get("sell_quote_available") is not True:
-        missing.append("executable_size_specific_sell_quote")
-    elif (row.get("sell_quote_age_ms") is None or row["sell_quote_age_ms"] > SELL_QUOTE_MAX_AGE_MS
+    if row.get("sell_quote_available") is True and (
+            row.get("sell_quote_age_ms") is None or row["sell_quote_age_ms"] > SELL_QUOTE_MAX_AGE_MS
           or row.get("sell_depth_to_position_ratio") is None
           or row["sell_depth_to_position_ratio"] < 2
           or row.get("sell_price_impact_pct") is None
           or row["sell_price_impact_pct"] > 5):
         missing.append("fresh_exit_quote_depth_and_impact")
-    else:
+    elif row.get("sell_quote_available") is True:
         score += 10
-    graph_age = row.get("graph_latest_event_age_ms")
+    # Graph evidence is cumulative; requiring its newest event <=120 s
+    # dropped quiet candidates from the hot tier exactly when their other
+    # evidence was being refreshed. The mint itself is recent (discovery
+    # lookback), and event recency is judged in Rust via
+    # latest_event_age_ms.
     try:
         graph_complete = (
             int(row.get("graph_edge_count") or 0) > 0
             and int(row.get("graph_evidence_count") or 0) > 0
-            and graph_age is not None and 0 <= int(graph_age) <= 120_000
         )
     except (TypeError, ValueError):
         graph_complete = False

@@ -733,6 +733,7 @@ fn process_local_validator_roundtrips(
     account_id: &str,
     book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime,
+    calibration_mode_enabled: bool,
 ) -> Result<usize, String> {
     let body = client.local_execution_evidence(account_id, 10)
         .map_err(|error| format!("local_execution_evidence_fetch:{error}"))?;
@@ -753,7 +754,7 @@ fn process_local_validator_roundtrips(
         // the evidence against its own signed snapshot clock, not wall-clock now;
         // otherwise valid historical provenance would expire while SELL is running.
         let snapshot_clock_ms = envelope.generated_at_ms;
-        let build = match adapt_collector_strategy_input_with_max_age(
+        let mut build = match adapt_collector_strategy_input_with_max_age(
             envelope, &pair.mint, snapshot_clock_ms, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS,
         ) {
             Ok(value) if value.missing_evidence.is_empty() => value,
@@ -770,10 +771,16 @@ fn process_local_validator_roundtrips(
         let regime = analyze_indicators(&build.input.candles)
             .map(|analysis| analysis.regime as u8).unwrap_or(0);
         let key = SetupKey { regime, setup: adaptive_setup_bucket(&build.input.candles) };
+        // Same exemptions as the candidate path: without them the import
+        // re-evaluation always failed stage 5 (no cohort edge) and the
+        // calibration counters never moved, so a journaled round trip
+        // could never become a PAPER position (2026-12-17 audit).
+        build.apply_learner_edge(runtime.learner_edge_for(key));
+        build.apply_calibration_mode(calibration_mode_enabled);
         let strategy_evidence = format!(
-            "{{\"decision_digest\":\"{}\",\"strategy_input_envelope\":{},\"buy_signature\":\"{}\",\"sell_signature\":\"{}\"}}",
+            "{{\"decision_digest\":\"{}\",\"strategy_input_envelope\":{},\"buy_signature\":\"{}\",\"sell_signature\":\"{}\",\"adaptive_edge\":{{\"regime\":{},\"setup\":{}}}}}",
             pair.decision_digest, pair.strategy_input_envelope,
-            pair.buy_signature, pair.sell_signature,
+            pair.buy_signature, pair.sell_signature, key.regime, key.setup,
         );
         match book.persist_validated_round_trip(
             runtime, &build.input, key, client, account_id,
@@ -1381,7 +1388,7 @@ fn process_candidate_preselection(
     let strategy_input_prefetch_ms = prefetch_started.elapsed().as_millis();
     let candidate_processing_started = Instant::now();
     let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
-        .unwrap_or_else(|_| "100000000".into()).parse()
+        .unwrap_or_else(|_| "30000000".into()).parse()
         .map_err(|_| "invalid_paper_quote_size_lamports")?;
     if quote_size_lamports == 0 { return Err("paper_quote_size_must_be_positive".into()); }
     let mut persisted = 0usize;
@@ -1492,15 +1499,24 @@ fn process_candidate_preselection(
                     // remaining rugpull blocker; the refreshed screen is judged on the
                     // real quote, and every other missing-evidence entry still forces
                     // WATCH. A failed fetch keeps the stored-quote screen, fail-closed.
-                    if pumppilot_engine::rugpull::fresh_sell_quote_could_unblock(&build.input.rugpull) {
+                    if pumppilot_engine::rugpull::fresh_sell_quote_could_unblock(&build.input.rugpull)
+                        || build.missing_evidence.iter().any(|entry|
+                            *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs")
+                    {
                         match client.paper_round_trip_quote(mint, quote_size_lamports, 3) {
                             Ok(quote) => {
                                 let received_at = Instant::now();
+                                let age_ms = quote_age_with_elapsed_ms(quote.age_ms, received_at);
                                 build.refresh_rugpull_sell_quote(
                                     quote.sell_output_lamports,
-                                    quote_age_with_elapsed_ms(quote.age_ms, received_at),
+                                    age_ms,
                                     quote.sell_price_impact_pct,
                                 );
+                                // Same fresh quote refreshes execution
+                                // freshness; previously only rugpull was
+                                // refreshed and execution kept judging the
+                                // stored poller quote against 3 s.
+                                build.refresh_execution_sell_quote(age_ms);
                             }
                             Err(_) => {
                                 eprintln!("paper_runtime_preselection_rugpull_quote_unavailable mint={}",
@@ -1706,22 +1722,45 @@ fn process_candidate_preselection(
                             build.input.account.max_exposure_sol
                                 - build.input.account.current_exposure_sol
                         ).max(0.0);
-                        let max_position_sol = decision.estimated_position_sol
-                            .min(build.input.account.max_position_sol)
-                            .min(available_exposure_sol)
-                            .min(quote_capacity_sol);
+                        // Research sizing must not cap by estimated_position_sol:
+                        // without a cohort the edge gate already shrank it
+                        // ~10x, so the cap made the fixed quote minimum
+                        // unreachable. The research risk cap below is the
+                        // binding constraint, as designed.
+                        let max_position_sol = if decision.action == pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                            || decision.research_mode
+                        {
+                            build.input.account.max_position_sol
+                                .min(available_exposure_sol)
+                                .min(quote_capacity_sol)
+                        } else {
+                            decision.estimated_position_sol
+                                .min(build.input.account.max_position_sol)
+                                .min(available_exposure_sol)
+                                .min(quote_capacity_sol)
+                        };
                         if decision.action == pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                             || decision.research_mode
                         {
                             // Research entries are explicit exploration, not validated
                             // edge. They still require a measured admissible quote and
                             // are capped by the same account risk budget and exact quote size.
-                            match pumpswap_cost_fraction {
+                            // Sizing needs a measured cost, not specifically
+                            // PumpSwap's: requiring it converted the decision
+                            // to Reject whenever PumpSwap was ineligible and
+                            // made the Pump curve fallback unreachable. The
+                            // evidence execution cost is the same measured
+                            // round-trip the strategy gate already validated.
+                            match pumpswap_cost_fraction
+                                .or(build.input.execution.round_trip_cost_fraction) {
                                 Some(all_in_cost) if all_in_cost.is_finite() && all_in_cost >= 0.0 => {
                                     let result = pumppilot_engine::sizing_policy::size_research_only(
                                         pumppilot_engine::sizing_policy::ResearchSizingInput {
                                             equity_sol: build.input.account.equity_sol,
-                                            risk_fraction: build.input.account.risk_fraction,
+                                            // Same cap the strategy applies; the account
+                                            // default (0.005) otherwise fails
+                                            // size_research_only input validation.
+                                            risk_fraction: build.input.account.risk_fraction.min(0.001),
                                             stop_loss_fraction: build.input.account.stop_distance_fraction,
                                             max_position_sol,
                                             minimum_notional_sol: quote_capacity_sol,
@@ -1759,7 +1798,8 @@ fn process_candidate_preselection(
                             }
                         } else {
                             let sizing = match (
-                                pumpswap_cost_fraction,
+                                pumpswap_cost_fraction
+                                    .or(build.input.execution.round_trip_cost_fraction),
                                 build.input.execution.expected_gross_edge_fraction,
                                 build.input.execution.minimum_net_edge_fraction,
                             ) {
@@ -1986,6 +2026,7 @@ fn process_candidate_preselection(
                     route_binding.quote_input_raw, &pumpswap_assessment_json,
                 ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
                 pumpswap_intent_queued = true;
+                decision_funnel.record_stage(FunnelStage::EntryAuthorized);
                 eprintln!("paper_runtime_localnet_intent_queued venue=pumpswap mint={} pool={} observation_id={}",
                     &mint[..mint.len().min(10)], route_binding.pool, observation_id);
             }
@@ -2000,6 +2041,7 @@ fn process_candidate_preselection(
                         account_id, mint, &observation_id, &source_envelope,
                         "pump", &curve, slot, observed_at_ms, quote_input, &assessment_json,
                     ).map_err(|error| format!("pump_curve_localnet_intent_persist:{error}"))?;
+                    decision_funnel.record_stage(FunnelStage::EntryAuthorized);
                     eprintln!("paper_runtime_localnet_intent_queued venue=pump mint={} curve={} observation_id={}",
                         &mint[..mint.len().min(10)], curve, observation_id);
                 }
@@ -2027,10 +2069,12 @@ fn process_candidate_preselection(
         cycle_funnel.snapshot_json(),
     );
     eprintln!(
-        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"entry_authorized\":false}}",
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"intents_queued\":{},\"entry_authorized\":{}}}",
         candidate_mints.len(), persisted, queue_fetch_ms, strategy_input_prefetch_ms,
         candidate_processing_started.elapsed().as_millis(), intake_started.elapsed().as_millis(),
         strategy_input_concurrency,
+        cycle_funnel.stage_count(FunnelStage::EntryAuthorized),
+        cycle_funnel.stage_count(FunnelStage::EntryAuthorized) > 0,
     );
     Ok((persisted, first_error))
 }
@@ -2619,7 +2663,7 @@ fn persist_and_apply_market_directives(
         if let Some((position, basis_points)) = reduction {
             if basis_points > 0 && !position.closed {
                 let quote_size_lamports: u64 = match env::var("PAPER_QUOTE_SIZE_LAMPORTS")
-                    .unwrap_or_else(|_| "100000000".into()).parse() {
+                    .unwrap_or_else(|_| "30000000".into()).parse() {
                     Ok(value) if value > 0 => value,
                     _ => {
                         eprintln!("paper_partial_exit_blocked=invalid_paper_quote_size_lamports position_id={}", position_id);
@@ -3924,7 +3968,8 @@ fn run() -> Result<(), String> {
             }
             let started = Instant::now();
             match process_candidate_preselection(
-                &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
+                &client, &account_id, &mut runtime,
+                calibration.ready && calibration.calibration_mode_enabled,
                 &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
                 Ok((count, error)) => println!("candidate_or_trade_event_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
@@ -4037,7 +4082,8 @@ fn run() -> Result<(), String> {
 
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(
-                &client, &account_id, &mut runtime, calibration.calibration_mode_enabled,
+                &client, &account_id, &mut runtime,
+                calibration.ready && calibration.calibration_mode_enabled,
                 &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
                 Ok((count, error)) => (count, error),
@@ -4054,6 +4100,7 @@ fn run() -> Result<(), String> {
         let (local_roundtrips_imported, local_roundtrip_error) =
             match process_local_validator_roundtrips(
                 &client, &account_id, &mut book, &mut runtime,
+                calibration.ready && calibration.calibration_mode_enabled,
             ) {
                 Ok(count) => {
                     if count > 0 {

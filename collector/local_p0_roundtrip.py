@@ -850,6 +850,10 @@ async def _run(args) -> dict:
             if args.execute_only:
                 return {
                     "status": "P0_LOCALNET_BUY_SELL_JOURNALED",
+                    "intent_id": args.intent_id,
+                    "pool_address": args.expected_pool if venue == "pumpswap" else None,
+                    "bonding_curve_address": args.expected_curve if venue == "pump" else None,
+                    "route_fingerprint_sha256": args.route_fingerprint,
                     "account_id": str(account_id), "round_trip_id": round_trip_id,
                     "venue": venue, "mint": mint, "journal_status": "both_finalized_and_reconciled",
                     "buy_signature": execution["buy"].get("transaction_signature"),

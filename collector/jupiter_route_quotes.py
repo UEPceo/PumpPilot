@@ -29,7 +29,7 @@ SOL_MINT = "So11111111111111111111111111111111111111112"
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 QUOTEABLE_LAUNCH_PROGRAM_IDS = (PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID)
-QUOTE_SIZE_SOL = Decimal(os.getenv("JUPITER_QUOTE_SIZE_SOL", "0.1"))
+QUOTE_SIZE_SOL = Decimal(os.getenv("JUPITER_QUOTE_SIZE_SOL", "0.03"))
 POLL_SECONDS = max(15, int(os.getenv("JUPITER_QUOTE_POLL_SECONDS", "60")))
 BATCH_LIMIT = max(1, min(25, int(os.getenv("JUPITER_QUOTE_BATCH", "10"))))
 KEYLESS_INTERVAL_SECONDS = 2.1
@@ -312,7 +312,6 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
         # Reserve pacing before observed_at so any due wait stays outside
         # the quote-age budget; no wait is inserted when none is due.
         await wait_for_jupiter_request_turn()
-        observed_at = datetime.now(timezone.utc)
         buy = await fetch_order_quote(
             session, SOL_MINT, mint, str(quote_size_lamports), taker=taker,
             pace_request=False,
@@ -321,6 +320,11 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
             session, mint, SOL_MINT, buy["out_amount"],
             taker=taker, throttle_after=False,
         )
+        # Freshness gates judge exitability, so age is measured from the
+        # sell leg response. Timestamping at buy start made every keyless
+        # pair older than the 1.5 s rugpull gate by construction (2.1 s
+        # pacing between legs), regardless of how fresh the sell quote was.
+        observed_at = datetime.now(timezone.utc)
     sell_out = int(sell["out_amount"])
     round_trip_return = (Decimal(sell_out) / Decimal(quote_size_lamports) - 1) * Decimal(100)
     network_fee_fields = ("signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports")
@@ -433,14 +437,24 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
+                        # Hot tier first, same rule as OHLCV/snapshot: the
+                        # adapter needs a route quote <=120 s old, but
+                        # selection was newest-launch-first across every
+                        # launch, so ready candidates rarely held a fresh
+                        # quote in the same cycle as their other evidence.
                         """SELECT l.mint FROM token_launches l
+                           LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
                            WHERE l.completeness<>'invalid' AND l.program_id=ANY($2::text[])
                              AND NOT EXISTS (
                                SELECT 1 FROM collector_jupiter_route_quotes q
                                WHERE q.mint=l.mint
                                  AND q.observed_at > now()-interval '30 seconds'
                              )
-                           ORDER BY l.created_record_at DESC LIMIT $1""",
+                           ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
+                                         WHEN c.candidate_state='awaiting_evidence' THEN 1
+                                         ELSE 2 END,
+                                    c.preselection_score DESC NULLS LAST,
+                                    l.created_record_at DESC LIMIT $1""",
                         BATCH_LIMIT, list(QUOTEABLE_LAUNCH_PROGRAM_IDS),
                     )
                 for row in rows:

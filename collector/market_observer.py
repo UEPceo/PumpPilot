@@ -120,7 +120,7 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
             rows = await conn.fetch(
                 """WITH candidate_sources AS (
-                     SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 0 AS priority
+                     SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score
                      FROM paper_strategy_observations o
                      WHERE o.observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '62 minutes')*1000)::BIGINT
                        AND EXISTS (
@@ -135,28 +135,45 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                        )
                      GROUP BY o.mint
                      UNION ALL
-                     SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 1 AS priority
+                     SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 3 AS priority, 0 AS score
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
                        AND COALESCE(e.observed_at,e.received_at) >= now()-interval '62 minutes'
                        AND COALESCE(e.observed_at,e.received_at) <= now()
                      GROUP BY e.mint
                      UNION ALL
-                     SELECT q.mint, max(q.last_seen_at) AS last_seen, 2 AS priority
+                     SELECT q.mint, max(q.last_seen_at) AS last_seen,
+                            -- Hot tier first, same rule as OHLCV (#584): the
+                            -- Rust adapter rejects token_snapshot older than
+                            -- 120 s, but queue candidates used to rank behind
+                            -- shadow observations and every decoded mint, so
+                            -- ready candidates starved past the window
+                            -- (2026-12-17 funnel: stale token_snapshot 6-7/20).
+                            CASE WHEN q.candidate_state='awaiting_engine_input' THEN 0
+                                 WHEN q.candidate_state='awaiting_evidence' THEN 1
+                                 ELSE 4 END AS priority,
+                            max(q.preselection_score) AS score
                      FROM paper_candidate_queue q
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
                        AND q.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
-                     GROUP BY q.mint
+                     GROUP BY q.mint, q.candidate_state
                    ),
                    candidates AS (
-                     SELECT mint,min(priority) AS priority,max(last_seen) AS last_seen
+                     SELECT mint,min(priority) AS priority,max(last_seen) AS last_seen,max(score) AS score
                      FROM candidate_sources GROUP BY mint
                    )
                    SELECT c.mint FROM candidates c
                    LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
                    WHERE p.last_polled_at IS NULL
-                      OR p.last_polled_at < now() - ($1::int * interval '1 second')
-                   ORDER BY c.last_seen DESC,c.priority ASC,p.last_polled_at ASC NULLS FIRST
+                      -- Hot tier due every 2 s: strategy rejects
+                      -- source_lag_ms > 2000, so a 30 s refresh made only
+                      -- ~7% of evaluations pass that gate by luck. DexScreener
+                      -- batch is 30 mints per request, so the hot set costs
+                      -- one request per poll interval.
+                      OR p.last_polled_at < now() - (
+                           CASE WHEN c.priority=0 THEN 2 ELSE $1::int END
+                           * interval '1 second')
+                   ORDER BY c.priority ASC,c.score DESC,c.last_seen DESC,p.last_polled_at ASC NULLS FIRST
                    LIMIT $2""",
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
             )

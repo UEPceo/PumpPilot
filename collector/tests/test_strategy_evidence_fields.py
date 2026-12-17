@@ -501,8 +501,9 @@ def test_intended_position_uses_account_risk_and_stays_unknown_without_it():
         "equity_sol": "10", "risk_fraction": "0.005", "stop_distance_fraction": "0.15",
         "max_position_sol": "1", "current_exposure_sol": "0.2", "max_exposure_sol": "0.5",
     })
-    # 10 * 0.005 / 0.15 = 0.333..., capped by 0.3 SOL of exposure room.
-    assert lamports == 300_000_000
+    # Research caps risk at 0.001 and the quote size at 0.03 SOL, so depth
+    # is probed at the notional an entry would actually take.
+    assert lamports == 30_000_000
     assert intended_position_lamports(None) is None
     assert intended_position_lamports({"equity_sol": "0", "risk_fraction": "0.01",
                                        "stop_distance_fraction": "0.1", "max_position_sol": "1",
