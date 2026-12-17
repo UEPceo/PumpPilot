@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 from collector.candidate_discovery import HOT_ELIGIBILITY_COUNTS_SQL
-from collector.worker import Provider, _oldest_mint_signature
+from collector.worker import Provider, _page_mint_signatures
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -67,9 +67,10 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
             "collector.worker._wait_for_provider_slot",
             new=AsyncMock(return_value=None),
         ):
-            oldest = await _oldest_mint_signature(
-                session, _provider(), "Mint111")
-        self.assertEqual(oldest, ("create1", 800))
+            progress = await _page_mint_signatures(
+                session, _provider(), "Mint111", before=None, oldest=None)
+        self.assertEqual(progress["status"], "origin_reached")
+        self.assertEqual(progress["oldest"], ("create1", 800))
         self.assertEqual(
             session.requests[1]["params"][1]["before"], "sig999")
 
@@ -84,23 +85,41 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
             "collector.worker._wait_for_provider_slot",
             new=AsyncMock(return_value=None),
         ):
-            oldest = await _oldest_mint_signature(
-                session, _provider(), "Mint111")
-        self.assertEqual(oldest, ("buy1", 900))
+            progress = await _page_mint_signatures(
+                session, _provider(), "Mint111", before=None, oldest=None)
+        self.assertEqual(progress["oldest"], ("buy1", 900))
 
-    async def test_page_bound_fails_closed(self):
+    async def test_page_budget_resumes_with_cursor(self):
         full = [
             {"signature": f"sig{i}", "slot": 9000 - i, "err": None}
             for i in range(1000)
         ]
-        session = _FakeSession([full] * 5)
+        session = _FakeSession([full] * 2)
         with patch(
             "collector.worker._wait_for_provider_slot",
             new=AsyncMock(return_value=None),
         ):
-            oldest = await _oldest_mint_signature(
-                session, _provider(), "Mint111")
-        self.assertIsNone(oldest)
+            progress = await _page_mint_signatures(
+                session, _provider(), "Mint111", before=None, oldest=None)
+        # Budget exhausted with history behind: not origin, cursor
+        # persists so the next poll resumes instead of restarting.
+        self.assertEqual(progress["status"], "paging")
+        self.assertEqual(progress["cursor"], "sig999")
+        self.assertEqual(progress["scanned"], 2000)
+
+    async def test_anchor_empty_page_means_anchor_is_origin(self):
+        session = _FakeSession([[]])
+        with patch(
+            "collector.worker._wait_for_provider_slot",
+            new=AsyncMock(return_value=None),
+        ):
+            progress = await _page_mint_signatures(
+                session, _provider(), "Mint111",
+                before="anchorSig", oldest=("anchorSig", 700))
+        self.assertEqual(progress["status"], "origin_reached")
+        self.assertEqual(progress["oldest"], ("anchorSig", 700))
+        self.assertEqual(
+            session.requests[0]["params"][1]["before"], "anchorSig")
 
     def test_repair_loop_registered_and_bounded(self):
         source = (ROOT / "collector/worker.py").read_text()
@@ -108,6 +127,9 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("launch_repair_attempt", source)
         self.assertIn('caller="launch_repair_signatures"', source)
         self.assertIn('priority="background"', source)
+        self.assertIn("launch_repair_progress", source)
+        self.assertIn("anchor_signature", source)
+        self.assertIn("(q.candles_1m_count>=35) DESC", source)
 
     def test_eligibility_counts_name_each_condition(self):
         for field in (
