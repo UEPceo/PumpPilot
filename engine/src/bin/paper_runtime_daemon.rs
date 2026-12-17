@@ -1853,14 +1853,34 @@ fn process_candidate_preselection(
                         pumpswap_assessment_json,
                     )
                 }
-                Err(error) => match strategy_input_adapter_observation(&error) {
+                Err(error) => {
+                    // Name the exact gate in the cycle funnel: a Watch with
+                    // empty blockers hid why evidence never validated.
+                    match &error {
+                        CollectorAdapterError::MissingComponents(missing) => {
+                            for name in missing {
+                                decision_funnel.record_blocker(&format!("missing_component-{name}"));
+                            }
+                        }
+                        CollectorAdapterError::StaleComponent(component) => {
+                            decision_funnel.record_blocker(&format!("stale_component-{component}"));
+                        }
+                        CollectorAdapterError::StaleEnvelope => {
+                            decision_funnel.record_blocker("stale_envelope");
+                        }
+                        other => {
+                            decision_funnel.record_blocker(&format!("strategy_input_adapter_rejected-{other:?}"));
+                        }
+                    }
+                    match strategy_input_adapter_observation(&error) {
                     Some((adapter, decision)) => (
                         adapter,
                         decision,
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
                     ),
                     None => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
-                },
+                    }
+                }
             };
     
             Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json))
@@ -1868,6 +1888,7 @@ fn process_candidate_preselection(
         let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json) = match evaluation {
             Ok(values) => values,
             Err(error) => {
+                decision_funnel.record_blocker(error.split(':').next().unwrap_or("strategy_input_unavailable"));
                 eprintln!("paper_runtime_candidate_strategy_input_degraded mint={} error={}", &mint[..mint.len().min(10)], error);
                 let missing = ["collector_strategy_input_unavailable"];
                 (

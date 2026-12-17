@@ -213,6 +213,12 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await claim_next_pair(_FakePool(conn)))
         sql, args = conn.statements[-1]
         self.assertIn("CASE WHEN c.priority <= 1", sql)
+        # Ready candidates must be the hot tier: the Rust adapter requires
+        # every candle fetched within 120 s, unreachable on the cold tier.
+        self.assertIn(
+            "CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1 ELSE 2 END",
+            sql,
+        )
         self.assertIn("DISTINCT ON (s.pair_address)", sql)
         self.assertNotIn("row_number() OVER", sql)
         self.assertIn("ORDER BY s.pair_address,s.observed_at DESC", sql)

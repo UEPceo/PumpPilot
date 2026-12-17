@@ -291,8 +291,11 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                      -- even after their last decoded swap ages out of the 15m
                      -- event-discovery window. Require a recent market pair so
                      -- stale or abandoned candidates do not trigger API traffic.
+                     -- awaiting_engine_input is the hot tier: the Rust adapter
+                     -- requires every candle fetched within 120 s, so a ready
+                     -- candidate on the 600 s cold tier can never validate.
                      SELECT q.mint,s.pair_address,
-                            CASE WHEN q.candidate_state='awaiting_evidence' THEN 1 ELSE 2 END,
+                            CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1 ELSE 2 END,
                             max(q.last_seen_at) AS relevance
                      FROM paper_candidate_queue q
                      JOIN LATERAL (
