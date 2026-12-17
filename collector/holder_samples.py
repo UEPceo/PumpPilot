@@ -21,8 +21,12 @@ class HolderSampleError(ValueError):
 
 _HOLDER_PROVIDER_FORBIDDEN_UNTIL: dict[str, float] = {}
 _HOLDER_PROVIDER_FORBIDDEN_FAILURES: dict[str, int] = {}
-_HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS = 900
-_HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS = 3600
+# One 429/403 used to blind holder evidence for 15-60 min against a
+# 120 s freshness bound, so the hot set could never be fresh at once
+# (2026-12-17: both providers in cooldown). The method is rate-limited,
+# not forbidden: back off briefly and only for getTokenLargestAccounts.
+_HOLDER_PROVIDER_FORBIDDEN_BASE_SECONDS = 120
+_HOLDER_PROVIDER_FORBIDDEN_MAX_SECONDS = 600
 
 
 def _record_holder_provider_forbidden(provider_id: str) -> None:
@@ -95,7 +99,10 @@ def parse_token_account(mint: str, expected_program: str, account_address: str, 
 
 async def _rpc(session, provider, method: str, params: list) -> dict:
     now = time.monotonic()
-    denied_until = _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
+    denied_until = (
+        _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
+        if method == "getTokenLargestAccounts" else None
+    )
     if denied_until is not None:
         if now < denied_until:
             raise HolderSampleError("holder_provider_method_cooldown")

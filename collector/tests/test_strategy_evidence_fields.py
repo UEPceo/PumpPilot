@@ -407,8 +407,8 @@ def test_token2022_extensions_from_mocked_get_account_info():
     fee[72 + 16:72 + 18] = (250).to_bytes(2, "little")
     fee[90:98] = (0).to_bytes(8, "little")
     fee[90 + 16:90 + 18] = (250).to_bytes(2, "little")
-    raw = bytearray(83)
-    raw[82] = 1
+    raw = bytearray(166)
+    raw[165] = 1
     raw += _tlv(12, permanent)
     raw += _tlv(14, hook)
     raw += _tlv(6, bytes([2]))
@@ -431,6 +431,16 @@ def test_token2022_extensions_absent_and_unparsed_paths():
     base_only = parse_mint_extensions(TOKEN_2022_PROGRAM, bytes(82))
     assert base_only["transfer_hook_present"] is False
     assert base_only["extensions_parse_status"] == "token2022_no_extensions"
+    bare_extended = bytearray(166)
+    bare_extended[165] = 1
+    assert parse_mint_extensions(
+        TOKEN_2022_PROGRAM, bytes(bare_extended)
+    )["extensions_parse_status"] == "parsed"
+    dirty_padding = bytearray(bare_extended)
+    dirty_padding[100] = 1
+    assert parse_mint_extensions(
+        TOKEN_2022_PROGRAM, bytes(dirty_padding)
+    )["extensions_parse_status"] == "unparsed"
     truncated = parse_mint_extensions_from_rpc(_rpc_account(TOKEN_2022_PROGRAM, bytes(90)))
     assert truncated["extensions_parse_status"] == "unparsed"
     assert truncated["permanent_delegate"] is None
@@ -439,8 +449,8 @@ def test_token2022_extensions_absent_and_unparsed_paths():
     ambiguous[72 + 16:72 + 18] = (100).to_bytes(2, "little")
     ambiguous[90:98] = (50).to_bytes(8, "little")
     ambiguous[90 + 16:90 + 18] = (900).to_bytes(2, "little")
-    raw = bytearray(83)
-    raw[82] = 1
+    raw = bytearray(166)
+    raw[165] = 1
     raw += _tlv(1, bytes(ambiguous))
     parsed = parse_mint_extensions(TOKEN_2022_PROGRAM, bytes(raw))
     assert parsed["extensions_parse_status"] == "parsed"

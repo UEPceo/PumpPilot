@@ -56,7 +56,8 @@ def wilson_lower_bound(successes: int, trials: int, z: float = Z_95) -> float | 
     denominator = 1.0 + z2 / trials
     centre = p + z2 / (2.0 * trials)
     margin = z * sqrt((p * (1.0 - p) / trials) + z2 / (4.0 * trials * trials))
-    return max(0.0, (centre - margin) / denominator)
+    bound = max(0.0, (centre - margin) / denominator)
+    return 0.0 if bound < 1e-12 else bound
 
 
 def hac_mean_lcb95(values: list[float]) -> float | None:

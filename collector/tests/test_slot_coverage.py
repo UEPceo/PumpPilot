@@ -86,6 +86,24 @@ class SlotCoverageEvidenceTests(unittest.TestCase):
         }
         self.assertIsNone(block_evidence(block, {PROGRAM}))
 
+    def test_mint_pairs_only_include_transactions_touching_the_mint(self):
+        block = {
+            "blockhash": "hash-a",
+            "parentSlot": 99,
+            "transactions": [
+                transaction("sig-a", [PROGRAM, "MintA"]),
+                transaction("sig-b", [PROGRAM, "MintB"]),
+                transaction("sig-c", ["MintA", "wallet"]),
+            ],
+        }
+        evidence = block_evidence(block, {PROGRAM}, mint="MintA")
+        self.assertEqual(
+            evidence["watched_pairs"],
+            frozenset({("sig-a", PROGRAM), ("sig-b", PROGRAM)}),
+        )
+        self.assertEqual(
+            evidence["mint_pairs"], frozenset({("sig-a", PROGRAM)}))
+
     def test_empty_valid_block_has_empty_watched_set(self):
         block = {"blockhash": "hash-a", "parentSlot": 99, "transactions": []}
         evidence = block_evidence(block, {PROGRAM})

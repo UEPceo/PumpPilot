@@ -95,7 +95,7 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
                 await _rpc(session, provider, "getTokenLargestAccounts", ["mint", {"commitment": "confirmed"}])
         self.assertEqual(session.calls, 1)
         self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_FAILURES["chainstack"], 1)
-        self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_UNTIL["chainstack"], 1900)
+        self.assertEqual(_HOLDER_PROVIDER_FORBIDDEN_UNTIL["chainstack"], 1120)
 
     async def test_largest_accounts_429_cools_down_without_a_second_request(self):
         class Response:

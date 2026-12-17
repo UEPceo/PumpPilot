@@ -802,7 +802,8 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         # Pair completion outranks provider grouping: a pending row whose
         # sibling provider already decoded the signature is claimed first.
         query = pool.connection.query
-        self.assertIn("ORDER BY CASE WHEN r.decode_status IN ('pending','transaction_unavailable')", query)
+        self.assertIn("ORDER BY CASE WHEN EXISTS (\n                                                SELECT 1 FROM collector_mint_slot_coverage cov", query)
+        self.assertIn("CASE WHEN r.decode_status IN ('pending','transaction_unavailable')", query)
         self.assertIn("s.decode_status IN ('decoded','no_matching_instruction')", query)
         self.assertLess(
             query.index("ORDER BY CASE WHEN"),
