@@ -81,11 +81,11 @@ class TokenRiskCadenceTests(unittest.IsolatedAsyncioTestCase):
     def test_sleep_bounds_cycle_period_for_120s_freshness(self):
         # Fast cycle (holder method in cooldown, no RPC spent): idle
         # sleep stays at the configured interval, never faster.
-        with patch("collector.worker.TOKEN_RISK_REFRESH_SECONDS", 60):
-            self.assertEqual(token_risk_sleep_seconds(2), 60)
-            # ~45 s of background grants: period bounded to 90 s so a
-            # due hot mint is re-selected next cycle, not every other.
-            self.assertEqual(token_risk_sleep_seconds(45), 45)
+        with patch("collector.worker.TOKEN_RISK_REFRESH_SECONDS", 40):
+            self.assertEqual(token_risk_sleep_seconds(2), 38)
+            # Rotation: 1 mint per 40 s cycle, each hot mint refreshed
+            # every ~80 s inside the 120 s freshness window.
+            self.assertEqual(token_risk_sleep_seconds(45), 5)
             self.assertEqual(token_risk_sleep_seconds(200), 5)
 
     async def test_deferred_path_reserves_holder_budget_for_observer(self):
