@@ -33,7 +33,7 @@ PUMP_PROVIDER_MAX_SLOT_GAP = 32
 BONDING_CURVE_DISCRIMINATOR = bytes.fromhex("17b7f83760d8ac60")
 SOL_MINT = "So11111111111111111111111111111111111111112"
 LAMPORTS_PER_SOL = 1_000_000_000
-POLL_SECONDS = max(5, int(os.getenv("PUMPFUN_CURVE_QUOTE_POLL_SECONDS", "20")))
+POLL_SECONDS = max(5, int(os.getenv("PUMPFUN_CURVE_QUOTE_POLL_SECONDS", "5")))
 BATCH_LIMIT = max(1, min(30, int(os.getenv("PUMPFUN_CURVE_QUOTE_BATCH", "2"))))
 QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_REFRESH_SECONDS", "180")))
 # Hot candidates (awaiting_engine_input, capped at 2) need the curve
@@ -495,8 +495,8 @@ async def record_quote_poll_result(
                  last_result=$2,updated_at=now()""",
             mint, result,
             HOT_QUOTE_REFRESH_SECONDS if hot else QUOTE_REFRESH_SECONDS,
-            QUOTE_RETRY_BASE_SECONDS if rate_limited else 120,
-            QUOTE_RETRY_MAX_SECONDS,
+            (QUOTE_RETRY_BASE_SECONDS if rate_limited else 120) if not hot else 30,
+            60 if hot else QUOTE_RETRY_MAX_SECONDS,
         )
 
 
@@ -657,7 +657,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
     # Each fee-aware quote fans out to several independent RPC account reads.
     # A durable per-mint scheduler avoids repeatedly selecting the newest launch
     # batch, and backs off 429s without weakening dual-provider evidence.
-    semaphore = asyncio.Semaphore(1)
+    semaphore = asyncio.Semaphore(2)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
             try:

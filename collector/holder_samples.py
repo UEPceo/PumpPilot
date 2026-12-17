@@ -33,10 +33,13 @@ LOG = logging.getLogger("pumppilot.collector")
 HOLDER_METHOD_COSTS = {
     "alchemy": {"getTokenLargestAccounts": 20, "getMultipleAccounts": 20},
     "helius": {"getTokenLargestAccounts": 1, "getMultipleAccounts": 1},
+    # Ankr free: 500 credits per Solana call, 200M credits/month.
+    "ankr": {"getTokenLargestAccounts": 500, "getMultipleAccounts": 500},
 }
 HOLDER_CAP_ENV = {
     "alchemy": ("HOLDERS_ALCHEMY_MONTHLY_CU_CAP", 3_000_000),
     "helius": ("HOLDERS_HELIUS_MONTHLY_CREDIT_CAP", 200_000),
+    "ankr": ("HOLDERS_ANKR_MONTHLY_CREDIT_CAP", 100_000_000),
 }
 # Agreement tolerance: the two samples are taken seconds apart and the
 # bonding-curve vault (usually the largest account) changes balance on
@@ -249,6 +252,14 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     await wait_for_provider_slot(provider.provider_id, priority="background", caller="holder_samples")
+    if method == "getTokenLargestAccounts":
+        # Re-check after the pacing wait: a sibling mint may have hit
+        # the method limit while this call queued, and firing anyway
+        # double-increments the cooldown in the same cycle.
+        denied_until = _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
+        if denied_until is not None and time.monotonic() < denied_until:
+            cause = _HOLDER_PROVIDER_COOLDOWN_REASON.get(provider.provider_id, "unknown")
+            raise HolderSampleError(f"holder_provider_method_cooldown:{cause}")
     async with session.post(provider.http_url, json=request, headers=headers) as response:
         if response.status in (401, 403):
             if method == "getTokenLargestAccounts":
@@ -273,6 +284,13 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
                 _record_holder_provider_forbidden(
                     provider.provider_id, rate_limited=True, reason="http_429",
                     retry_after=retry_after_seconds)
+                try:
+                    detail = (await response.text())[:200]
+                except Exception:
+                    detail = ""
+                LOG.warning(
+                    "holders_provider_http_429 provider=%s retry_after=%s detail=%s",
+                    provider.provider_id, retry_after, detail.replace("\n", " "))
             else:
                 record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
             raise HolderSampleError("holder_provider_http_429")

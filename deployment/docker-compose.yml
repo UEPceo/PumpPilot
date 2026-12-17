@@ -239,6 +239,7 @@ services:
       # docs/HOLDERS_DUAL_PROVIDER.md.
       SOLANA_PROVIDER_D_ID: ${SOLANA_PROVIDER_D_ID:-}
       SOLANA_PROVIDER_D_HTTP: ${SOLANA_PROVIDER_D_HTTP:-}
+      SOLANA_PROVIDER_D_KIND: ${SOLANA_PROVIDER_D_KIND:-helius}
       HOLDERS_ALCHEMY_MONTHLY_CU_CAP: ${HOLDERS_ALCHEMY_MONTHLY_CU_CAP:-3000000}
       HOLDERS_HELIUS_MONTHLY_CREDIT_CAP: ${HOLDERS_HELIUS_MONTHLY_CREDIT_CAP:-200000}
       # Public Turnkey address only; no signer credentials are exposed to the collector.
@@ -276,6 +277,9 @@ services:
       # Tiebreaker C pacing defaults to the shared interval; Alchemy stays
       # dispute/witness-only within its measured CU budget.
       COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}
+      # Holder provider D pacing: 5 s spacing keeps the two hot mints'
+      # largest-account scans from landing near-simultaneously.
+      COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D:-5}
       COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS: ${COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS:-5}
       COLLECTOR_RPC_DECODE_BACKGROUND_RATIO: ${COLLECTOR_RPC_DECODE_BACKGROUND_RATIO:-4}
       COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS: ${COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS:-60}

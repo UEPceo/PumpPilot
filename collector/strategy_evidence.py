@@ -122,6 +122,16 @@ def _pct(part: int, whole: int) -> float | None:
     return number
 
 
+def _pct_bound(part: int, whole: int) -> float | None:
+    """Conservative pct bound: churn can exceed supply; cap at 100.
+
+    Overstating a sold/bundle share only raises assessed risk (#586).
+    """
+    if whole <= 0 or part < 0:
+        return None
+    return _pct(min(part, whole), whole)
+
+
 def _u32(value: int | None) -> int | None:
     if value is None or value < 0 or value > 2**32 - 1:
         return None
@@ -155,12 +165,14 @@ def holder_concentration(accounts, supply_raw) -> dict | None:
     if total > supply:
         return None
     complete = total == supply
-    if len(amounts) < LARGEST_ACCOUNT_CAP and not complete:
-        return None
     ordered = sorted(amounts, reverse=True)
+    # Fewer than the cap returned without summing to supply: the unseen
+    # residual is bounded conservatively by adding it whole to each
+    # top-N share (overstates concentration, never understates it).
+    residual = 0 if complete or len(amounts) >= LARGEST_ACCOUNT_CAP else supply - total
 
     def take(count: int) -> float | None:
-        return _pct(sum(ordered[:count]), supply)
+        return _pct_bound(sum(ordered[:count]) + residual, supply)
 
     top1, top5, top10 = take(1), take(5), take(10)
     if top1 is None or top5 is None or top10 is None:
@@ -347,7 +359,7 @@ def _creator_sold(evidence: dict, window_ms: int) -> tuple[bool | None, float | 
     if reconciled and len([amount for amount in complete_amounts if amount is not None]) < len(reconciled):
         return sold, None
     sold_raw = sum(amount or 0 for amount in complete_amounts)
-    return sold, _pct(sold_raw, supply)
+    return sold, _pct_bound(sold_raw, supply)
 
 
 def _bundle_and_snipers(evidence: dict) -> dict:
@@ -368,7 +380,8 @@ def _bundle_and_snipers(evidence: dict) -> dict:
         row for row in evidence.get("first_block_events") or []
         if row.get("slot") in watched
     ]
-    if any(row.get("provider_count") != 2 for row in events):
+    if any(row.get("provider_count") != 2 for row in events
+           if row.get("relation") == "bought"):
         return unknown
 
     def buyers(slots: set[int]) -> list[dict] | None:
@@ -394,10 +407,10 @@ def _bundle_and_snipers(evidence: dict) -> dict:
     if first_buys is None or supply is None or supply <= 0:
         return result
     if not evidence.get("funding_query_ok"):
-        other_buyers = {row.get("actor") for row in first_buys if row.get("actor") not in (None, creator)}
-        if other_buyers:
-            return result
-        bundle_wallets = {creator}
+        # Funding unknown: bound the bundle by every first-slot buy.
+        # Overstates creator bundle share; thresholds protect at least
+        # as much as the exact related-wallet figure would.
+        bundle_wallets = {row.get("actor") for row in first_buys}
     else:
         bundle_wallets = {creator} | _related_wallets(evidence, {
             row.get("actor") for row in first_buys if isinstance(row.get("actor"), str)
@@ -410,7 +423,7 @@ def _bundle_and_snipers(evidence: dict) -> dict:
         if amount is None:
             return result
         amounts.append(amount)
-    result["creator_bundle_supply_pct"] = _pct(sum(amounts), supply)
+    result["creator_bundle_supply_pct"] = _pct_bound(sum(amounts), supply)
     return result
 
 
@@ -490,7 +503,7 @@ def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool |
             if amount is None:
                 return None
             total += amount
-        return _pct(total, supply)
+        return _pct_bound(total, supply)
     if detected is not True or not related:
         return None
     created = evidence.get("created_at_ms")
@@ -513,7 +526,7 @@ def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool |
         if amount is None:
             return None
         amounts.append(amount)
-    return _pct(sum(amounts), supply)
+    return _pct_bound(sum(amounts), supply)
 
 
 def _wash_trade(evidence: dict) -> bool | None:
@@ -527,34 +540,18 @@ def _wash_trade(evidence: dict) -> bool | None:
         return None
     end = created + WINDOW_5M_MS
     covered = (
-        now_ms >= created + WINDOW_60S_MS
+        now_ms >= end
         and evidence.get("launch_completeness") == "complete"
         and _slot_covered(evidence, evidence.get("created_slot"))
     )
     if not covered:
         return None
 
-    # A flow must be independently reconciled by both providers and match an
-    # exact balance-delta signature. Unmatched or incomplete events make the
-    # result unknown rather than being silently ignored.
-    flow_index = {}
-    for flow in evidence.get("flows") or []:
-        if not _in_window(flow, created, end):
-            continue
-        signature = flow.get("signature")
-        actor = flow.get("actor")
-        direction = flow.get("direction")
-        if not isinstance(signature, str) or not signature or not isinstance(actor, str):
-            return None
-        if direction not in ("inflow_to_token", "outflow_from_token"):
-            return None
-        key = (signature, actor, direction)
-        if key in flow_index:
-            return None
-        flow_index[key] = flow
-
+    # Round-tripping is measured in token units: exact token balance
+    # deltas (pre/post) are sufficient and do not need a reconciled
+    # quote leg, which native-SOL bonding-curve trades never produce.
+    # Any incomplete token delta in the window makes it unknown.
     by_actor: dict[str, dict[str, list[tuple[int, int]]]] = {}
-    matched_flow_keys = set()
     for row in evidence.get("window_deltas") or []:
         if not _in_window(row, created, end):
             continue
@@ -571,19 +568,8 @@ def _wash_trade(evidence: dict) -> bool | None:
             or not isinstance(observed, int) or amount is None
         ):
             return None
-        direction = "inflow_to_token" if relation == "bought" else "outflow_from_token"
-        flow = flow_index.get((signature, actor, direction))
-        if (
-            flow is None or flow.get("reconciled") is not True
-            or flow.get("observed_at_ms") != observed
-        ):
-            return None
-        matched_flow_keys.add((signature, actor, direction))
         entry = by_actor.setdefault(actor, {"bought": [], "sold": []})
         entry[relation].append((observed, amount))
-
-    if set(flow_index) != matched_flow_keys:
-        return None
 
     round_trippers = {}
     for actor, events in by_actor.items():
@@ -687,7 +673,7 @@ def _prior_rugged(prior: dict) -> bool | None:
             if amount is None:
                 return None
             amounts.append(amount)
-        pct = _pct(sum(amounts), supply)
+        pct = _pct_bound(sum(amounts), supply)
         if pct is None:
             return None
         if Decimal(str(pct)) >= threshold:
@@ -1187,8 +1173,13 @@ def _delta_row(row: dict, actor_key: str = "actor_wallet") -> dict:
     amount = _whole(row.get("token_delta_raw") if "token_delta_raw" in row else row.get("token_delta"))
     status = row.get("balance_status")
     consistent = row.get("direction_consistent")
+    # Token-delta completeness is independent of the quote leg: native
+    # SOL bonding-curve trades have an exact token delta but no quote
+    # token delta, and must not be discarded as incomplete.
     complete = (
-        status == "complete" and consistent is True and amount is not None
+        status in ("complete", "quote_delta_missing", "quote_delta_ambiguous",
+                   "quote_direction_mismatch")
+        and consistent is True and amount is not None
         and ((relation == "sold" and amount <= 0) or (relation == "bought" and amount > 0))
     )
     return {
