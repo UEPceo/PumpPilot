@@ -451,3 +451,44 @@ Decisión del operador pendiente: proveedor con el método habilitado
 (Alchemy C: ~2,3 M CU/mes para 2 hot/90 s, dentro del tope duro 5 M,
 pero exige segundo proveedor que acuerde) y semántica de acuerdo
 entre proveedores. Concentración incluyendo vault y umbrales intactos.
+
+## Parte 9 — Token-delta vs quote-delta, curva tapada y Helius 429
+
+Producción 17 dic ~20:45 CET (main `8ef8f80c`): hot=2,
+`evidence_validated=0`, gaps en bundle/wash/related/funding-cluster,
+checkpoint holders/sell_depth y execution_readiness con
+`missing_reasons=no_fresh_size_specific_buy_sell_quote_any_venue`
+(missing real, no solo la etiqueta partial).
+
+Causa transversal: en bonding curve el quote es SOL nativo, que nunca
+se etiqueta como quote token; todo buy/sell pre-graduación quedaba
+`quote_delta_missing` y `_delta_row` descartaba el delta de token
+exacto. Separada la completitud de token de la de quote: creator_sold,
+bundle, related_sold y wash (ahora medido en unidades de token, ventana
+5m cerrada) usan token-deltas exactos; la semántica de quote/PnL no
+cambia. Cotas conservadoras tipo #586: pct de ventas/bundle capado a
+100 ante churn, bundle con funding desconocido acotado por todas las
+compras del slot creado, concentración con <20 cuentas acotada por el
+residual completo, y veneno `provider_count` acotado a eventos bought.
+
+Execution readiness: la fila curva más reciente podía ser degradada
+(fee/priority fallido) y tapar una válida <120 s; ahora se selecciona
+la última fila válida (quorum+fees+no graduada+net payload) y
+`curve_execution_data` revalida todo. Poll del loop 20→5 s (solo DB),
+semáforo 2 para los hot y backoff de fallo hot capado a 60 s.
+`hot_evidence_gaps` loguea `component_statuses` para distinguir
+partial presente de missing real.
+
+Helius 429: el ritmo (2 largest+2 multiple por ciclo, pico 0,67/s,
+~115k créditos/mes) está muy por debajo del free documentado
+(10 req/s, método 1 crédito); tras 240 s de silencio el primer largest
+seguía 429 desde la VPS mientras la misma clave responde desde Muse,
+lo que apunta a límite por IP/edge o concurrencia de scans. Arreglo:
+pacing D a 5 s inyectado en compose (antes la env `_D` no llegaba),
+re-chequeo de cooldown tras la espera de pacing (el segundo mint ya no
+doble-incrementa el cooldown) y log del cuerpo 429 saneado con
+Retry-After. Si el 429 persiste es IP/edge: D puede pasar a Ankr
+gratis (500 créditos/llamada, 200M/mes) solo con env
+(`SOLANA_PROVIDER_D_ID=ankr`, `SOLANA_PROVIDER_D_KIND=ankr`,
+`SOLANA_PROVIDER_D_HTTP=https://rpc.ankr.com/solana/<clave>`), con
+costes/cap propios (100M créditos/mes). Sin bajar umbrales, sin LIVE.

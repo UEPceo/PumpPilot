@@ -4129,7 +4129,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       provider_quorum,fee_schedule_complete,execution_ready,
                       net_quote_payload,observed_at
                FROM pumpfun_curve_quotes
-               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
+               WHERE mint=$1
+                 AND provider_quorum=TRUE AND fee_schedule_complete=TRUE
+                 AND curve_complete=FALSE AND quote_mint IS NULL
+                 AND net_quote_payload IS NOT NULL
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
         )
     async def _sec_feeds(conn):
         return await conn.fetch(
@@ -4844,9 +4848,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 reasons[name] = value["missing_reason"]
         LOG.warning(
             "hot_evidence_gaps mint=%s missing_components=%s "
+            "component_statuses=%s "
             "missing_fields=%s component_age_ms=%s missing_reasons=%s",
             mint[:8],
             ",".join(missing_components) or "-",
+            ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
             ",".join(rust_completeness_gaps) or "-",
             ",".join(f"{k}={v}" for k, v in sorted(ages.items())) or "-",
             ",".join(f"{k}:{v}" for k, v in sorted(reasons.items())) or "-",

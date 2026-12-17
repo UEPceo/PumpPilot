@@ -109,7 +109,10 @@ def configured_holder_providers(environ: Mapping[str, str] | None = None) -> tup
     pair_ids = set(configured_provider_ids(environ))
     providers: list[tuple[str, str, str]] = []
     seen: set[str] = set()
-    for suffix, kind in (("C", "alchemy"), ("D", "helius")):
+    d_kind = str(env.get("SOLANA_PROVIDER_D_KIND", "helius")).strip().lower()
+    if d_kind not in ("helius", "ankr"):
+        d_kind = "helius"
+    for suffix, kind in (("C", "alchemy"), ("D", d_kind)):
         provider_id = str(env.get(f"SOLANA_PROVIDER_{suffix}_ID", "")).strip()
         http_url = str(env.get(f"SOLANA_PROVIDER_{suffix}_HTTP", "")).strip()
         if not provider_id or not http_url or not http_url.startswith("https://"):
@@ -143,7 +146,10 @@ def holder_provider_gap_reasons(environ: Mapping[str, str] | None = None) -> lis
     env = os.environ if environ is None else environ
     configured = {kind for _pid, _url, kind in configured_holder_providers(environ)}
     reasons = []
-    for suffix, kind in (("C", "alchemy"), ("D", "helius")):
+    d_kind = str(env.get("SOLANA_PROVIDER_D_KIND", "helius")).strip().lower()
+    if d_kind not in ("helius", "ankr"):
+        d_kind = "helius"
+    for suffix, kind in (("C", "alchemy"), ("D", d_kind)):
         if kind in configured:
             continue
         provider_id = str(env.get(f"SOLANA_PROVIDER_{suffix}_ID", "")).strip() or kind

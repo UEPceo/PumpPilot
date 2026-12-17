@@ -178,10 +178,12 @@ def test_top10_holder_pct_from_complete_largest_accounts(complete_evidence):
 
 
 def test_top10_holder_pct_unavailable_when_sample_does_not_match_supply():
+    # Residual bound: unseen supply is added whole to the top-N share.
     partial = holder_concentration(
         [{"owner": "h1", "amount_raw": "250000"}], 1_000_000,
     )
-    assert partial is None
+    assert partial is not None
+    assert partial["top10_holder_pct"] == 100.0
     truncated = holder_concentration(
         [{"owner": f"h{i}", "amount_raw": "1"} for i in range(20)], 1_000_000,
     )
@@ -299,9 +301,10 @@ def _buy_list():
     ]
 
 
-def test_bundle_pct_unavailable_when_same_slot_buyer_funding_is_unknown(complete_evidence):
+def test_bundle_pct_bounded_by_all_first_slot_buys_when_funding_unknown(complete_evidence):
     unknown_funding = {**complete_evidence, "funding_query_ok": False, "funding_links": []}
-    assert compute_strategy_evidence(unknown_funding)["creator_bundle_supply_pct"] is None
+    # All first-slot buys: 20k creator + 3x10k external = 5% of supply.
+    assert compute_strategy_evidence(unknown_funding)["creator_bundle_supply_pct"] == 5.0
     only_creator = {**unknown_funding, "first_block_events": [_buy(100, "creator-wallet", 20_000)]}
     assert compute_strategy_evidence(only_creator)["creator_bundle_supply_pct"] == 2.0
 
@@ -352,11 +355,18 @@ def test_wash_trade_requires_coordinated_multi_wallet_shared_funder(complete_evi
     }
     assert compute_strategy_evidence(coordinated)["wash_trade_suspected"] is True
 
+    # Wash is measured in token units: unreconciled quote flows do not
+    # hide exact token round-trips (native-SOL curve trades).
     unreconciled = {
         **coordinated,
         "flows": [{**row, "reconciled": False} for row in flows],
     }
-    assert compute_strategy_evidence(unreconciled)["wash_trade_suspected"] is None
+    assert compute_strategy_evidence(unreconciled)["wash_trade_suspected"] is True
+    incomplete = {
+        **coordinated,
+        "window_deltas": [{**row, "delta_complete": False} for row in deltas],
+    }
+    assert compute_strategy_evidence(incomplete)["wash_trade_suspected"] is None
 
     unknown_funding = {**coordinated, "wash_funding_query_ok": False}
     assert compute_strategy_evidence(unknown_funding)["wash_trade_suspected"] is None
