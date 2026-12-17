@@ -111,3 +111,5 @@ sin decaimiento, dejando muy pocos intentos conjuntos.
   imprescindible arquitectónicamente; sí operativamente si Helius sigue
   429 desde la VPS tras la rotación, porque sin un D funcional no hay
   acuerdo dual sin bajar el fail-closed.
+
+<!-- ci retrigger: android flaky, no android changes -->
