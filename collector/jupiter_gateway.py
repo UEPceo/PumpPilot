@@ -116,7 +116,8 @@ class JupiterGateway:
                 async with self.pool.acquire() as conn:
                     async with conn.transaction():
                         state = await conn.fetchrow(
-                            "SELECT next_slot_at, cooldown_until,"
+                            "SELECT extract(epoch FROM next_slot_at) AS next_slot_epoch,"
+                            " extract(epoch FROM cooldown_until) AS cooldown_epoch,"
                             " extract(epoch FROM now()) AS now_epoch"
                             " FROM jupiter_gateway_state WHERE id=1 FOR UPDATE")
                         if state is None:
@@ -137,8 +138,8 @@ class JupiterGateway:
                                 " * interval '1 second') WHERE ticket_id=$1",
                                 ticket_id, remaining + 30.0)
                         now_epoch = float(state["now_epoch"])
-                        cooldown_until = state["cooldown_until"].timestamp()
-                        next_slot_at = state["next_slot_at"].timestamp()
+                        cooldown_until = float(state["cooldown_epoch"])
+                        next_slot_at = float(state["next_slot_epoch"])
                         if cooldown_until > now_epoch + remaining:
                             raise JupiterGatewayError("jupiter_gateway_cooldown")
                         if now_epoch >= next_slot_at and now_epoch >= cooldown_until:
