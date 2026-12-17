@@ -85,3 +85,5 @@ Production at verification time: `ready=true`,
   blockers become strategy/evidence-field gates, not freshness churn.
 - When a candidate passes: intent queued → claimed → journaled →
   imported, `trades_opened>0`, calibration counters move once.
+
+CI retrigger: PostgreSQL integration failed once without annotations; verifying whether it reproduces.
