@@ -54,15 +54,47 @@ CACHE_TTL_MS = 10_000
 MAX_LADDERS_IN_SYSTEM = 2
 LADDER_FETCH_TIMEOUT_SECONDS = 25.0
 DEFAULT_LADDER_WAIT_SECONDS = 12.0
+# 2026-12-17 follow-up: with the wait merely bounded by the envelope
+# budget (~13.5 s), every batch of four envelopes still waited the full
+# budget for the two admitted ladders, so prefetch stayed ~65 s/cycle
+# (5 batches x ~13.5 s) although ready=true and every other section was
+# sub-second. Keyless throughput is ~1 ladder per 11 s; asking 20
+# candidates per cycle to wait for it spends the cycle, not the grifo.
+# The envelope now waits at most LADDER_WAIT_CAP_SECONDS; the fetch
+# continues in the background and populates the cache, so a candidate
+# that stays in the queue gets fresh depth on a later cycle without any
+# cycle paying ladder latency. Mints beyond admission register bounded
+# interest instead of being dropped: the candidate queue is ordered by
+# preselection_score DESC and the daemon prefetches in that order, so
+# FIFO interest is score prioritisation -- the best candidates get the
+# scarce ladders first. Interest expires quickly; a mint that left the
+# queue must not consume Jupiter pacing. Missing depth stays missing
+# (ratio None blocks entry); nothing is inferred or reused stale.
+LADDER_WAIT_CAP_SECONDS = 2.0
+MAX_PENDING_INTEREST = 8
+PENDING_INTEREST_TTL_SECONDS = 30.0
 
 _cache: dict[tuple, tuple[int, list | None]] = {}
 _cache_lock = asyncio.Lock()
 _inflight: dict[tuple, asyncio.Task] = {}
+# key -> (mint, position_lamports, enqueued_monotonic, request_now_ms)
+_pending: dict[tuple, tuple[str, int, float, int]] = {}
+_stats: dict[str, int] = {}
+
+
+def _bump(name: str) -> None:
+    _stats[name] = _stats.get(name, 0) + 1
+
+
+def ladder_stats() -> dict[str, int]:
+    return dict(_stats)
 
 
 def clear_depth_cache() -> None:
     _cache.clear()
     _inflight.clear()
+    _pending.clear()
+    _stats.clear()
 
 
 def intended_position_lamports(risk: dict | None) -> int | None:
@@ -191,20 +223,72 @@ def _cached_ladder(key: tuple, now_ms: int) -> tuple[bool, list | None]:
     return True, aged
 
 
+def _start_ladder_locked(key: tuple, mint: str, position_lamports: int, now_ms: int) -> asyncio.Task:
+    """Create the fetch task; caller holds _cache_lock and checked admission."""
+    _bump("admitted")
+    task = asyncio.ensure_future(_run_ladder(key, mint, position_lamports, now_ms))
+    _inflight[key] = task
+    return task
+
+
+def _pump_pending_locked() -> None:
+    """Start queued interest while admission allows; caller holds the lock.
+
+    FIFO order is the prioritisation: envelopes arrive in candidate-queue
+    order (preselection_score DESC), so the earliest interest is the
+    best-scored mint still waiting for depth. Expired interest is dropped
+    without spending Jupiter pacing on a candidate that left the queue.
+    """
+    now = time.monotonic()
+    while _pending and len(_inflight) < MAX_LADDERS_IN_SYSTEM:
+        key, (mint, lamports, enqueued, request_now_ms) = next(iter(_pending.items()))
+        del _pending[key]
+        if now - enqueued > PENDING_INTEREST_TTL_SECONDS:
+            _bump("pending_expired")
+            continue
+        # Cache ageing is anchored at fetch completion (see _run_ladder),
+        # so the request timestamp only needs to advance by queue time.
+        aged_now_ms = request_now_ms + int((now - enqueued) * 1000)
+        _start_ladder_locked(key, mint, lamports, aged_now_ms)
+
+
 async def _run_ladder(key: tuple, mint: str, position_lamports: int, now_ms: int) -> list | None:
+    started = time.monotonic()
     try:
         payload = await asyncio.wait_for(
             _fetch_ladder(mint, position_lamports),
             timeout=LADDER_FETCH_TIMEOUT_SECONDS,
         )
     except asyncio.CancelledError:
+        async with _cache_lock:
+            _inflight.pop(key, None)
+            _pump_pending_locked()
         raise
     except Exception as exc:
         LOG.warning("sell depth ladder failed error_type=%s", type(exc).__name__)
         payload = None
+    # Anchor the cache entry at completion, not at request: a keyless
+    # ladder takes ~11 s, so a request-anchored entry was already older
+    # than CACHE_TTL_MS when stored and background completion could never
+    # serve a later cycle. Quote age_ms is measured from batch start and
+    # _cached_ladder adds cache age on top, so completion anchoring keeps
+    # the reported age exact and the 15 s freshness bound unchanged.
+    completed_now_ms = now_ms + int((time.monotonic() - started) * 1000)
     async with _cache_lock:
-        _cache[key] = (now_ms, payload)
+        _cache[key] = (completed_now_ms, payload)
         _inflight.pop(key, None)
+        _bump("completed")
+        _pump_pending_locked()
+    LOG.info(
+        "sell_depth_ladder_stats requested=%s cache_hits=%s admitted=%s "
+        "queued=%s wait_timeouts=%s served=%s completed=%s "
+        "pending_expired=%s pending_dropped=%s pending=%s inflight=%s",
+        _stats.get("requested", 0), _stats.get("cache_hits", 0),
+        _stats.get("admitted", 0), _stats.get("queued", 0),
+        _stats.get("wait_timeouts", 0), _stats.get("served", 0),
+        _stats.get("completed", 0), _stats.get("pending_expired", 0),
+        _stats.get("pending_dropped", 0), len(_pending), len(_inflight),
+    )
     return payload
 
 
@@ -227,23 +311,41 @@ async def quote_sell_depth_ladder(
         return None
     key = (mint, position_lamports)
     async with _cache_lock:
+        _bump("requested")
         hit, payload = _cached_ladder(key, now_ms)
         if hit:
+            _bump("cache_hits")
+            if payload is not None:
+                _bump("served")
             return payload
         task = _inflight.get(key)
         if task is None:
             if len(_inflight) >= MAX_LADDERS_IN_SYSTEM:
+                # Register bounded interest instead of dropping the mint:
+                # FIFO arrival order is candidate score order, and the
+                # background fetch populates the cache for a later cycle.
+                # The envelope itself never queues behind the ladder.
+                if key not in _pending:
+                    if len(_pending) >= MAX_PENDING_INTEREST:
+                        _bump("pending_dropped")
+                    else:
+                        _pending[key] = (
+                            mint, position_lamports, time.monotonic(), now_ms,
+                        )
+                        _bump("queued")
                 return None
-            task = asyncio.ensure_future(
-                _run_ladder(key, mint, position_lamports, now_ms)
-            )
-            _inflight[key] = task
+            _pending.pop(key, None)
+            task = _start_ladder_locked(key, mint, position_lamports, now_ms)
     if wait_seconds <= 0:
         return None
     try:
-        return await asyncio.wait_for(asyncio.shield(task), timeout=wait_seconds)
+        result = await asyncio.wait_for(asyncio.shield(task), timeout=wait_seconds)
     except (asyncio.TimeoutError, TimeoutError):
+        _bump("wait_timeouts")
         return None
+    if result is not None:
+        _bump("served")
+    return result
 
 
 async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:

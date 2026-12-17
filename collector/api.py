@@ -35,7 +35,9 @@ from .live_kill_switch import (
     engage_kill_switch, kill_switch_status, release_kill_switch,
 )
 from .provider_pair import configured_provider_ids, provider_pair_healthy
-from .sell_depth import intended_position_lamports, quote_sell_depth_ladder
+from .sell_depth import (
+    LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
+)
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
     execution_quorum_and_costs, fetch_strategy_evidence_rows,
@@ -4321,12 +4323,22 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     sell_depth_started = time.monotonic()
     if position_lamports is not None:
         # Bounded wait: whatever of the envelope budget the database
-        # sections left. Missing depth is fail-closed (ratio None);
-        # queueing unbounded behind other mints' serialized ladders
-        # degraded every candidate on the daemon's client timeout.
-        wait_seconds = max(
-            0.0,
-            EVIDENCE_ENVELOPE_BUDGET_SECONDS - (sell_depth_started - evidence_started),
+        # sections left, capped short. Missing depth is fail-closed
+        # (ratio None); queueing unbounded behind other mints' serialized
+        # ladders degraded every candidate on the daemon's client
+        # timeout, and waiting the full budget still cost ~65 s/cycle
+        # (2026-12-17) because each batch waited for ladders that
+        # keyless Jupiter completes at ~1 per 11 s. The fetch continues
+        # in the background (FIFO interest = candidate score order) and
+        # populates the cache for a later cycle; no cycle pays ladder
+        # latency beyond the cap.
+        wait_seconds = min(
+            LADDER_WAIT_CAP_SECONDS,
+            max(
+                0.0,
+                EVIDENCE_ENVELOPE_BUDGET_SECONDS
+                - (sell_depth_started - evidence_started),
+            ),
         )
         try:
             sell_depth_quotes = await quote_sell_depth_ladder(
