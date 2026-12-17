@@ -62,12 +62,20 @@ HOT_LEASE_MINUTES = 8
 # surviving a cycle. This queue cannot authorize an entry; Rust gates
 # still judge the real evidence.
 HOT_ROUTER_SQL = """WITH eligible AS (
-    SELECT mint,preselection_score,last_seen_at,hot_since_at,
-           CASE WHEN hot_since_at IS NOT NULL
-                     AND hot_since_at >= now()-($2::int*interval '1 minute')
+    SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,
+           CASE WHEN q.hot_since_at IS NOT NULL
+                     AND q.hot_since_at >= now()-($2::int*interval '1 minute')
                 THEN 0 ELSE 1 END AS tier
-    FROM paper_candidate_queue
-    WHERE candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+    FROM paper_candidate_queue q
+    -- A mint whose launch record is partial (creator/created_slot/
+    -- created_at missing) can never complete launch-behaviour
+    -- fields, which require completeness='complete' plus covered
+    -- creation slots; promoting it by score burns the whole hot
+    -- lease on a mathematically impossible set (2026-12-17).
+    JOIN token_launches l ON l.mint=q.mint
+      AND l.completeness='complete'
+      AND l.created_slot IS NOT NULL AND l.created_at IS NOT NULL
+    WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (
              ORDER BY tier ASC,

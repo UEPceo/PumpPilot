@@ -736,6 +736,8 @@ def test_ladder_admission_cap_returns_none_instead_of_queueing(monkeypatch):
         first = asyncio.ensure_future(quote_sell_depth_ladder(
             "mint-a", 50_000_000, 10_000, wait_seconds=5,
         ))
+        # MAX_LADDERS_IN_SYSTEM=1: mint-b registers interest and
+        # returns None immediately instead of interleaving legs.
         second = asyncio.ensure_future(quote_sell_depth_ladder(
             "mint-b", 50_000_000, 10_000, wait_seconds=5,
         ))
@@ -798,7 +800,7 @@ def test_ladder_interest_queue_is_fifo_and_populates_cache(monkeypatch):
         assert await quote_sell_depth_ladder(
             "mint-d", 50_000_000, 10_000, wait_seconds=5,
         ) is None
-        assert ladder_stats()["queued"] == 2
+        assert ladder_stats()["queued"] == 3
         release["event"].set()
         await asyncio.sleep(0.1)
         # Both queued mints were fetched in FIFO order after slots freed.

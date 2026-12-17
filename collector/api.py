@@ -4634,6 +4634,33 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             ",".join(name for name in EVIDENCE_SECTIONS if name not in timings) or "-",
         )
 
+    # Hot-set field-level attribution: the daemon funnel only counts
+    # component blockers, so production could not name which typed
+    # field or component age kept a hot mint from validating
+    # (2026-12-17: hot=2, evidence_validated=0, no field named).
+    # One line per hot envelope with gaps; ages are honest component
+    # observed_at ages at envelope generation.
+    if is_hot_candidate and (rust_completeness_gaps or missing_components):
+        ages = {}
+        reasons = {}
+        for name, value in canonical_components.items():
+            if not isinstance(value, dict):
+                continue
+            observed = value.get("observed_at_ms")
+            if isinstance(observed, int) and observed > 0:
+                ages[name] = max(0, generated_at_ms - observed)
+            if value.get("missing_reason"):
+                reasons[name] = value["missing_reason"]
+        LOG.warning(
+            "hot_evidence_gaps mint=%s missing_components=%s "
+            "missing_fields=%s component_age_ms=%s missing_reasons=%s",
+            mint[:8],
+            ",".join(missing_components) or "-",
+            ",".join(rust_completeness_gaps) or "-",
+            ",".join(f"{k}={v}" for k, v in sorted(ages.items())) or "-",
+            ",".join(f"{k}:{v}" for k, v in sorted(reasons.items())) or "-",
+        )
+
     return web.json_response({
         "schema_version": 1,
         "contract_id": "pumppilot.strategy-input.v1",

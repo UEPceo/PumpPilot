@@ -252,11 +252,11 @@ class HotSetRouterTests(unittest.TestCase):
         # Eligible pool is only the awaiting states: blocked/expired rows
         # are never promoted or demoted by the router.
         self.assertIn(
-            "candidate_state IN ('awaiting_engine_input','awaiting_evidence')", sql)
+            "q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')", sql)
         self.assertNotIn("'blocked'", sql)
         self.assertNotIn("'expired'", sql)
         # Sticky tier: lease still valid, oldest lease first.
-        self.assertIn("hot_since_at >= now()-($2::int*interval '1 minute')", sql)
+        self.assertIn("q.hot_since_at >= now()-($2::int*interval '1 minute')", sql)
         self.assertIn("(CASE WHEN tier=0 THEN hot_since_at END) ASC NULLS LAST", sql)
         # Fill tier by preselection score, sticky tier ranked ahead of it.
         self.assertIn(
