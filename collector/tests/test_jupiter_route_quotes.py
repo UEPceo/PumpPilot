@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from collector import jupiter_route_quotes
-from collector.jupiter_route_quotes import (JupiterQuoteError, parse_order_quote,
+from collector.jupiter_route_quotes import (QUOTE_CANDIDATE_SQL, JupiterQuoteError, parse_order_quote,
                                              apply_mint_authority_assessment, fetch_order_quote,
                                              paper_taker_pubkey,
                                              wait_for_jupiter_request_turn)
@@ -261,6 +261,24 @@ class PaperTakerIdentityTests(unittest.TestCase):
         }, clear=False):
             with self.assertRaisesRegex(JupiterQuoteError, "paper_taker_public_key_invalid"):
                 paper_taker_pubkey()
+
+
+class QuoteCandidateOrderingTests(unittest.TestCase):
+    def test_hot_tier_first_then_oldest_quote_first(self):
+        sql = QUOTE_CANDIDATE_SQL
+        # Hot tier ahead of awaiting_evidence, as before.
+        self.assertIn(
+            "CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0", sql)
+        # Within a tier the mint whose last quote is oldest (or missing)
+        # is quoted first; score is only a tiebreaker now.
+        self.assertIn("MAX(q.observed_at) AS latest_quote_at", sql)
+        self.assertIn("latest_quote.latest_quote_at ASC NULLS FIRST", sql)
+        self.assertLess(
+            sql.index("latest_quote.latest_quote_at ASC NULLS FIRST"),
+            sql.index("c.preselection_score DESC NULLS LAST"),
+        )
+        # Pacing guard unchanged: no re-quote inside 30 seconds.
+        self.assertIn("q.observed_at > now()-interval '30 seconds'", sql)
 
 
 if __name__ == "__main__":

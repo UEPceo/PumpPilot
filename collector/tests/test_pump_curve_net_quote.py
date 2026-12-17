@@ -62,7 +62,12 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
             chain["all_in_net_pnl_lamports"],
             payload["trading_net_pnl_lamports"] - 14_000,
         )
-        self.assertFalse(chain["cash_requirements_complete"])
+        # ATA rent is reserved at the rent-exempt minimum (buy) / zero
+        # (sell reuses the ATA), so cash requirements are complete while
+        # execution readiness still requires simulation evidence.
+        self.assertTrue(chain["cash_requirements_complete"])
+        self.assertEqual(chain["buy_ata_rent_deposit_lamports"], 2_039_280)
+        self.assertEqual(chain["sell_ata_rent_deposit_lamports"], 0)
         self.assertFalse(chain["complete"])
         self.assertFalse(payload["execution_ready"])
 

@@ -1,0 +1,87 @@
+# ChatGPT audit verification — 2026-12-17
+
+Operator supplied an external audit (weaknesses 2.1–2.8, target layers
+1–10) and ordered: verify what is true and fix all detected weaknesses
+together. Verified against `main` `714209ee` by code reading, after the
+PAPER E2E audit chain #573–#586 (`docs/PAPER_E2E_AUDIT_2026-12-17.md`).
+Production at verification time: `ready=true`,
+`awaiting_engine_input=17`, `evidence_validated=0`, blockers fluctuating
+4–19/20 by cycle, `trades_opened=0`.
+
+## Verdicts
+
+| Point | Verdict | Evidence summary |
+|---|---|---|
+| 2.1 Execution readiness | **True in the validator, partial in production** | `collector/execution_readiness.py` validated digests by regex and cross-field equality only; a coherent synthetic fixture reached `execution_ready=True`. No production caller invokes it and every producer hardcodes `execution_ready=false`, so it was latent, not exploitable. Fixed in this change: digests are reconstructed from a verifiable manifest; synthetic evidence without a manifest is rejected. Producer authenticity (HMAC/typed object) remains required before connecting any producer. PR #414 stays paused and untouched. |
+| 2.2 ExitEngine persistent | **Partial** | TP/SL complete only after a persisted fill and the TP1 flag is derived from fills (correct). But there is no OBSERVED→EXIT_PENDING→SUBMITTED→FILLED→RECONCILED state machine, no durable exit intent, and idempotency keys carried a timestamp, defeating ledger replay (a lost response froze the account instead of replaying). Deterministic keys fixed in this change; the durable intent table is the remaining design step, required before LIVE. Liquidity-floor exit never fires (liquidity always `None` in the adapter); no graduation exit. |
+| 2.3 Complete costs | **Partial** | Pump curve/PumpSwap fees are dynamic and dual-RPC observed (protocol/creator/LP tiers, Block0, Token-2022 transfer fee). Gaps: ATA rent outside PumpSwap eligibility (`costs_complete` overstated, ~6.8% of a 0.03 SOL quote if the ATA must be created), Jito absent (silent zero) in Jupiter entry and exit tip never produced so exit `network_fees_complete` was always false, failed-transaction cost model exists ex-post with no production caller and a silent-zero default, no ex-ante failure-cost component. Jito policy and rent eligibility addressed in this change; failure-cost wiring remains. |
+| 2.4 PAPER E2E | **Partial / not demonstrated** | The circuit exists in code end to end, but with the effective hot set (17 awaiting, batch 20) simultaneous freshness of all 7 components was mathematically impossible for more than ~4 mints (authority batch 2/min vs 120 s freshness), score-ordered producers starved the rest permanently, and an import ordering bug made `trades_opened>0` unreachable even if an intent executed (fresh boundary quote not persisted; `missing_evidence` checked before calibration/learner exemptions). Hot-set cap with lease, oldest-due-first producers and OHLCV provenance coherence fixed in this change. The localnet round trip is BUY→SELL immediate: outcome is round-trip cost, not holding alpha. |
+| 2.5 Collector / quote gateway | **True for Jupiter, partial elsewhere** | Jupiter pacing is per-process: api and collector each pace keyless at 2.1 s, doubling the aggregate rate; no priority between exit quotes, fresh entry quotes, sell-depth ladders and background polling; 429 has no shared cooldown. RPC does have a decode/background scheduler with backpressure and 429 cooldown. A shared Jupiter gateway (single process or Postgres turn reservation) is the structural fix and remains open. |
+| 2.6 Fast lane | **Partial** | Yellowstone exists but is off by default, in Python, advisory; Rust is not in the ingestion critical path; p50/p95/p99 histograms exist but no 100–150 ms end-to-end latency is demonstrated or claimed. |
+| 2.7 Events / CurveMirror | **Partial** | Dual-provider quorum, slot/tx/event ordering and UNKNOWN-as-`None` exist. CurveMirror is replay/research, in memory, without verifiable snapshots, restore or fork rollback of its own. |
+| 2.8 On-chain risk filters | **Partial, advanced** | Bundle/sniper/related-wallet/wash/authority/sell-depth evidence with conservative completeness bounds; confirmed/probable/unknown separation is implicit (`None` vs value), not a type; thresholds are not regime-sensitive. |
+| Layer 1 Market Data | Partial | See 2.6/2.7; background RPC budget saturated by producers. |
+| Layer 2 Market Intelligence | Partial | Real flow/buyer/graph/candle features; no regime/lifecycle in the decision beyond learner buckets; discovery score does not predict demand gates. |
+| Layer 3 Risk Intelligence | Partial | See 2.8. |
+| Layer 4 Strategy | Partial | One 7-stage `evaluate_entry`; no four independent strategies with own OOS metrics. |
+| Layer 5 Execution/Cost | Partial | Pieces exist, no unified Cost Engine or Observed/PartiallyVerified/Executable/Rejected/InsufficientEvidence state; "complete" semantics differ per venue. |
+| Layer 6 Risk/Allocator | **Resolved in code** | Sizing, correlation adjustment, 15% drawdown, daily-loss freeze, circuit breaker, audited global LIVE kill switch. |
+| Layer 7 Exit Engine | Partial | See 2.2. |
+| Layer 8 PAPER Ledger | Partial | Idempotent ledger, calibration caps and fill reconciliation are solid; no open-position→exit→close cycle in the outcome-producing route, import blocked (see 2.4). |
+| Layer 9 Adaptive Learning | **Resolved in design, no data** | NetEdgeLearner/FTRL/Thompson/drift, only reconciled `ClosedTradeOutcome`, auxiliaries never open gates, versioned snapshots. Still no cohort validating edge. |
+| Layer 10 Research | Partial | Walk-forward over reconciled closes, ≥300 OOS, expanding chronological folds; no purged splits/embargo or survivorship handling, acceptance criteria (PF ≥1.35, DD ≤15%, fee drag ≤40%, ≥2 regimes) not a single verifiable gate. |
+
+## Fixed in this change
+
+- Hot set `awaiting_engine_input` capped at 4 with a 5-minute lease
+  (authority capacity 2/min × 120 s freshness), demoting the excess;
+  producers ordered oldest-due-first instead of score-only, ending
+  permanent starvation.
+- OHLCV provenance coherence: newest fetch verifies the window
+  (closed candles are immutable; decoder still requires fetch ≤900 s
+  and newest opened ≤240 s).
+- Execution readiness reconstructs digests from a verifiable manifest;
+  coherent synthetic evidence without one is rejected.
+- Deterministic exit idempotency keys; explicit Jupiter Jito policy;
+  rent/cash completeness in eligibility.
+
+## Remaining, prioritised with dependencies
+
+1. **Shared Jupiter gateway** (2.5): single pacing owner or Postgres
+   turn reservation, priority exit > fresh-entry > ladder > background,
+   shared 429 cooldown. Depends on: nothing; do before raising hot set.
+2. **Durable exit intents** (2.2): `paper_exit_intents` state machine,
+   resume-or-fail on restart. Required before LIVE; PAPER risk is
+   already bounded by ledger reconciliation.
+3. **Failure-cost wiring** (2.3): connect the all-in attempt-cost model
+   to `ClosedTradeOutcome` reconciliation with a complete attempt
+   manifest (no silent zero); ex-ante failure-cost component in entry
+   cost. Before outcomes feed learning at scale.
+4. **Unified execution assessment** (layer 5): one state enum and
+   per-component origin (observed/estimated/policy-zero/unknown);
+   unknown mandatory component ⇒ InsufficientEvidence, no entry.
+5. **Import attestation** (2.4): persist the fresh boundary-quote
+   evidence in the intent and replay it at import; apply
+   calibration/learner exemptions before the missing-evidence check.
+6. **Fast lane** (2.6): Yellowstone confirmed as primary transport,
+   Rust critical path, measured p50/p95/p99 end to end. Research
+   target 100–150 ms only when network conditions allow; never claim
+   it from CPU benchmarks. Depends on a Yellowstone token/endpoint
+   decision by the operator; free-tier limits apply.
+7. **Independent strategies** (layer 4) and **research hardening**
+   (layer 10): four strategies with own OOS metrics; purged splits,
+   survivorship/look-ahead controls, single acceptance gate
+   (≥300 reconciled closes, PF ≥1.35, DD ≤15%, fee drag ≤40%,
+   HAC LCB95 > 0, positive in ≥2 regimes). Depends on a closed cohort
+   existing at all — which depends on 2.4 producing entries.
+8. **Holding positions via ExitEngine** instead of instant localnet
+   round trip: design decision for the operator, changes what the
+   learner outcome measures.
+
+## Verification expected on the VPS after deploy
+
+- `awaiting_engine_input` sustained at ≤4, stable across cycles.
+- `candidate_funnel`: `evidence_validated>0`, `strategy_evaluated>0`;
+  blockers become strategy/evidence-field gates, not freshness churn.
+- When a candidate passes: intent queued → claimed → journaled →
+  imported, `trades_opened>0`, calibration counters move once.

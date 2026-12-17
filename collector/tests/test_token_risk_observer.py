@@ -9,7 +9,14 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("FROM paper_candidate_queue", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("candidate_state IN ('awaiting_evidence','awaiting_engine_input')", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("awaiting_engine_input' THEN 0 ELSE 1 END AS priority", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("ORDER BY r.priority ASC,r.score DESC", TOKEN_RISK_CANDIDATE_SQL)
+        # Oldest-due-first within state priority: the mint whose authority
+        # evidence is oldest (or missing) refreshes first, not the
+        # top-scored one, so the whole hot set can be fresh at once.
+        self.assertIn(
+            "ORDER BY r.priority ASC,a.authority_latest_at ASC NULLS FIRST,r.score DESC",
+            TOKEN_RISK_CANDIDATE_SQL,
+        )
+        self.assertIn("MAX(observed_at) AS authority_latest_at", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_mint_authority_observations", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_holder_sample_observations", TOKEN_RISK_CANDIDATE_SQL)
 

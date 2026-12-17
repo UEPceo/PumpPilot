@@ -313,7 +313,7 @@ class DeferredTokenRiskTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("received_at >= now()-interval '2 hours'", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("COALESCE(a.provider_count,0)<2", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("COALESCE(h.provider_count,0)<2", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("a.latest_at < now()-interval '90 seconds'", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("a.authority_latest_at < now()-interval '90 seconds'", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("h.latest_at < now()-interval '90 seconds'", TOKEN_RISK_CANDIDATE_SQL)
 
     async def test_token_risk_observer_loop_still_covers_the_mint(self):
