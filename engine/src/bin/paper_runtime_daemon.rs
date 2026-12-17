@@ -3104,7 +3104,7 @@ mod tests {
             "pumpswap_quote_source_unverified"
         );
         assert_eq!(
-            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_001), now, true).reason,
+            verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 120_001), now, true).reason,
             "pumpswap_quote_stale"
         );
         assert_eq!(
@@ -3112,7 +3112,7 @@ mod tests {
             "pumpswap_quote_observed_at_future"
         );
         // Exactly one refresh cycle old is still fresh route identity.
-        assert!(verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 180_000), now, true)
+        assert!(verify_pumpswap_route_binding(&pumpswap_quote_fixture(now - 120_000), now, true)
             .route_identity_verified);
     }
 
