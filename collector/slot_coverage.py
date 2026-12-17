@@ -29,6 +29,60 @@ BATCH_SIZE = max(1, min(8, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "
 LOOKBACK_MINUTES = max(5, min(1440, int(os.getenv("COLLECTOR_SLOT_COVERAGE_LOOKBACK_MINUTES", "240"))))
 MAX_RESPONSE_BYTES = max(1, min(32, int(os.getenv("COLLECTOR_SLOT_COVERAGE_MAX_RESPONSE_MB", "8")))) * 1024 * 1024
 TERMINAL_STATUSES = ("decoded", "no_matching_instruction", "failed_transaction")
+# Pending-retry only claims rows received within its max age (900 s
+# default in worker.PENDING_MAX_AGE_SECONDS). A mint pair whose raw row
+# was evicted from the live decode queue hours ago is therefore never
+# claimed again, and a plain ON CONFLICT DO NOTHING backfill left it
+# pending forever: the slot could never reach terminal-dual. Refreshing
+# received_at only for already-stale, non-terminal, non-exhausted rows
+# re-queues it once per max-age window; decode_attempts<20 in the retry
+# selection still bounds total work.
+STALE_PENDING_REFRESH_SECONDS = 900
+
+# NOTE: the VALUES alias column must not be named "offset" -- OFFSET is
+# a reserved word in PostgreSQL and every selection cycle died with
+# PostgresSyntaxError after migration 108 deployed (2026-12-17: 7/7
+# cycles failed, collector_mint_slot_coverage stayed empty, both hot
+# mints incomplete). Keep the alias slot_offset.
+SELECTION_SQL = """SELECT c.mint, l.created_slot + o.slot_offset AS slot,
+          CASE WHEN c.candidate_state='awaiting_engine_input'
+               THEN 0 ELSE 1 END AS priority,
+          cov.complete, cov.last_seen_at
+   FROM paper_candidate_queue c
+   JOIN token_launches l ON l.mint=c.mint
+   CROSS JOIN (VALUES (0),(1),(2)) AS o(slot_offset)
+   LEFT JOIN collector_mint_slot_coverage cov
+     ON cov.mint=c.mint
+    AND cov.slot=l.created_slot + o.slot_offset
+   WHERE c.candidate_state IN
+           ('awaiting_engine_input','awaiting_evidence')
+     AND l.completeness='complete'
+     AND l.created_slot > 0
+     AND (c.candidate_state='awaiting_engine_input'
+          OR l.created_at >= now()
+               - ($1::int * interval '1 minute'))
+     AND COALESCE(cov.complete, FALSE) = FALSE
+   ORDER BY priority,
+            cov.last_seen_at ASC NULLS FIRST,
+            c.preselection_score DESC NULLS LAST
+   LIMIT $2"""
+
+BACKFILL_SQL = """INSERT INTO collector_raw_notifications
+     (provider_id, signature, slot, program_id, raw_payload)
+   SELECT p.provider_id, e.signature, $3::bigint, e.program_id,
+          jsonb_build_object(
+            'source', 'slot_coverage_getblock_backfill',
+            'slot', $3::bigint)
+   FROM unnest($1::text[], $2::text[]) AS e(signature, program_id)
+   CROSS JOIN unnest($4::text[]) AS p(provider_id)
+   ON CONFLICT (provider_id, signature, program_id) DO UPDATE
+     SET received_at=now()
+     WHERE collector_raw_notifications.decode_status
+             IN ('pending','transaction_unavailable')
+       AND collector_raw_notifications.received_at
+             < now() - ($5::int * interval '1 second')
+       AND collector_raw_notifications.retry_exhausted=FALSE
+       AND collector_raw_notifications.decode_attempts < 20"""
 
 
 def _key(value: Any) -> str | None:
@@ -234,7 +288,9 @@ async def _persist_coverage(pool, slot: int, provider_ids: list[str],
                  observed_by=EXCLUDED.observed_by,
                  complete=EXCLUDED.complete,
                  last_seen_at=now(),
-                 gap_reason=EXCLUDED.gap_reason""",
+                 gap_reason=EXCLUDED.gap_reason
+               WHERE NOT collector_slot_coverage.complete
+                  OR EXCLUDED.complete""",
             slot, provider_ids, complete, gap_reason,
         )
 
@@ -252,14 +308,65 @@ async def _persist_mint_coverage(pool, mint: str, slot: int,
                  observed_by=EXCLUDED.observed_by,
                  complete=EXCLUDED.complete,
                  last_seen_at=now(),
-                 gap_reason=EXCLUDED.gap_reason""",
+                 gap_reason=EXCLUDED.gap_reason
+               WHERE NOT collector_mint_slot_coverage.complete
+                  OR EXCLUDED.complete""",
             mint, slot, provider_ids, complete, gap_reason,
         )
 
 
+async def _backfill_pairs(pool, slot: int, provider_ids: list[str],
+                          pairs: list[tuple[str, str]]) -> None:
+    """Create missing dual raw rows; revive stale non-terminal ones.
+
+    Dual-verified block identity proves the watched signature set, so
+    creating the missing pending row only restores the decode work the
+    notification would have created. Evidence requirements are
+    unchanged: the row must still decode via dual-provider quorum
+    before the slot can complete. Without this, one lost
+    logsNotification condemned the slot (and every launch field gated
+    on its coverage) permanently (2026-12-17). The received_at refresh
+    is bounded to rows already outside the pending-retry max-age
+    window (see STALE_PENDING_REFRESH_SECONDS).
+    """
+    if not pairs:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            BACKFILL_SQL,
+            [pair[0] for pair in pairs], [pair[1] for pair in pairs],
+            slot, provider_ids, STALE_PENDING_REFRESH_SECONDS,
+        )
+
+
+async def recheck_pairs(pool, mint: str, slot: int,
+                        provider_ids: list[str],
+                        pairs: frozenset[tuple[str, str]]) -> bool:
+    """DB-only completion check for an already dual-verified pair set.
+
+    The block identity and mint pair set were proven by dual getBlock
+    agreement when the pairs were cached; re-fetching the block every
+    cycle only to ask whether decode finished burned two background
+    grants per slot per cycle (half the background budget at batch 4)
+    and delayed completion past the hot lease. Completeness still
+    requires every pair terminal from both providers: fail-closed,
+    negative proof unchanged. Returns True when coverage completed.
+    """
+    await _backfill_pairs(pool, slot, provider_ids, sorted(pairs))
+    if await _raw_pairs_terminal(pool, pairs, provider_ids):
+        await _persist_mint_coverage(pool, mint, slot, provider_ids, True, None)
+        LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s recheck=db",
+                 slot, mint[:8], len(pairs))
+        return True
+    await _persist_mint_coverage(
+        pool, mint, slot, provider_ids, False,
+        "watched_notifications_not_terminal")
+    return False
+
+
 async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
                      slot: int, program_ids: set[str],
-                     mint: str | None = None) -> None:
+                     mint: str | None = None) -> frozenset[tuple[str, str]] | None:
     """Verify one launch slot, optionally scoped to one mint.
 
     Mint-scoped coverage is the reachable proof launch fields need:
@@ -272,17 +379,16 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
     launch field gated on it stayed unknown. Mint-scoped pairs are
     enumerable from the dual-verified block itself, so no mint-touching
     transaction can hide: the negative proof is unchanged.
+
+    Returns the dual-verified pair set when coverage is only waiting
+    on decode, so the caller can recheck terminal status DB-only
+    (recheck_pairs) instead of re-spending background getBlock grants.
+    Returns None when complete or when no pair set was proven.
     """
     provider_ids = [provider.provider_id for provider in providers]
     if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
         raise RuntimeError("slot_coverage_requires_two_independent_providers")
 
-    blocks = await asyncio.gather(*(_get_block(session, provider, slot) for provider in providers))
-    # A transport/provider failure is not evidence of a gap in the chain and
-    # must not erase a previously verified coverage record.
-    if any(block is None for block in blocks):
-        return
-    evidence = [block_evidence(block, program_ids, mint) for block in blocks]
     persist = (
         (lambda complete, reason: _persist_mint_coverage(
             pool, mint, slot, provider_ids, complete, reason))
@@ -290,45 +396,39 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
         (lambda complete, reason: _persist_coverage(
             pool, slot, provider_ids, complete, reason))
     )
+    blocks = await asyncio.gather(*(_get_block(session, provider, slot) for provider in providers))
+    # A transport/provider failure is not evidence of a gap in the chain
+    # and must not erase a previously verified coverage record (the
+    # persist guard never downgrades a complete row). It must still be
+    # recorded: silently returning left last_seen_at NULL, so the same
+    # unavailable slot sorted first (NULLS FIRST) and consumed the
+    # batch every cycle while other hot slots starved.
+    if any(block is None for block in blocks):
+        LOG.info("slot_coverage_block_unavailable slot=%s mint=%s missing=%s",
+                 slot, (mint or "-")[:8],
+                 ",".join(provider_ids[i] for i, b in enumerate(blocks)
+                          if b is None))
+        await persist(False, "block_unavailable")
+        return None
+    evidence = [block_evidence(block, program_ids, mint) for block in blocks]
     if any(item is None for item in evidence):
         await persist(False, "block_shape_incomplete")
-        return
+        return None
     left, right = evidence
     if (left["blockhash"] != right["blockhash"]
             or left["parent_slot"] != right["parent_slot"]
             or left["signatures"] != right["signatures"]):
         await persist(False, "provider_block_disagreement")
-        return
-    # Backfill raw rows a provider's websocket lost: dual-verified
-    # block identity proves the watched signature set, so creating
-    # the missing pending row only restores the decode work the
-    # notification would have created. Evidence requirements are
-    # unchanged: the row must still decode via dual-provider quorum
-    # before the slot can complete. Without this, one lost
-    # logsNotification condemned the slot (and every launch field
-    # gated on its coverage) permanently (2026-12-17).
+        return None
     pairs = sorted(left["mint_pairs"] if mint is not None else left["watched_pairs"])
-    if pairs:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """INSERT INTO collector_raw_notifications
-                     (provider_id, signature, slot, program_id, raw_payload)
-                   SELECT p.provider_id, e.signature, $3::bigint, e.program_id,
-                          jsonb_build_object(
-                            'source', 'slot_coverage_getblock_backfill',
-                            'slot', $3::bigint)
-                   FROM unnest($1::text[], $2::text[]) AS e(signature, program_id)
-                   CROSS JOIN unnest($4::text[]) AS p(provider_id)
-                   ON CONFLICT (provider_id, signature, program_id) DO NOTHING""",
-                [pair[0] for pair in pairs], [pair[1] for pair in pairs],
-                slot, provider_ids,
-            )
+    await _backfill_pairs(pool, slot, provider_ids, pairs)
     if not await _raw_pairs_terminal(pool, frozenset(pairs), provider_ids):
         await persist(False, "watched_notifications_not_terminal")
-        return
+        return frozenset(pairs)
     await persist(True, None)
     LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s",
              slot, (mint or "-")[:8], len(pairs))
+    return None
 
 
 async def run_with_pool(pool, providers: list, registry: dict) -> None:
@@ -340,50 +440,84 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
     if not program_ids:
         raise RuntimeError("slot_coverage_decoder_registry_empty")
     timeout = aiohttp.ClientTimeout(total=20)
-    connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
+    # Concurrent batch covers queue their background waiters together,
+    # so the scheduler's bounded background share reaches this loop in
+    # its first turns instead of re-queueing behind other background
+    # callers after every sequential slot. Total provider rate is
+    # unchanged: the scheduler still bounds grants (decode:background
+    # 4:1, 1.5 s/provider) and the batch is still BATCH_SIZE getBlock
+    # per provider per POLL_SECONDS period.
+    connector = aiohttp.TCPConnector(limit=2 * BATCH_SIZE, ttl_dns_cache=300)
+    provider_ids = [provider.provider_id for provider in providers]
+    # (mint, slot) -> dual-verified pairs waiting only on decode.
+    # In-memory only: a restart re-derives pairs with one getBlock
+    # round, which is fail-closed.
+    pending_pairs: dict[tuple[str, int], frozenset[tuple[str, str]]] = {}
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         LOG.info("slot_coverage_started providers=%s batch=%s",
-                 ",".join(p.provider_id for p in providers), BATCH_SIZE)
+                 ",".join(provider_ids), BATCH_SIZE)
         while True:
+            cycle_started = time.monotonic()
             try:
                 async with pool.acquire() as conn:
+                    # Select wider than the RPC batch (DB rows are
+                    # free): cached pair sets recheck DB-only and must
+                    # not consume RPC batch slots, and uncached rows
+                    # behind them can use this period's grants.
                     rows = await conn.fetch(
-                        """SELECT c.mint, l.created_slot + o.offset AS slot,
-                                  CASE WHEN c.candidate_state='awaiting_engine_input'
-                                       THEN 0 ELSE 1 END AS priority,
-                                  cov.complete, cov.last_seen_at
-                           FROM paper_candidate_queue c
-                           JOIN token_launches l ON l.mint=c.mint
-                           CROSS JOIN (VALUES (0),(1),(2)) AS o(offset)
-                           LEFT JOIN collector_mint_slot_coverage cov
-                             ON cov.mint=c.mint
-                            AND cov.slot=l.created_slot + o.offset
-                           WHERE c.candidate_state IN
-                                   ('awaiting_engine_input','awaiting_evidence')
-                             AND l.completeness='complete'
-                             AND l.created_slot > 0
-                             AND (c.candidate_state='awaiting_engine_input'
-                                  OR l.created_at >= now()
-                                       - ($1::int * interval '1 minute'))
-                             AND COALESCE(cov.complete, FALSE) = FALSE
-                           ORDER BY priority,
-                                    cov.last_seen_at ASC NULLS FIRST,
-                                    c.preselection_score DESC NULLS LAST
-                           LIMIT $2""",
-                        LOOKBACK_MINUTES, BATCH_SIZE,
+                        SELECTION_SQL, LOOKBACK_MINUTES, BATCH_SIZE * 4,
                     )
+                selected = {(row["mint"], int(row["slot"])) for row in rows}
+                for key in list(pending_pairs):
+                    if key not in selected:
+                        del pending_pairs[key]
+                rechecked = completed = 0
+                rpc_rows = []
                 for row in rows:
-                    await cover_slot(
-                        pool, session, providers, int(row["slot"]),
-                        program_ids, mint=row["mint"],
-                    )
-                    await asyncio.sleep(0.5)
+                    key = (row["mint"], int(row["slot"]))
+                    pairs = pending_pairs.get(key)
+                    if pairs is None:
+                        rpc_rows.append(row)
+                        continue
+                    rechecked += 1
+                    if await recheck_pairs(
+                            pool, key[0], key[1], provider_ids, pairs):
+                        completed += 1
+                        del pending_pairs[key]
+                rpc_rows = rpc_rows[:BATCH_SIZE]
+                if rpc_rows:
+                    results = await asyncio.gather(*(
+                        cover_slot(
+                            pool, session, providers, int(row["slot"]),
+                            program_ids, mint=row["mint"],
+                        ) for row in rpc_rows
+                    ), return_exceptions=True)
+                    for row, result in zip(rpc_rows, results):
+                        if isinstance(result, asyncio.CancelledError):
+                            raise result
+                        if isinstance(result, BaseException):
+                            LOG.warning(
+                                "slot_coverage_cover_failed slot=%s "
+                                "error_type=%s",
+                                int(row["slot"]), type(result).__name__)
+                        elif result is not None:
+                            pending_pairs[(row["mint"], int(row["slot"]))] = result
                 if rows:
-                    LOG.info("slot_coverage_cycle processed=%s hot=%s",
-                             len(rows),
-                             sum(1 for r in rows if int(r["priority"]) == 0))
+                    LOG.info(
+                        "slot_coverage_cycle selected=%s rpc=%s "
+                        "rechecked_db=%s completed_db=%s hot=%s",
+                        len(rows), len(rpc_rows), rechecked, completed,
+                        sum(1 for r in rows if int(r["priority"]) == 0))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 LOG.warning("slot_coverage_cycle_failed error_type=%s", type(exc).__name__)
-            await asyncio.sleep(POLL_SECONDS)
+            # Anchor the period at cycle start: sleeping a full poll
+            # after processing made the effective rate
+            # BATCH/(processing+60 s) -- with background grant waits of
+            # 10-38 s/slot in production that is ~2 slots/min, so the
+            # 6 hot slots plus a decode recheck could not finish
+            # inside the 8-minute hot lease. Period anchoring keeps
+            # the same <=BATCH getBlock/provider/minute budget.
+            elapsed = time.monotonic() - cycle_started
+            await asyncio.sleep(max(0.0, POLL_SECONDS - elapsed))

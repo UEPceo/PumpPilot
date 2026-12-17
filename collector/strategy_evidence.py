@@ -798,7 +798,17 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         **launch_counts,
         **market,
         **quote,
-        "sell_depth_to_position_ratio": executable_sell_depth_ratio(evidence.get("sell_depth_quotes")),
+        # Venue depth: Jupiter ladder quotes when present, else the
+        # bonding-curve ratio recomputed from quorum reserves by
+        # execution_venue (same multiples, same impact cap). An invalid
+        # override is missing evidence, never a default.
+        "sell_depth_to_position_ratio": (
+            executable_sell_depth_ratio(evidence.get("sell_depth_quotes"))
+            if evidence.get("sell_depth_quotes") else
+            _finite(evidence.get("sell_depth_ratio"))
+            if _finite(evidence.get("sell_depth_ratio")) is not None
+            and _finite(evidence.get("sell_depth_ratio")) >= 0 else None
+        ),
         "sources": {
             "top10_holder_pct": None if concentration is None else "getTokenLargestAccounts_supply_share",
             "creator_rug_rate": "collector_token_launches_creator_dump_rate",
@@ -813,7 +823,9 @@ def compute_strategy_evidence(evidence: dict) -> dict:
             "sell_depth_to_position_ratio": (
                 "jupiter_sell_quotes_at_1x_2x_3x_5x_position"
                 if evidence.get("sell_depth_quotes") else
-                "jupiter_sell_depth_quotes_unavailable"
+                "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position"
+                if evidence.get("sell_depth_ratio") is not None else
+                "sell_depth_quotes_unavailable"
             ),
         },
     }
@@ -1471,6 +1483,7 @@ def build_evidence_input(
     *, now: datetime, launch, feed_healthy: bool, provider_ids: list[str],
     authority_rows, authority_quorum: bool, holder_data, market, route_quote,
     launch_flow, fetched: dict, sell_depth_quotes=None,
+    curve_quote=None, sell_depth_ratio=None,
 ) -> dict:
     """Normalize DB rows into the dict compute_strategy_evidence accepts."""
     launch = _record(launch) if launch is not None else {}
@@ -1606,10 +1619,60 @@ def build_evidence_input(
         "liquidity_then_same_market": same_market,
         "price_now": market.get("price_native"),
         "price_then": None if then is None else then.get("price_native"),
-        "sell_quote_out_raw": None if quote is None else quote.get("sell_out_amount_raw"),
-        "sell_quote_impact_pct": None if quote is None else quote.get("sell_price_impact_pct"),
-        "sell_quote_observed_at_ms": None if quote is None else _ms(quote.get("observed_at")),
+        **_venue_sell_quote(quote, curve_quote, now_ms),
         "organic_buyers_30s": organic,
         "unique_buyers_5m": unique,
         "sell_depth_quotes": sell_depth_quotes,
+        "sell_depth_ratio": sell_depth_ratio,
+    }
+
+
+def _venue_sell_quote(route_quote, curve_quote, now_ms) -> dict:
+    """Checkpoint sell quote from the venue that proves executability.
+
+    Same precedence as the execution component: a fresh (<=120 s)
+    Jupiter route quote wins; otherwise the bonding-curve net sell
+    quote (dual-RPC quorum, fee-schedule complete, not graduated) is
+    the size-specific sell quote. Jupiter does not route bonding-curve
+    mints before graduation, so without this the checkpoint sell-quote
+    fields were missing by construction for curve candidates. Anything
+    stale or incomplete stays missing (fail-closed in ``_sell_quote``).
+    """
+    missing = {
+        "sell_quote_out_raw": None,
+        "sell_quote_impact_pct": None,
+        "sell_quote_observed_at_ms": None,
+    }
+    if route_quote is not None:
+        observed_ms = _ms(route_quote.get("observed_at"))
+        if (isinstance(now_ms, int) and isinstance(observed_ms, int)
+                and 0 <= now_ms - observed_ms <= QUOTE_FRESH_MS):
+            return {
+                "sell_quote_out_raw": route_quote.get("sell_out_amount_raw"),
+                "sell_quote_impact_pct": route_quote.get("sell_price_impact_pct"),
+                "sell_quote_observed_at_ms": observed_ms,
+            }
+    curve = _record(curve_quote) if curve_quote is not None else None
+    if not curve:
+        return missing
+    if (curve.get("provider_quorum") is not True
+            or curve.get("fee_schedule_complete") is not True
+            or curve.get("curve_complete") is not False
+            or curve.get("quote_mint") is not None):
+        return missing
+    net = curve.get("net_quote_payload")
+    if isinstance(net, str):
+        try:
+            net = json.loads(net)
+        except ValueError:
+            return missing
+    if not isinstance(net, dict) or net.get("venue") != "pump_bonding_curve":
+        return missing
+    sell_net = _whole(net.get("sell_quote_net_lamports"))
+    if sell_net is None or sell_net <= 0:
+        return missing
+    return {
+        "sell_quote_out_raw": sell_net,
+        "sell_quote_impact_pct": curve.get("sell_impact_pct_gross"),
+        "sell_quote_observed_at_ms": _ms(curve.get("observed_at")),
     }

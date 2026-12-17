@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_exit_engine_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, PaperExitEngineState, OhlcvHistory, JupiterRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_exit_engine_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_curve_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, PaperExitEngineState, OhlcvHistory, JupiterRoundTripQuote, CurveRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -697,6 +697,31 @@ impl PaperLedgerClient {
         );
         let body = self.send("GET", &path, b"")?;
         parse_jupiter_round_trip_quote(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Fetch a fresh exact-size bonding-curve round trip through the
+    /// HMAC-authenticated private API. Venue counterpart of
+    /// `paper_round_trip_quote` for pre-graduation mints Jupiter cannot
+    /// route; the collector throttles the dual-RPC fetch per mint and
+    /// persists the quote before responding. The fetch spans several
+    /// background RPC grants, so it gets a longer deadline than the
+    /// 5 s ledger default (freshness is judged on the quote's own
+    /// age_ms, not on fetch duration). Quote evidence only.
+    pub fn paper_curve_round_trip_quote(
+        &self, mint: &str, size_lamports: u64,
+    ) -> Result<CurveRoundTripQuote, PaperLedgerClientError> {
+        let valid_mint = (32..=44).contains(&mint.len()) && mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        );
+        if !valid_mint || size_lamports == 0 {
+            return Err(PaperLedgerClientError("invalid curve quote request".into()));
+        }
+        let path = format!(
+            "/internal/v1/market/{}/paper-curve-round-trip-quote?size_lamports={}",
+            mint, size_lamports
+        );
+        let body = self.send_with_timeout("GET", &path, b"", Duration::from_secs(25))?;
+        parse_curve_round_trip_quote(&body).map_err(PaperLedgerClientError)
     }
 
     pub fn paper_position_exit_quote(

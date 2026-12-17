@@ -43,6 +43,10 @@ from .strategy_evidence import (
     execution_quorum_and_costs, fetch_strategy_evidence_rows,
     missing_rust_completeness_fields,
 )
+from .execution_venue import (
+    CURVE_QUOTE_SOURCE, VENUE_JUPITER, VENUE_PUMP_BONDING_CURVE,
+    curve_execution_data, curve_sell_depth_ratio,
+)
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -81,7 +85,7 @@ EVIDENCE_SLOW_LOG_MS = 3000
 EVIDENCE_ENVELOPE_BUDGET_SECONDS = 13.5
 EVIDENCE_SECTIONS = (
     "auth", "launch", "market", "checkpoint", "graph", "candles",
-    "authority", "holder", "cohort", "route_quote", "feeds",
+    "authority", "holder", "cohort", "route_quote", "curve_quote", "feeds",
     "account_risk", "launch_flow", "evidence_rows", "sell_depth",
 )
 
@@ -2758,6 +2762,113 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
     })
 
 
+# Decision-boundary curve quote throttle: one full dual-RPC fetch
+# (curve + fee batch + epoch + priority ~= 4 background grants/provider)
+# per mint per 90 s. The daemon asks every cycle while the fresh-quote
+# gate is the blocker; without this, hot=2 would offer ~32 background
+# grants/min/provider against a ~8/min background share. A throttled
+# ask is fail-closed (409), never a stale quote dressed as fresh.
+_CURVE_DECISION_QUOTE_THROTTLE_SECONDS = 90.0
+_curve_decision_quote_last_attempt: dict[str, float] = {}
+
+
+async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Response:
+    """Fresh exact-size bonding-curve round trip at the decision boundary.
+
+    Venue counterpart of internal_paper_round_trip_quote: Jupiter cannot
+    route pre-graduation mints, so the <=3 s sell-quote freshness gate
+    is refreshed from the same dual-RPC curve producer that feeds the
+    envelope (observe_curve_mint), persisted before responding. The
+    fetch wait stays outside the freshness budget, exactly as the
+    Jupiter gateway wait does; age is measured from the persisted
+    observation. Quote-only: nothing is built, simulated or signed.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    if not 32 <= len(mint) <= 44 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint_must_be_base58_public_key")
+    try:
+        expected_size = int(request.query.get("size_lamports", "0"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid_quote_size")
+    from .pumpfun_curve_quotes import (
+        LAMPORTS_PER_SOL, QUOTE_SIZE_SOL, observe_curve_mint,
+        record_quote_poll_result,
+    )
+    from decimal import ROUND_CEILING
+    producer_size = int(
+        (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
+    if expected_size != producer_size:
+        raise web.HTTPConflict(
+            text="curve_quote_size_mismatch_producer_fixed_size")
+    now_mono = time.monotonic()
+    last = _curve_decision_quote_last_attempt.get(mint)
+    if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
+        raise web.HTTPConflict(text="curve_decision_quote_throttled")
+    _curve_decision_quote_last_attempt[mint] = now_mono
+    pool = request.app[POOL_KEY]
+    timeout = ClientTimeout(total=30)
+    try:
+        async with ClientSession(timeout=timeout) as session:
+            outcome = await observe_curve_mint(pool, session, mint)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        raise web.HTTPBadGateway(
+            text=f"fresh_curve_quote_unavailable:{type(exc).__name__}") from exc
+    await record_quote_poll_result(pool, mint, outcome, hot=True)
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT quote_id,curve_address,slot,curve_complete,quote_mint,
+                      quote_size_lamports,sell_impact_pct_gross::text,
+                      provider_quorum,fee_schedule_complete,execution_ready,
+                      net_quote_payload,observed_at,
+                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+               FROM pumpfun_curve_quotes
+               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+            mint,
+        )
+    if row is None or row["curve_complete"] is not False:
+        raise web.HTTPConflict(text="curve_quote_not_bonding_curve_venue")
+    if row["age_ms"] > 3_000:
+        raise web.HTTPConflict(
+            text=f"curve_quote_stale:outcome={outcome}:age_ms={row['age_ms']}")
+    net = _json_object(row["net_quote_payload"])
+    sell_net = net.get("sell_quote_net_lamports")
+    chain = net.get("chain_costs") if isinstance(net.get("chain_costs"), dict) else {}
+    if (row["provider_quorum"] is not True
+            or row["fee_schedule_complete"] is not True
+            or net.get("venue") != VENUE_PUMP_BONDING_CURVE
+            or not isinstance(sell_net, int) or sell_net <= 0
+            or chain.get("execution_costs_complete") is not True):
+        raise web.HTTPConflict(
+            text=f"curve_quote_incomplete:outcome={outcome}")
+    return web.json_response({
+        "venue": VENUE_PUMP_BONDING_CURVE,
+        "quote_id": int(row["quote_id"]),
+        "mint": mint,
+        "curve_address": row["curve_address"],
+        "slot": int(row["slot"]),
+        "observed_at": row["observed_at"].isoformat(),
+        "age_ms": int(row["age_ms"]),
+        "quote_size_lamports": int(row["quote_size_lamports"]),
+        "buy_tokens_received_raw": str(net.get("tokens_received_raw")),
+        "sell_output_lamports": sell_net,
+        "sell_price_impact_pct": row["sell_impact_pct_gross"],
+        "network_fees_complete": True,
+        "transfer_fee_complete": True,
+        "quote_only": True,
+        "transaction_built": False,
+        "simulated": False,
+        "execution_ready": False,
+        "indicative_only": True,
+    })
+
+
 async def internal_paper_entry(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     required = {"account_id", "decision", "evidence", "request", "fill",
@@ -3999,6 +4110,21 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                FROM collector_jupiter_route_quotes
                WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
         )
+    async def _sec_curve_quote(conn):
+        # Latest dual-RPC bonding-curve quote: the execution producer
+        # for pre-graduation mints Jupiter cannot route. Indexed by
+        # pumpfun_curve_quotes_latest_idx (mint, observed_at DESC).
+        return await conn.fetchrow(
+            """SELECT mint,curve_address,slot,virtual_token_reserves::text,
+                      virtual_quote_reserves::text,real_token_reserves::text,
+                      real_quote_reserves::text,token_total_supply::text,
+                      curve_complete,creator,quote_mint,quote_size_lamports,
+                      buy_impact_pct_gross::text,sell_impact_pct_gross::text,
+                      provider_quorum,fee_schedule_complete,execution_ready,
+                      net_quote_payload,observed_at
+               FROM pumpfun_curve_quotes
+               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
+        )
     async def _sec_feeds(conn):
         return await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
@@ -4047,7 +4173,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
 
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
-     holder_rows, cohort_rows, route_quote, feed_rows,
+     holder_rows, cohort_rows, route_quote, curve_quote, feed_rows,
      account_risk) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
         _evidence_section(pool, slots, timings, "market", _sec_market),
@@ -4059,6 +4185,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         _evidence_section(pool, slots, timings, "cohort",
                           lambda conn: _fetch_cohort_rows(conn, requested_account_id)),
         _evidence_section(pool, slots, timings, "route_quote", _sec_route_quote),
+        _evidence_section(pool, slots, timings, "curve_quote", _sec_curve_quote),
         _evidence_section(pool, slots, timings, "feeds", _sec_feeds),
         _evidence_timed(slots, timings, "account_risk",
                         lambda: _account_risk_snapshot(pool, paper_account["account_id"])),
@@ -4404,14 +4531,27 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "missing_reason": "two_provider_fresh_mint_authority_quorum_unavailable",
         }
 
-    # Jupiter /order without a taker provides a current size-specific route quote,
-    # not a signed/simulated transaction or a guaranteed fill.
+    # Execution venue semantics (collector/execution_venue.py): a fresh
+    # Jupiter route quote proves executability for graduated/PumpSwap
+    # mints; a pre-graduation bonding-curve mint is proven by the
+    # dual-RPC curve net quote instead, because Jupiter does not route
+    # it (jupiter_no_route_or_quote_error, hot blockers 2026-12-17).
+    # Same thresholds either way; neither producer builds or simulates
+    # a transaction, so the component stays partial, execution_ready
+    # false. No fresh quote from either venue = missing, fail-closed.
     quote_age_ms = (
         max(0, int((now - route_quote["observed_at"]).total_seconds() * 1000))
         if route_quote is not None else None
     )
     quote_is_fresh = route_quote is not None and quote_age_ms <= 120_000
+    graph_coverage_pct = (
+        float(graph["provider_agreement_coverage_pct"])
+        if graph is not None and int(graph["evidence_count"] or 0) > 0
+        else None
+    )
     execution_data = None
+    execution_venue = None
+    execution_observed_at = None
     if quote_is_fresh:
         # Provider quorum and measured all-in round-trip cost (Fix #1):
         # without these the Rust decoder applies fail-closed fallbacks and
@@ -4424,15 +4564,12 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 feed_rows=feed_rows,
                 provider_ids=provider_ids,
                 authority_rows=authority_rows,
-                graph_coverage_pct=(
-                    float(graph["provider_agreement_coverage_pct"])
-                    if graph is not None and int(graph["evidence_count"] or 0) > 0
-                    else None
-                ),
+                graph_coverage_pct=graph_coverage_pct,
                 route_quote=route_quote,
                 quote_fresh=True,
                 now=now,
             ),
+            "venue": VENUE_JUPITER,
             "quote_provider": route_quote["quote_provider"],
             "quote_age_ms": quote_age_ms,
             "quote_size_sol": str(Decimal(route_quote["quote_size_lamports"]) / Decimal(1_000_000_000)),
@@ -4464,18 +4601,46 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "missing": _json_value(route_quote["missing"]),
             "scope": "jupiter_route_quote_not_simulated_or_fill_guarantee",
         }
+        execution_venue = VENUE_JUPITER
+        execution_observed_at = route_quote["observed_at"]
+    else:
+        execution_data = curve_execution_data(
+            dict(curve_quote) if curve_quote is not None else None,
+            now=now,
+            quorum_fields=execution_quorum_and_costs(
+                feed_rows=feed_rows,
+                provider_ids=provider_ids,
+                authority_rows=authority_rows,
+                graph_coverage_pct=graph_coverage_pct,
+                route_quote=None,
+                quote_fresh=False,
+                now=now,
+            ),
+        )
+        if execution_data is not None:
+            execution_venue = VENUE_PUMP_BONDING_CURVE
+            execution_observed_at = curve_quote["observed_at"]
     components["execution_readiness"] = {
         "status": "partial" if execution_data is not None else "missing",
-        "source": "jupiter_swap_v2_order" if execution_data is not None else None,
-        "observed_at_ms": int(route_quote["observed_at"].timestamp() * 1000) if execution_data is not None else None,
+        "source": (
+            "jupiter_swap_v2_order" if execution_venue == VENUE_JUPITER
+            else CURVE_QUOTE_SOURCE if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else None
+        ),
+        "observed_at_ms": (
+            int(execution_observed_at.timestamp() * 1000)
+            if execution_data is not None else None
+        ),
         "field_path": "execution_readiness",
         "data": execution_data,
         "missing_reason": (
-            "transfer_fee_simulation_and_landing_incomplete"
+            "curve_quote_simulation_and_landing_incomplete"
+            if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else "transfer_fee_simulation_and_landing_incomplete"
             if execution_data is not None and execution_data["network_fees_complete"]
             else "network_fee_transfer_fee_simulation_and_landing_incomplete"
             if execution_data is not None
-            else "no_fresh_size_specific_buy_sell_route_quote"
+            else "no_fresh_size_specific_buy_sell_quote_any_venue"
         ),
     }
     account_risk_has_mark_to_market = bool(
@@ -4517,7 +4682,18 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             is_hot_candidate = bool(await conn.fetchval(
                 "SELECT candidate_state='awaiting_engine_input' "
                 "FROM paper_candidate_queue WHERE mint=$1", mint))
-    if position_lamports is not None and is_hot_candidate:
+    # Bonding-curve depth is deterministic from the quorum reserves
+    # (same multiples/impact cap as the ladder); spending 5 Jupiter
+    # turns on a mint Jupiter cannot route only burns the keyless
+    # gateway. The ladder remains the depth producer for Jupiter venue
+    # (and for unknown venue, where a route may exist).
+    curve_depth_ratio = None
+    if (execution_venue == VENUE_PUMP_BONDING_CURVE
+            and position_lamports is not None and curve_quote is not None):
+        curve_depth_ratio = curve_sell_depth_ratio(
+            dict(curve_quote), position_lamports)
+    if (position_lamports is not None and is_hot_candidate
+            and execution_venue != VENUE_PUMP_BONDING_CURVE):
         # Bounded wait: whatever of the envelope budget the database
         # sections left, capped short. Missing depth is fail-closed
         # (ratio None); queueing unbounded behind other mints' serialized
@@ -4553,6 +4729,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         holder_data=holder_data, market=market, route_quote=route_quote,
         launch_flow=launch_flow, fetched=evidence_rows,
         sell_depth_quotes=sell_depth_quotes,
+        curve_quote=dict(curve_quote) if curve_quote is not None else None,
+        sell_depth_ratio=curve_depth_ratio,
     ))
     apply_strategy_evidence(components, evidence_fields)
     # Unified execution assessment (layer 5): per-component origin so
@@ -4675,10 +4853,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "decision": "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE",
         "limitations": {
             "displayed_liquidity_is_not_executable_depth": True,
-            "bonding_curve_quote_is_not_a_size_specific_sell_quote": True,
+            # Venue semantics: the bonding-curve net quote IS a
+            # size-specific sell quote (dual-RPC quorum reserves + fee
+            # schedule); it is still not a simulated/fill-guaranteed
+            # execution, and neither is the Jupiter route quote.
+            "bonding_curve_quote_is_not_a_size_specific_sell_quote": False,
+            "execution_quote_is_not_simulated_or_fill_guarantee": True,
             "partial_launch_checkpoint_is_not_complete_behaviour": True,
             "absent_values_are_null_not_defaults": True,
-            "sell_depth_to_position_ratio_from_quoted_jupiter_multiples": True,
+            "sell_depth_to_position_ratio_from_quoted_multiples": True,
         },
     })
 
@@ -5955,6 +6138,7 @@ def create_app(
     app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
     app.router.add_get("/internal/v1/market/{mint}/strategy-input-evidence", internal_strategy_input_evidence)
     app.router.add_get("/internal/v1/market/{mint}/paper-round-trip-quote", internal_paper_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-curve-round-trip-quote", internal_paper_curve_round_trip_quote)
     app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
     app.router.add_get("/v1/graph/stream", graph_stream)
     app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)

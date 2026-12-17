@@ -1537,14 +1537,35 @@ fn process_candidate_preselection(
                         || build.missing_evidence.iter().any(|entry|
                             *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs")
                     {
-                        match client.paper_round_trip_quote(mint, quote_size_lamports, 3) {
-                            Ok(quote) => {
-                                let received_at = Instant::now();
-                                let age_ms = quote_age_with_elapsed_ms(quote.age_ms, received_at);
-                                build.refresh_rugpull_sell_quote(
-                                    quote.sell_output_lamports,
-                                    age_ms,
+                        // Venue semantics: Jupiter cannot route a
+                        // pre-graduation bonding-curve mint
+                        // (jupiter_no_route_or_quote_error), so a failed
+                        // Jupiter decision quote falls back to the
+                        // dual-RPC curve producer for the same <=3 s
+                        // freshness refresh. Either venue's quote is
+                        // judged by the same gates; both failing keeps
+                        // the stored-quote screen, fail-closed.
+                        let fresh_quote = match client.paper_round_trip_quote(mint, quote_size_lamports, 3) {
+                            Ok(quote) => Some((
+                                quote.sell_output_lamports, quote.age_ms,
+                                quote.sell_price_impact_pct,
+                            )),
+                            Err(_) => client
+                                .paper_curve_round_trip_quote(mint, quote_size_lamports)
+                                .ok()
+                                .map(|quote| (
+                                    quote.sell_output_lamports, quote.age_ms,
                                     quote.sell_price_impact_pct,
+                                )),
+                        };
+                        match fresh_quote {
+                            Some((sell_output_lamports, quote_age_ms, sell_price_impact_pct)) => {
+                                let received_at = Instant::now();
+                                let age_ms = quote_age_with_elapsed_ms(quote_age_ms, received_at);
+                                build.refresh_rugpull_sell_quote(
+                                    sell_output_lamports,
+                                    age_ms,
+                                    sell_price_impact_pct,
                                 );
                                 // Same fresh quote refreshes execution
                                 // freshness; previously only rugpull was
@@ -1561,10 +1582,10 @@ fn process_candidate_preselection(
                                     source_envelope.pop();
                                     source_envelope.push_str(&format!(
                                         ",\"fresh_quote_attestation\":{{\"sell_output_lamports\":{},\"age_ms\":{},\"sell_price_impact_pct\":{}}}}}", 
-                                        quote.sell_output_lamports, age_ms, quote.sell_price_impact_pct));
+                                        sell_output_lamports, age_ms, sell_price_impact_pct));
                                 }
                             }
-                            Err(_) => {
+                            None => {
                                 eprintln!("paper_runtime_preselection_rugpull_quote_unavailable mint={}",
                                     &mint[..mint.len().min(10)]);
                             }

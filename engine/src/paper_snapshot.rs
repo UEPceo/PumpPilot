@@ -537,6 +537,29 @@ pub struct JupiterPositionExitQuote {
     pub indicative_only: bool,
 }
 
+/// Fresh decision-boundary bonding-curve round trip (venue counterpart
+/// of `JupiterRoundTripQuote` for pre-graduation mints Jupiter cannot
+/// route). Produced by the collector's dual-RPC curve producer and
+/// persisted before responding; quote-only, never execution_ready.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CurveRoundTripQuote {
+    pub quote_id: u64,
+    pub mint: String,
+    pub curve_address: String,
+    pub slot: u64,
+    pub age_ms: u64,
+    pub quote_size_lamports: u64,
+    pub sell_output_lamports: u64,
+    pub sell_price_impact_pct: f64,
+    pub network_fees_complete: bool,
+    pub transfer_fee_complete: bool,
+    pub quote_only: bool,
+    pub transaction_built: bool,
+    pub simulated: bool,
+    pub execution_ready: bool,
+    pub indicative_only: bool,
+}
+
 /// A route quote is not an executable PAPER exit. This stays false for the
 /// current quote-only adapter and becomes true only for a built, simulated route.
 pub fn paper_exit_quote_execution_ready(quote: &JupiterPositionExitQuote) -> bool {
@@ -1360,6 +1383,47 @@ pub fn parse_jupiter_round_trip_quote(input: &str) -> Result<JupiterRoundTripQuo
     })
 }
 
+pub fn parse_curve_round_trip_quote(input: &str) -> Result<CurveRoundTripQuote, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "venue")? != "pump_bonding_curve" {
+        return Err("unexpected_curve_quote_venue".into());
+    }
+    let quote = CurveRoundTripQuote {
+        quote_id: number(root, "quote_id")? as u64,
+        mint: string(root, "mint")?,
+        curve_address: string(root, "curve_address")?,
+        slot: optional_u64(root, "slot")?.ok_or("curve_slot_missing")?,
+        age_ms: number(root, "age_ms")? as u64,
+        quote_size_lamports: optional_u64(root, "quote_size_lamports")?
+            .ok_or("curve_quote_size_missing")?,
+        sell_output_lamports: optional_u64(root, "sell_output_lamports")?
+            .ok_or("curve_sell_output_missing")?,
+        sell_price_impact_pct: number(root, "sell_price_impact_pct")?,
+        network_fees_complete: boolean(root, "network_fees_complete")?,
+        transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
+        quote_only: boolean(root, "quote_only")?,
+        transaction_built: boolean(root, "transaction_built")?,
+        simulated: boolean(root, "simulated")?,
+        execution_ready: boolean(root, "execution_ready")?,
+        indicative_only: boolean(root, "indicative_only")?,
+    };
+    // Same freshness/fee/quote-only bar as the Jupiter decision quote;
+    // a curve quote that fails any of it must not refresh any gate.
+    if quote.mint.len() < 32 || quote.mint.len() > 44
+        || quote.curve_address.len() < 32 || quote.curve_address.len() > 44
+        || quote.slot == 0 || quote.quote_size_lamports == 0
+        || quote.sell_output_lamports == 0 || quote.age_ms > 3_000
+        || !quote.sell_price_impact_pct.is_finite()
+        || quote.sell_price_impact_pct < 0.0 || quote.sell_price_impact_pct > 100.0
+        || !quote.network_fees_complete || !quote.transfer_fee_complete
+        || !quote.quote_only || quote.transaction_built || quote.simulated
+        || quote.execution_ready || !quote.indicative_only {
+        return Err("curve_quote_not_eligible_for_paper_model".into());
+    }
+    Ok(quote)
+}
+
 pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionExitQuote, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
@@ -1871,6 +1935,29 @@ mod tests {
         assert!(parse_jupiter_position_exit_quote(&incomplete_fees).is_err());
         let missing_jito = body.replace("jito_tip_lamports", "missing_jito_tip_lamports");
         assert!(parse_jupiter_position_exit_quote(&missing_jito).is_err());
+    }
+
+    #[test]
+    fn parses_fresh_curve_round_trip_quote_and_rejects_stale_or_wrong_venue() {
+        let body = r#"{"venue":"pump_bonding_curve","quote_id":11,
+            "mint":"So11111111111111111111111111111111111111112",
+            "curve_address":"6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+            "slot":123456,"age_ms":250,"quote_size_lamports":30000000,
+            "sell_output_lamports":29100000,"sell_price_impact_pct":"0.4",
+            "network_fees_complete":true,"transfer_fee_complete":true,
+            "quote_only":true,"transaction_built":false,"simulated":false,
+            "execution_ready":false,"indicative_only":true}"#;
+        let quote = parse_curve_round_trip_quote(body).unwrap();
+        assert_eq!(quote.sell_output_lamports, 29_100_000);
+        assert_eq!(quote.age_ms, 250);
+        assert!(!quote.execution_ready);
+        let stale = body.replace("\"age_ms\":250", "\"age_ms\":3001");
+        assert!(parse_curve_round_trip_quote(&stale).is_err());
+        let wrong_venue = body.replace("pump_bonding_curve", "jupiter");
+        assert!(parse_curve_round_trip_quote(&wrong_venue).is_err());
+        let incomplete = body.replace(
+            "\"network_fees_complete\":true", "\"network_fees_complete\":false");
+        assert!(parse_curve_round_trip_quote(&incomplete).is_err());
     }
 
     fn indicative_round_trip(sell_output_lamports: u64, age_ms: u64) -> JupiterRoundTripQuote {

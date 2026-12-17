@@ -1,7 +1,10 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-from collector.worker import TOKEN_RISK_CANDIDATE_SQL, observe_token_risk_for_mint
+from collector.worker import (
+    TOKEN_RISK_CANDIDATE_SQL, observe_token_risk_for_mint,
+    token_risk_sleep_seconds,
+)
 
 
 class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
@@ -9,14 +12,18 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("FROM paper_candidate_queue", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("candidate_state IN ('awaiting_evidence','awaiting_engine_input')", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("awaiting_engine_input' THEN 0 ELSE 1 END AS priority", TOKEN_RISK_CANDIDATE_SQL)
-        # Oldest-due-first within state priority: the mint whose authority
-        # evidence is oldest (or missing) refreshes first, not the
-        # top-scored one, so the whole hot set can be fresh at once.
-        self.assertIn(
-            "ORDER BY r.priority ASC,a.authority_latest_at ASC NULLS FIRST,r.score DESC",
-            TOKEN_RISK_CANDIDATE_SQL,
-        )
-        self.assertIn("MAX(observed_at) AS authority_latest_at", TOKEN_RISK_CANDIDATE_SQL)
+        # Oldest-due-first within state priority, judged on the staler of
+        # authority/holders: the mint whose evidence is oldest (or
+        # missing) refreshes first, not the top-scored one, so the whole
+        # hot set can be fresh at once.
+        self.assertIn("LEAST(COALESCE(a.authority_oldest_at", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("COALESCE(h.oldest_at", TOKEN_RISK_CANDIDATE_SQL)
+        # Freshness is the oldest configured-provider row: MAX hid a
+        # stale second provider, and unfiltered legacy-provider rows
+        # (helius/chainstack) counted toward the quorum.
+        self.assertIn("MIN(observed_at) AS authority_oldest_at", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("MIN(observed_at) AS oldest_at", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($3::text[])"), 2)
         self.assertIn("collector_mint_authority_observations", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_holder_sample_observations", TOKEN_RISK_CANDIDATE_SQL)
 
@@ -46,3 +53,27 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TokenRiskCadenceTests(unittest.IsolatedAsyncioTestCase):
+    def test_sleep_bounds_cycle_period_for_120s_freshness(self):
+        # Fast cycle (holder method in cooldown, no RPC spent): idle
+        # sleep stays at the configured interval, never faster.
+        with patch("collector.worker.TOKEN_RISK_REFRESH_SECONDS", 60):
+            self.assertEqual(token_risk_sleep_seconds(2), 60)
+            # ~45 s of background grants: period bounded to 90 s so a
+            # due hot mint is re-selected next cycle, not every other.
+            self.assertEqual(token_risk_sleep_seconds(45), 45)
+            self.assertEqual(token_risk_sleep_seconds(200), 5)
+
+    async def test_deferred_path_reserves_holder_budget_for_observer(self):
+        with patch("collector.worker.observe_mint_with_quorum", new=AsyncMock(return_value={
+            "status": "available", "owner_program": "token-program", "supply_raw": "1000",
+        })), patch(
+            "collector.worker.observe_holder_sample_with_quorum", new=AsyncMock(),
+        ) as holders:
+            result = await observe_token_risk_for_mint(
+                object(), object(), ["a", "b"], "mint", include_holders=False,
+            )
+        holders.assert_not_awaited()
+        self.assertEqual(result["holder_status"], "reserved_for_token_risk_observer")
