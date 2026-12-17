@@ -210,3 +210,46 @@ ciclos route con hot sano, gaps de quote hot <120 s sostenidos,
 frescura simultánea. Palanca mínima si el grifo gratuito no basta:
 clave API gratuita de Jupiter (intervalo 1,1 s duplica turnos) —
 decisión del operador, no necesaria según el presupuesto anterior.
+
+## Parte 5 — completeness nunca complete, hot vacío (2026-12-17 tarde)
+
+Producción tras #591: `hot_funnel received=0` sostenido; 64
+candidatos `awaiting_evidence`, 7 con ≥35 velas, los 64 con
+`token_launches.completeness='partial'`, ninguno `complete`.
+
+Causa raíz: `complete` solo puede nacer decodificando la
+transacción `create` con blockTime (`persist_token_launch_record`),
+esa firma compite sin prioridad contra ~25× más intake del que el
+techo dual gratuito decodifica (~32-40 firmas/min), la ventana de
+retry muere a los 15 min y ningún productor posterior podía
+promover un `partial` (slot coverage exige `created_at`, circular;
+la vista Yellowstone nunca trae blockTime). Los candidatos se
+seleccionan a ≥35 min de edad: la ventana del create cerró hace
+≥20 min. Probabilidad de complete por mint ~3 %: una lotería, no
+un estado alcanzable. Exigirlo en la elegibilidad hot (#591) dejó
+el set vacío por construcción.
+
+Decisión de semántica: no se acepta `partial` en elegibilidad ni
+en gates. Los campos que faltan con partial (creator-sold, wash,
+prior launches, rug rate, related-sold) son pruebas negativas
+ancladas a creator/created_at; sin launch probado no hay ancla y
+ninguna cota conservadora las sustituye sin inventar evidencia.
+En su lugar se repara la fila a `complete` con la misma barra de
+evidencia que el decode en vivo: nuevo loop `launch-repair-loop`
+que, para los mejores candidatos awaiting con launch partial o
+ausente (máx. 2/min, cooldown 10 min/mint), resuelve la firma más
+antigua del mint vía `getSignaturesForAddress` en provider B
+(clase background, paginación acotada a 5×1000, fail-closed si no
+se alcanza el origen) y decodifica esa única transacción por el
+camino dual existente. Si la firma más antigua no es un create
+Pump, el launch queda partial y el mint sigue fuera del hot.
+
+Observabilidad: el router loguea siempre `hot_eligibility` con el
+embudo por condición (awaiting, eligible_complete, partial y su
+composición, candles≥35, hot_after), también con elegibles=0.
+
+Verificación esperada: `launch_repair_attempt ...
+completeness_after=complete` en los primeros ciclos,
+`hot_eligibility eligible_complete>0`, `awaiting_engine_input>0`
+sostenido y hot `evidence_validated>0` cuando el set reúna
+frescura simultánea.

@@ -106,9 +106,55 @@ WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
   AND (q.candidate_state<>'awaiting_evidence' OR q.hot_since_at IS NOT NULL)"""
 
 
+HOT_ELIGIBILITY_COUNTS_SQL = """SELECT
+    count(*) AS awaiting,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL) AS eligible_complete,
+    count(*) FILTER (WHERE l.mint IS NOT NULL
+                       AND l.completeness<>'complete') AS partial,
+    count(*) FILTER (WHERE l.completeness<>'complete'
+                       AND l.creator IS NOT NULL
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NULL) AS partial_creator_slot_no_created_at,
+    count(*) FILTER (WHERE l.mint IS NOT NULL AND l.creator IS NULL)
+        AS partial_missing_creator,
+    count(*) FILTER (WHERE l.mint IS NOT NULL AND l.created_slot IS NULL)
+        AS partial_missing_slot,
+    count(*) FILTER (WHERE l.mint IS NULL) AS no_launch_row,
+    count(*) FILTER (WHERE q.candles_1m_count>=35) AS candles_ge_35,
+    count(*) FILTER (WHERE q.candles_1m_count>=35
+                       AND l.completeness='complete') AS candles_ge_35_complete
+FROM paper_candidate_queue q
+LEFT JOIN token_launches l ON l.mint=q.mint
+WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')"""
+
+
 async def route_hot_candidates(conn) -> None:
-    """Cap awaiting_engine_input at HOT_SET_MAX with lease stickiness."""
+    """Cap awaiting_engine_input at HOT_SET_MAX with lease stickiness.
+
+    Always log the eligibility funnel by condition, including when
+    eligible_complete=0: production 2026-12-17 had 64 awaiting
+    candidates, all partial launches, and a silently empty hot set
+    that only a manual query could name.
+    """
+    counts = await conn.fetchrow(HOT_ELIGIBILITY_COUNTS_SQL)
     await conn.execute(HOT_ROUTER_SQL, HOT_SET_MAX, HOT_LEASE_MINUTES)
+    hot_after = await conn.fetchval(
+        "SELECT count(*) FROM paper_candidate_queue "
+        "WHERE candidate_state='awaiting_engine_input'"
+    )
+    LOG.info(
+        "hot_eligibility awaiting=%s eligible_complete=%s partial=%s "
+        "partial_creator_slot_no_created_at=%s partial_missing_creator=%s "
+        "partial_missing_slot=%s no_launch_row=%s candles_ge_35=%s "
+        "candles_ge_35_complete=%s hot_after=%s",
+        counts["awaiting"], counts["eligible_complete"], counts["partial"],
+        counts["partial_creator_slot_no_created_at"],
+        counts["partial_missing_creator"], counts["partial_missing_slot"],
+        counts["no_launch_row"], counts["candles_ge_35"],
+        counts["candles_ge_35_complete"], hot_after,
+    )
 
 
 def is_candidate_mint(mint: str) -> bool:
