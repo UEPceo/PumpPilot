@@ -141,3 +141,26 @@ SOLANA_PROVIDER_D_HTTP=<endpoint del dashboard SolanaTracker>
 Verificación: `holders_usage provider=solanatracker kind=solanatracker
 sample_cost=2 ... cap=400000`, `holders_dual_agreement` y
 `hot_evidence_gaps` sin `token_snapshot.top10_holder_pct`.
+
+## OrbitFlare como proveedor D (elección del operador)
+
+El operador no quiere verificar cuenta en SolanaTracker. Alternativa
+elegida: **OrbitFlare Free**, mainnet 10 RPS sin tarjeta ni límite
+mensual, `getTokenLargestAccounts` documentado. Coste interno por
+muestra: 2 unidades (largest + multipleAccounts, 1 por llamada);
+a cadencia plena ~130k unidades/mes. Cap prudente autoimpuesto:
+`HOLDERS_ORBITFLARE_MONTHLY_UNIT_CAP=400000`. El pacing D existente
+(intervalo mínimo 5 s) y el gate de scan (≥20 s entre largest, 1 en
+vuelo) quedan muy por debajo de 10 RPS.
+
+Env exactos en `deployment/.env` de la VPS (license key solo ahí):
+
+```
+SOLANA_PROVIDER_D_ID=orbitflare
+SOLANA_PROVIDER_D_KIND=orbitflare
+SOLANA_PROVIDER_D_HTTP=<endpoint dashboard con license key>
+```
+
+Verificación: `holders_usage provider=orbitflare kind=orbitflare
+sample_cost=2 ... cap=400000`, `holders_dual_agreement` y
+`hot_evidence_gaps` sin `token_snapshot.top10_holder_pct`.
