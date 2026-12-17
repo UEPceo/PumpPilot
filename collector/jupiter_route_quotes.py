@@ -359,11 +359,11 @@ async def fetch_round_trip_quote(session: aiohttp.ClientSession, mint: str,
 
 async def persist_round_trip_quote(pool: asyncpg.Pool, observation: dict) -> int:
     buy, sell = observation["buy"], observation["sell"]
-    buy_network_fees = {key: buy[key] for key in (
+    buy_network_fees = {key: buy.get(key) for key in (
         "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports", "jito_tip_lamports", "jito_policy",
         "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
     )}
-    sell_network_fees = {key: sell[key] for key in (
+    sell_network_fees = {key: sell.get(key) for key in (
         "signature_fee_lamports", "priority_fee_lamports", "rent_fee_lamports", "jito_tip_lamports", "jito_policy",
         "gasless", "signature_fee_payer", "priority_fee_payer", "rent_fee_payer",
     )}
