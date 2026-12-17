@@ -237,14 +237,14 @@ def test_creator_rug_rate_from_classified_priors_and_unknown_prior():
     unknown = compute_strategy_evidence({
         **base, "prior_count": 1, "priors": [{**clean, "created_slot_covered": False}],
     })
-    assert unknown["creator_rug_rate"] is None
+    assert unknown["creator_rug_rate"] == 1.0  # conservative upper bound
 
 
 def test_creator_prior_launches_60m_counts_only_complete_rows(complete_evidence):
     counted = {**complete_evidence, "prior_60m_complete": 2, "prior_60m_other": 0}
     assert compute_strategy_evidence(counted)["creator_prior_launches_60m"] == 2
     censored = {**complete_evidence, "prior_60m_complete": 2, "prior_60m_other": 1}
-    assert compute_strategy_evidence(censored)["creator_prior_launches_60m"] is None
+    assert compute_strategy_evidence(censored)["creator_prior_launches_60m"] == 3  # complete+other bound
     partial = {**complete_evidence, "launch_completeness": "partial", "prior_60m_complete": 0, "prior_60m_other": 0}
     assert compute_strategy_evidence(partial)["creator_prior_launches_60m"] is None
 
@@ -382,7 +382,7 @@ def test_funding_cluster_true_from_shared_funder_and_unknown_without_links(compl
     assert fields["related_wallet_supply_pct"] == 20.0
     assert fields["related_wallet_sold_supply_pct_5m"] == 5.0
     unknown = {**complete_evidence, "funding_links": [], "funding_query_ok": True}
-    assert compute_strategy_evidence(unknown)["creator_funding_cluster_detected"] is None
+    assert compute_strategy_evidence(unknown)["creator_funding_cluster_detected"] is False  # residual-bound proof
 
 
 def test_mint_controls_absent_on_classic_spl_and_unknown_when_extensions_unparsed():

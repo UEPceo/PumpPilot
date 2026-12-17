@@ -637,7 +637,7 @@ pub const PAPER_QUOTE_SLIPPAGE_RESERVE_BPS_PER_LEG: u16 = 50;
 /// quote. Route identity and the PumpSwap economics model both accept it up
 /// to one full refresh cycle old; the 1,500 ms sell-quote rugpull gate still
 /// measures the fresh Jupiter decision-boundary quote.
-pub const MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS: u64 = 180_000;
+pub const MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS: u64 = 120_000;
 
 /// All-in round-trip cost ceiling used by strategy entry. Tighter than the
 /// allocator's [`crate::portfolio_allocator::MAX_FEE_DRAG`] gross-PnL ceiling,

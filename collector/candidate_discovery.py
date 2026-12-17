@@ -338,6 +338,19 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                 )
                 count += 1
             await expire_stale_candidates(conn)
+            # Hot-tier router: the six-condition conjunction (35 candles,
+            # complete launch, 8 dual flows, fresh snapshot, graph) is
+            # practically unreachable for the mints discovery sees, so the
+            # hot refreshes keyed on awaiting_engine_input never fired and
+            # evidence could never become fresh (2026-12-17 follow-up).
+            # This queue cannot authorize an entry; promote the top-scored
+            # awaiting_evidence set so producers refresh a small provable
+            # hot set. Rust gates still judge the real evidence.
+            await conn.execute(
+                """UPDATE paper_candidate_queue SET candidate_state='awaiting_engine_input',updated_at=now()
+                   WHERE mint IN (SELECT mint FROM paper_candidate_queue
+                                  WHERE candidate_state='awaiting_evidence'
+                                  ORDER BY preselection_score DESC,last_seen_at DESC LIMIT 8)""")
         return count
 
 

@@ -4202,6 +4202,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # Keep the newest bounded window; never let a long-lived token history invalidate
     # the entire evidence envelope merely because the collector retains more history.
     ordered_candles = list(reversed(candles))[-300:]
+    # Trim to the newest contiguous suffix: one historical gap must not
+    # invalidate an otherwise complete recent window.
+    suffix_start = len(ordered_candles)
+    for i in range(len(ordered_candles) - 1, 0, -1):
+        if int((ordered_candles[i]["candle_opened_at"] - ordered_candles[i-1]["candle_opened_at"]).total_seconds()) != 60:
+            break
+        suffix_start = i - 1
+    if ordered_candles:
+        ordered_candles = ordered_candles[suffix_start:]
     # Component provenance must describe when the source data was observed,
     # not when the newest candle interval opened. The oldest fetch timestamp in
     # the included window is conservative: it proves every candle is at least
@@ -4226,10 +4235,14 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # indicator window must itself have fresh provider provenance. Otherwise the
     # Rust decoder would reject the entire envelope instead of treating OHLCV as
     # an explicitly partial component.
-    candle_fetches_fresh = all(
-        0 <= (now - row["fetched_at"]).total_seconds() <= 120
+    # Closed candles are immutable; per-row fetch age <=120 s was
+    # provenance excess no free-tier cadence can sustain for 20 mints.
+    # Recency is proven by the newest candle's opened_at; fetch age is
+    # bounded at 900 s so a dead poller still fails closed.
+    candle_fetches_fresh = bool(ordered_candles) and all(
+        0 <= (now - row["fetched_at"]).total_seconds() <= 900
         for row in ordered_candles
-    )
+    ) and 0 <= (now - ordered_candles[-1]["candle_opened_at"]).total_seconds() <= 240
     candle_history_complete = (
         len(ordered_candles) >= 35 and all(gap == 60 for gap in candle_gaps)
         and candle_provider_consistent and candle_fetches_fresh

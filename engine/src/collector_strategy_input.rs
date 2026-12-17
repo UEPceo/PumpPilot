@@ -591,7 +591,7 @@ pub fn decode_collector_strategy_input_json(
                 }
                 let fetched_at_ms = json_u64(row, "fetched_at_ms")
                     .ok_or(CollectorAdapterError::InvalidComponentData("ohlcv_history"))?;
-                if fetched_at_ms > generated_at_ms || generated_at_ms - fetched_at_ms > 120_000 {
+                if fetched_at_ms > generated_at_ms || generated_at_ms - fetched_at_ms > 900_000 {
                     return Err(CollectorAdapterError::InvalidComponentData("ohlcv_history"));
                 }
                 let opened_at_ms = json_u64(row, "opened_at_ms")

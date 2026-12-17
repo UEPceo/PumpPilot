@@ -423,6 +423,8 @@ def validate_quote_size_config() -> None:
         raise RuntimeError("JUPITER_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
 
 
+_QUOTE_FAILURE_BACKOFF: dict[str, float] = {}
+
 async def quote_loop(pool: asyncpg.Pool, providers) -> None:
     validate_quote_size_config()
     quote_lamports = int(QUOTE_SIZE_SOL * Decimal(1_000_000_000))
@@ -442,23 +444,26 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         # selection was newest-launch-first across every
                         # launch, so ready candidates rarely held a fresh
                         # quote in the same cycle as their other evidence.
-                        """SELECT l.mint FROM token_launches l
-                           LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
-                           WHERE l.completeness<>'invalid' AND l.program_id=ANY($2::text[])
+                        """SELECT COALESCE(l.mint,c.mint) AS mint FROM paper_candidate_queue c
+                           LEFT JOIN token_launches l ON l.mint=c.mint
+                           WHERE c.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+                             AND (l.mint IS NULL OR (l.completeness<>'invalid' AND l.program_id=ANY($2::text[])))
                              AND NOT EXISTS (
                                SELECT 1 FROM collector_jupiter_route_quotes q
-                               WHERE q.mint=l.mint
+                               WHERE q.mint=c.mint
                                  AND q.observed_at > now()-interval '30 seconds'
                              )
                            ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
                                          WHEN c.candidate_state='awaiting_evidence' THEN 1
                                          ELSE 2 END,
                                     c.preselection_score DESC NULLS LAST,
-                                    l.created_record_at DESC LIMIT $1""",
+                                    c.last_seen_at DESC LIMIT $1""",
                         BATCH_LIMIT, list(QUOTEABLE_LAUNCH_PROGRAM_IDS),
                     )
                 for row in rows:
                     mint = row["mint"]
+                    if _QUOTE_FAILURE_BACKOFF.get(mint, 0) > time.monotonic():
+                        continue
                     token_started = time.monotonic()
                     try:
                         stage_started = time.monotonic()
@@ -480,6 +485,7 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
+                        _QUOTE_FAILURE_BACKOFF[mint] = time.monotonic() + 300
                         cycle_failed = True
                         reason = str(exc).lower()
                         if "429" in reason or "rate_limit" in reason or "rate limited" in reason:
