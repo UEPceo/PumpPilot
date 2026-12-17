@@ -70,6 +70,7 @@ from .migrate import assert_required_schema
 from .provider_pair import (
     TIEBREAKER_ENDPOINT_LABEL,
     configured_holder_provider_ids,
+    configured_holder_providers,
     configured_provider_ids,
     configured_tiebreaker_id,
 )
@@ -3446,6 +3447,21 @@ async def main() -> None:
     if tiebreaker is not None:
         await register_tiebreaker_provider(pool, tiebreaker[0])
         LOG.info("tiebreaker provider registered provider_id=%s", tiebreaker[0])
+    # Holder provider D (Helius) also needs a collector_feeds row: holder
+    # observations carry a provider_id FK. Labelled 'helius-holders',
+    # enabled, no checkpoint/heartbeat/websocket, never a quorum member.
+    for holder_id, _url, holder_kind in configured_holder_providers():
+        if holder_kind == "helius":
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id, endpoint_label, enabled)
+                       VALUES($1,'helius-holders',TRUE)
+                       ON CONFLICT(provider_id) DO UPDATE SET
+                         endpoint_label=EXCLUDED.endpoint_label, enabled=TRUE,
+                         updated_at=now()""",
+                    holder_id,
+                )
+            LOG.info("holder provider registered provider_id=%s", holder_id)
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)

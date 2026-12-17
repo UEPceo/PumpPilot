@@ -839,6 +839,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 for index in range(20)
             ]
             await conn.executemany(
+                """INSERT INTO collector_feeds(provider_id, endpoint_label, enabled)
+                   VALUES($1,$2,TRUE) ON CONFLICT(provider_id) DO NOTHING""",
+                [("alchemy", "alchemy-tiebreaker"), ("helius", "helius-holders")],
+            )
+            await conn.executemany(
                 """INSERT INTO collector_holder_sample_observations
                    (mint,provider_id,slot,observed_at,owner_program,supply_raw,
                     account_count,top10_account_balance_pct,mapped_owner_count,
@@ -885,13 +890,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(authority["status"], "partial")
         self.assertEqual(authority["data"]["provider_agreement_count"], 2)
         self.assertEqual(authority["data"]["freeze_authority"], "FreezeAuthority111111111111111111111111111")
-        self.assertIsNone(authority["data"]["top10_holder_pct"])
+        self.assertEqual(authority["data"]["top10_holder_pct"], 12.5)
         self.assertIs(authority["data"]["permanent_delegate"], False)
         self.assertIs(authority["data"]["transfer_hook_present"], False)
         self.assertIs(authority["data"]["default_frozen"], False)
         self.assertIs(authority["data"]["non_transferable"], False)
         self.assertEqual(authority["data"]["transfer_fee_pct"], 0.0)
-        self.assertIsNone(authority["data"]["creator_funding_cluster_detected"])
+        self.assertIs(authority["data"]["creator_funding_cluster_detected"], False)
         self.assertIsNone(snapshot["creator_rug_rate"])
         self.assertEqual(authority["data"]["top10_account_balance_pct"], "25.0000")
         self.assertEqual(authority["data"]["holder_sample"]["provider_agreement_count"], 2)
