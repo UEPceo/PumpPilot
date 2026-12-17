@@ -34,7 +34,10 @@ from .learner_snapshot import MAX_LEARNER_SNAPSHOT_BYTES, validate_learner_snaps
 from .live_kill_switch import (
     engage_kill_switch, kill_switch_status, release_kill_switch,
 )
-from .provider_pair import configured_provider_ids, provider_pair_healthy
+from .holder_samples import holder_agreement
+from .provider_pair import (
+    configured_holder_provider_ids, configured_provider_ids, provider_pair_healthy,
+)
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
@@ -3905,6 +3908,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         raise web.HTTPBadRequest(text="mint must be a base58 public key")
 
     provider_ids = configured_provider_ids()
+    # Holder rows come from the external dual providers (Alchemy C +
+    # Helius D); ids only here, RPC URLs/keys stay on the collector.
+    holder_provider_ids = configured_holder_provider_ids()
     # Validate the account before the heavy reads: a bad account_id must
     # fail fast instead of after ~25 evidence queries.
     raw_account_id = request.query.get("account_id", "")
@@ -4093,7 +4099,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  WHERE mint=$1 AND provider_id=wanted.provider_id
                  ORDER BY observed_at DESC LIMIT 1
                ) latest ON TRUE
-               ORDER BY latest.provider_id""", mint, list(provider_ids),
+               ORDER BY latest.provider_id""", mint, list(holder_provider_ids),
         )
     async def _sec_route_quote(conn):
         return await conn.fetchrow(
@@ -4267,21 +4273,26 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "ownership_distribution_status": "partial_top20_token_account_sample" if holder_data else "missing",
             }
 
+    holder_gap_reason = None
+    if len(holder_provider_ids) != 2:
+        holder_gap_reason = "holder_provider_not_configured"
+    elif len(holder_rows) != 2:
+        holder_gap_reason = "holders_dual_sample_missing"
     if len(holder_rows) == 2 and holder_rows[0]["provider_id"] != holder_rows[1]["provider_id"]:
         first_holder, second_holder = holder_rows
-        holder_agreement = (
-            first_holder["owner_program"] == second_holder["owner_program"]
-            and first_holder["supply_raw"] == second_holder["supply_raw"]
-            and first_holder["accounts"] == second_holder["accounts"]
-        )
-        holder_slot_spread = abs(int(first_holder["slot"]) - int(second_holder["slot"]))
+        verdict = holder_agreement(dict(first_holder), dict(second_holder))
+        holder_slot_spread = verdict["slot_spread"]
         holder_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in holder_rows)
-        if holder_agreement and holder_slot_spread <= 32 and holder_fresh:
+        if not verdict["agreement"]:
+            holder_gap_reason = verdict["reason"]
+        elif not holder_fresh:
+            holder_gap_reason = "holders_dual_sample_stale"
+        if verdict["agreement"] and holder_fresh:
             holder_data = {
                 "provider_ids": [first_holder["provider_id"], second_holder["provider_id"]],
                 "provider_agreement_count": 2, "slot_spread": holder_slot_spread,
                 "account_count": int(first_holder["account_count"]),
-                "top10_account_balance_pct": first_holder["top10_account_balance_pct"],
+                "top10_account_balance_pct": verdict["top10_account_balance_pct"],
                 "mapped_owner_count": int(first_holder["mapped_owner_count"]),
                 "mapped_account_count": int(first_holder["mapped_account_count"]),
                 "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
@@ -4292,6 +4303,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     if authority_data is not None:
         authority_data["top10_account_balance_pct"] = holder_data["top10_account_balance_pct"] if holder_data else None
         authority_data["holder_sample"] = holder_data
+        authority_data["holder_gap_reason"] = holder_gap_reason
         authority_data["ownership_distribution_status"] = (
             "partial_top20_token_account_sample" if holder_data else "missing"
         )
@@ -4325,6 +4337,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "top10_holder_pct": None,
                 "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
                 "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
+                "holder_gap_reason": authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason,
                 "creator_rug_rate": None,
                 "source_lag_ms": max(0, now_ms - observed_ms),
                 "pair_address": market["pair_address"],

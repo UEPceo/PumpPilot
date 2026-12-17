@@ -50,7 +50,7 @@ from .pumpfun_curve_quotes import (
     validate_quote_size_config as validate_pump_curve_quote_size_config,
 )
 from .mint_authorities import observe_mint_with_quorum
-from .holder_samples import observe_holder_sample_with_quorum
+from .holder_samples import observe_holder_sample_external
 from .jupiter_route_quotes import (
     quote_loop as jupiter_quote_loop,
     validate_quote_size_config as validate_jupiter_quote_size_config,
@@ -69,6 +69,8 @@ from .raw_retention import (
 from .migrate import assert_required_schema
 from .provider_pair import (
     TIEBREAKER_ENDPOINT_LABEL,
+    configured_holder_provider_ids,
+    configured_holder_providers,
     configured_provider_ids,
     configured_tiebreaker_id,
 )
@@ -2506,8 +2508,21 @@ async def observe_token_risk_for_mint(
         return {"mint": mint, "authority_status": authority.get("status"),
                 "holder_status": "reserved_for_token_risk_observer",
                 "holder_failure_reasons": []}
-    holders = await observe_holder_sample_with_quorum(
-        pool, session, providers, mint,
+    # Holder samples spend the external Alchemy+Helius free-tier budgets
+    # (operator decision 2026-12-17) and are reserved for the hot set:
+    # only awaiting_engine_input mints may consume them, at the token-risk
+    # cadence (<=90 s period, 2-mint batch). A non-hot mint keeps the
+    # named reservation instead of burning quota it cannot use yet.
+    async with pool.acquire() as conn:
+        candidate_state = await conn.fetchval(
+            "SELECT candidate_state FROM paper_candidate_queue WHERE mint=$1", mint,
+        )
+    if candidate_state != "awaiting_engine_input":
+        return {"mint": mint, "authority_status": authority.get("status"),
+                "holder_status": "reserved_for_hot_set",
+                "holder_failure_reasons": []}
+    holders = await observe_holder_sample_external(
+        pool, session, mint,
         authority["owner_program"], authority["supply_raw"],
     )
     return {"mint": mint, "authority_status": authority.get("status"),
@@ -2515,7 +2530,8 @@ async def observe_token_risk_for_mint(
             "holder_failure_reasons": holders.get("failure_reasons", [])}
 
 
-# $3 is the configured provider pair. Legacy rows from retired providers
+# $3 is the configured A/B provider pair (authority), $4 the external
+# holder provider ids (Alchemy C + Helius D). Legacy rows from retired providers
 # (helius/chainstack in production) must not count toward the quorum or
 # mask a missing configured provider, and freshness is judged on the
 # OLDEST configured-provider row (MIN), not the newest: the adapter
@@ -2531,7 +2547,7 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
     SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
            MIN(observed_at) AS oldest_at
     FROM collector_holder_sample_observations
-    WHERE provider_id = ANY($3::text[])
+    WHERE provider_id = ANY($4::text[])
     GROUP BY mint
 ), recent_sources AS (
     SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score
@@ -2563,8 +2579,12 @@ LEFT JOIN holders h ON h.mint=r.mint
 WHERE (
     COALESCE(a.provider_count,0)<2
     OR a.authority_oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
-    OR COALESCE(h.provider_count,0)<2
-    OR h.oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
+    -- Holder evidence is only spent on the hot set (priority 0); a
+    -- non-hot mint must not stay due forever on holders it may not buy.
+    OR (r.priority=0 AND (
+        COALESCE(h.provider_count,0)<2
+        OR h.oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
+    ))
 )
 -- Oldest-due-first within each state priority, judged on whichever of
 -- authority/holders is staler: ordering by authority alone starved a
@@ -2606,6 +2626,7 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     TOKEN_RISK_CANDIDATE_SQL,
                     TOKEN_RISK_BATCH_SIZE, list(QUOTE_MINTS),
                     [provider.provider_id for provider in providers],
+                    list(configured_holder_provider_ids()),
                 )
             async def refresh(mint: str) -> None:
                 async with semaphore:
@@ -3426,6 +3447,21 @@ async def main() -> None:
     if tiebreaker is not None:
         await register_tiebreaker_provider(pool, tiebreaker[0])
         LOG.info("tiebreaker provider registered provider_id=%s", tiebreaker[0])
+    # Holder provider D (Helius) also needs a collector_feeds row: holder
+    # observations carry a provider_id FK. Labelled 'helius-holders',
+    # enabled, no checkpoint/heartbeat/websocket, never a quorum member.
+    for holder_id, _url, holder_kind in configured_holder_providers():
+        if holder_kind == "helius":
+            async with pool.acquire() as conn:
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id, endpoint_label, enabled)
+                       VALUES($1,'helius-holders',TRUE)
+                       ON CONFLICT(provider_id) DO UPDATE SET
+                         endpoint_label=EXCLUDED.endpoint_label, enabled=TRUE,
+                         updated_at=now()""",
+                    holder_id,
+                )
+            LOG.info("holder provider registered provider_id=%s", holder_id)
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
     connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)

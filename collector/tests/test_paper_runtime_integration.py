@@ -833,19 +833,25 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 [(mint, provider_a, 100, now), (mint, provider_b, 101, now)],
             )
             holder_accounts = [
-                {"token_account": "LargestTokenAccount111111111111111111111111",
+                {"token_account": f"LargestTokenAccount{index:02d}1111111111111111111111",
                  "owner": "HolderWallet11111111111111111111111111111",
-                 "amount_raw": "250000"}
+                 "amount_raw": "12500"}
+                for index in range(20)
             ]
+            await conn.executemany(
+                """INSERT INTO collector_feeds(provider_id, endpoint_label, enabled)
+                   VALUES($1,$2,TRUE) ON CONFLICT(provider_id) DO NOTHING""",
+                [("alchemy", "alchemy-tiebreaker"), ("helius", "helius-holders")],
+            )
             await conn.executemany(
                 """INSERT INTO collector_holder_sample_observations
                    (mint,provider_id,slot,observed_at,owner_program,supply_raw,
                     account_count,top10_account_balance_pct,mapped_owner_count,
                     mapped_account_count,owner_mapping_coverage_pct,accounts)
                    VALUES($1,$2,$3,$4,'TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA',
-                          1000000,1,25.0,1,1,100.0,$5::jsonb)""",
-                [(mint, provider_a, 100, now, __import__("json").dumps(holder_accounts)),
-                 (mint, provider_b, 101, now, __import__("json").dumps(holder_accounts))],
+                          1000000,20,25.0,1,20,100.0,$5::jsonb)""",
+                [(mint, "alchemy", 100, now, __import__("json").dumps(holder_accounts)),
+                 (mint, "helius", 101, now, __import__("json").dumps(holder_accounts))],
             )
 
         path = f"/internal/v1/market/{mint}/strategy-input-evidence"
@@ -855,6 +861,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": provider_a,
             "SOLANA_PROVIDER_B_ID": provider_b,
+            "SOLANA_PROVIDER_C_ID": "alchemy",
+            "SOLANA_PROVIDER_D_ID": "helius",
         }):
             response = await self.client.get(request_path, headers=self.signed_headers("GET", path))
         self.assertEqual(response.status, 200)
@@ -882,13 +890,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(authority["status"], "partial")
         self.assertEqual(authority["data"]["provider_agreement_count"], 2)
         self.assertEqual(authority["data"]["freeze_authority"], "FreezeAuthority111111111111111111111111111")
-        self.assertIsNone(authority["data"]["top10_holder_pct"])
+        self.assertEqual(authority["data"]["top10_holder_pct"], 12.5)
         self.assertIs(authority["data"]["permanent_delegate"], False)
         self.assertIs(authority["data"]["transfer_hook_present"], False)
         self.assertIs(authority["data"]["default_frozen"], False)
         self.assertIs(authority["data"]["non_transferable"], False)
         self.assertEqual(authority["data"]["transfer_fee_pct"], 0.0)
-        self.assertIsNone(authority["data"]["creator_funding_cluster_detected"])
+        self.assertIs(authority["data"]["creator_funding_cluster_detected"], False)
         self.assertIsNone(snapshot["creator_rug_rate"])
         self.assertEqual(authority["data"]["top10_account_balance_pct"], "25.0000")
         self.assertEqual(authority["data"]["holder_sample"]["provider_agreement_count"], 2)

@@ -87,7 +87,7 @@ def _provider_rate_state(provider_id: str) -> ProviderRateState:
 
 def provider_id_for_url(url: str) -> str:
     """Resolve configured provider identity; use hostname only for unknown endpoints."""
-    for suffix in ("A", "B", "C"):
+    for suffix in ("A", "B", "C", "D"):
         configured = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
         if configured and configured == url:
             return os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip() or suffix.lower()
@@ -96,7 +96,7 @@ def provider_id_for_url(url: str) -> str:
 
 def _minimum_interval_seconds(provider_id: str) -> float:
     """Resolve an optional per-provider interval, falling back to the shared default."""
-    suffix = next((item for item in ("A", "B", "C")
+    suffix = next((item for item in ("A", "B", "C", "D")
                    if os.getenv(f"SOLANA_PROVIDER_{item}_ID", "").strip() == provider_id), None)
     raw = os.getenv(f"COLLECTOR_RPC_MIN_INTERVAL_SECONDS_{suffix}") if suffix else None
     if raw is None:
@@ -148,9 +148,9 @@ def _decode_background_ratio() -> int:
 
 
 def validate_provider_rate_limit_config() -> None:
-    """Validate shared and configured A/B/C pacing values before tasks start."""
+    """Validate shared and configured A/B/C/D pacing values before tasks start."""
     _minimum_interval_seconds("__unconfigured_provider__")
-    for suffix in ("A", "B", "C"):
+    for suffix in ("A", "B", "C", "D"):
         provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", "").strip()
         if provider_id:
             _minimum_interval_seconds(provider_id)

@@ -115,6 +115,10 @@ services:
       # RPC URLs and bearer tokens stay on the collector.
       SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:?Set stable SOLANA_PROVIDER_A_ID}
       SOLANA_PROVIDER_B_ID: ${SOLANA_PROVIDER_B_ID:?Set stable SOLANA_PROVIDER_B_ID}
+      # Holder-sample provider ids only (Alchemy C + Helius D); the API
+      # reads their persisted dual sample, URLs/keys stay on collector.
+      SOLANA_PROVIDER_C_ID: ${SOLANA_PROVIDER_C_ID:-}
+      SOLANA_PROVIDER_D_ID: ${SOLANA_PROVIDER_D_ID:-}
       PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?Set PUMPPILOT_JWT_SECRET}
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
       # Audit §6 F3: one HMAC secret per execution surface. The Devnet secret
@@ -228,6 +232,15 @@ services:
       SOLANA_PROVIDER_C_ID: ${SOLANA_PROVIDER_C_ID:-}
       SOLANA_PROVIDER_C_HTTP: ${SOLANA_PROVIDER_C_HTTP:-}
       SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET: ${SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET:-5000000}
+      # Optional holder provider D (Helius free tier): with Alchemy C it
+      # forms the dual getTokenLargestAccounts sample for the hot set
+      # only (the free A/B pair does not offer the method). No websocket,
+      # no quorum vote. Monthly caps bound free-tier spend; see
+      # docs/HOLDERS_DUAL_PROVIDER.md.
+      SOLANA_PROVIDER_D_ID: ${SOLANA_PROVIDER_D_ID:-}
+      SOLANA_PROVIDER_D_HTTP: ${SOLANA_PROVIDER_D_HTTP:-}
+      HOLDERS_ALCHEMY_MONTHLY_CU_CAP: ${HOLDERS_ALCHEMY_MONTHLY_CU_CAP:-3000000}
+      HOLDERS_HELIUS_MONTHLY_CREDIT_CAP: ${HOLDERS_HELIUS_MONTHLY_CREDIT_CAP:-200000}
       # Public Turnkey address only; no signer credentials are exposed to the collector.
       # Audit §6 F6: PAPER quotes use a dedicated PAPER-only taker identity, never
       # the real Turnkey wallet pubkey. See the api service for details.
