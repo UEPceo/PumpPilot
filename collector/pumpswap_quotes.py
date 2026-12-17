@@ -35,7 +35,12 @@ from .pumpfun_net_quote import (
 )
 
 LOG = logging.getLogger("pumppilot.pumpswap_quotes")
-PUMPSWAP_QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPSWAP_QUOTE_SIZE_SOL", "0.1"))
+PUMPSWAP_QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPSWAP_QUOTE_SIZE_SOL", "0.03"))
+# Solana base fee is a protocol constant: 5,000 lamports per signature.
+# Each leg is one single-signer transaction, so the network fee is known
+# exactly; passing None made costs_complete permanently false and no
+# PumpSwap quote could ever be eligible (2026-12-17 audit).
+BASE_FEE_LAMPORTS_PER_SIGNATURE = 5_000
 PUMPSWAP_QUOTE_POLL_SECONDS = max(15, int(os.getenv("PUMPSWAP_QUOTE_POLL_SECONDS", "30")))
 PUMPSWAP_QUOTE_BATCH = max(1, min(4, int(os.getenv("PUMPSWAP_QUOTE_BATCH", "2"))))
 PUMPSWAP_QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPSWAP_QUOTE_REFRESH_SECONDS", "180")))
@@ -762,7 +767,8 @@ async def pumpswap_quote_loop(pool) -> None:
                             # are therefore policy-grounded, not missing estimates.
                             quote = quote_pumpswap_round_trip(
                                 snapshot, quote_input_raw,
-                                buy_network_fee_raw=None, sell_network_fee_raw=None,
+                                buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
+                                sell_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
                                 buy_priority_fee_raw=priority["priority_fee_lamports"],
                                 sell_priority_fee_raw=priority["priority_fee_lamports"],
                                 buy_jito_tip_raw=0, sell_jito_tip_raw=0,

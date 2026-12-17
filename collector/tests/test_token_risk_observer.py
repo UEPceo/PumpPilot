@@ -8,8 +8,8 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
     def test_active_strategy_candidates_are_prioritized_for_risk_sampling(self):
         self.assertIn("FROM paper_candidate_queue", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("candidate_state IN ('awaiting_evidence','awaiting_engine_input')", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("SELECT mint,1 AS priority,last_seen_at AS last_seen", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("ORDER BY r.priority ASC", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("awaiting_engine_input' THEN 0 ELSE 1 END AS priority", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("ORDER BY r.priority ASC,r.score DESC", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_mint_authority_observations", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_holder_sample_observations", TOKEN_RISK_CANDIDATE_SQL)
 

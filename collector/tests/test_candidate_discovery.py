@@ -101,11 +101,36 @@ class CandidateDiscoveryTests(unittest.TestCase):
         self.assertFalse(result["strategy_input_ready"])
         self.assertFalse(result["entry_authorized"])
 
-    def test_missing_or_stale_graph_is_required_evidence(self):
+    def test_partial_checkpoint_candidate_can_reach_engine_handoff(self):
+        # Production shape: checkpoints are partial with NULL risk/sell
+        # fields by construction. That must not make awaiting_engine_input
+        # unreachable (it disabled every hot-tier refresh keyed on it).
+        row = {
+            "market_data_age_ms": 1000, "price_usd": "0.00001", "liquidity_usd": "10000",
+            "dual_provider_flow_events": 12, "unique_buyers_5m": 5,
+            "candles_1m_count": 40, "launch_completeness": "complete",
+            "checkpoint_completeness": "partial",
+            "creator_sold_supply_pct": None, "related_wallet_sold_supply_pct": None,
+            "top1_holder_pct": None, "top5_holder_pct": None, "top10_holder_pct": None,
+            "sell_quote_available": None, "sell_quote_age_ms": None,
+            "sell_depth_to_position_ratio": None, "sell_price_impact_pct": None,
+            "graph_edge_count": 4, "graph_evidence_count": 8,
+            "graph_latest_event_age_ms": 300000,
+        }
+        result = assess_candidate(row)
+        self.assertEqual(result["candidate_state"], "awaiting_engine_input")
+        self.assertEqual(result["missing_evidence"], [])
+        self.assertFalse(result["entry_authorized"])
+
+    def test_missing_graph_is_required_evidence_but_event_age_is_not(self):
+        # Cumulative graph evidence: a quiet mint's newest event can be
+        # older than 120 s without the graph being incomplete.
         result = assess_candidate({
             "graph_edge_count": 2, "graph_evidence_count": 4,
             "graph_latest_event_age_ms": 120001,
         })
+        self.assertNotIn("fresh_onchain_wallet_graph", result["missing_evidence"])
+        result = assess_candidate({"graph_edge_count": 0, "graph_evidence_count": 0})
         self.assertIn("fresh_onchain_wallet_graph", result["missing_evidence"])
         self.assertFalse(result["strategy_input_ready"])
         self.assertFalse(result["entry_authorized"])

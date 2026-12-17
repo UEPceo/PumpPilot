@@ -2489,19 +2489,25 @@ TOKEN_RISK_CANDIDATE_SQL = """WITH authority AS (
     FROM collector_holder_sample_observations
     GROUP BY mint
 ), recent_sources AS (
-    SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen
+    SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score
     FROM collector_decoded_events
     WHERE received_at >= now()-interval '2 hours'
       AND mint <> ALL($2::text[])
     GROUP BY mint
     UNION ALL
-    SELECT mint,1 AS priority,last_seen_at AS last_seen
+    SELECT mint,
+           -- Hot tier first: the adapter needs authority/holder evidence
+           -- <=120 s old and this loop refreshes at 90 s, but ordering was
+           -- random (md5) across every queue candidate, so ready
+           -- candidates almost never won the single batch slot.
+           CASE WHEN candidate_state='awaiting_engine_input' THEN 0 ELSE 1 END AS priority,
+           last_seen_at AS last_seen, preselection_score AS score
     FROM paper_candidate_queue
     WHERE last_seen_at >= now()-interval '2 hours'
       AND candidate_state IN ('awaiting_evidence','awaiting_engine_input')
       AND mint <> ALL($2::text[])
 ), recent AS (
-    SELECT mint,MIN(priority) AS priority,MAX(last_seen) AS last_seen
+    SELECT mint,MIN(priority) AS priority,MAX(last_seen) AS last_seen,MAX(score) AS score
     FROM recent_sources
     GROUP BY mint
 )
@@ -2515,7 +2521,7 @@ WHERE (
     OR COALESCE(h.provider_count,0)<2
     OR h.latest_at < now()-interval '90 seconds'
 )
-ORDER BY r.priority ASC,md5(r.mint || date_trunc('minute',now())::text)
+ORDER BY r.priority ASC,r.score DESC,r.last_seen DESC
 LIMIT $1"""
 
 

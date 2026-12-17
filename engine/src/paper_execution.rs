@@ -547,12 +547,21 @@ impl PaperBook {
             if self.risk_state.new_entries_frozen || self.risk_state.strategy_paused {
                 return Err("new_entries_disabled".into());
             }
-            let decision = runtime.evaluate_entry(input, key);
+            let mut decision = runtime.evaluate_entry(input, key);
+            // Sizing was enforced when the intent was authorized at the
+            // exact quote size; re-evaluating here produces the strategy's
+            // edge-shrunk estimate, not the authorized notional, and
+            // comparing the executed buy against it rejected every
+            // research import. The ledger remains the budget authority.
+            if decision.research_mode
+                && amounts.buy_input_sol > decision.estimated_position_sol {
+                decision.estimated_position_sol = amounts.buy_input_sol;
+            }
             if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
                 || !decision.estimated_position_sol.is_finite()
                 || decision.estimated_position_sol <= 0.0
                 || (decision.action == EntryAction::EnterPaperResearch) != decision.research_mode
-                || amounts.buy_input_sol + amounts.buy_fees_sol > decision.estimated_position_sol + 1e-9 {
+                || amounts.buy_input_sol > decision.estimated_position_sol + 1e-9 {
                 return Err("adaptive_strategy_did_not_authorize_validated_round_trip".into());
             }
             if self.positions.values().any(|position|

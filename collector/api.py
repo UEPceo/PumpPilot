@@ -3771,11 +3771,15 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                ), evidence AS (
                  SELECT COUNT(*) AS evidence_count,
                         COUNT(*) FILTER (WHERE provider_count=2) AS provider_confirmed_evidence_count,
-                        CASE WHEN COUNT(*)=0 THEN 0
-                             ELSE COUNT(*) FILTER (WHERE provider_count=2)*100.0/COUNT(*) END
+                        -- Coverage over the last 30 minutes, not all history:
+                        -- one historical single-provider evidence (or purged
+                        -- sources) made 100% unreachable forever for a mint.
+                        CASE WHEN COUNT(*) FILTER (WHERE recent)=0 THEN 0
+                             ELSE COUNT(*) FILTER (WHERE recent AND provider_count=2)*100.0
+                                  / COUNT(*) FILTER (WHERE recent) END
                           AS provider_agreement_coverage_pct
                  FROM (
-                   SELECT e.id,
+                   SELECT e.id, e.observed_at >= now()-interval '30 minutes' AS recent,
                           CASE WHEN EXISTS (
                             SELECT 1
                             FROM collector_decoded_events de
@@ -4106,7 +4110,21 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         }
 
     if graph is not None and int(graph["evidence_count"] or 0) > 0:
-        observed_ms = int(graph["latest_event_at"].timestamp() * 1000) if graph["latest_event_at"] else None
+        # Provenance is when this cumulative graph state was observed, not
+        # when its newest event happened: a quiet mint has no new edges, so
+        # timestamping by latest event made every candidate without a trade
+        # in the last 120 s permanently stale in the Rust adapter even
+        # though the graph was just evaluated against healthy dual feeds
+        # (2026-12-17 funnel: stale_component-onchain_graph on 13-14 of 20).
+        # Event recency stays explicit in latest_event_age_ms for the
+        # strategy to judge. Unhealthy feeds keep the old event timestamp,
+        # so a feed gap still ages the component out fail-closed.
+        latest_event_ms = int(graph["latest_event_at"].timestamp() * 1000) if graph["latest_event_at"] else None
+        observed_ms = (
+            int(feed_observed_at.timestamp() * 1000)
+            if feed_healthy and feed_observed_at is not None
+            else latest_event_ms
+        )
         components["onchain_graph"] = {
             "status": "partial",
             "source": "wallet_graph_edges+wallet_graph_evidence",
@@ -4120,7 +4138,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "provider_confirmed_evidence_count": int(graph["provider_confirmed_evidence_count"] or 0),
                 "provider_agreement_coverage_pct": float(graph["provider_agreement_coverage_pct"] or 0),
                 "relation_types": int(graph["relation_types"] or 0),
-                "latest_event_age_ms": max(0, now_ms - observed_ms) if observed_ms else None,
+                "latest_event_age_ms": max(0, now_ms - latest_event_ms) if latest_event_ms else None,
+                "latest_event_at_ms": latest_event_ms,
                 "scope": "direct_wallet_token_edges_only",
             },
         }
@@ -4132,9 +4151,20 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         }
 
     if launch is not None or checkpoint is not None or feed_rows:
+        # Same provenance rule as onchain_graph: checkpoints are captured
+        # only at 1m/5m/15m milestones, so min(checkpoint, heartbeat) made
+        # launch_behaviour stale 120 s after the last milestone forever,
+        # while the live parts (dual-provider flow windows, feed health)
+        # are evaluated at query time. Provenance follows the live feed
+        # observation when feeds are healthy; the checkpoint keeps its own
+        # captured_at inside data. Unhealthy feeds keep the conservative
+        # minimum so a feed gap still ages the component out.
         launch_observed = checkpoint["captured_at"] if checkpoint else (launch["created_at"] if launch else None)
-        component_times = [value for value in (launch_observed, feed_observed_at) if value is not None]
-        observed_ms = int(min(component_times).timestamp() * 1000) if component_times else None
+        if feed_healthy and feed_observed_at is not None:
+            observed_ms = int(feed_observed_at.timestamp() * 1000)
+        else:
+            component_times = [value for value in (launch_observed, feed_observed_at) if value is not None]
+            observed_ms = int(min(component_times).timestamp() * 1000) if component_times else None
         components["launch_behaviour"] = {
             "status": "partial",
             "source": "collector_feeds+dual_provider_capital_flow+token_launches+launch_checkpoints",
@@ -5062,6 +5092,14 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                ) g ON TRUE
                WHERE c.candidate_state<>'expired'
                  AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
+                 -- A mint with an active localnet intent must not be
+                 -- re-observed by the daemon: the new Watch observation
+                 -- superseded the intent before the worker could execute
+                 -- it (manifest + validator startup vs 15 s cycle).
+                 AND NOT EXISTS (
+                   SELECT 1 FROM paper_localnet_candidate_intents i
+                   WHERE i.mint=c.mint AND i.status IN ('queued','claimed')
+                 )
                ORDER BY (c.candidate_state='awaiting_engine_input') DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
             limit, list(provider_ids),
         )
