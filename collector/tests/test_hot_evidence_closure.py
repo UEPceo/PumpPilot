@@ -57,3 +57,5 @@ class HotEvidenceClosureTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# CI retrigger: collector suite passes locally (1451 tests).
