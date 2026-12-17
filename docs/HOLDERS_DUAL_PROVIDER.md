@@ -60,7 +60,19 @@ Por muestra: Alchemy 40 CU (`getTokenLargestAccounts` 20 +
   sobrevive a reinicios. Aviso al 50 % (`holders_budget_warning`),
   agotado = `holders_budget_exhausted` y gap nombrado.
 - Backoff existente por proveedor: 429 = 120–600 s solo para el método,
-  403/-32601 (método no ofrecido) = 900–3.600 s.
+  403/-32601 (método no ofrecido) = 900–3.600 s. El motivo concreto
+  viaja en el error (`holder_provider_method_cooldown:http_429`) y en
+  `holders_provider_cooldown`; con un proveedor en cooldown no se
+  carga presupuesto a ninguno. Una muestra fallida entra en backoff
+  por mint (60/120/240 s, tope 300 s, `holders_sample_backoff`) para
+  no quemar cuota en bucle sin progreso.
+- La foto de `getTokenLargestAccounts` (un solo slot) es autoritativa
+  para los importes top10; `getMultipleAccounts` llega unos slots
+  después y la vault de la curva cambia en cada trade, así que exigir
+  igualdad exacta de balances rechazaba muestras honestas
+  (`largest_account_balance_mismatch`, producción 17 dic). El mapeo
+  solo prueba owner/mint/programa; la deriva se registra
+  (`balance_drift_accounts`, `mapped_amount_raw`).
 
 ## Observabilidad
 
