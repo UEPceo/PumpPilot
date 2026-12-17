@@ -154,6 +154,25 @@ class CalibrationStatusTests(unittest.TestCase):
             self.assertIn("CREATE INDEX CONCURRENTLY", sql)
             self.assertIn(index, sql)
 
+    def test_completed_calibration_skips_count_probes_and_logs_reasons(self):
+        # Regression 2026-12-17: calibration completed 2026-12-05, but every
+        # poll re-ran the 3 s count probes against live evidence traffic and
+        # ready oscillated false under load. Completion is a proven fact;
+        # only dual-feed health is re-evaluated per poll.
+        api = Path(__file__).resolve().parents[1].joinpath(
+            "api.py").read_text(encoding="utf-8")
+        handler = api.split("async def _runtime_calibration_status", 1)[1]
+        handler = handler.split("\nasync def ", 1)[0]
+        self.assertIn('if config["completed_at"] is not None:', handler)
+        self.assertLess(
+            handler.index('if config["completed_at"] is not None:'),
+            handler.index("fetch_calibration_counts("),
+        )
+        self.assertIn("calibration_counts_unavailable error=", handler)
+        self.assertIn("learning_calibration_not_ready reasons=", handler)
+        # Feed health stays a live check after the skip.
+        self.assertIn("dual_feeds_healthy", handler)
+
     def test_api_service_receives_provider_ids_without_rpc_secrets(self):
         compose = Path(__file__).resolve().parents[2].joinpath(
             "deployment", "docker-compose.yml",

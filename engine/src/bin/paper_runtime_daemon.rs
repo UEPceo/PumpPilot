@@ -230,9 +230,11 @@ fn evaluate_learning_calibration(client: &PaperLedgerClient) -> LearningCalibrat
             let calibration_mode_enabled = json_raw_value(&status, "calibration_mode")
                 .and_then(|mode| json_field(mode, "enabled"))
                 == Some("true");
+            let blocking = json_raw_value(&status, "blocking_reasons")
+                .unwrap_or("[]");
             println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"calibration_mode_enabled\":{},\"remaining_seconds\":\"{}\"}}",
-                ready, calibration_mode_enabled, remaining,
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"calibration_mode_enabled\":{},\"remaining_seconds\":\"{}\",\"blocking_reasons\":{}}}",
+                ready, calibration_mode_enabled, remaining, blocking,
             );
             LearningCalibrationEvaluation {
                 ready,
@@ -1384,9 +1386,10 @@ fn process_candidate_preselection(
     if quote_size_lamports == 0 { return Err("paper_quote_size_must_be_positive".into()); }
     let mut persisted = 0usize;
     let mut first_error: Option<String> = None;
+    let mut cycle_funnel = DecisionFunnel::default();
     for object in candidates {
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
-        let candidate_result = (|| -> Result<(), String> {
+        let candidate_result = (|| -> Result<DecisionFunnel, String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
         let mut decision_funnel = DecisionFunnel::default();
         let mut sizing_policy_allowed = false;
@@ -1983,10 +1986,10 @@ fn process_candidate_preselection(
                     &mint[..mint.len().min(10)]),
             }
         }
-        Ok(())
+        Ok(decision_funnel)
         })();
         match candidate_result {
-            Ok(()) => {},
+            Ok(funnel) => { cycle_funnel.merge(&funnel); },
             Err(error) => {
                 eprintln!(
                     "paper_runtime_candidate_persist_failed mint={} error={}",
@@ -1998,6 +2001,10 @@ fn process_candidate_preselection(
             }
         }
     }
+    eprintln!(
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_funnel\",\"funnel\":{}}}",
+        cycle_funnel.snapshot_json(),
+    );
     eprintln!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"entry_authorized\":false}}",
         candidate_mints.len(), persisted, queue_fetch_ms, strategy_input_prefetch_ms,
