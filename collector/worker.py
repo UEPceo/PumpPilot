@@ -2679,29 +2679,61 @@ def install_sigterm_handler() -> _SigtermShutdown | None:
 # resolves the mint's oldest signature and decodes that one
 # transaction through the existing dual-provider path, which writes
 # the launch record with the same evidence bar as live decode.
-# Budget: at most LAUNCH_REPAIR_BATCH mints per poll; each costs one
-# getSignaturesForAddress page walk on provider B (background class)
-# plus one dual getTransaction (decode class). Fail-closed: a mint
-# whose oldest signature cannot be reached within the page bound, or
-# whose oldest transaction is not a Pump create, stays partial.
+#
+# Deep pagination (2026-12-17, production page-bound): candidate
+# mints routinely have >5,000 transactions, so the original bounded
+# 5-page walk from the newest signature never reached the create
+# (launch_repair_page_bound pages=5 on every attempt, eligible=0).
+# Two changes reach the origin inside the background budget
+# (~8 grants/min/provider, shared with token-risk, slot coverage
+# and route quotes):
+#   1. Anchor: start paging backwards from the earliest decoded
+#      event signature already in our DB for the mint instead of
+#      from the newest transaction. The anchor itself is the oldest
+#      known successful signature; only history older than it is
+#      walked. For a mint observed since early life this is a
+#      handful of pages; it never adds pages.
+#   2. Persisted cursor: launch_repair_progress stores the paging
+#      cursor and oldest-seen signature per mint, so each poll
+#      resumes where the last stopped. Budget per poll is
+#      LAUNCH_REPAIR_BATCH mints x LAUNCH_REPAIR_PAGES_PER_ATTEMPT
+#      pages = 2 x 2 = 4 background grants/min worst case, half
+#      the background budget, and only while top candidates are
+#      still partial. A 20,000-signature history with no anchor
+#      completes in ~10 polls (~10 min) for two mints in parallel;
+#      with an early anchor it typically completes in one poll.
+# Fail-closed: a mint whose origin is not reached stays partial and
+# keeps paging next poll; a mint whose oldest transaction is not a
+# Pump create is marked exhausted and not retried until cooldown.
 LAUNCH_REPAIR_POLL_SECONDS = max(
     30, int(os.getenv("COLLECTOR_LAUNCH_REPAIR_POLL_SECONDS", "60")))
 LAUNCH_REPAIR_BATCH = max(
     1, min(4, int(os.getenv("COLLECTOR_LAUNCH_REPAIR_BATCH", "2"))))
-LAUNCH_REPAIR_MAX_PAGES = max(
-    1, min(20, int(os.getenv("COLLECTOR_LAUNCH_REPAIR_MAX_PAGES", "5"))))
+LAUNCH_REPAIR_PAGES_PER_ATTEMPT = max(
+    1, min(5, int(os.getenv(
+        "COLLECTOR_LAUNCH_REPAIR_PAGES_PER_ATTEMPT", "2"))))
 LAUNCH_REPAIR_COOLDOWN_SECONDS = max(
     60, int(os.getenv("COLLECTOR_LAUNCH_REPAIR_COOLDOWN_SECONDS", "600")))
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 
 
-async def _oldest_mint_signature(
+async def _page_mint_signatures(
     session: aiohttp.ClientSession, provider: Provider, mint: str,
-) -> tuple[str, int] | None:
-    """Oldest successful signature touching the mint, bounded paging."""
-    before: str | None = None
-    oldest: tuple[str, int] | None = None
-    for _page in range(LAUNCH_REPAIR_MAX_PAGES):
+    *, before: str | None,
+    oldest: tuple[str, int] | None,
+    pages: int = LAUNCH_REPAIR_PAGES_PER_ATTEMPT,
+) -> dict:
+    """Walk up to ``pages`` signature pages backwards from ``before``.
+
+    Returns a progress dict: status is 'origin_reached' when a short
+    or empty page proves no older history exists, 'paging' when the
+    page budget ran out with history still behind (cursor resumes
+    next poll), or 'unresolved' with a concrete reason. ``oldest``
+    is the oldest successful (signature, slot) seen so far,
+    including any anchor passed in.
+    """
+    scanned = 0
+    for page_index in range(pages):
         params: dict[str, Any] = {"limit": 1000, "commitment": COMMITMENT}
         if before is not None:
             params["before"] = before
@@ -2724,33 +2756,63 @@ async def _oldest_mint_signature(
             if response.status == 429:
                 _record_provider_rate_limit(
                     provider.provider_id, response.headers.get("Retry-After"))
-                return None
+                return {
+                    "status": "unresolved", "reason": "rate_limited",
+                    "cursor": before, "oldest": oldest,
+                    "pages": page_index, "scanned": scanned,
+                }
             response.raise_for_status()
             body = await response.json(content_type=None)
         page = body.get("result") if isinstance(body, dict) else None
-        if not isinstance(page, list) or not page:
-            return oldest
+        if not isinstance(page, list):
+            return {
+                "status": "unresolved", "reason": "invalid_page",
+                "cursor": before, "oldest": oldest,
+                "pages": page_index, "scanned": scanned,
+            }
+        if not page:
+            return {
+                "status": "origin_reached", "reason": "empty_page",
+                "cursor": before, "oldest": oldest,
+                "pages": page_index + 1, "scanned": scanned,
+            }
         for item in page:
             if not isinstance(item, dict):
-                return None
+                return {
+                    "status": "unresolved", "reason": "invalid_page_item",
+                    "cursor": before, "oldest": oldest,
+                    "pages": page_index, "scanned": scanned,
+                }
             signature = item.get("signature")
             slot = item.get("slot")
             if not isinstance(signature, str) or not signature \
                     or not isinstance(slot, int) or slot <= 0:
-                return None
+                return {
+                    "status": "unresolved", "reason": "invalid_page_item",
+                    "cursor": before, "oldest": oldest,
+                    "pages": page_index, "scanned": scanned,
+                }
+            scanned += 1
             if item.get("err") is None:
                 oldest = (signature, slot)
-        if len(page) < 1000:
-            return oldest
         before = page[-1].get("signature")
         if not isinstance(before, str) or not before:
-            return None
-    # Page bound reached with more history behind: the true create
-    # was not reached, so repairing from a mid-life signature would
-    # manufacture a launch record. Fail closed.
-    LOG.info("launch_repair_page_bound mint=%s pages=%s",
-             mint[:8], LAUNCH_REPAIR_MAX_PAGES)
-    return None
+            return {
+                "status": "unresolved", "reason": "invalid_cursor",
+                "cursor": None, "oldest": oldest,
+                "pages": page_index + 1, "scanned": scanned,
+            }
+        if len(page) < 1000:
+            return {
+                "status": "origin_reached", "reason": "short_page",
+                "cursor": before, "oldest": oldest,
+                "pages": page_index + 1, "scanned": scanned,
+            }
+    return {
+        "status": "paging", "reason": "page_budget_resume_next_poll",
+        "cursor": before, "oldest": oldest,
+        "pages": pages, "scanned": scanned,
+    }
 
 
 async def launch_repair_loop(
@@ -2766,37 +2828,113 @@ async def launch_repair_loop(
     # decode still hydrates and compares both providers.
     resolver = providers[1]
     cooldown_until: dict[str, float] = {}
-    LOG.info("launch_repair_started batch=%s poll_seconds=%s max_pages=%s",
-             LAUNCH_REPAIR_BATCH, LAUNCH_REPAIR_POLL_SECONDS,
-             LAUNCH_REPAIR_MAX_PAGES)
+    LOG.info(
+        "launch_repair_started batch=%s poll_seconds=%s pages_per_attempt=%s",
+        LAUNCH_REPAIR_BATCH, LAUNCH_REPAIR_POLL_SECONDS,
+        LAUNCH_REPAIR_PAGES_PER_ATTEMPT)
     while True:
         try:
             now = time.monotonic()
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT q.mint
+                    """SELECT q.mint, q.candles_1m_count,
+                              p.cursor_signature, p.oldest_signature,
+                              p.oldest_slot, p.pages_scanned,
+                              p.signatures_scanned, p.status AS progress_status,
+                              anchor.signature AS anchor_signature,
+                              anchor.slot AS anchor_slot
                        FROM paper_candidate_queue q
                        LEFT JOIN token_launches l ON l.mint=q.mint
+                       LEFT JOIN launch_repair_progress p ON p.mint=q.mint
+                       LEFT JOIN LATERAL (
+                           SELECT e.signature, e.slot
+                           FROM collector_decoded_events e
+                           WHERE e.mint=q.mint
+                           ORDER BY e.slot ASC, e.event_index ASC
+                           LIMIT 1
+                       ) anchor ON TRUE
                        WHERE q.candidate_state IN
                              ('awaiting_engine_input','awaiting_evidence')
                          AND (l.mint IS NULL OR l.completeness<>'complete')
-                       ORDER BY q.preselection_score DESC NULLS LAST,
+                         AND COALESCE(p.status,'paging')<>'exhausted'
+                       ORDER BY (q.candles_1m_count>=35) DESC,
+                                q.preselection_score DESC NULLS LAST,
                                 q.last_seen_at DESC, q.mint ASC
                        LIMIT 16""",
                 )
-            repaired = 0
+            attempted = 0
             for row in rows:
-                if repaired >= LAUNCH_REPAIR_BATCH:
+                if attempted >= LAUNCH_REPAIR_BATCH:
                     break
                 mint = row["mint"]
                 if cooldown_until.get(mint, 0.0) > now:
                     continue
-                cooldown_until[mint] = now + LAUNCH_REPAIR_COOLDOWN_SECONDS
-                oldest = await _oldest_mint_signature(session, resolver, mint)
-                if oldest is None:
-                    LOG.info("launch_repair_unresolved mint=%s", mint[:8])
+                attempted += 1
+                # Resume from the persisted cursor; first attempt
+                # anchors at the earliest decoded event we already
+                # hold, which is itself a successful signature
+                # touching the mint, so paging only walks history
+                # older than our own earliest observation.
+                before = row["cursor_signature"]
+                oldest = None
+                if row["oldest_signature"] and row["oldest_slot"]:
+                    oldest = (row["oldest_signature"], row["oldest_slot"])
+                if before is None and row["anchor_signature"]:
+                    before = row["anchor_signature"]
+                    if oldest is None and row["anchor_slot"]:
+                        oldest = (row["anchor_signature"], row["anchor_slot"])
+                progress = await _page_mint_signatures(
+                    session, resolver, mint, before=before, oldest=oldest)
+                new_oldest = progress["oldest"]
+                async with pool.acquire() as conn:
+                    await conn.execute(
+                        """INSERT INTO launch_repair_progress
+                             (mint,cursor_signature,oldest_signature,
+                              oldest_slot,pages_scanned,signatures_scanned,
+                              status,last_reason,updated_at)
+                           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now())
+                           ON CONFLICT (mint) DO UPDATE SET
+                             cursor_signature=EXCLUDED.cursor_signature,
+                             oldest_signature=EXCLUDED.oldest_signature,
+                             oldest_slot=EXCLUDED.oldest_slot,
+                             pages_scanned=launch_repair_progress.pages_scanned
+                               + EXCLUDED.pages_scanned,
+                             signatures_scanned=
+                               launch_repair_progress.signatures_scanned
+                               + EXCLUDED.signatures_scanned,
+                             status=EXCLUDED.status,
+                             last_reason=EXCLUDED.last_reason,
+                             updated_at=now()""",
+                        mint, progress["cursor"],
+                        new_oldest[0] if new_oldest else None,
+                        new_oldest[1] if new_oldest else None,
+                        progress["pages"], progress["scanned"],
+                        progress["status"]
+                        if progress["status"] in ("paging", "origin_reached")
+                        else "paging",
+                        progress["reason"],
+                    )
+                LOG.info(
+                    "launch_repair_progress mint=%s status=%s reason=%s "
+                    "pages_total=%s signatures_total=%s candles=%s",
+                    mint[:8], progress["status"], progress["reason"],
+                    (row["pages_scanned"] or 0) + progress["pages"],
+                    (row["signatures_scanned"] or 0) + progress["scanned"],
+                    row["candles_1m_count"],
+                )
+                if progress["status"] != "origin_reached":
+                    if progress["status"] == "unresolved":
+                        LOG.info(
+                            "launch_repair_unresolved mint=%s reason=%s",
+                            mint[:8], progress["reason"])
                     continue
-                signature, slot = oldest
+                if new_oldest is None:
+                    LOG.info(
+                        "launch_repair_unresolved mint=%s "
+                        "reason=no_successful_signature", mint[:8])
+                    cooldown_until[mint] = now + LAUNCH_REPAIR_COOLDOWN_SECONDS
+                    continue
+                signature, slot = new_oldest
                 raw_id = await store_raw_notification(
                     pool, resolver.provider_id, signature, slot,
                     PUMP_PROGRAM_ID,
@@ -2814,12 +2952,26 @@ async def launch_repair_loop(
                         "SELECT completeness FROM token_launches WHERE mint=$1",
                         mint,
                     )
+                    if completeness != "complete":
+                        # Origin reached but the oldest transaction
+                        # did not produce a complete launch (not a
+                        # Pump create, or decode disagreed). Do not
+                        # re-page this mint every poll.
+                        await conn.execute(
+                            """UPDATE launch_repair_progress
+                               SET status='exhausted',
+                                   last_reason='origin_not_complete_launch',
+                                   updated_at=now()
+                               WHERE mint=$1""",
+                            mint,
+                        )
+                        cooldown_until[mint] = (
+                            now + LAUNCH_REPAIR_COOLDOWN_SECONDS)
                 LOG.info(
                     "launch_repair_attempt mint=%s signature=%s slot=%s "
                     "completeness_after=%s",
                     mint[:8], signature[:10], slot, completeness,
                 )
-                repaired += 1
         except asyncio.CancelledError:
             raise
         except Exception as exc:
