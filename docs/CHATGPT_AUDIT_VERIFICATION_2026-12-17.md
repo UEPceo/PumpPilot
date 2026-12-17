@@ -210,3 +210,14 @@ ciclos route con hot sano, gaps de quote hot <120 s sostenidos,
 frescura simultánea. Palanca mínima si el grifo gratuito no basta:
 clave API gratuita de Jupiter (intervalo 1,1 s duplica turnos) —
 decisión del operador, no necesaria según el presupuesto anterior.
+6. **Prefiltro de promoción hot**: edad del mint ≥240 s (ventanas
+   rugpull de 5m imposibles antes de 300 s), ≥35 velas 1m y los 3
+   slots de lanzamiento dual-cubiertos, además de launch completo.
+   Sin esto el lease se gastaba en mints estructuralmente imposibles.
+   Queda como decisión de semántica, no implementada: excluir la
+   vault de curva/pool de la concentración de holders solo con
+   identidad de vault probada dual-RPC; sin ello top1/top10 y la
+   cota related hacen casi inalcanzable el paso pre-graduación por
+   valor genuino según la semántica actual. Los labels
+   `incomplete_*` mezclan ausencia y flag genuino; `hot_evidence_gaps`
+   los distingue en producción.

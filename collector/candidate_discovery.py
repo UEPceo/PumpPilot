@@ -75,6 +75,17 @@ HOT_ROUTER_SQL = """WITH eligible AS (
     JOIN token_launches l ON l.mint=q.mint
       AND l.completeness='complete'
       AND l.created_slot IS NOT NULL AND l.created_at IS NOT NULL
+      -- Rugpull 5m windows cannot close before mint age 300 s and
+      -- ohlcv needs 35 closed 1m candles; promoting younger mints
+      -- burns the lease on structurally impossible evidence. 240 s
+      -- lets the windows close inside the 8 min lease.
+      AND l.created_at <= now() - interval '240 seconds'
+      AND q.candles_1m_count >= 35
+      -- Bundle/sniper/wash fields need all three launch slots
+      -- dual-covered; without them behaviour can never complete.
+      AND (SELECT count(*) FROM collector_slot_coverage sc
+           WHERE sc.slot IN (l.created_slot, l.created_slot+1, l.created_slot+2)
+             AND sc.complete) = 3
     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (

@@ -31,6 +31,9 @@ class HotEvidenceClosureTests(unittest.TestCase):
         self.assertIn("l.completeness='complete'", HOT_ROUTER_SQL)
         self.assertIn("l.created_slot IS NOT NULL", HOT_ROUTER_SQL)
         self.assertIn("l.created_at IS NOT NULL", HOT_ROUTER_SQL)
+        self.assertIn("240 seconds", HOT_ROUTER_SQL)
+        self.assertIn("q.candles_1m_count >= 35", HOT_ROUTER_SQL)
+        self.assertIn("collector_slot_coverage", HOT_ROUTER_SQL)
 
     def test_ladder_single_and_throttled(self):
         self.assertEqual(MAX_LADDERS_IN_SYSTEM, 1)
