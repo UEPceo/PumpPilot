@@ -516,7 +516,8 @@ impl AdaptiveNetEdgeRuntime {
             None => "null".into(),
         };
         format!(
-            "{{\"version\":1,\"last_edge_outcome_id\":{},\"net_edge\":{},\"indicator\":{}}}",
+            "{{\"version\":{},\"last_edge_outcome_id\":{},\"net_edge\":{},\"indicator\":{}}}",
+            crate::edge_optimizer::LEARNER_SNAPSHOT_VERSION,
             cursor, self.learner.snapshot_json(), self.indicator_learner.snapshot_json(),
         )
     }
@@ -903,8 +904,7 @@ mod tests {
                 key: outcome_key,
                 position_id: format!("closed-paper-{index}"),
                 net_return_fraction: -0.02,
-                closed_at_ms: 1_000 + index,
-            }).unwrap();
+                closed_at_ms: 1_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
         }
         let decision = runtime.evaluate_position_market_with_edge(
             "open-position",
@@ -925,16 +925,14 @@ mod tests {
                 key,
                 position_id: format!("closed-setup3-win-{index}"),
                 net_return_fraction: 0.02,
-                closed_at_ms: 1_000 + index,
-            }).unwrap();
+                closed_at_ms: 1_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
         }
         for index in 0..5u64 {
             runtime.learner.record_closed(ClosedTradeOutcome {
                 key,
                 position_id: format!("closed-setup3-loss-{index}"),
                 net_return_fraction: -0.02,
-                closed_at_ms: 2_000 + index,
-            }).unwrap();
+                closed_at_ms: 2_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
         }
         // The rest of regime 1 keeps winning afterwards, so the pooled regime
         // assessment stays positive while setup 3 alone is on cooldown.
@@ -944,8 +942,7 @@ mod tests {
                 key: other,
                 position_id: format!("closed-other-setup-win-{index}"),
                 net_return_fraction: 0.02,
-                closed_at_ms: 3_000 + index,
-            }).unwrap();
+                closed_at_ms: 3_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
         }
         let exact = runtime.evaluate_position_market_with_edge(
             "open-position-setup3",
@@ -1176,8 +1173,7 @@ mod tests {
             key,
             position_id: "aux-position-1".into(),
             net_return_fraction: 0.025,
-            closed_at_ms: 1_000,
-        };
+            closed_at_ms: 1_000, manifest_digest: "a".repeat(64) };
         let sample = IndicatorTrainingSample {
             key,
             position_id: "aux-position-1".into(),
@@ -1193,8 +1189,7 @@ mod tests {
         let no_features = ClosedTradeOutcome {
             position_id: "aux-position-2".into(),
             closed_at_ms: 2_000,
-            ..outcome
-        };
+            ..outcome.clone() };
         runtime.observe_auxiliary_page(&[no_features], &[]).unwrap();
         // Thompson and drift consume reconciled close outcomes; FTRL does not
         // invent an entry feature vector for historical positions without one.
@@ -1208,8 +1203,7 @@ mod tests {
             let ret = if i % 5 == 0 { -0.01 } else { 0.02 };
             runtime.learner.record_closed(ClosedTradeOutcome {
                 key, position_id: format!("pos-{i}"),
-                net_return_fraction: ret, closed_at_ms: 1000 + i,
-            }).unwrap();
+                net_return_fraction: ret, closed_at_ms: 1000 + i, manifest_digest: "a".repeat(64) }).unwrap();
             runtime.indicator_learner.record_closed(IndicatorTrainingSample {
                 key, position_id: format!("pos-{i}"), values: [0.25; FEATURE_COUNT],
                 net_return_fraction: ret, opened_at_ms: 900 + i, closed_at_ms: 1000 + i,
@@ -1266,7 +1260,7 @@ mod tests {
         let document = runtime.snapshot_json();
         let mut restored = AdaptiveNetEdgeRuntime::default();
         assert!(restored.restore_snapshot_json(
-            &document.replacen("\"version\":1", "\"version\":2", 1)
+            &document.replacen("\"version\":2", "\"version\":3", 1)
         ).is_err());
         // Cursor inside the document disagrees with nothing else, but a
         // cursor of zero was never produced by the ledger.
@@ -1290,8 +1284,7 @@ mod tests {
                 key,
                 position_id: format!("edge-producer-{i}"),
                 net_return_fraction: returns[i % returns.len()],
-                closed_at_ms: i as u64 + 1,
-            }).unwrap();
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
         }
         learner
     }
@@ -1394,7 +1387,7 @@ mod tests {
             execution:ExecutionReadiness{provider_count:2,matching_provider_count:2,mismatched_provider_count:0,
                 provider_agreement_coverage_pct:Some(100.0),slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
                 sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),expected_gross_edge_fraction:None,minimum_net_edge_fraction:Some(0.005),
-                estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0)},
+                estimated_entry_impact_pct:Some(1.0),estimated_exit_impact_pct:Some(2.0),assessment_state:crate::strategy::ExecutionAssessmentState::Executable,assessment_unknown_components:Vec::new()},
             account:AccountRisk{equity_sol:10.0,risk_fraction:0.005,stop_distance_fraction:0.15,
                 max_position_sol:0.25,current_exposure_sol:0.0,max_exposure_sol:1.0,daily_loss_fraction:0.0},
             strategy_cohort:Some(TraderCohort::ConsistentlyProfitable),

@@ -87,7 +87,7 @@ fn run(transactions:u64)->Result<(),String>{
 
         learner.record_closed(ClosedTradeOutcome{
             key,position_id:format!("adaptive-soak-{n}"),
-            net_return_fraction:net_return,closed_at_ms:n,
+            net_return_fraction:net_return,closed_at_ms:n,manifest_digest:"a".repeat(64),
         }).map_err(str::to_string)?;
     }
     println!(

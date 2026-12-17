@@ -113,3 +113,55 @@ Still plan, not implemented: Yellowstone fast lane (operator token
 decision), independent strategies and research hardening (need a
 closed cohort), holding via ExitEngine instead of instant localnet
 round trip (operator design decision).
+
+## Continuación parte 3 (tras #588/#589, producción 17 dic ~13:15 CET)
+
+Producción con hot=4: `evidence_validated=0` sostenido, blockers
+`execution_readiness`/`incomplete_launch_behaviour_fields` 3-4/4. Causas
+trazadas y corregidas juntas:
+
+1. **Evidencia hot**: el hot set estaba en el límite matemático exacto
+   (token-risk 2/min × autoridad ≤120 s = 4 mints, cero holgura) y dos
+   presupuestos compartidos se asignaban al revés de la prioridad hot:
+   las ladders de sell-depth de los 20 candidatos (5 turnos Jupiter
+   cada una) superaban en prioridad a las route quotes hot, y la
+   route-quote re-observaba quorum de autoridad duplicando el RPC
+   background (~8 grants/min/proveedor: token-risk 4 + slot-coverage 4
+   ya lo saturan). Correcciones: hot=2 (holder samples: ciclo token-risk ~100 s;
+   solo 2 mints sostienen autoridad+holders frescos a la vez), lease 5→8 min, prioridad gateway route > ladder,
+   sell-depth solo para hot, batch route-quote 6→4, backoff de fallo
+   300→60 s, reutilización de autoridad fresca de token-risk, y
+   slot-coverage no re-chequea slots incompletos vistos hace <120 s.
+2. **Exit intents cableados**: intent creado tras recommend del
+   ExitEngine y en review/reduce; directiva review/reduce crea el
+   intent atómicamente en su transacción; `record_exit` avanza el
+   intent en su transacción; clave reduce normalizada con generación
+   (cantidad restante, replay-aware); recuperación al arrancar
+   (filled→reconciled, pending resume por su camino); fallos
+   transitorios de quote (Jito desconocido, fees>proceeds, parcial)
+   esperan sin congelar la cuenta.
+3. **Assessment unificado consumido en Rust**: productor en el
+   envelope con origen por componente (policy-zero solo allowlist
+   con policy_id, p. ej. Jito `not_routed_in_paper` ≠ desconocido);
+   el decoder Rust recomputa el estado desde orígenes (ausente o
+   malformado = InsufficientEvidence; mismatch ausente ya no es 0);
+   `evaluate_entry` y el builder bloquean con
+   `insufficient_execution_evidence`, que calibración y learner no
+   pueden limpiar.
+4. **Costes**: adaptador `attempt_cost_from_reconcile` desde
+   `reconcile_dual_finalized_attempts` persistido en ambos caminos de
+   `live_execution` (`all_in_cost_complete` real); manifiesto sellado
+   por trade (migración 104, inmutable) con outcome v2
+   `net = gross − success_cost − failed_cost − rent_loss`, sello solo
+   con set de intentos completo y rent resuelto; aprendizaje solo con
+   outcome v2 sellado (cierre PAPER sella desde fills, filtros en
+   edge-history/cohorte/quality/walk-forward, parser Rust exige
+   versión+digest, snapshot learner v2 invalida v1, sin registro
+   directo sin sello); ex-ante geométrico `q/(1−q)·(signature+priority)`
+   por pata con prior declarado `declared_failure_prior_v1` (q=0,10,
+   identidad en el envelope), tip excluido por rollback atómico.
+
+Verificación esperada tras desplegar: hot `evidence_validated>0` y
+`strategy_evaluated>0` sostenidos, blockers pasando a gates de
+estrategia/demanda, intents creados/avanzados/reanudados sin freeze
+por quote transitoria, y `trades_opened>0` cuando un candidato pase.

@@ -38,6 +38,7 @@ SELECT p.position_id, p.status, p.opened_at, p.closed_at,
        COUNT(f.fill_id)::bigint AS fill_count
 FROM paper_positions p
 LEFT JOIN paper_edge_outcomes e ON e.position_id=p.position_id
+  AND e.outcome_version=2 AND e.manifest_digest IS NOT NULL
 LEFT JOIN paper_trade_scores ts ON ts.position_id=p.position_id
 LEFT JOIN paper_fills f ON f.position_id=p.position_id
 WHERE ($1::uuid IS NULL OR p.account_id=$1)

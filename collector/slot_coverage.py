@@ -62,8 +62,15 @@ def prioritize_slots(
         seen = row.get("last_seen_at")
         seen_at = seen.timestamp() if seen is not None else 0.0
         if not row.get("complete"):
+            # Incomplete slots (e.g. watched notifications not yet
+            # terminal) were rechecked every cycle and consumed the
+            # whole batch; a slot seen in the last 2 minutes waits
+            # behind uncovered slots so the hot set can complete.
+            import time as _time
+            if seen_at and _time.time() - seen_at < 120:
+                return (tier, 2, seen_at, -slot)
             return (tier, 1, seen_at, -slot)
-        return (tier, 2, seen_at, -slot)
+        return (tier, 3, seen_at, -slot)
 
     return sorted(set(slots), key=order)
 
@@ -306,6 +313,12 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
                             slots,
                         )]
                 slots = prioritize_slots(slots, coverage_rows, hot_slots)
+                # Complete coverage is historical: never re-cover it.
+                # Re-covering complete hot slots every cycle starved
+                # pre-warming the next cohort (2026-12-17).
+                complete_slots = {int(r["slot"]) for r in coverage_rows
+                                  if r.get("complete")}
+                slots = [slot for slot in slots if slot not in complete_slots]
                 processed = 0
                 for slot in slots:
                     if processed >= BATCH_SIZE:

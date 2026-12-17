@@ -8,7 +8,7 @@ use crate::strategy::{
     StrategyDecision, StrategyInput,
 };
 use crate::strategy_input_builder::{build_strategy_input, StrategyInputParts};
-use crate::edge_optimizer::{SetupKey, ClosedTradeOutcome};
+use crate::edge_optimizer::SetupKey;
 use crate::strategy_runtime::{apply_strategy_health_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use crate::indicator_intelligence::analyze as analyze_indicators;
 use crate::paper_ledger_client::PaperLedgerClient;
@@ -495,22 +495,9 @@ impl PaperBook {
             } else {
                 self.positions.remove(idempotency_key);
             }
-            // The SELL transaction may have committed while its HTTP response
-            // was lost. Re-apply the closed outcome to the in-memory learner;
-            // record_closed is idempotent by position_id, so this also safely
-            // covers a restart that already restored the same outcome.
-            let net_return_fraction = amounts.net_pnl_sol
-                / (amounts.buy_input_sol + amounts.buy_fees_sol);
-            match runtime.learner.record_closed(ClosedTradeOutcome {
-                key,
-                position_id: idempotency_key.to_string(),
-                net_return_fraction,
-                closed_at_ms: SystemTime::now().duration_since(UNIX_EPOCH)
-                    .unwrap_or_default().as_millis() as u64,
-            }) {
-                Ok(()) | Err("duplicate_closed_position") => {},
-                Err(error) => return Err(format!("closed_trade_learner_recovery_failed:{error}")),
-            }
+            // Learning consumes only sealed outcome v2 rows via the
+            // edge-history refresh; no direct unsealed record here.
+            let _ = key;
             return Ok((entry_fill, exit_fill));
         }
 
@@ -645,16 +632,9 @@ impl PaperBook {
         client.record_exit(account_id, &exit_request, &exit_fill, &closed_position)
             .map_err(|error| error.to_string())?;
 
-        let net_return_fraction = amounts.net_pnl_sol / (amounts.buy_input_sol + amounts.buy_fees_sol);
-        match runtime.learner.record_closed(ClosedTradeOutcome {
-            key,
-            position_id: idempotency_key.to_string(),
-            net_return_fraction,
-            closed_at_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
-        }) {
-            Ok(()) | Err("duplicate_closed_position") => {},
-            Err(error) => return Err(format!("closed_trade_learner_rejected:{error}")),
-        }
+        // Sealed outcome v2 is written by record_exit; the learner
+        // picks it up on the next edge-history refresh.
+        let _ = (runtime, key);
 
         self.close_requests.insert(exit_key.clone(), (exit_request, exit_fill.clone()));
         self.positions.insert(idempotency_key.to_string(), closed_position);
@@ -1439,6 +1419,8 @@ fn realistic_strategy_input(
             expected_gross_edge_fraction: Some(expected_gross_edge_fraction),
             minimum_net_edge_fraction: Some(minimum_net_edge_fraction),
             estimated_entry_impact_pct: Some(0.4), estimated_exit_impact_pct: Some(0.5),
+            assessment_state: crate::strategy::ExecutionAssessmentState::Executable,
+            assessment_unknown_components: Vec::new(),
         },
         account: AccountRisk {
             equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,
@@ -1536,7 +1518,7 @@ pub fn run_realistic_quote_paper_outcome_smoke() -> bool {
     if !net_return.is_finite() || !(-1.0..=10.0).contains(&net_return) { return false; }
     if position.realized_net_pnl_sol.signum() != net_return.signum() { return false; }
     let body = format!(
-        r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes","limit":1,"has_more":false,"next_cursor":1,"outcomes":[{{"outcome_id":1,"position_id":"{}","regime":{},"setup":{},"net_return_fraction":{},"closed_at_ms":1700000000000,"indicator_features":null}}]}}"#,
+        r#"{{"reconciliation":"passed","source":"postgresql_reconciled_paper_edge_outcomes","limit":1,"has_more":false,"next_cursor":1,"outcomes":[{{"outcome_id":1,"position_id":"{}","regime":{},"setup":{},"net_return_fraction":{},"outcome_version":2,"manifest_digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","closed_at_ms":1700000000000,"indicator_features":null}}]}}"#,
         fill.position_id, key.regime, key.setup, net_return,
     );
     let Ok(page) = parse_edge_history_page(&body) else { return false; };

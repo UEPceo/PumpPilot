@@ -260,6 +260,11 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     if !execution_evidence_is_complete(&execution) {
         missing_evidence.push("fresh_size_specific_exit_quote_depth_and_all_in_costs");
     }
+    if execution.assessment_state.blocks_entry() {
+        // Never cleared by calibration exemption or learner edge:
+        // those only retain the exit-quote/cost entry above.
+        missing_evidence.push("insufficient_execution_evidence");
+    }
     let account_values = [
         account.equity_sol, account.risk_fraction, account.stop_distance_fraction,
         account.max_position_sol, account.current_exposure_sol, account.max_exposure_sol,
@@ -308,6 +313,8 @@ mod tests {
             minimum_net_edge_fraction: Some(0.01),
             estimated_entry_impact_pct: Some(0.5),
             estimated_exit_impact_pct: Some(1.0),
+            assessment_state: crate::strategy::ExecutionAssessmentState::Executable,
+            assessment_unknown_components: Vec::new(),
         }
     }
 
@@ -411,6 +418,8 @@ mod tests {
                 sell_depth_to_position_ratio: None, round_trip_cost_fraction: None,
                 expected_gross_edge_fraction: None, minimum_net_edge_fraction: None,
                 estimated_entry_impact_pct: None, estimated_exit_impact_pct: None,
+                assessment_state: crate::strategy::ExecutionAssessmentState::InsufficientEvidence,
+                assessment_unknown_components: Vec::new(),
             }),
             account: Some(AccountRisk {
                 equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,

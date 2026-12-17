@@ -23,7 +23,7 @@ class GatewayPolicyTests(unittest.TestCase):
         self.assertLess(PRIORITY_ENTRY, PRIORITY_LADDER)
         self.assertLess(PRIORITY_LADDER, PRIORITY_BACKGROUND)
         # Background ages up but never overtakes an exit quote.
-        self.assertEqual(effective_priority(PRIORITY_BACKGROUND, 0), 3)
+        self.assertEqual(effective_priority(PRIORITY_BACKGROUND, 0), 4)
         self.assertEqual(effective_priority(PRIORITY_BACKGROUND, 90), 1)
         self.assertEqual(effective_priority(PRIORITY_BACKGROUND, 900), 1)
         self.assertEqual(effective_priority(PRIORITY_EXIT, 900), 0)

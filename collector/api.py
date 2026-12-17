@@ -142,6 +142,7 @@ async def _fetch_cohort_rows(conn, account_id: uuid.UUID) -> list[dict]:
                   (EXTRACT(EPOCH FROM p.closed_at)*1000)::BIGINT AS closed_at_ms
            FROM paper_positions p
            JOIN paper_edge_outcomes o ON o.position_id=p.position_id
+             AND o.outcome_version=2 AND o.manifest_digest IS NOT NULL
            WHERE p.account_id=$1 AND p.status='closed' AND p.closed_at IS NOT NULL
            ORDER BY p.closed_at,p.position_id LIMIT 5000""",
         account_id,
@@ -2857,6 +2858,22 @@ async def internal_paper_account_snapshot(request: web.Request) -> web.Response:
     return web.json_response(_json_safe(snapshot))
 
 
+
+async def _directive_exit_intent(conn, directive_id, account_id, position_id,
+                                 mint, action, basis_points) -> None:
+    if action not in ("exit_review", "reduce_exposure"):
+        return
+    from decimal import Decimal as _Decimal
+    from .exit_intents import create_exit_intent
+    fraction = (_Decimal(1) if action == "exit_review"
+                else _Decimal(basis_points) / _Decimal(10000))
+    await create_exit_intent(
+        conn, exit_intent_id=directive_id, account_id=account_id,
+        position_id=position_id, mint=mint, reason=action,
+        requested_fraction=fraction,
+        idempotency_key=f"directive:{directive_id}")
+
+
 async def internal_paper_position_directive(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
     required = {"directive_id","account_id","position_id","action","basis_points","reason"}
@@ -2889,7 +2906,7 @@ async def internal_paper_position_directive(request: web.Request) -> web.Respons
             if account is None:
                 raise web.HTTPNotFound(text="paper_account_not_found")
             position = await conn.fetchrow(
-                "SELECT account_id,status FROM paper_positions WHERE position_id=$1 FOR UPDATE", position_id
+                "SELECT account_id,status,mint FROM paper_positions WHERE position_id=$1 FOR UPDATE", position_id
             )
             if position is None or position["account_id"] != account_id or position["status"] != "open":
                 raise web.HTTPConflict(text="paper_position_not_open_or_not_owned")
@@ -2903,6 +2920,9 @@ async def internal_paper_position_directive(request: web.Request) -> web.Respons
                         and existing["reason"] == reason)
                 if not same:
                     raise web.HTTPConflict(text="position_directive_idempotency_conflict")
+                await _directive_exit_intent(conn, directive_id, account_id,
+                                             position_id, position["mint"],
+                                             action, basis_points)
                 return web.json_response({"persisted": True, "idempotent_replay": True})
             await conn.execute(
                 "INSERT INTO paper_position_directives(directive_id,account_id,position_id,action,basis_points,reason) VALUES($1,$2,$3,$4,$5,$6)",
@@ -2917,6 +2937,12 @@ async def internal_paper_position_directive(request: web.Request) -> web.Respons
                 await conn.execute("UPDATE paper_positions SET requested_reduction_bps=GREATEST(requested_reduction_bps,$2),version=version+1,updated_at=now() WHERE position_id=$1", position_id, basis_points)
             elif action == "exit_review":
                 await conn.execute("UPDATE paper_positions SET exit_review_required=TRUE,version=version+1,updated_at=now() WHERE position_id=$1", position_id)
+            # Review/reduce directives create their durable exit intent
+            # in the same transaction (audit 2.2): a crash between
+            # directive and intent can no longer lose the exit.
+            await _directive_exit_intent(conn, directive_id, account_id,
+                                         position_id, position["mint"],
+                                         action, basis_points)
     return web.json_response({"persisted": True, "idempotent_replay": False})
 
 
@@ -3151,7 +3177,7 @@ async def internal_paper_exit_intent_create(request: web.Request) -> web.Respons
             position_id=body["position_id"], mint=body["mint"],
             reason=body["reason"], requested_fraction=fraction,
             idempotency_key=body["idempotency_key"])
-    return web.json_response(_json_value(row))
+    return web.json_response(_json_safe(row))
 
 
 async def internal_paper_exit_intent_advance(request: web.Request) -> web.Response:
@@ -3162,7 +3188,10 @@ async def internal_paper_exit_intent_advance(request: web.Request) -> web.Respon
     from .exit_intents import ExitIntentError, advance_exit_intent
     filled = None
     if body.get("filled_fraction") is not None:
-        filled = Decimal(str(body["filled_fraction"]))
+        try:
+            filled = Decimal(str(body["filled_fraction"]))
+        except Exception:
+            raise web.HTTPBadRequest(text="invalid_exit_intent_filled_fraction")
         if not filled.is_finite() or not Decimal(0) <= filled <= Decimal(1):
             raise web.HTTPBadRequest(text="invalid_exit_intent_filled_fraction")
     async with request.app[POOL_KEY].acquire() as conn:
@@ -3173,7 +3202,7 @@ async def internal_paper_exit_intent_advance(request: web.Request) -> web.Respon
                 error=body.get("error"))
         except ExitIntentError as exc:
             raise web.HTTPConflict(text=str(exc))
-    return web.json_response(_json_value(row))
+    return web.json_response(_json_safe(row))
 
 
 async def internal_paper_exit_intents_open(request: web.Request) -> web.Response:
@@ -3186,7 +3215,7 @@ async def internal_paper_exit_intents_open(request: web.Request) -> web.Response
     from .exit_intents import open_exit_intents
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await open_exit_intents(conn, account_id)
-    return web.json_response({"exit_intents": _json_value(rows)})
+    return web.json_response({"exit_intents": _json_safe(rows)})
 
 async def internal_paper_freeze(request: web.Request) -> web.Response:
     body = await _internal_json_body(request)
@@ -3322,6 +3351,8 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         # breaking the keyset pagination contract).
         rows = await conn.fetch(
             """SELECT o.outcome_id,o.position_id,o.regime,o.setup,o.net_return_fraction,o.indicator_features,
+                      o.outcome_version,o.manifest_digest,o.net_lamports,o.gross_lamports,
+                      o.success_cost_lamports,o.failed_cost_lamports,o.rent_loss_lamports,
                       s.profit_score,s.grade AS profit_grade,
                       (EXTRACT(EPOCH FROM o.closed_at)*1000)::BIGINT AS closed_at_ms,
                       (EXTRACT(EPOCH FROM p.opened_at)*1000)::BIGINT AS opened_at_ms
@@ -3341,6 +3372,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
                  FROM paper_fills f WHERE f.position_id=p.position_id
                ) ledger ON TRUE
                WHERE o.account_id=$1 AND o.outcome_id>$2
+                 AND o.outcome_version=2 AND o.manifest_digest IS NOT NULL
                  AND ledger.buy_qty>0 AND ledger.sell_qty>0 AND ledger.fill_count>=2
                  AND ABS(ledger.buy_qty-ledger.sell_qty)
                      <= GREATEST(0.000000000001,ABS(ledger.buy_qty)*0.000000001)
@@ -3369,6 +3401,13 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "regime": row["regime"],
             "setup": row["setup"],
             "net_return_fraction": str(row["net_return_fraction"]),
+            "outcome_version": row["outcome_version"],
+            "manifest_digest": row["manifest_digest"],
+            "net_lamports": row["net_lamports"],
+            "gross_lamports": row["gross_lamports"],
+            "success_cost_lamports": row["success_cost_lamports"],
+            "failed_cost_lamports": row["failed_cost_lamports"],
+            "rent_loss_lamports": row["rent_loss_lamports"],
             "profit_score": row["profit_score"],
             "profit_grade": row["profit_grade"],
             "closed_at_ms": row["closed_at_ms"],
@@ -4466,7 +4505,19 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     position_lamports = intended_position_lamports(account_risk_data)
     sell_depth_quotes = None
     sell_depth_started = time.monotonic()
+    # Sell-depth ladders only for the hot set: a ladder is 5 Jupiter
+    # turns and the daemon evaluates 20 candidates/cycle, so laddering
+    # everyone demanded ~100 turns/cycle from a ~28/min keyless
+    # gateway and starved hot route quotes (2026-12-17). Non-hot
+    # candidates cannot validate simultaneous freshness anyway; their
+    # depth ratio stays None (fail-closed) until promoted.
+    is_hot_candidate = False
     if position_lamports is not None:
+        async with request.app[POOL_KEY].acquire() as conn:
+            is_hot_candidate = bool(await conn.fetchval(
+                "SELECT candidate_state='awaiting_engine_input' "
+                "FROM paper_candidate_queue WHERE mint=$1", mint))
+    if position_lamports is not None and is_hot_candidate:
         # Bounded wait: whatever of the envelope budget the database
         # sections left, capped short. Missing depth is fail-closed
         # (ratio None); queueing unbounded behind other mints' serialized
@@ -4504,6 +4555,36 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         sell_depth_quotes=sell_depth_quotes,
     ))
     apply_strategy_evidence(components, evidence_fields)
+    # Unified execution assessment (layer 5): per-component origin so
+    # policy-zero (Jito not routed in PAPER) is distinct from unknown.
+    # Fee/rent values are observed in the Jupiter quote payload. Rust
+    # recomputes the state from origins and blocks on
+    # InsufficientEvidence; entry_allowed here is advisory only.
+    _exec = components.get("execution_readiness", {}).get("data")
+    if isinstance(_exec, dict):
+        from .execution_assessment import assess_execution as _assess
+        def _jito_policy(fees):
+            return fees.get("jito_policy") if isinstance(fees, dict) else None
+        _jito_ok = (_jito_policy(_exec.get("buy_network_fees")) == "not_routed_in_paper"
+                    and _jito_policy(_exec.get("sell_network_fees")) == "not_routed_in_paper")
+        _quorum_ok = (
+            (_exec.get("provider_count") or 0) >= 2
+            and (_exec.get("matching_provider_count") or 0) >= 2
+            and (_exec.get("mismatched_provider_count") or 0) == 0
+            and _exec.get("provider_agreement_coverage_pct") == 100.0)
+        from .all_in_cost_model import DECLARED_FAILURE_PRIOR as _prior
+        _exec["failure_cost_prior"] = dict(_prior)
+        _exec["assessment"] = _assess({
+            "route_quote": "observed",
+            "network_fees": "observed" if _exec.get("network_fees_complete") else "unknown",
+            "transfer_fee": "observed" if _exec.get("transfer_fee_complete") else "unknown",
+            "sell_depth": "observed" if _exec.get("sell_depth_to_position_ratio") is not None else "unknown",
+            "provider_quorum": "observed" if _quorum_ok else "unknown",
+            "slot_continuity": "observed" if (_quorum_ok and _exec.get("slot_gap_detected") is False) else "unknown",
+            "jito_tip": ({"origin": "policy_zero", "policy_id": "not_routed_in_paper"}
+                         if _jito_ok else "unknown"),
+            "rent": "observed" if _exec.get("rent_and_ata_cost_lamports") is not None else "unknown",
+        })
     cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
     components["strategy_cohort"] = {
         "status": "available",

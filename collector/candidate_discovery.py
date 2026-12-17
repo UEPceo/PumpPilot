@@ -25,15 +25,30 @@ CANDIDATE_LOOKBACK_MINUTES = 10
 # and the strategy's own exitability stage is untouched.
 SELL_QUOTE_MAX_AGE_MS = 30_000
 EXCLUDED_QUOTE_MINTS = tuple(QUOTE_MINTS)
-# Hot set (awaiting_engine_input) cap: the token-risk/authority refresh
-# sustains ~2 mints/min and the adapter needs authority evidence <=120 s
-# old, so at most 2/min x 120 s = 4 mints can hold simultaneously fresh
-# evidence. A larger hot set only churns which mints are stale. Members
-# keep their slot for a 5-minute lease (hot_since_at) instead of being
-# re-ranked by score every 10 s discovery cycle, so producers can finish
-# refreshing one provable set before it rotates.
-HOT_SET_MAX = 4
-HOT_LEASE_MINUTES = 5
+# Hot set (awaiting_engine_input) cap, sized from the shared free-tier
+# budgets with slack, not at the mathematical boundary (2026-12-17
+# production: hot=4, evidence_validated=0 sustained). Token-risk
+# refreshes 2 mints/min and authority evidence must be <=120 s old:
+# 4 mints cycle in exactly 120 s (zero slack for RPC queueing). Each
+# token-risk mint also costs 2 holder-sample RPCs/provider, so one
+# 2-mint cycle is 6 background grants/provider (~45 s span at the
+# 8/min background share) plus the 60 s sleep: period ~100 s, and
+# only ~2 mints can hold simultaneously fresh authority+holders.
+# Slot coverage needs 3 launch slots/mint at 4 slots/min
+# (6 slots = 2 batches), route quotes 2 Jupiter turns/mint and
+# sell-depth ladders 5 turns/mint against a keyless gateway capacity
+# of ~28 turns/min shared with entry/exit quotes. Background RPC is
+# ~8 grants/min/provider (40 total, decode:background 4:1): token risk
+# 2 mints x (authority+holder) = 4, slot coverage 4 getBlock = 4,
+# which saturates it; route-quote authority therefore reuses fresh
+# token-risk observations instead of re-observing quorum. Members keep
+# their slot for an 8-minute lease (hot_since_at) instead of being
+# re-ranked by score every 10 s discovery cycle, so producers can
+# finish refreshing one provable set before it rotates; the lease must
+# exceed slot-coverage completion (3 batches x ~90 s cycle) plus one
+# full freshness window.
+HOT_SET_MAX = 2
+HOT_LEASE_MINUTES = 8
 
 # Runs in the discovery transaction after the per-cycle upsert, which
 # overwrites candidate_state from assess_candidate every cycle; the lease

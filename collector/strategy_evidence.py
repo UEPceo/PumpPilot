@@ -10,6 +10,7 @@ columns null.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import time
 from datetime import datetime, timedelta, timezone
@@ -1041,8 +1042,33 @@ def jupiter_round_trip_cost_fraction(route_quote) -> float | None:
         return None
     if fees is None or fees < 0:
         return None
+    # Ex-ante landed-failure cost per leg: q/(1-q)*(signature+priority)
+    # with the declared prior. Success signature+priority is already in
+    # network_fee_total, so this adds only expected failures. Missing
+    # per-leg fees -> unknown cost (None), never q=0 silently.
+    from .all_in_cost_model import (
+        DECLARED_FAILURE_PRIOR, AttemptCostError, ex_ante_failure_cost_lamports,
+    )
+    failure_lamports = 0
+    for leg_key in ("buy_network_fees", "sell_network_fees"):
+        leg = quote.get(leg_key)
+        if isinstance(leg, str):
+            try:
+                leg = json.loads(leg)
+            except ValueError:
+                return None
+        if not isinstance(leg, dict):
+            return None
+        try:
+            failure_lamports += ex_ante_failure_cost_lamports(
+                signature_fee_lamports=leg.get("signature_fee_lamports"),
+                priority_fee_lamports=leg.get("priority_fee_lamports"),
+                prior=DECLARED_FAILURE_PRIOR)
+        except AttemptCostError:
+            return None
     route_loss = max(0.0, 1.0 - sell_out / buy_in)
-    cost = route_loss + fees / buy_in + EXECUTION_SLIPPAGE_RESERVE_FRACTION
+    cost = (route_loss + fees / buy_in + failure_lamports / buy_in
+            + EXECUTION_SLIPPAGE_RESERVE_FRACTION)
     if not math.isfinite(cost) or cost < 0:
         return None
     return cost

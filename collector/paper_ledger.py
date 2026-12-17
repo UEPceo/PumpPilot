@@ -507,6 +507,17 @@ async def record_exit(
                 str(fill["slippage_fraction"]), str(fill["realized_net_pnl_sol"]),
                 exit_reason, exit_context_json,
             )
+            # Advance the durable exit intent in this transaction
+            # (audit 2.2): fill and intent commit together.
+            from .exit_intents import advance_intent_on_fill
+            _mint = await conn.fetchval(
+                "SELECT mint FROM paper_positions WHERE position_id=$1",
+                position_id)
+            await advance_intent_on_fill(
+                conn, account_id=account_id, position_id=position_id,
+                mint=_mint, idempotency_key=key, reason=exit_reason,
+                close_fraction=request.get("close_fraction", 1),
+                position_closed=closed)
             if current["calibration_mode"]:
                 # Fold only the incremental realized PnL of this exit fill
                 # into the loss budget, and only when it is a loss: gains
@@ -550,6 +561,43 @@ async def record_exit(
                     raise ValueError("closed_trade_score_source_missing")
                 entry_notional = _decimal(learning["entry_notional"], "entry_notional")
                 score_result = score_closed_trade(learning["realized_net_pnl_sol"], entry_notional)
+                # Sealed cost manifest (outcome v2): PAPER modelled
+                # fills are the attempt set; success cost is total
+                # fill fees, failed/rent-loss are proven zero in the
+                # model (no landed failures, no ATA rent). Learning
+                # consumes only outcomes carrying this digest.
+                _fees = await conn.fetchrow(
+                    """SELECT COALESCE(SUM(fee_sol),0) AS fees, COUNT(*) AS fills
+                       FROM paper_fills WHERE position_id=$1""", position_id)
+                _net_lamports = int((_decimal(learning["realized_net_pnl_sol"], "net")
+                                     * Decimal(1_000_000_000)).to_integral_value())
+                _success_lamports = int((_decimal(_fees["fees"], "fees")
+                                         * Decimal(1_000_000_000)).to_integral_value())
+                _notional_lamports = int((entry_notional
+                                          * Decimal(1_000_000_000)).to_integral_value())
+                from .all_in_cost_model import canonical_sha256 as _sha
+                _sealed = {
+                    "schema_version": 2, "trade_id": position_id,
+                    "source": "paper_model_fills",
+                    "attempt_count": int(_fees["fills"]),
+                    "gross_lamports": _net_lamports + _success_lamports,
+                    "success_cost_lamports": _success_lamports,
+                    "failed_cost_lamports": 0, "rent_loss_lamports": 0,
+                    "net_lamports": _net_lamports,
+                    "entry_notional_lamports": _notional_lamports,
+                }
+                _sealed["manifest_digest"] = _sha(_sealed)
+                await conn.execute(
+                    """INSERT INTO trade_cost_manifests
+                         (trade_id,account_id,manifest_digest,manifest,attempt_count,
+                          gross_lamports,success_cost_lamports,failed_cost_lamports,
+                          rent_loss_lamports,net_lamports,entry_notional_lamports)
+                       VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,0,0,$8,$9)
+                       ON CONFLICT(trade_id) DO NOTHING""",
+                    position_id, account_id, _sealed["manifest_digest"],
+                    _json(_sealed), _sealed["attempt_count"],
+                    _sealed["gross_lamports"], _success_lamports,
+                    _net_lamports, _notional_lamports)
                 onchain_evidence = learning["onchain_evidence"]
                 if isinstance(onchain_evidence, str):
                     try:
@@ -612,12 +660,15 @@ async def record_exit(
                                 raise ValueError("indicator_feature_out_of_range")
                     await conn.execute(
                         """INSERT INTO paper_edge_outcomes
-                           (position_id,account_id,regime,setup,net_return_fraction,closed_at,indicator_features,profit_score)
-                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8)
+                           (position_id,account_id,regime,setup,net_return_fraction,closed_at,indicator_features,profit_score,
+                            outcome_version,manifest_digest,gross_lamports,success_cost_lamports,
+                            failed_cost_lamports,rent_loss_lamports,net_lamports)
+                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,2,$9,$10,$11,0,0,$12)
                            ON CONFLICT(position_id) DO NOTHING""",
                         position_id, account_id, regime, setup, score_result["net_return_fraction"], learning["closed_at"],
                         _json(indicator_features) if indicator_features is not None else None,
-                        score_result["profit_score"],
+                        score_result["profit_score"], _sealed["manifest_digest"],
+                        _sealed["gross_lamports"], _success_lamports, _net_lamports,
                     )
     async with pool.acquire() as conn:
         rows = await conn.fetch(

@@ -163,7 +163,8 @@ async def evaluate_accounts(pool, *, limit: int = 100) -> int:
                 """SELECT o.net_return_fraction::text AS net_return_fraction,s.profit_score
                    FROM paper_edge_outcomes o
                    LEFT JOIN paper_trade_scores s ON s.position_id=o.position_id
-                   WHERE o.account_id=$1
+                   WHERE o.account_id=$1 AND o.outcome_version=2
+                     AND o.manifest_digest IS NOT NULL
                    ORDER BY o.closed_at DESC,o.position_id DESC LIMIT $2""",
                 account_id, RECENT_WINDOW + BASELINE_WINDOW,
             )

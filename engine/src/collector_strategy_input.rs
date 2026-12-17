@@ -324,6 +324,55 @@ fn json_slot_gap_detected(value: &JsonValue) -> bool {
     }
 }
 
+/// Recompute the unified assessment from per-component origins.
+/// Missing/malformed assessment is InsufficientEvidence (unknown is
+/// never zero); policy-zero only counts for allowlisted components
+/// with the declared policy identity, distinct from unknown.
+fn json_execution_assessment(
+    data: &JsonValue,
+) -> (crate::strategy::ExecutionAssessmentState, Vec<String>) {
+    use crate::strategy::ExecutionAssessmentState as State;
+    const MANDATORY: [&str; 8] = [
+        "route_quote", "network_fees", "transfer_fee", "sell_depth",
+        "provider_quorum", "slot_continuity", "jito_tip", "rent",
+    ];
+    let Some(assessment) = data.get("assessment") else {
+        return (State::InsufficientEvidence,
+                MANDATORY.iter().map(|n| n.to_string()).collect());
+    };
+    if assessment.get("schema_version").and_then(|v| v.as_u64()) != Some(1) {
+        return (State::InsufficientEvidence,
+                MANDATORY.iter().map(|n| n.to_string()).collect());
+    }
+    if assessment.get("state").and_then(|v| v.as_str()) == Some("rejected") {
+        return (State::Rejected, Vec::new());
+    }
+    let components = assessment.get("components");
+    let mut unknown = Vec::new();
+    let mut estimated = false;
+    for name in MANDATORY {
+        let entry = components.and_then(|c| c.get(name));
+        let origin = entry.and_then(|e| e.get("origin")).and_then(|v| v.as_str());
+        let policy_id = entry.and_then(|e| e.get("policy_id")).and_then(|v| v.as_str());
+        match origin {
+            Some("observed") => {}
+            Some("estimated") => estimated = true,
+            Some("policy_zero") if (name == "jito_tip"
+                    && policy_id == Some("not_routed_in_paper"))
+                || (name == "transfer_fee"
+                    && policy_id == Some("classic_spl_zero_transfer_fee")) => {}
+            _ => unknown.push(name.to_string()),
+        }
+    }
+    if !unknown.is_empty() {
+        (State::InsufficientEvidence, unknown)
+    } else if estimated {
+        (State::PartiallyVerified, unknown)
+    } else {
+        (State::Executable, unknown)
+    }
+}
+
 fn component_data<'a>(
     components: &'a JsonValue,
     name: &'static str,
@@ -532,12 +581,15 @@ pub fn decode_collector_strategy_input_json(
             Some(_) => json_u8(data, "provider_count").unwrap_or(0),
         };
         // An invalid mismatch count is treated as a disagreement, not as zero.
+        // Missing mismatch count is unknown, not zero agreement.
         let mismatched_provider_count = match data.get("mismatched_provider_count") {
-            None | Some(JsonValue::Null) => 0,
+            None | Some(JsonValue::Null) => u8::MAX,
             Some(_) => json_u8(data, "mismatched_provider_count").unwrap_or(u8::MAX),
         };
         let provider_agreement_coverage_pct = json_f64(data, "provider_agreement_coverage_pct")
             .filter(|coverage| (0.0..=100.0).contains(coverage));
+        let (assessment_state, assessment_unknown_components) =
+            json_execution_assessment(data);
         crate::strategy::ExecutionReadiness {
             provider_count,
             matching_provider_count: json_u8(data, "matching_provider_count").unwrap_or(0),
@@ -552,6 +604,8 @@ pub fn decode_collector_strategy_input_json(
             minimum_net_edge_fraction: json_f64(data, "minimum_net_edge_fraction"),
             estimated_entry_impact_pct: json_f64(data, "buy_price_impact_pct"),
             estimated_exit_impact_pct: json_f64(data, "sell_price_impact_pct"),
+            assessment_state,
+            assessment_unknown_components,
         }
     });
 
@@ -774,6 +828,8 @@ mod tests {
                     sell_depth_to_position_ratio: None, round_trip_cost_fraction: None,
                     expected_gross_edge_fraction: None, minimum_net_edge_fraction: None,
                     estimated_entry_impact_pct: None, estimated_exit_impact_pct: None,
+                    assessment_state: crate::strategy::ExecutionAssessmentState::InsufficientEvidence,
+                    assessment_unknown_components: Vec::new(),
                 }),
                 account: Some(AccountRisk {
                     equity_sol: 10.0, risk_fraction: 0.005, stop_distance_fraction: 0.15,

@@ -56,7 +56,60 @@ async def create_exit_intent(conn, *, exit_intent_id, account_id, position_id,
            RETURNING *""",
         exit_intent_id, account_id, position_id, mint, reason,
         requested_fraction, idempotency_key)
+    if (str(row["account_id"]) != str(account_id)
+            or row["position_id"] != position_id
+            or Decimal(str(row["requested_fraction"])) != Decimal(str(requested_fraction))):
+        raise ExitIntentError("exit_intent_idempotency_conflict")
     return dict(row)
+
+
+async def advance_intent_on_fill(conn, *, account_id, position_id, mint,
+                                 idempotency_key, reason, close_fraction,
+                                 position_closed) -> dict:
+    """Advance (creating if absent) the intent for a persisted fill.
+
+    Runs inside record_exit's transaction: the fill and the intent
+    transition commit or roll back together, so a crash cannot leave
+    a sale without its intent advanced or vice versa. Matching is by
+    close idempotency key first, then the oldest open directive
+    intent for the position with the same requested fraction.
+    """
+    close_fraction = Decimal(str(close_fraction))
+    row = await conn.fetchrow(
+        "SELECT * FROM paper_exit_intents WHERE idempotency_key=$1 FOR UPDATE",
+        idempotency_key)
+    if row is None:
+        row = await conn.fetchrow(
+            """SELECT * FROM paper_exit_intents
+               WHERE account_id=$1 AND position_id=$2
+                 AND state IN ('observed','exit_pending','submitted','filled_partial')
+                 AND requested_fraction=$3
+               ORDER BY created_at LIMIT 1 FOR UPDATE""",
+            account_id, position_id, close_fraction)
+    if row is None:
+        row = await conn.fetchrow(
+            """INSERT INTO paper_exit_intents
+                 (exit_intent_id,account_id,position_id,mint,reason,state,
+                  requested_fraction,idempotency_key)
+               VALUES($1,$2,$3,$4,$5,'exit_pending',$6,$7)
+               ON CONFLICT(idempotency_key) DO UPDATE SET updated_at=now()
+               RETURNING *""",
+            f"fill:{idempotency_key}"[:160], account_id, position_id, mint,
+            reason or "unknown", close_fraction, idempotency_key)
+    if row["state"] in ("reconciled", "failed"):
+        return dict(row)
+    requested = Decimal(str(row["requested_fraction"]))
+    filled = requested if (position_closed or close_fraction >= requested) \
+        else Decimal(str(row["filled_fraction"])) + close_fraction
+    filled = min(filled, requested)
+    target = "reconciled" if filled >= requested else "filled_partial"
+    updated = await conn.fetchrow(
+        """UPDATE paper_exit_intents
+           SET state=$2, filled_fraction=$3, attempts=attempts+1,
+               last_error=NULL, updated_at=now()
+           WHERE exit_intent_id=$1 RETURNING *""",
+        row["exit_intent_id"], target, filled)
+    return dict(updated)
 
 
 async def advance_exit_intent(conn, *, exit_intent_id, target,

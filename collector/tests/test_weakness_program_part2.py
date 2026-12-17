@@ -42,10 +42,27 @@ class AssessmentTests(unittest.TestCase):
         result = assess_execution({
             "route_quote": "observed", "network_fees": "observed",
             "transfer_fee": "observed", "sell_depth": "observed",
-            "provider_quorum": "observed", "slot_continuity": "policy_zero",
+            "provider_quorum": "observed", "slot_continuity": "observed",
+            "jito_tip": {"origin": "policy_zero",
+                         "policy_id": "not_routed_in_paper"},
+            "rent": "observed",
         })
         self.assertEqual(result["state"], "executable")
         self.assertTrue(result["entry_allowed"])
+
+    def test_policy_zero_not_allowlisted_is_unknown(self):
+        result = assess_execution({
+            "route_quote": "observed", "network_fees": "observed",
+            "transfer_fee": "observed", "sell_depth": "observed",
+            "provider_quorum": "observed",
+            "slot_continuity": {"origin": "policy_zero",
+                                "policy_id": "not_routed_in_paper"},
+            "jito_tip": {"origin": "policy_zero",
+                         "policy_id": "not_routed_in_paper"},
+            "rent": "observed",
+        })
+        self.assertEqual(result["state"], "insufficient_evidence")
+        self.assertIn("slot_continuity", result["unknown_components"])
 
 
 class FailureCostTests(unittest.TestCase):
@@ -53,16 +70,22 @@ class FailureCostTests(unittest.TestCase):
         with self.assertRaises(AttemptCostError):
             apply_all_in_attempt_costs({"trade-1": 1000}, [])
 
-    def test_ex_ante_requires_explicit_jito(self):
+    def test_ex_ante_geometric_with_declared_prior(self):
+        from collector.all_in_cost_model import DECLARED_FAILURE_PRIOR
         with self.assertRaises(AttemptCostError):
             ex_ante_failure_cost_lamports(
-                base_fee_lamports=5000, priority_fee_lamports=10000,
-                jito_tip_lamports=None, failure_probability=0.1)
+                signature_fee_lamports=5000, priority_fee_lamports=10000,
+                prior=None)
+        with self.assertRaises(AttemptCostError):
+            ex_ante_failure_cost_lamports(
+                signature_fee_lamports=5000, priority_fee_lamports=10000,
+                prior={"q": 1.0, "prior_id": "x", "source": "declared_prior"})
+        # q=0.1: 0.1/0.9 * 15000 = 1666.67 -> ceil 1667, tip excluded.
         self.assertEqual(
             ex_ante_failure_cost_lamports(
-                base_fee_lamports=5000, priority_fee_lamports=10000,
-                jito_tip_lamports=0, failure_probability=0.1),
-            1500)
+                signature_fee_lamports=5000, priority_fee_lamports=10000,
+                prior=DECLARED_FAILURE_PRIOR),
+            1667)
 
 
 if __name__ == "__main__":

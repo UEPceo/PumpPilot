@@ -2406,8 +2406,10 @@ fn execute_review_exit_if_ready(
     if !quantity.is_finite() || quantity <= 0.0 { return Ok(false); }
     let proceeds_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
     let exit_price = proceeds_sol / quantity;
-    let fee_fraction = paper_exit_quote_fee_fraction(&quote)
-        .ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())?;
+    // Transient quote incompleteness waits; it never freezes the account.
+    let Some(fee_fraction) = paper_exit_quote_fee_fraction(&quote) else {
+        return Ok(false);
+    };
     // The quoted proceeds already include route impact. Keep a separate 50 bps
     // execution-variance reserve without charging route impact a second time.
     let slippage_fraction = 0.005;
@@ -2419,10 +2421,15 @@ fn execute_review_exit_if_ready(
     // Review exit is always a full close of this position; the key does
     // not carry the (possibly changing) review reason, so a retry after a
     // lost response replays the same intent.
+    let intent_key = exit_idempotency_key(
+        "review-exit", &position.position_id, "full", 1.0,
+    );
+    client.create_exit_intent(
+        account_id, &position.position_id, &position.mint,
+        "exit_review", 1.0, &intent_key,
+    ).map_err(|error| format!("review_exit_intent_create:{error}"))?;
     let request = PaperCloseRequest {
-        idempotency_key: exit_idempotency_key(
-            "review-exit", &position.position_id, "full", 1.0,
-        ),
+        idempotency_key: intent_key,
         position_id: position.position_id.clone(),
         exit_reason: Some(exit_reason),
         exit_quote_price: exit_price,
@@ -2472,13 +2479,19 @@ fn execute_exit_engine_if_ready(
         }
         return Ok(false);
     }
+    // Transient quote incompleteness (unknown Jito tip, fees above
+    // proceeds) waits for the next quote; it never freezes the account.
+    let Some(jito_tip) = fresh_quote.quote.jito_tip_lamports else {
+        return Ok(false);
+    };
     let quote_fees_lamports = fresh_quote.quote.signature_fee_lamports as u128
         + fresh_quote.quote.priority_fee_lamports as u128
         + fresh_quote.quote.rent_fee_lamports as u128
-        + fresh_quote.quote.jito_tip_lamports.ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())? as u128;
-    let net_out_lamports = (fresh_quote.quote.out_amount_lamports as u128)
-        .checked_sub(quote_fees_lamports)
-        .ok_or_else(|| "exit_engine_quote_fees_exceed_proceeds".to_string())?;
+        + jito_tip as u128;
+    let Some(net_out_lamports) = (fresh_quote.quote.out_amount_lamports as u128)
+        .checked_sub(quote_fees_lamports) else {
+        return Ok(false);
+    };
     if net_out_lamports == 0 { return Ok(false); }
     // Align the decision mark with the same conservative 50 bps execution
     // reserve applied by PaperBook::close; quote impact itself is already
@@ -2544,6 +2557,18 @@ fn execute_exit_engine_if_ready(
         return Err("exit_engine_invalid_close_fraction".into());
     }
 
+    // Durable intent first (audit 2.2): created right after the
+    // ExitEngine recommendation, before any quote/close attempt, so a
+    // crash or transient quote failure resumes this exact exit instead
+    // of re-deciding. record_exit advances it in its transaction.
+    let intent_key = exit_idempotency_key(
+        "exit-engine", &position.position_id, paper_reason.as_str(), close_fraction,
+    );
+    client.create_exit_intent(
+        account_id, &position.position_id, &position.mint,
+        paper_reason.as_str(), close_fraction, &intent_key,
+    ).map_err(|error| format!("exit_engine_intent_create:{error}"))?;
+
     // A partial take-profit must have its own exact-quantity sell quote. Never
     // reuse the full-position quote to price half of the position.
     let mut quoted_position = position.clone();
@@ -2568,16 +2593,15 @@ fn execute_exit_engine_if_ready(
     let out_sol = quote.out_amount_lamports as f64 / 1_000_000_000.0;
     // Includes the declared Jito tip; for a partial close the quote (and
     // its per-transaction tip) is for the partial quantity only.
-    let fee_fraction = paper_exit_quote_fee_fraction(&quote)
-        .ok_or_else(|| "exit_engine_jito_tip_unknown".to_string())?;
+    let Some(fee_fraction) = paper_exit_quote_fee_fraction(&quote) else {
+        return Ok(false);
+    };
     if !fee_fraction.is_finite() || fee_fraction < 0.0 || fee_fraction > 1.0 {
-        return Err("exit_engine_invalid_quote_fee_fraction".into());
+        return Ok(false);
     }
     let close_price = out_sol / quoted_position.remaining_token_quantity;
     let request = PaperCloseRequest {
-        idempotency_key: exit_idempotency_key(
-            "exit-engine", &position.position_id, paper_reason.as_str(), close_fraction,
-        ),
+        idempotency_key: intent_key,
         position_id: position.position_id.clone(),
         exit_reason: Some(paper_reason),
         exit_quote_price: close_price,
@@ -2609,6 +2633,29 @@ fn persist_and_apply_market_directives(
     client: &PaperLedgerClient, account_id: &str, book: &mut PaperBook,
     runtime: &mut AdaptiveNetEdgeRuntime, market_concurrency: usize,
 ) -> Result<(usize, u128, u128, u128), String> {
+    // Restart recovery (audit 2.2): reconcile filled intents, resume
+    // pending ones through their persisted exit paths (ExitEngine
+    // recommendation, exit_review flag, requested reduction). Errors
+    // here never freeze the account; the next cycle retries.
+    match client.open_exit_intents(account_id) {
+        Ok(intents) => {
+            for (intent_id, state, intent_position) in &intents {
+                match state.as_str() {
+                    "filled" => {
+                        if let Err(error) = client.advance_exit_intent(intent_id, "reconciled") {
+                            eprintln!("paper_exit_intent_reconcile_failed intent={} error={}", intent_id, error);
+                        }
+                    }
+                    "observed" | "exit_pending" | "submitted" | "filled_partial" => {
+                        eprintln!("paper_exit_intent_resume intent={} position_id={} state={}",
+                            intent_id, intent_position, state);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(error) => eprintln!("paper_exit_intents_open_failed error={}", error),
+    }
     let positions = book.positions().into_iter().filter(|position| !position.closed)
         .map(|position| (position.position_id.clone(), position.mint.clone(), position.entry_bucket)).collect::<Vec<_>>();
     let mints = positions.iter().map(|(_, mint, _)| mint.clone()).collect::<Vec<_>>();
@@ -2866,9 +2913,21 @@ fn persist_and_apply_market_directives(
                     eprintln!("paper_partial_exit_quote_stale position_id={}", position_id);
                     continue;
                 }
-                let idempotency_key = format!(
-                    "{}-reduce-{}-{}", position_id, basis_points, token_amount_raw
-                );
+                // Normalized reduce key with replay-aware generation:
+                // remaining quantity distinguishes a second reduce at
+                // the same bps after the first filled, while a retry
+                // of the same intent (same remaining) replays.
+                let generation = format!(
+                    "reduce-{}-{:.12}", basis_points, position.remaining_token_quantity);
+                let idempotency_key = exit_idempotency_key(
+                    "reduce", &position_id, &generation,
+                    basis_points as f64 / 10_000.0);
+                if let Err(error) = client.create_exit_intent(
+                    account_id, &position_id, &mint, "reduce_exposure",
+                    basis_points as f64 / 10_000.0, &idempotency_key) {
+                    eprintln!("paper_partial_exit_intent_create_failed position_id={} error={}", position_id, error);
+                    continue;
+                }
                 let fill = match book.execute_requested_reduction_persisted(
                     client, account_id, idempotency_key, &position_id, exit_price,
                     exit_quote.age_ms, fee_fraction, slippage_fraction,

@@ -14,7 +14,9 @@ const MAX_BUCKETS: usize = 128;
 const MAX_CONSECUTIVE_LOSSES: u8 = 5;
 /// Version of the durable learner snapshot document (D6). A reader must
 /// reject any other version rather than guess at an unknown schema.
-pub const LEARNER_SNAPSHOT_VERSION: i64 = 1;
+// v2: outcomes must carry a sealed cost-manifest digest; v1
+// snapshots (unsealed outcomes) are rejected, never restored.
+pub const LEARNER_SNAPSHOT_VERSION: i64 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SetupKey {
@@ -30,6 +32,9 @@ pub struct ClosedTradeOutcome {
     /// Realized net return / entry notional, after every cost. Only closed trades are accepted.
     pub net_return_fraction: f64,
     pub closed_at_ms: u64,
+    /// Sealed trade cost-manifest digest (outcome v2). Learning
+    /// consumes only sealed outcomes; unsealed returns are rejected.
+    pub manifest_digest: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +97,11 @@ impl NetEdgeLearner {
         if outcome.closed_at_ms == 0 {
             return Err("missing_close_timestamp");
         }
+        if outcome.manifest_digest.len() != 64
+            || !outcome.manifest_digest.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+            return Err("unsealed_outcome_manifest_missing");
+        }
         let idx = match self.buckets.iter().position(|b| b.key == outcome.key) {
             Some(i) => i,
             None => {
@@ -143,7 +153,7 @@ impl NetEdgeLearner {
     pub fn snapshot_json(&self) -> String {
         let mut seen: Vec<&String> = self.seen_position_ids.iter().collect();
         seen.sort();
-        let mut out = String::from("{\"version\":1,\"total_recorded\":");
+        let mut out = format!("{{\"version\":{},\"total_recorded\":", LEARNER_SNAPSHOT_VERSION);
         out.push_str(&self.total_recorded.to_string());
         out.push_str(",\"last_closed_at_ms\":");
         out.push_str(&self.last_closed_at_ms().to_string());
@@ -457,8 +467,7 @@ mod tests {
     fn feed(learner: &mut NetEdgeLearner, n: usize, r: f64) {
         for i in 0..n {
             learner.record_closed(ClosedTradeOutcome {
-                key: key(), position_id: format!("p-{i}"), net_return_fraction: r, closed_at_ms: i as u64 + 1,
-            }).unwrap();
+                key: key(), position_id: format!("p-{i}"), net_return_fraction: r, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
         }
     }
     #[test]
@@ -488,8 +497,7 @@ mod tests {
             l.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("positive-{i}"),
                 net_return_fraction: if i % 2 == 0 { 0.019 } else { 0.021 },
-                closed_at_ms: i as u64 + 1,
-            }).unwrap();
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::AllowValidated);
     }
@@ -499,7 +507,7 @@ mod tests {
         for i in 0..40 {
             l.record_closed(ClosedTradeOutcome { key: key(), position_id: format!("p-{i}"),
                 net_return_fraction: if (i / 4) % 2 == 0 { 0.02 } else { -0.015 },
-                closed_at_ms: i as u64 + 1 }).unwrap();
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::ReduceResearchOnly);
     }
@@ -512,12 +520,10 @@ mod tests {
             let clustered_return = if (i / 4) % 2 == 0 { 0.007 } else { -0.005 };
             alternating.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("alt-{i}"),
-                net_return_fraction: alternating_return, closed_at_ms: i as u64 + 1,
-            }).unwrap();
+                net_return_fraction: alternating_return, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
             clustered.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("cluster-{i}"),
-                net_return_fraction: clustered_return, closed_at_ms: i as u64 + 1,
-            }).unwrap();
+                net_return_fraction: clustered_return, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
         }
         assert_eq!(alternating.assess(key()).action, EdgeAction::AllowValidated);
         assert_eq!(clustered.assess(key()).action, EdgeAction::ReduceResearchOnly);
@@ -530,7 +536,7 @@ mod tests {
         let mut l = NetEdgeLearner::default(); feed(&mut l, 30, 0.01);
         for i in 0..5 {
             l.record_closed(ClosedTradeOutcome { key: key(), position_id: format!("loss-{i}"),
-                net_return_fraction: -0.02, closed_at_ms: 31 + i as u64 }).unwrap();
+                net_return_fraction: -0.02, closed_at_ms: 31 + i as u64, manifest_digest: "a".repeat(64) }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::Block);
     }
@@ -538,11 +544,11 @@ mod tests {
     fn rejects_invalid_and_out_of_order_observations() {
         let mut l = NetEdgeLearner::default();
         assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(), position_id: "bad-nan".into(),
-            net_return_fraction: f64::NAN, closed_at_ms: 1 }), Err("invalid_net_return"));
+            net_return_fraction: f64::NAN, closed_at_ms: 1, manifest_digest: "a".repeat(64) }), Err("invalid_net_return"));
         l.record_closed(ClosedTradeOutcome { key: key(), position_id: "p-5".into(),
-            net_return_fraction: 0.01, closed_at_ms: 5 }).unwrap();
+            net_return_fraction: 0.01, closed_at_ms: 5, manifest_digest: "a".repeat(64) }).unwrap();
         assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(), position_id: "p-4".into(),
-            net_return_fraction: 0.01, closed_at_ms: 4 }), Err("out_of_order_close_timestamp"));
+            net_return_fraction: 0.01, closed_at_ms: 4, manifest_digest: "a".repeat(64) }), Err("out_of_order_close_timestamp"));
     }
     #[test]
     fn buckets_are_isolated_by_regime_and_setup() {
@@ -559,14 +565,12 @@ mod tests {
             learner.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("w-{i}"),
                 net_return_fraction: if i % 7 == 0 { -0.01 } else { 0.02 },
-                closed_at_ms: i + 1,
-            }).unwrap();
+                closed_at_ms: i + 1, manifest_digest: "a".repeat(64) }).unwrap();
         }
         for i in 0..40u64 {
             learner.record_closed(ClosedTradeOutcome {
                 key: SetupKey { regime: 1, setup: 3 }, position_id: format!("o-{i}"),
-                net_return_fraction: 0.015, closed_at_ms: 1000 + i,
-            }).unwrap();
+                net_return_fraction: 0.015, closed_at_ms: 1000 + i, manifest_digest: "a".repeat(64) }).unwrap();
         }
         let document = learner.snapshot_json();
         let restored = NetEdgeLearner::restore_snapshot_json(&document).unwrap();
@@ -580,7 +584,7 @@ mod tests {
         assert_eq!(restored.snapshot_json(), document);
         // A tampered version, count or streak fails closed.
         assert!(NetEdgeLearner::restore_snapshot_json(
-            &document.replacen("\"version\":1", "\"version\":2", 1)
+            &document.replacen("\"version\":2", "\"version\":3", 1)
         ).is_err());
         assert!(NetEdgeLearner::restore_snapshot_json(
             &document.replacen("\"total_recorded\":290", "\"total_recorded\":291", 1)
