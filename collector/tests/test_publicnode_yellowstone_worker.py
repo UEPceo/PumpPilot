@@ -81,7 +81,7 @@ class YellowstoneDurableHydrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_preloaded_publicnode_view_skips_only_provider_a_http_call(self):
         transaction_a = {"slot": 100, "source": "publicnode-yellowstone"}
         transaction_b = {"slot": 100, "source": "solana-public-http"}
-        async def fake_fetch(session, provider, signature, slot=None):
+        async def fake_fetch(session, provider, signature, slot=None, caller="decode_get_transaction"):
             self.assertEqual(provider.provider_id, "solana-public")
             return transaction_b
 
@@ -97,7 +97,7 @@ class YellowstoneDurableHydrationTests(unittest.IsolatedAsyncioTestCase):
         fetch.assert_awaited_once()
 
     async def test_missing_publicnode_view_still_fetches_both_independent_providers(self):
-        async def fake_fetch(session, provider, signature, slot=None):
+        async def fake_fetch(session, provider, signature, slot=None, caller="decode_get_transaction"):
             return {"slot": 100, "source": provider.provider_id}
         with patch("collector.worker.fetch_transaction", new=AsyncMock(side_effect=fake_fetch)) as fetch:
             result = await fetch_transactions_from_providers(
