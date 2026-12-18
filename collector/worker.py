@@ -167,7 +167,7 @@ TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS",
 # polling period.
 TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS = max(20.0, float(os.getenv("TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS", "40")))
 TOKEN_RISK_DUE_AGE_SECONDS = 55
-TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "1"))))
+TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "2"))))
 # Deferred mint/holder enrichment for freshly decoded `created` events. The
 # decode hot path only enqueues the mint (never awaits RPC); a dedicated
 # background loop drains the queue with its own retry budget, so a slow or
@@ -2662,16 +2662,23 @@ async def observe_token_risk_for_mint(
 # requires both rows <=120 s old, so MAX hid a stale second provider
 # behind a fresh first one and the mint stopped being due.
 TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
-    SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
-           MIN(observed_at) AS authority_oldest_at
-    FROM collector_mint_authority_observations
-    WHERE provider_id = ANY($3::text[])
+    -- Latest observation per provider, then the older of those:
+    -- MIN over all history is ancient forever, so every mint stayed
+    -- due and ordering starved the hot set (2026-12-18).
+    SELECT mint,COUNT(*) AS provider_count,
+           MIN(latest_at) AS authority_oldest_at
+    FROM (SELECT mint,provider_id,MAX(observed_at) AS latest_at
+          FROM collector_mint_authority_observations
+          WHERE provider_id = ANY($3::text[])
+          GROUP BY mint,provider_id) latest
     GROUP BY mint
 ), holders AS (
-    SELECT mint,COUNT(DISTINCT provider_id) AS provider_count,
-           MIN(observed_at) AS oldest_at
-    FROM collector_holder_sample_observations
-    WHERE provider_id = ANY($4::text[])
+    SELECT mint,COUNT(*) AS provider_count,
+           MIN(latest_at) AS oldest_at
+    FROM (SELECT mint,provider_id,MAX(observed_at) AS latest_at
+          FROM collector_holder_sample_observations
+          WHERE provider_id = ANY($4::text[])
+          GROUP BY mint,provider_id) latest
     GROUP BY mint
 ), recent_sources AS (
     SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score,
