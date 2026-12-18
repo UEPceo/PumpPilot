@@ -262,6 +262,22 @@ KNOWN_IRRECOVERABLE_SQL = """(
         AND cov.slot IN (l.created_slot,l.created_slot+1,l.created_slot+2)
     )
     OR COALESCE((
+      -- Creator bought >=20% of supply in the creation slot: immutable
+      -- launch risk that blocks forever (bundle flag), so the mint must
+      -- not burn the hot lease when alternatives exist (2026-12-18).
+      SELECT SUM(d.token_delta_raw) * 100 / MAX(hs.supply_raw) >= 20
+      FROM collector_event_balance_deltas d
+      JOIN collector_holder_sample_observations hs
+        ON hs.mint=q.mint AND hs.supply_raw > 0
+      WHERE d.mint=q.mint AND d.actor_wallet=l.creator
+        AND d.slot=l.created_slot AND d.relation='bought'
+        AND d.token_delta_raw > 0
+        AND hs.observed_at = (
+          SELECT MAX(hs2.observed_at)
+          FROM collector_holder_sample_observations hs2
+          WHERE hs2.mint=q.mint)
+    ), FALSE)
+    OR COALESCE((
       -- Only judged when a vault identity exists to exclude: without
       -- it the largest account may be the venue vault itself, i.e.
       -- concentration ex-vault is unknown and must not deprioritize.

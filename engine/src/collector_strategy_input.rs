@@ -10,6 +10,12 @@ use crate::strategy_input_builder::{build_strategy_input, StrategyInputBuild, St
 pub const COLLECTOR_STRATEGY_INPUT_SCHEMA_VERSION: u16 = 1;
 pub const MAX_ENVELOPE_AGE_MS: u64 = 10_000;
 pub const MAX_COMPONENT_AGE_MS: u64 = 120_000;
+/// Closed 1m candles are immutable and the API already bounds the newest
+/// candle's open (<=240 s) and per-row fetch age (<=900 s). A 120 s
+/// provenance bound made one GeckoTerminal 429 + retry guarantee stale
+/// OHLCV (2026-12-18); 300 s tolerates that without weakening recency,
+/// which the candle timestamps themselves prove.
+pub const MAX_OHLCV_COMPONENT_AGE_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EvidenceProvenance {
@@ -753,7 +759,12 @@ pub fn adapt_collector_strategy_input_with_max_age(
         if sources.iter().any(|p| p.observed_at_ms > now_ms) {
             return Err(CollectorAdapterError::FutureObservation);
         }
-        if sources.iter().all(|p| now_ms.saturating_sub(p.observed_at_ms) > MAX_COMPONENT_AGE_MS) {
+        let max_age_ms = if component == "ohlcv_history" {
+            MAX_OHLCV_COMPONENT_AGE_MS
+        } else {
+            MAX_COMPONENT_AGE_MS
+        };
+        if sources.iter().all(|p| now_ms.saturating_sub(p.observed_at_ms) > max_age_ms) {
             return Err(CollectorAdapterError::StaleComponent(component));
         }
     }

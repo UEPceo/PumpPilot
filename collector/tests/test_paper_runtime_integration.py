@@ -626,6 +626,17 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         pair = "ActiveCandidatePool111"
         now = datetime.now(timezone.utc)
         async with self.pool.acquire() as conn:
+            # Mature launch (45 min): tier-2 OHLCV refresh only serves
+            # awaiting candidates that can reach the 35-candle gate.
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,created_at,program_id,
+                    decoder_version,completeness)
+                   VALUES($1,'creator',124,$2,$3,'test','complete')
+                   ON CONFLICT(mint) DO UPDATE SET created_at=EXCLUDED.created_at""",
+                mint, now - __import__("datetime").timedelta(minutes=45),
+                PUMP_PROGRAM_ID,
+            )
             await conn.execute(
                 """INSERT INTO paper_candidate_queue
                    (mint,last_seen_at,candidate_state,preselection_score,

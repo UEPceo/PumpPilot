@@ -25,20 +25,22 @@ NETWORK = "solana"
 TIMEFRAME = "minute"
 AGGREGATE = 1
 TIMEFRAME_SECONDS = 60
-CANDLE_LIMIT = 1000
+CANDLE_LIMIT = 150
 POLL_INTERVAL_SECONDS = max(60, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "60")))
 # Cold-tier pairs (history pre-warming only, not gate-critical) are refreshed
 # at most once per OHLCV_COLD_PAIR_REFRESH_SECONDS; hot-tier pairs use
-# POLL_INTERVAL_SECONDS. This keeps the 120 s freshness gate reachable for
-# the pairs the strategy actually evaluates.
+# POLL_INTERVAL_SECONDS. Closed candles are immutable; the Rust gate allows
+# 300 s provenance age for OHLCV (other components stay at 120 s).
 COLD_POLL_INTERVAL_SECONDS = max(
     POLL_INTERVAL_SECONDS,
     int(os.getenv("OHLCV_COLD_PAIR_REFRESH_SECONDS", "600")),
 )
-# Keep the conservative 10 requests/minute steady-state budget. A 429
-# installs a provider-wide cooldown using Retry-After when supplied.
+# Measured on the VPS 2026-12-18: GeckoTerminal free tier from this IP
+# sustains ~5 requests/minute, not 10 (26 ok / 18x429 at 6 s pacing).
+# 13 s pacing (~4.6/min) stays under the measured ceiling; a 429 installs
+# a provider-wide cooldown of at least 30 s regardless of Retry-After: 1.
 MIN_REQUEST_INTERVAL_SECONDS = max(
-    6.0, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "6"))
+    12.0, float(os.getenv("GECKO_MIN_REQUEST_INTERVAL_SECONDS", "13"))
 )
 DEFAULT_429_BACKOFF_SECONDS = 60.0
 MAX_429_BACKOFF_SECONDS = 900.0
@@ -291,11 +293,19 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                      -- even after their last decoded swap ages out of the 15m
                      -- event-discovery window. Require a recent market pair so
                      -- stale or abandoned candidates do not trigger API traffic.
-                     -- awaiting_engine_input is the hot tier: the Rust adapter
-                     -- requires every candle fetched within 120 s, so a ready
-                     -- candidate on the 600 s cold tier can never validate.
+                     -- awaiting_engine_input is the hot tier. Awaiting-evidence
+                     -- pairs only join tier 2 once mature (>=29 candles or
+                     -- >=29 min old): younger pairs cannot reach the 35-candle
+                     -- gate, and polling them first starved mature refresh
+                     -- under the ~5/min provider ceiling (2026-12-18).
                      SELECT q.mint,s.pair_address,
-                            CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1 ELSE 2 END,
+                            CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1
+                                 WHEN EXISTS (SELECT 1 FROM token_launches tl
+                                              WHERE tl.mint=q.mint
+                                                AND tl.created_at<=now()-interval '29 minutes')
+                                   OR (SELECT count(*) FROM collector_ohlcv_candles oc
+                                       WHERE oc.token_mint=q.mint)>=29 THEN 2
+                                 ELSE 3 END,
                             max(q.last_seen_at) AS relevance
                      FROM paper_candidate_queue q
                      JOIN LATERAL (
@@ -318,7 +328,7 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                      -- Newly decoded launches/swaps are queued for market history
                      -- even before the strategy has emitted a paper decision.
                      SELECT e.mint,s.pair_address,
-                            CASE WHEN e.relation='created' THEN 2 ELSE 3 END,
+                            3,
                             max(COALESCE(e.observed_at,e.received_at)) AS relevance
                      FROM collector_decoded_events e
                      JOIN LATERAL (
@@ -429,9 +439,10 @@ async def mark_ohlcv_error(pool: asyncpg.Pool, mint: str, pair: str, error: str)
         await conn.execute(
             """INSERT INTO collector_ohlcv_poll_state
                (pair_address,token_mint,last_polled_at,last_status,last_error,updated_at)
-               VALUES($1,$2,now(),'error',$3,now())
+               VALUES($1,$2,now()-interval '480 seconds','error',$3,now())
                ON CONFLICT(pair_address) DO UPDATE SET
-                 token_mint=EXCLUDED.token_mint,last_polled_at=now(),
+                 token_mint=EXCLUDED.token_mint,
+                 last_polled_at=now()-interval '480 seconds',
                  last_status='error',last_error=EXCLUDED.last_error,updated_at=now()""",
             pair, mint, error[:160],
         )
@@ -463,7 +474,7 @@ def _rate_limit_delay(exc: BaseException) -> float:
     marker = "gecko_transient_http_429_retry_after_"
     if message.startswith(marker):
         try:
-            return min(MAX_429_BACKOFF_SECONDS, max(1.0, float(message[len(marker):])))
+            return min(MAX_429_BACKOFF_SECONDS, max(30.0, float(message[len(marker):])))
         except ValueError:
             pass
     return DEFAULT_429_BACKOFF_SECONDS
@@ -487,13 +498,26 @@ async def delay_global_request_slot(pool: asyncpg.Pool, delay_seconds: float) ->
 
 async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> None:
     while True:
+        # Reserve the provider slot before claiming a pair: claiming first
+        # stamped last_polled_at and aged the selection during the pacing
+        # wait, and a 429 then burned the pair's turn (2026-12-18).
+        try:
+            scheduled_at = await reserve_global_request_slot(pool)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("ohlcv rate-limit reservation failed type=%s",
+                        type(exc).__name__)
+            await asyncio.sleep(CLAIM_RETRY_DELAY_SECONDS)
+            continue
+        delay = (scheduled_at - datetime.now(timezone.utc)).total_seconds()
+        if delay > 0:
+            await asyncio.sleep(delay)
         try:
             target = await claim_next_pair(pool)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            # A claim failure (e.g. asyncpg pool/command timeout) must not
-            # kill the OHLCV task: back off briefly and try again next round.
             LOG.warning("ohlcv claim failed type=%s", type(exc).__name__)
             await asyncio.sleep(CLAIM_RETRY_DELAY_SECONDS)
             continue
@@ -501,20 +525,6 @@ async def run_ohlcv_loop(pool: asyncpg.Pool, session: aiohttp.ClientSession) -> 
             await asyncio.sleep(5)
             continue
         mint, pair = target
-        try:
-            scheduled_at = await reserve_global_request_slot(pool)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # Same guard for the rate-limit reservation: a transient DB
-            # failure must not kill the OHLCV task either.
-            LOG.warning("ohlcv rate-limit reservation failed pair=%s type=%s",
-                        pair, type(exc).__name__)
-            await asyncio.sleep(CLAIM_RETRY_DELAY_SECONDS)
-            continue
-        delay = (scheduled_at - datetime.now(timezone.utc)).total_seconds()
-        if delay > 0:
-            await asyncio.sleep(delay)
         fetched_at = datetime.now(timezone.utc)
         try:
             body = await fetch_ohlcv(session, pair)
