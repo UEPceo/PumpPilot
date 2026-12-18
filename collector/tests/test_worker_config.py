@@ -810,9 +810,9 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         coverage_query, coverage_args = pool.connection.queries[0]
         self.assertEqual(coverage_args[0], 12)
         self.assertIn("collector_mint_slot_pairs", coverage_query)
-        self.assertIn("pair.signature=r.signature", coverage_query)
-        self.assertIn("pair.program_id=r.program_id", coverage_query)
-        self.assertIn("pair.slot=r.slot", coverage_query)
+        self.assertIn("raw.signature=pair.signature", coverage_query)
+        self.assertIn("raw.program_id=pair.program_id", coverage_query)
+        self.assertIn("raw.slot=pair.slot", coverage_query)
         self.assertIn("cov.complete=FALSE", coverage_query)
         self.assertIn("'awaiting_engine_input','awaiting_evidence'",
                       coverage_query)
