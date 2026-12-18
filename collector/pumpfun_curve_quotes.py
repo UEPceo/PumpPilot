@@ -81,6 +81,10 @@ class CurveState:
     quote_mint: str | None
     created_at_slot: int | None = None
     tax_exempt_creator: str | None = None
+    # Quorum provider slots, set only by fetch_quorum_curve; the vault
+    # identity proof requires both (single-provider states carry None).
+    provider_a_slot: int | None = None
+    provider_b_slot: int | None = None
 
 
 @lru_cache(maxsize=16_384)
@@ -394,7 +398,8 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
     if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP or not same_state:
         raise RuntimeError("pump_curve_provider_quorum_conflict")
     # Keep the older of the two context slots as the conservative observation slot.
-    return a if a.slot <= b.slot else b
+    older = a if a.slot <= b.slot else b
+    return replace(older, provider_a_slot=a.slot, provider_b_slot=b.slot)
 
 
 async def persist_quote(
@@ -452,6 +457,21 @@ async def persist_quote(
                 json.dumps(net_quote, sort_keys=True, separators=(",", ":")) if net_quote else None,
                 fee_evidence_error,
             )
+            # Vault identity for holder-concentration exclusion: only
+            # a quorum state (both provider slots) on a non-graduated
+            # curve proves the authority; the vault token account is
+            # derived at evidence time from the holder owner program.
+            if (not state.complete and state.provider_a_slot is not None
+                    and state.provider_b_slot is not None):
+                from .vault_identity import VENUE_CURVE, persist_vault_identity
+                await persist_vault_identity(
+                    conn, mint=state.mint, venue=VENUE_CURVE,
+                    authority=state.address, vault_token_account=None,
+                    token_program=None, slot=state.slot,
+                    provider_a_slot=state.provider_a_slot,
+                    provider_b_slot=state.provider_b_slot,
+                    source="pump_bonding_curve_dual_rpc_quorum",
+                )
             now = datetime.now(timezone.utc)
             await conn.execute(
                 """INSERT INTO wallet_graph_nodes
@@ -544,17 +564,27 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
         state = await fetch_quorum_curve(session, mint)
         if state.complete:
             from .pumpswap_quotes import (
-                fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
+                PumpSwapVaultIdentityError, fetch_pumpswap_snapshot,
+                quote_pumpswap_round_trip, persist_pool_vault_identity,
                 persist_pumpswap_quote, fetch_dual_rpc_priority_fee_quote,
             )
             rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
             rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
             bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
             bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
-            snapshot = await fetch_pumpswap_snapshot(
-                session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
-                bearer_a=bearer_a, bearer_b=bearer_b,
-            )
+            try:
+                snapshot = await fetch_pumpswap_snapshot(
+                    session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
+                    bearer_a=bearer_a, bearer_b=bearer_b,
+                )
+            except PumpSwapVaultIdentityError as identity_exc:
+                # Boost/mayhem pool: still non-quotable (outcome below
+                # is the same rejection), but the quorum pool state
+                # proved the vault identity; record it, no extra RPC.
+                async with pool.acquire() as conn:
+                    await persist_pool_vault_identity(
+                        conn, identity_exc.identity)
+                raise
             quote_lamports = int(
                 (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(
                     rounding=ROUND_CEILING

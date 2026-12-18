@@ -561,9 +561,13 @@ def test_intended_position_uses_account_risk_and_stays_unknown_without_it():
 def test_empty_input_does_not_default_booleans_or_zeros():
     fields = compute_strategy_evidence({})
     for key, value in fields.items():
-        if key == "sources":
+        if key in ("sources", "holder_vault_exclusion"):
+            # Provenance, not a value: empty input explicitly records
+            # that no vault exclusion was proven.
             continue
         assert value is None, key
+    assert fields["holder_vault_exclusion"]["status"] == (
+        "not_proven_counted_as_holder")
     assert fields["creator_sold_within_60s"] is None
     assert fields["wash_trade_suspected"] is None
     assert fields["permanent_delegate"] is None

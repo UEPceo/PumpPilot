@@ -90,6 +90,7 @@ EVIDENCE_SECTIONS = (
     "auth", "launch", "market", "checkpoint", "graph", "candles",
     "authority", "holder", "cohort", "route_quote", "curve_quote", "feeds",
     "account_risk", "launch_flow", "evidence_rows", "sell_depth",
+    "vault_identity",
 )
 
 LOG = logging.getLogger(__name__)
@@ -4136,6 +4137,22 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND observed_at >= now() - interval '120 seconds'
                ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
         )
+    async def _sec_vault_identity(conn):
+        # Dual-RPC venue vault identity (migration 111): quorum curve
+        # state or quorum pool state (boost pools included, recorded
+        # on the quote-rejection path). Freshness/proof are judged in
+        # strategy_evidence; a missing table is simply not proven.
+        try:
+            return await conn.fetch(
+                """SELECT mint,venue,authority,vault_token_account,
+                          token_program,slot,provider_a_slot,
+                          provider_b_slot,source,observed_at
+                   FROM collector_venue_vault_observations
+                   WHERE mint=$1
+                   ORDER BY observed_at DESC LIMIT 2""", mint,
+            )
+        except asyncpg.UndefinedTableError:
+            return []
     async def _sec_feeds(conn):
         return await conn.fetch(
             """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
@@ -4185,7 +4202,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
      holder_rows, cohort_rows, route_quote, curve_quote_rows, feed_rows,
-     account_risk) = await asyncio.gather(
+     account_risk, vault_identity_rows) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
         _evidence_section(pool, slots, timings, "market", _sec_market),
         _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
@@ -4200,7 +4217,24 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         _evidence_section(pool, slots, timings, "feeds", _sec_feeds),
         _evidence_timed(slots, timings, "account_risk",
                         lambda: _account_risk_snapshot(pool, paper_account["account_id"])),
+        _evidence_section(pool, slots, timings, "vault_identity",
+                          _sec_vault_identity),
     )
+    # Graduation is terminal: a fresh pool identity wins over a curve
+    # identity from before migration; otherwise the freshest row.
+    vault_identity = None
+    if vault_identity_rows:
+        _now = datetime.now(timezone.utc)
+        fresh_rows = [
+            dict(row) for row in vault_identity_rows
+            if row["observed_at"] is not None
+            and 0 <= (_now - row["observed_at"]).total_seconds() <= 120
+        ]
+        pool_rows = [row for row in fresh_rows
+                     if row["venue"] == "pumpswap_pool"]
+        vault_identity = (pool_rows[0] if pool_rows
+                          else fresh_rows[0] if fresh_rows
+                          else dict(vault_identity_rows[0]))
     account_risk_data, account_risk_missing_reason = account_risk
     holder_owners = []
     for holder_row in holder_rows:
@@ -4302,6 +4336,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "mapped_account_count": int(first_holder["mapped_account_count"]),
                 "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
                 "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "owner_program": first_holder["owner_program"],
                 "supply_raw": first_holder["supply_raw"],
                 "accounts": first_holder["accounts"],
                 # Both providers' samples: concentration top1/5/10
@@ -4772,6 +4807,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         sell_depth_quotes=sell_depth_quotes,
         curve_quote=dict(curve_quote) if curve_quote is not None else None,
         sell_depth_ratio=curve_depth_ratio,
+        mint=mint, vault_identity=vault_identity,
     ))
     apply_strategy_evidence(components, evidence_fields)
     # Unified execution assessment (layer 5): per-component origin so
@@ -4904,7 +4940,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "holder_gap_reason=%s holder_age_ms=%s "
             "holder_top20_accounted_pct=%s "
             "related_observed_pct=%s related_bound_pct=%s "
-            "coverage_gap_reason=%s",
+            "top1_pct=%s top5_pct=%s top10_pct=%s "
+            "vault_exclusion=%s coverage_gap_reason=%s",
             mint[:8],
             ",".join(missing_components) or "-",
             ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
@@ -4916,6 +4953,17 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             evidence_fields.get("holder_top20_accounted_pct"),
             evidence_fields.get("related_wallet_observed_supply_pct"),
             evidence_fields.get("related_wallet_residual_bound_pct"),
+            evidence_fields.get("top1_holder_pct"),
+            evidence_fields.get("top5_holder_pct"),
+            evidence_fields.get("top10_holder_pct"),
+            (
+                lambda v: (
+                    f"{v.get('venue')}:vault_pct={v.get('vault_supply_pct')}"
+                    f":top10_incl={v.get('top10_incl_vault_pct')}"
+                    if v.get("status") == "excluded_proven_dual_rpc"
+                    else f"not_proven:{v.get('reason')}"
+                )
+            )(evidence_fields.get("holder_vault_exclusion") or {}),
             coverage_gap_reason,
         )
 
