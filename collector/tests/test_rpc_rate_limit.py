@@ -380,3 +380,5 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# CI retrigger: collector job cancelled by timeout, no code change.
