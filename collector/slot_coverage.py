@@ -67,6 +67,15 @@ SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
           OR l.created_at >= now()
                - ($1::int * interval '1 minute'))
      AND COALESCE(cov.complete, FALSE) = FALSE
+     -- Archival-dead slots (free-tier retention exceeded on one
+     -- provider) returned block_unavailable every minute and ate
+     -- 3 of 4 batch slots. Back off: hot retries at most every
+     -- 5 min, the rest every 30 min; completeness proof unchanged.
+     AND NOT (cov.gap_reason='block_unavailable'
+              AND cov.last_seen_at > now() - CASE
+                    WHEN c.candidate_state='awaiting_engine_input'
+                    THEN interval '5 minutes'
+                    ELSE interval '30 minutes' END)
    ORDER BY priority,
             (CASE WHEN {maturity_reachable_sql('c', 'l')}
                   THEN 0 ELSE 1 END) ASC,

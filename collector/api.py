@@ -2816,12 +2816,12 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     last = _curve_decision_quote_last_attempt.get(mint)
     if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
         raise web.HTTPConflict(text="curve_decision_quote_throttled")
-    _curve_decision_quote_last_attempt[mint] = now_mono
     pool = request.app[POOL_KEY]
     timeout = ClientTimeout(total=30)
     try:
         async with ClientSession(timeout=timeout) as session:
             outcome = await observe_curve_mint(pool, session, mint)
+            _curve_decision_quote_last_attempt[mint] = time.monotonic()
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -4348,6 +4348,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     )
     components = {}
     holder_data = None
+    holder_data_raw = None
     authority_agreement = False
     authority_fresh = False
     authority_data = None
@@ -4402,10 +4403,21 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
                 "owner_program": first_holder["owner_program"],
                 "supply_raw": first_holder["supply_raw"],
+                # Raw top-20 accounts stay internal (build_evidence_input
+                # receives holder_data_raw): embedding them here, twice
+                # more via token_snapshot/authority duplicates, pushed
+                # the daemon decision evidence past 48 KiB and depth 8,
+                # so exactly the hot mints with fresh dual holders
+                # failed to persist. Digest + counts keep provenance.
+                "accounts_digest": _holder_accounts_digest(
+                    first_holder["accounts"], second_holder["accounts"]),
+                "accounts_by_provider_count": [
+                    len(_json_value(first_holder["accounts"]) or []),
+                    len(_json_value(second_holder["accounts"]) or [])],
+            }
+            holder_data_raw = {
+                **holder_data,
                 "accounts": first_holder["accounts"],
-                # Both providers' samples: concentration top1/5/10
-                # are the maximum across the agreement, not the
-                # first provider's snapshot.
                 "accounts_by_provider": [
                     first_holder["accounts"], second_holder["accounts"]],
             }
@@ -4904,7 +4916,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     evidence_fields = compute_strategy_evidence(build_evidence_input(
         now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
         authority_rows=authority_rows, authority_quorum=authority_data is not None,
-        holder_data=holder_data, market=market, route_quote=route_quote,
+        holder_data=holder_data_raw, market=market, route_quote=route_quote,
         launch_flow=launch_flow, fetched=evidence_rows,
         sell_depth_quotes=sell_depth_quotes,
         curve_quote=dict(curve_quote) if curve_quote is not None else None,
@@ -5622,6 +5634,13 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
             "event_index": cursor["last_event_index"],
         },
     })
+
+
+def _holder_accounts_digest(first, second) -> str:
+    import hashlib
+    payload = json.dumps([_json_value(first), _json_value(second)],
+                         sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 async def internal_candidate_queue(request: web.Request) -> web.Response:

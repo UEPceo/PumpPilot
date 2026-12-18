@@ -79,6 +79,15 @@ class AuthTests(unittest.TestCase):
         self.assertFalse(contains_sensitive_key({"entry_gate_supported": False}))
         self.assertTrue(contains_sensitive_key({"entry_authorization_supported": False}))
 
+    def test_holder_envelope_depth_within_bound_but_secret_still_caught(self):
+        # Hot evidence nesting reaches depth 9-12 legitimately; the
+        # old cap of 8 rejected exactly the mints with fresh dual
+        # holders as "sensitive" (2026-12-18).
+        deep = {"a": {"b": {"c": {"d": {"e": {"f": {"g": {"h": {"i": 1}}}}}}}}}
+        self.assertFalse(contains_sensitive_key(deep))
+        secret = {"a": {"b": {"c": {"d": {"e": {"f": {"g": {"h": {"seed_phrase": "x"}}}}}}}}}
+        self.assertTrue(contains_sensitive_key(secret))
+
     def test_rejects_sensitive_telemetry_fields(self):
         self.assertTrue(contains_sensitive_key({"nested": {"seed_phrase": "never"}}))
         with self.assertRaises(ValueError):

@@ -153,6 +153,8 @@ fn safe_heartbeat_error(value: &str) -> String {
         "candidate_observation_http_429"
     } else if value.contains("HTTP 500") || value.contains("HTTP 502") || value.contains("HTTP 503") {
         "candidate_observation_api_unavailable"
+    } else if value.contains("exceeds bounds") {
+        "candidate_evidence_too_large"
     } else if value.contains("invalid strategy observation payload") {
         "candidate_observation_payload_invalid"
     } else if value.contains("internal runtime DNS") {
@@ -1545,18 +1547,31 @@ fn process_candidate_preselection(
                         // freshness refresh. Either venue's quote is
                         // judged by the same gates; both failing keeps
                         // the stored-quote screen, fail-closed.
-                        let fresh_quote = match client.paper_round_trip_quote(mint, quote_size_lamports, 3) {
-                            Ok(quote) => Some((
+                        // Venue-aware: a candidate already carrying a
+                        // dual-RPC curve/PumpSwap quote cannot be routed
+                        // by Jupiter (boost pool / pre-graduation);
+                        // asking Jupiter first burns gateway turns and
+                        // the 1.5 s freshness budget.
+                        let venue_quote_first = pumpfun_pumpswap_quote != "null"
+                            || pumpfun_curve_quote != "null";
+                        let curve_quote = |client: &PaperLedgerClient| client
+                            .paper_curve_round_trip_quote(mint, quote_size_lamports)
+                            .ok()
+                            .map(|quote| (
                                 quote.sell_output_lamports, quote.age_ms,
                                 quote.sell_price_impact_pct,
-                            )),
-                            Err(_) => client
-                                .paper_curve_round_trip_quote(mint, quote_size_lamports)
-                                .ok()
-                                .map(|quote| (
-                                    quote.sell_output_lamports, quote.age_ms,
-                                    quote.sell_price_impact_pct,
-                                )),
+                            ));
+                        let jupiter_quote = |client: &PaperLedgerClient| client
+                            .paper_round_trip_quote(mint, quote_size_lamports, 3)
+                            .ok()
+                            .map(|quote| (
+                                quote.sell_output_lamports, quote.age_ms,
+                                quote.sell_price_impact_pct,
+                            ));
+                        let fresh_quote = if venue_quote_first {
+                            curve_quote(client).or_else(|| jupiter_quote(client))
+                        } else {
+                            jupiter_quote(client).or_else(|| curve_quote(client))
                         };
                         match fresh_quote {
                             Some((sell_output_lamports, quote_age_ms, sell_price_impact_pct)) => {
@@ -2044,12 +2059,11 @@ fn process_candidate_preselection(
         if paper_risk_budget_allowed { decision_funnel.record_stage(FunnelStage::RiskBudgetPassed); }
         else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
         let decision_funnel_json = decision_funnel.snapshot_json();
-        let readiness_evidence = format!(
-            "{{\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"pumpfun_pumpswap_quote\":{},\"paper_risk_budget\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{}}}",
-            candidate_readiness_evidence, adapter_status, pumpfun_pumpswap_quote,
-            paper_risk_budget_json, curve_mirror_observation_json, curve_mirror_round_trip_json,
-            decision_funnel_json, sizing_policy_json
-        );
+        // Deduplicated: adapter/quote/funnel/sizing already ride
+        // top-level in evidence_json; repeating them here (PumpSwap
+        // quote three times total) pushed hot evidence past the
+        // API 48 KiB cap and decision persistence failed.
+        let readiness_evidence = candidate_readiness_evidence.clone();
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
         // Candidate observations preserve the learner's actual decision and whether a
@@ -2125,6 +2139,14 @@ fn process_candidate_preselection(
                 cycle_funnel.merge(&funnel);
             },
             Err(error) => {
+                // A persist failure must not erase the candidate from
+                // the funnel: hot_funnel.received=0 hid exactly the
+                // hot mints failing decision persistence.
+                let mut failed = DecisionFunnel::default();
+                failed.record_stage(FunnelStage::Received);
+                failed.record_blocker("candidate_persist_failed");
+                if candidate_is_hot { hot_funnel.merge(&failed); }
+                cycle_funnel.merge(&failed);
                 eprintln!(
                     "paper_runtime_candidate_persist_failed mint={} error={}",
                     &mint_hint[..mint_hint.len().min(10)], safe_heartbeat_error(&error),

@@ -95,7 +95,7 @@ def has_scope(claims: dict[str, Any], scope: str) -> bool:
 
 
 def contains_sensitive_key(value: Any, depth: int = 0) -> bool:
-    if depth > 8:
+    if depth > 12:
         return True
     if isinstance(value, dict):
         for key, child in value.items():
