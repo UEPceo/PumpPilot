@@ -870,7 +870,7 @@ def _pumpswap_quote_retry_delay(result: str, failures: int,
 
 def _safe_pumpswap_error(exc: Exception) -> str:
     import re
-    value = str(exc).strip().lower()
+    value = str(exc).strip().lower().split(":", 1)[0]
     if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+", value):
         return value
     return type(exc).__name__.lower()

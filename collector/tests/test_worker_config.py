@@ -456,7 +456,7 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         peer = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
         attempts = {"beta": 0}
 
-        async def fake_fetch(_session, provider, _signature, slot=None):
+        async def fake_fetch(_session, provider, _signature, slot=None, caller="decode_get_transaction"):
             if provider.provider_id == "alpha":
                 return {"slot": 900, "meta": {"err": None}}
             attempts["beta"] += 1
@@ -653,7 +653,7 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         release = asyncio.Event()
         calls = []
 
-        async def fake_fetch(session, provider, signature, slot=None):
+        async def fake_fetch(session, provider, signature, slot=None, caller="decode_get_transaction"):
             calls.append(provider.provider_id)
             started.set()
             await release.wait()

@@ -2798,6 +2798,88 @@ _CURVE_DECISION_QUOTE_THROTTLE_SECONDS = 90.0
 _curve_decision_quote_last_success: dict[str, float] = {}
 
 
+_curve_decision_quote_locks: dict[str, asyncio.Lock] = {}
+
+
+async def _persisted_decision_quote(pool, mint: str):
+    """Fresh persisted curve/PumpSwap quote as decision response.
+
+    Serving it costs zero RPC and lets the second runtime consume
+    the first runtime's fetch inside the 1.5 s gate instead of a
+    throttled 409 (2026-12-18). Same completeness bars as fetch.
+    """
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            """SELECT quote_id,curve_address,slot,curve_complete,
+                      quote_size_lamports,sell_impact_pct_gross::text,
+                      provider_quorum,fee_schedule_complete,
+                      net_quote_payload,observed_at,
+                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+               FROM pumpfun_curve_quotes
+               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+            mint)
+        pool_row = await conn.fetchrow(
+            """SELECT quote_id,pool_address,slot,quote_input_raw,
+                      quote_payload,fee_provenance,observed_at,
+                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+               FROM pumpfun_pumpswap_quotes
+               WHERE mint=$1 AND quote_input_raw=30000000
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+            mint)
+    candidates = []
+    if row is not None and row["curve_complete"] is False \
+            and row["age_ms"] <= 1_500:
+        net = _json_object(row["net_quote_payload"])
+        sell_net = net.get("sell_quote_net_lamports")
+        chain = net.get("chain_costs") if isinstance(
+            net.get("chain_costs"), dict) else {}
+        if (row["provider_quorum"] is True
+                and row["fee_schedule_complete"] is True
+                and net.get("venue") == VENUE_PUMP_BONDING_CURVE
+                and isinstance(sell_net, int) and sell_net > 0
+                and chain.get("execution_costs_complete") is True):
+            candidates.append((row["observed_at"], {
+                "venue": VENUE_PUMP_BONDING_CURVE,
+                "quote_id": int(row["quote_id"]), "mint": mint,
+                "curve_address": row["curve_address"],
+                "slot": int(row["slot"]),
+                "observed_at": row["observed_at"].isoformat(),
+                "age_ms": int(row["age_ms"]),
+                "quote_size_lamports": int(row["quote_size_lamports"]),
+                "buy_tokens_received_raw": str(net.get("tokens_received_raw")),
+                "sell_output_lamports": sell_net,
+                "sell_price_impact_pct": row["sell_impact_pct_gross"],
+                "network_fees_complete": True,
+                "transfer_fee_complete": True, "quote_only": True,
+                "transaction_built": False, "simulated": False,
+                "execution_ready": False, "indicative_only": True}))
+    if pool_row is not None and pool_row["age_ms"] <= 1_500:
+        pool_data = pumpswap_execution_data(
+            dict(pool_row), now=datetime.now(timezone.utc),
+            quorum_fields={})
+        if pool_data is not None:
+            payload = _json_object(pool_row["quote_payload"])
+            candidates.append((pool_row["observed_at"], {
+                "venue": VENUE_PUMPSWAP,
+                "quote_id": int(pool_row["quote_id"]), "mint": mint,
+                "curve_address": pool_row["pool_address"],
+                "pool_address": pool_row["pool_address"],
+                "slot": int(pool_row["slot"]),
+                "observed_at": pool_row["observed_at"].isoformat(),
+                "age_ms": int(pool_row["age_ms"]),
+                "quote_size_lamports": int(pool_row["quote_input_raw"]),
+                "buy_tokens_received_raw": str(payload.get("base_received_raw")),
+                "sell_output_lamports": int(payload["sell_quote_net_raw"]),
+                "sell_price_impact_pct": payload.get("sell_impact_pct_gross"),
+                "network_fees_complete": True,
+                "transfer_fee_complete": True, "quote_only": True,
+                "transaction_built": False, "simulated": False,
+                "execution_ready": False, "indicative_only": True}))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
+
+
 async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Response:
     """Fresh exact-size curve/PumpSwap round trip at the decision boundary.
 
@@ -2831,21 +2913,26 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     if expected_size != producer_size:
         raise web.HTTPConflict(
             text="curve_quote_size_mismatch_producer_fixed_size")
-    now_mono = time.monotonic()
-    last = _curve_decision_quote_last_success.get(mint)
-    if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
-        raise web.HTTPConflict(text="curve_decision_quote_throttled")
     pool = request.app[POOL_KEY]
-    timeout = ClientTimeout(total=30)
-    try:
-        async with ClientSession(timeout=timeout) as session:
-            outcome = await observe_curve_mint(pool, session, mint, hot=True)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        raise web.HTTPBadGateway(
-            text=f"fresh_curve_quote_unavailable:{type(exc).__name__}") from exc
-    await record_quote_poll_result(pool, mint, outcome, hot=True)
+    lock = _curve_decision_quote_locks.setdefault(mint, asyncio.Lock())
+    async with lock:
+        persisted = await _persisted_decision_quote(pool, mint)
+        if persisted is not None:
+            return web.json_response(persisted)
+        now_mono = time.monotonic()
+        last = _curve_decision_quote_last_success.get(mint)
+        if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
+            raise web.HTTPConflict(text="curve_decision_quote_throttled")
+        timeout = ClientTimeout(total=30)
+        try:
+            async with ClientSession(timeout=timeout) as session:
+                outcome = await observe_curve_mint(pool, session, mint, hot=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            raise web.HTTPBadGateway(
+                text=f"fresh_curve_quote_unavailable:{type(exc).__name__}") from exc
+        await record_quote_poll_result(pool, mint, outcome, hot=True)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
             """SELECT quote_id,curve_address,slot,curve_complete,quote_mint,

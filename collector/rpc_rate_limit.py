@@ -125,6 +125,7 @@ class ProviderRateState:
     # window that decides which background caller goes next.
     background_grant_history: deque = None
     evidence_grant_history: deque = None
+    hot_decode_grant_history: deque = None
     # Starts saturated so the first hot evidence grant is immediate;
     # afterwards two other grants must land before the next one while
     # anyone else is waiting.
@@ -151,6 +152,8 @@ class ProviderRateState:
             self.background_grant_history = deque()
         if self.evidence_grant_history is None:
             self.evidence_grant_history = deque()
+        if self.hot_decode_grant_history is None:
+            self.hot_decode_grant_history = deque()
         if self.caller_slot_grants is None:
             self.caller_slot_grants = {}
         if self.method_cooldown_until is None:
@@ -328,7 +331,20 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
     live = [waiter for waiter in state.waiters if not waiter.future.done()]
     if not live:
         return None
-    decode = next((w for w in live if w.priority == DECODE_PRIORITY), None)
+    decode_waiters = [w for w in live if w.priority == DECODE_PRIORITY]
+    while state.hot_decode_grant_history and \
+            state.hot_decode_grant_history[0] < now - 60:
+        state.hot_decode_grant_history.popleft()
+    hot_decode = next(
+        (w for w in decode_waiters if w.caller == "hot_activity_decode"),
+        None)
+    # Hot activity jumps generic FIFO, share-bounded to 12/min/
+    # provider; total ceiling unchanged (2026-12-18).
+    decode = (hot_decode if hot_decode is not None
+              and len(state.hot_decode_grant_history) < 12
+              else next((w for w in decode_waiters
+                         if w.caller != "hot_activity_decode"), None)
+              or hot_decode)
     evidence_waiters = [w for w in live if w.priority == EVIDENCE_PRIORITY]
     evidence = (min(evidence_waiters, key=lambda w: w.requested_at)
                 if evidence_waiters else None)
@@ -406,6 +422,8 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
                 state.caller_slot_grants.get(waiter.caller, 0) + 1
             )
             if waiter.priority == DECODE_PRIORITY:
+                if waiter.caller == "hot_activity_decode":
+                    state.hot_decode_grant_history.append(granted_at)
                 state.decode_slot_grants += 1
                 state.decode_grants_since_background += 1
                 state.other_grants_since_evidence += 1

@@ -575,7 +575,7 @@ async def mark_raw_notification_classified(
 
 async def fetch_transaction(
     session: aiohttp.ClientSession, provider: Provider, signature: str,
-    slot: int | None = None,
+    slot: int | None = None, caller: str = "decode_get_transaction",
 ):
     # Only the configured provider B may hydrate via getBlock, and only when
     # the operator enabled it. Provider A remains getTransaction/Yellowstone
@@ -614,7 +614,7 @@ async def fetch_transaction(
     for attempt in range(GET_TRANSACTION_MAX_ATTEMPTS):
         retry_delay = min(0.5 * (2 ** attempt), 2.0)
         try:
-            await _wait_for_provider_slot(provider.provider_id, priority="decode", caller="decode_get_transaction")
+            await _wait_for_provider_slot(provider.provider_id, priority="decode", caller=caller)
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
                 forbidden = authorization_failure_reason(response.status)
@@ -1091,7 +1091,7 @@ async def fetch_transactions_from_providers(
     session: aiohttp.ClientSession, preferred: Provider,
     providers: dict[str, Provider] | None, signature: str,
     prehydrated: dict[str, dict] | None = None,
-    slot: int | None = None,
+    slot: int | None = None, caller: str = "decode_get_transaction",
 ) -> list[tuple[Provider, dict]]:
     """Hydrate a signature once per burst and short cache window, retaining provenance.
 
@@ -1128,7 +1128,7 @@ async def fetch_transactions_from_providers(
                     if transaction is not None:
                         return item, transaction
                     return item, await fetch_transaction(
-                        session, item, signature, slot=slot,
+                        session, item, signature, slot=slot, caller=caller,
                     )
 
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
@@ -1226,6 +1226,7 @@ async def decode_and_persist(
     raw_id: int, signature: str, slot: int, received_at: datetime,
     registry: dict, providers: dict[str, Provider] | None = None,
     received_monotonic: float | None = None,
+    caller: str = "decode_get_transaction",
 ) -> None:
     pipeline_started = time.monotonic()
     attempt_number = await mark_decode_attempt_started(pool, raw_id)
@@ -1255,7 +1256,7 @@ async def decode_and_persist(
     hydration_started = time.monotonic()
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
-        slot=slot,
+        slot=slot, caller=caller,
     )
     hydration_ms = (time.monotonic() - hydration_started) * 1000.0
     expected_sources = len(providers) if providers else 1
@@ -3420,10 +3421,10 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
 
 
 HOT_ACTIVITY_POLL_SECONDS = max(
-    15, int(os.getenv("COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", "30")))
+    15, int(os.getenv("COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", "60")))
 HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(
     1, min(12, int(os.getenv(
-        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", "8"))))
+        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", "12"))))
 
 
 async def hot_activity_loop(pool, session, providers, registry) -> None:
@@ -3444,28 +3445,37 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
         raise RuntimeError("hot_activity_requires_provider_pair")
     provider_map = {p.provider_id: p for p in providers}
     resolver = providers[1]
-    focus_index = 0
     LOG.info("hot_activity_started poll_seconds=%s per_cycle=%s",
              HOT_ACTIVITY_POLL_SECONDS, HOT_ACTIVITY_SIGNATURES_PER_CYCLE)
     while True:
+        cycle_started = time.monotonic()
         try:
             async with pool.acquire() as conn:
                 rows = await conn.fetch(
-                    """SELECT mint FROM paper_candidate_queue
-                       WHERE candidate_state='awaiting_engine_input'
-                       ORDER BY hot_since_at NULLS LAST, mint LIMIT 2""")
-            mints = [row["mint"] for row in rows]
-            if mints:
-                mint = mints[focus_index % len(mints)]
-                focus_index += 1
+                    """SELECT q.mint,
+                              (SELECT MAX(ms.buys_m5)
+                               FROM collector_market_snapshots ms
+                               WHERE ms.token_mint=q.mint
+                                 AND ms.target_is_base=TRUE
+                                 AND ms.liquidity_usd>=50
+                                 AND ms.observed_at>=now()-interval '10 minutes'
+                                 AND ms.observed_at<=now()) AS buys_m5
+                       FROM paper_candidate_queue q
+                       WHERE q.candidate_state='awaiting_engine_input'
+                       ORDER BY buys_m5 DESC NULLS LAST,
+                                q.hot_since_at NULLS LAST, q.mint LIMIT 1""")
+            if rows:
                 await _hot_activity_cycle(
-                    pool, session, resolver, provider_map, registry, mint)
+                    pool, session, resolver, provider_map, registry,
+                    rows[0]["mint"])
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             LOG.warning("hot_activity_cycle_failed error_type=%s",
                         type(exc).__name__)
-        await asyncio.sleep(HOT_ACTIVITY_POLL_SECONDS)
+        await asyncio.sleep(max(
+            0.0, HOT_ACTIVITY_POLL_SECONDS
+            - (time.monotonic() - cycle_started)))
 
 
 async def _hot_activity_cycle(pool, session, resolver, provider_map,
@@ -3480,7 +3490,7 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
         if resolver.bearer_token else None)
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress",
-        "params": [mint, {"limit": 25, "commitment": COMMITMENT}],
+        "params": [mint, {"limit": 50, "commitment": COMMITMENT}],
     }
     async with session.post(
             resolver.http_url, json=request, headers=headers,
@@ -3516,8 +3526,10 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
     async with pool.acquire() as conn:
         decoded = {
             row["signature"] for row in await conn.fetch(
-                """SELECT DISTINCT signature FROM collector_decoded_events
-                   WHERE signature = ANY($1::text[])""",
+                """SELECT signature FROM collector_decoded_event_sources
+                   WHERE signature = ANY($1::text[])
+                   GROUP BY signature
+                   HAVING count(DISTINCT provider_id) >= 2""",
                 [sig for sig, _ in candidates])
         }
     todo = [(sig, slot) for sig, slot in candidates
@@ -3541,7 +3553,8 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
                     json.dumps({"source": "hot_activity", "mint": mint}))
             await decode_and_persist(
                 pool, session, resolver, int(raw_id), signature, slot,
-                datetime.now(timezone.utc), registry, provider_map)
+                datetime.now(timezone.utc), registry, provider_map,
+                caller="hot_activity_decode")
 
     results = await asyncio.gather(
         *(decode_one(sig, slot) for sig, slot in todo),

@@ -369,20 +369,17 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                      -- cannot reach the activity gates inside the
                      -- lease. buys_m5 NULL (no fresh snapshot)
                      -- never evicts.
-                     AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 20
-                              AND COALESCE(unique_buyers_5m,0) = 0
-                              -- Only a fresh count proves dead: the
-                              -- queue count froze when the mint left
-                              -- the discovery window, and a stale
-                              -- zero evicted live leases (2026-12-18).
-                              AND unique_buyers_as_of IS NOT NULL
-                              AND unique_buyers_as_of
-                                    >= now()-interval '2 minutes')
+                     AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 40)
                 THEN 0 ELSE 1 END AS lease_tier
     FROM eligible
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (
              ORDER BY reachability_tier ASC,
+                      -- Activity-reachable (buys_m5>=80) ahead of
+                      -- lease stickiness: organic>=8/30s needs
+                      -- >=16 buys/min; a sticky dead mint must not
+                      -- block it (2026-12-18). Ranking only.
+                      (CASE WHEN buys_m5 >= 80 THEN 0 ELSE 1 END) ASC,
                       lease_tier ASC,
                       -- Proven activity before coverage/score for
                       -- non-lease rows (sticky members unaffected):
