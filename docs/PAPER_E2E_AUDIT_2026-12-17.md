@@ -188,3 +188,50 @@ Verification expected after deploy: `hot_eligibility
 quotable_mature>0` with hot members drawn from tier 0/1 while
 `quotable_young` mints stay out; launch repair completes mature
 partials first; hot curve quotes refresh before 120 s of age.
+
+## Vault exclusion, dual-RPC proven only (2026-12-18, phase 1 of 2)
+
+Operator decision: exclude the bonding-curve / PumpSwap pool vault
+from holder concentration ONLY with dual-RPC proven identity.
+Production before: `evidence_validated=0`, hot top10 73.39% with the
+vault counted (vault ~51%, second holder ~18%), top20 accounted
+76.62%, related bound 23.38%; the hot mints are graduated boost
+pools, whose pool state is read with byte-identical dual-RPC quorum
+and then rejected for quoting, so no pool row existed to prove the
+vault from.
+
+- Migration 111 `collector_venue_vault_observations`: one identity
+  row per (mint, venue) with authority, observed base vault (pools),
+  both provider slots and source. Producers: quorum curve state in
+  `persist_quote`; quorum pool state in `persist_pumpswap_quote` and
+  on the boost/mayhem quote-rejection path
+  (`PumpSwapVaultIdentityError` carries the identity already read;
+  the pool stays non-quotable with the same outcome). No extra RPC
+  calls, so Alchemy holders (3M CU cap) and OrbitFlare (400k internal
+  cap) spend is unchanged.
+- Proof (`collector/vault_identity.py`): identity fresh (<=120 s),
+  both provider slots within 32, authority equals the canonical PDA
+  derivation (bonding-curve PDA / PumpSwap pool index 0 under the
+  pool-authority PDA), vault account equals the ATA derivation for
+  (authority, mint, holder owner program) and matches the observed
+  base vault when stored, and that exact account owned by the
+  authority is present in BOTH agreed holder samples. Anything else
+  counts the vault exactly as before, fail-closed with a named
+  reason.
+- Semantics: top1/5/10 and the related-wallet owner set exclude the
+  proven vault (dual-provider maximum unchanged; non-vault top10
+  stays exact from a 20-account sample). The vault amount stays in
+  accounted supply, so top20 accounted and the related residual
+  bound do not re-add it as unseen supply. Provenance
+  (`holder_vault_exclusion`: venue, authority, vault account,
+  identity slots, vault %, top10 with vault counted; or
+  `not_proven_counted_as_holder` + reason) is recorded on
+  token_snapshot and token_control data and in `hot_evidence_gaps`
+  with top1/5/10. Thresholds intact (top1<20, top5<45, top10<=45
+  snapshot / <60 rugpull, related bound, top20 accounted>75);
+  LIVE untouched.
+
+Verification expected after deploy: `vault_exclusion=pumpswap_pool:
+vault_pct=...:top10_incl=...` on hot gaps with top1/top10 dropping
+by the vault share, related bound unchanged in structure, funnel
+blockers shifting to the next gate.

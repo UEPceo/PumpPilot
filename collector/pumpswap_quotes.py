@@ -69,6 +69,20 @@ class PumpSwapQuoteError(ValueError):
     pass
 
 
+class PumpSwapVaultIdentityError(PumpSwapQuoteError):
+    """Quote rejected (boost/mayhem) after quorum pool state was read.
+
+    Carries the dual-RPC vault identity observed in that state so the
+    caller can persist it for holder-concentration exclusion. The
+    pool remains non-quotable exactly as before; identity recording
+    makes no extra RPC calls.
+    """
+
+    def __init__(self, reason: str, identity: dict):
+        super().__init__(reason)
+        self.identity = identity
+
+
 @dataclass(frozen=True)
 class PumpSwapSnapshot:
     mint: str
@@ -219,13 +233,27 @@ async def fetch_pumpswap_snapshot(
     # A boosted pool is identified by virtual reserves + accrued protocol/creator
     # fees being non-zero; do not reject a plain pool merely because its virtual
     # reserve is negative.
-    boost_reserves = pool.virtual_quote_reserves + pool.protocol_fees + pool.creator_fees
-    if boost_reserves != 0:
-        raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
-    if pool.is_mayhem_mode or pool.is_cashback_coin:
-        raise PumpSwapQuoteError("pumpswap_special_fee_mode_not_supported")
     if pool.index != pool_index or pool.creator != pool_authority:
         raise PumpSwapQuoteError("pumpswap_pool_identity_mismatch")
+    # Pool state above is byte-identical dual-RPC quorum, so the base
+    # vault identity is proven even when the quote is rejected below.
+    vault_identity = {
+        "mint": mint, "venue": "pumpswap_pool",
+        "authority": pool_address,
+        "vault_token_account": pool.base_vault,
+        "token_program": None,
+        "slot": min(pool_a.slot, pool_b.slot),
+        "provider_a_slot": pool_a.slot,
+        "provider_b_slot": pool_b.slot,
+        "source": "pumpswap_pool_dual_rpc_quorum",
+    }
+    boost_reserves = pool.virtual_quote_reserves + pool.protocol_fees + pool.creator_fees
+    if boost_reserves != 0:
+        raise PumpSwapVaultIdentityError(
+            "pumpswap_boost_pool_not_supported", vault_identity)
+    if pool.is_mayhem_mode or pool.is_cashback_coin:
+        raise PumpSwapVaultIdentityError(
+            "pumpswap_special_fee_mode_not_supported", vault_identity)
     if global_a.owner != PUMPSWAP_PROGRAM_ID:
         raise PumpSwapQuoteError("pumpswap_global_config_owner_mismatch")
     global_cfg = decode_pumpswap_global_config(global_a.data, actual_owner=global_a.owner)
@@ -595,6 +623,20 @@ def quote_pumpswap_round_trip(
     )
 
 
+async def persist_pool_vault_identity(conn, identity: dict) -> None:
+    from .vault_identity import VENUE_POOL, persist_vault_identity
+    await persist_vault_identity(
+        conn, mint=identity["mint"], venue=VENUE_POOL,
+        authority=identity["authority"],
+        vault_token_account=identity.get("vault_token_account"),
+        token_program=identity.get("token_program"),
+        slot=identity["slot"],
+        provider_a_slot=identity.get("provider_a_slot"),
+        provider_b_slot=identity.get("provider_b_slot"),
+        source=identity.get("source") or "pumpswap_pool_dual_rpc_quorum",
+    )
+
+
 async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSwapRoundTripQuote) -> int:
     payload = json.dumps(asdict(quote), default=lambda v: v.value if hasattr(v, "value") else str(v),
                          sort_keys=True, separators=(",", ":"))
@@ -616,6 +658,15 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
             "source_slots": snapshot.source_slots,
         }, sort_keys=True, separators=(",", ":")),
     )
+    await persist_pool_vault_identity(conn, {
+        "mint": snapshot.mint, "authority": snapshot.pool_address,
+        "vault_token_account": getattr(snapshot.pool, "base_vault", None),
+        "token_program": snapshot.base_mint_owner,
+        "slot": snapshot.slot,
+        "provider_a_slot": snapshot.provider_a_slot,
+        "provider_b_slot": snapshot.provider_b_slot,
+        "source": "pumpswap_pool_dual_rpc_quorum",
+    })
     now = datetime.now(timezone.utc)
     await conn.execute(
         """INSERT INTO wallet_graph_nodes
@@ -744,11 +795,17 @@ async def pumpswap_quote_loop(pool) -> None:
                     async with semaphore:
                         outcome = "ok"
                         try:
-                            snapshot = await fetch_pumpswap_snapshot(
-                                session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
-                                bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
-                                bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
-                            )
+                            try:
+                                snapshot = await fetch_pumpswap_snapshot(
+                                    session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
+                                    bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
+                                    bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
+                                )
+                            except PumpSwapVaultIdentityError as identity_exc:
+                                async with pool.acquire() as conn:
+                                    await persist_pool_vault_identity(
+                                        conn, identity_exc.identity)
+                                raise
                             quote_input_raw = int(
                                 (PUMPSWAP_QUOTE_SIZE_SOL * Decimal(1_000_000_000)).to_integral_value(
                                     rounding=ROUND_CEILING

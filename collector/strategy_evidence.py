@@ -138,12 +138,23 @@ def _u32(value: int | None) -> int | None:
     return value
 
 
-def holder_concentration(accounts, supply_raw) -> dict | None:
+def holder_concentration(accounts, supply_raw,
+                         exclude_token_account: str | None = None) -> dict | None:
     """Supply share of the largest token accounts returned by getTokenLargestAccounts.
 
     Fewer than 20 accounts are the full set only when they sum to supply.
     Twenty accounts still identify the exact ten largest even when smaller
     accounts exist. Any other shape is unknown.
+
+    ``exclude_token_account`` removes one proven venue vault account
+    (collector/vault_identity.py) from top1/5/10 and from the owner
+    list, so it cannot count as a holder or a related wallet. The
+    vault amount stays in ``accounted_raw``: it is accounted supply
+    proven not to be a holder, so the top-20 accounted share and the
+    related residual bound do not re-add it as unseen supply. With 20
+    sampled accounts the non-vault top-10 stays exact: 19 known
+    non-vault accounts remain and any unseen account is at most the
+    20th sampled amount, below the 10th non-vault amount.
     """
     supply = _whole(supply_raw)
     if not isinstance(accounts, list) or not accounts or supply is None or supply <= 0:
@@ -152,6 +163,8 @@ def holder_concentration(accounts, supply_raw) -> dict | None:
         return None
     amounts = []
     owners = []
+    excluded_amount = 0
+    excluded_seen = 0
     for account in accounts:
         if not isinstance(account, dict):
             return None
@@ -159,9 +172,16 @@ def holder_concentration(accounts, supply_raw) -> dict | None:
         owner = account.get("owner")
         if amount is None or amount < 0 or not isinstance(owner, str) or not owner:
             return None
+        if (exclude_token_account is not None
+                and account.get("token_account") == exclude_token_account):
+            excluded_seen += 1
+            excluded_amount += amount
+            continue
         amounts.append(amount)
         owners.append(owner)
-    total = sum(amounts)
+    if exclude_token_account is not None and excluded_seen != 1:
+        return None
+    total = sum(amounts) + excluded_amount
     if total > supply:
         return None
     complete = total == supply
@@ -169,7 +189,9 @@ def holder_concentration(accounts, supply_raw) -> dict | None:
     # Fewer than the cap returned without summing to supply: the unseen
     # residual is bounded conservatively by adding it whole to each
     # top-N share (overstates concentration, never understates it).
-    residual = 0 if complete or len(amounts) >= LARGEST_ACCOUNT_CAP else supply - total
+    # The residual is computed on the full sample (vault included), so
+    # excluding the vault never inflates it.
+    residual = 0 if complete or len(accounts) >= LARGEST_ACCOUNT_CAP else supply - total
 
     def take(count: int) -> float | None:
         return _pct_bound(sum(ordered[:count]) + residual, supply)
@@ -184,6 +206,8 @@ def holder_concentration(accounts, supply_raw) -> dict | None:
         "supply_accounted": complete,
         "owners": owners,
         "amounts": amounts,
+        "accounted_raw": total,
+        "excluded_vault_amount_raw": excluded_amount,
     }
 
 
@@ -474,7 +498,12 @@ def _funding_cluster(evidence: dict, concentration: dict | None):
     )
     supply = _whole(evidence.get("supply_raw")) or _whole(evidence.get("holder_supply_raw"))
     held = sum(amount for owner, amount in zip(concentration["owners"], concentration["amounts"]) if owner in related)
-    accounted = sum(concentration["amounts"])
+    # Accounted includes a proven-excluded venue vault: that supply is
+    # observed and proven not a holder/related wallet, so it must not
+    # re-enter the residual bound as unseen supply.
+    accounted = concentration.get("accounted_raw")
+    if not isinstance(accounted, int) or accounted < sum(concentration["amounts"]):
+        accounted = sum(concentration["amounts"])
     if supply is None or supply <= 0 or accounted > supply:
         return (True if positive else None), None, None, None
     # Residual bound: related supply retained outside the observed top
@@ -747,6 +776,32 @@ def compute_strategy_evidence(evidence: dict) -> dict:
     evidence = evidence or {}
     supply = _whole(evidence.get("supply_raw"))
     holder_supply = _whole(evidence.get("holder_supply_raw"))
+    # Venue vault exclusion (operator decision 2026-12-18): only with
+    # dual-RPC proven identity (quorum venue state + PDA/ATA
+    # derivation + presence in both agreed holder samples). Not proven
+    # keeps counting the vault exactly as before, fail-closed.
+    from .vault_identity import proven_vault_exclusion
+    vault_provenance, vault_reason = proven_vault_exclusion(
+        mint=evidence.get("mint"),
+        owner_program=evidence.get("holder_owner_program"),
+        account_sets=evidence.get("holder_accounts_by_provider"),
+        identity=evidence.get("vault_identity"),
+        now_ms=evidence.get("now_ms"),
+        creator=evidence.get("creator"),
+    )
+    vault_exclusion = vault_provenance or {
+        "status": "not_proven_counted_as_holder", "reason": vault_reason,
+    }
+    exclude_vault = (
+        vault_provenance["vault_token_account"] if vault_provenance else None)
+    if vault_provenance:
+        excluded = [
+            wallet for wallet in evidence.get("excluded_wallets") or []
+            if isinstance(wallet, str)
+        ]
+        if vault_provenance["authority"] not in excluded:
+            excluded.append(vault_provenance["authority"])
+        evidence = {**evidence, "excluded_wallets": excluded}
     if supply is not None and holder_supply is not None and supply != holder_supply:
         concentration = None
     else:
@@ -759,14 +814,32 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         concentrations = []
         if isinstance(account_sets, list) and len(account_sets) >= 2:
             concentrations = [
-                holder_concentration(accounts, effective_supply)
+                holder_concentration(accounts, effective_supply,
+                                     exclude_token_account=exclude_vault)
                 for accounts in account_sets[:2]
             ]
             if any(item is None for item in concentrations):
                 concentrations = []
+                if exclude_vault is not None:
+                    # Exclusion must never destroy otherwise-valid
+                    # concentration evidence: fall back to counting
+                    # the vault (fail-closed) and say so.
+                    vault_exclusion = {
+                        "status": "not_proven_counted_as_holder",
+                        "reason": "vault_exclusion_concentration_invalid",
+                    }
+                    exclude_vault = None
+                    concentrations = [
+                        holder_concentration(accounts, effective_supply)
+                        for accounts in account_sets[:2]
+                    ]
+                    if any(item is None for item in concentrations):
+                        concentrations = []
         if concentrations:
             base = min(concentrations,
-                       key=lambda item: sum(item["amounts"]))
+                       key=lambda item: item.get("accounted_raw")
+                       if isinstance(item.get("accounted_raw"), int)
+                       else sum(item["amounts"]))
             concentration = {
                 **base,
                 "top1_holder_pct": max(
@@ -776,6 +849,23 @@ def compute_strategy_evidence(evidence: dict) -> dict:
                 "top10_holder_pct": max(
                     item["top10_holder_pct"] for item in concentrations),
             }
+            if exclude_vault is not None and effective_supply:
+                # Provenance: what the same samples said with the
+                # vault counted, so snapshot/gaps can show the delta.
+                incl = [
+                    holder_concentration(accounts, effective_supply)
+                    for accounts in account_sets[:2]
+                ]
+                if all(item is not None for item in incl):
+                    vault_exclusion = {
+                        **vault_exclusion,
+                        "top10_incl_vault_pct": max(
+                            item["top10_holder_pct"] for item in incl),
+                        "vault_supply_pct": _pct(
+                            max(item.get("excluded_vault_amount_raw", 0)
+                                for item in concentrations),
+                            effective_supply),
+                    }
         else:
             concentration = holder_concentration(
                 evidence.get("holder_accounts"), effective_supply,
@@ -813,6 +903,7 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         "related_wallet_observed_supply_pct": related_observed,
         "related_wallet_residual_bound_pct": related_supply,
         "holder_top20_accounted_pct": holder_top20_accounted,
+        "holder_vault_exclusion": vault_exclusion,
         "related_wallet_sold_supply_pct_5m": related_sold,
         "wash_trade_suspected": _wash_trade(evidence),
         "unique_buyers": unique,
@@ -837,7 +928,11 @@ def compute_strategy_evidence(evidence: dict) -> dict:
             and _finite(evidence.get("sell_depth_ratio")) >= 0 else None
         ),
         "sources": {
-            "top10_holder_pct": None if concentration is None else "getTokenLargestAccounts_supply_share",
+            "top10_holder_pct": (
+                None if concentration is None
+                else "getTokenLargestAccounts_supply_share_excl_proven_dual_rpc_vault"
+                if vault_exclusion.get("status") == "excluded_proven_dual_rpc"
+                else "getTokenLargestAccounts_supply_share"),
             "creator_rug_rate": "collector_token_launches_creator_dump_rate",
             "creator_prior_launches_60m": "collector_token_launches",
             "creator_sold_within_60s": "dual_provider_capital_flow_and_balance_deltas",
@@ -870,6 +965,9 @@ def apply_strategy_evidence(components: dict, fields: dict) -> None:
         if fields.get("top10_holder_pct") is not None:
             snapshot["top10_holder_pct"] = fields.get("top10_holder_pct")
         snapshot["creator_rug_rate"] = fields.get("creator_rug_rate")
+        # Vault-exclusion provenance travels with the snapshot whose
+        # top10 it changed (or explicitly did not).
+        snapshot["holder_vault_exclusion"] = fields.get("holder_vault_exclusion")
     launch = _data(components, "launch_behaviour")
     if launch is not None:
         for key in (
@@ -901,6 +999,9 @@ def apply_strategy_evidence(components: dict, fields: dict) -> None:
             if key == "top10_holder_pct" and fields.get(key) is None:
                 continue
             risk[key] = fields.get(key)
+        risk["holder_vault_exclusion"] = fields.get("holder_vault_exclusion")
+        risk["holder_top20_accounted_pct"] = fields.get(
+            "holder_top20_accounted_pct")
     execution = _data(components, "execution_readiness")
     if execution is not None and fields.get("sell_depth_to_position_ratio") is not None:
         execution["sell_depth_to_position_ratio"] = fields["sell_depth_to_position_ratio"]
@@ -1519,7 +1620,7 @@ def build_evidence_input(
     *, now: datetime, launch, feed_healthy: bool, provider_ids: list[str],
     authority_rows, authority_quorum: bool, holder_data, market, route_quote,
     launch_flow, fetched: dict, sell_depth_quotes=None,
-    curve_quote=None, sell_depth_ratio=None,
+    curve_quote=None, sell_depth_ratio=None, mint=None, vault_identity=None,
 ) -> dict:
     """Normalize DB rows into the dict compute_strategy_evidence accepts."""
     launch = _record(launch) if launch is not None else {}
@@ -1608,6 +1709,14 @@ def build_evidence_input(
     )
     return {
         "now_ms": now_ms,
+        "mint": mint or launch.get("mint"),
+        "holder_owner_program": (
+            holder_data.get("owner_program")
+            if isinstance(holder_data, dict) else None),
+        "vault_identity": (
+            dict(vault_identity) if isinstance(vault_identity, dict)
+            else _record(vault_identity) if vault_identity is not None
+            else None),
         "creator": launch.get("creator"),
         "created_at_ms": created_ms,
         "created_slot": _whole(launch.get("created_slot")),
