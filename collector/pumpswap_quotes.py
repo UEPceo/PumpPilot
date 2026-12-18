@@ -816,7 +816,7 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
             "provider_b_slot": snapshot.provider_b_slot,
             "source_slots": snapshot.source_slots,
         }, sort_keys=True, separators=(",", ":")),
-        snapshot.sampled_at or datetime.now(timezone.utc),
+        getattr(snapshot, "sampled_at", None) or datetime.now(timezone.utc),
     )
     await persist_pool_vault_identity(conn, {
         "mint": snapshot.mint, "authority": snapshot.pool_address,
