@@ -1,9 +1,29 @@
 """Read-only, dual-RPC PumpSwap pool snapshot and fee-aware round-trip quotes.
 
-Only canonical SOL-quoted PumpSwap pools are accepted here. Boost pools,
-non-SOL quote assets, unknown fee schedules and stale provider state fail
-closed. Plain pools use signed effective quote reserves so accrued v2 fees
-are not misclassified as liquidity. Quotes never authorize execution.
+Only canonical SOL-quoted PumpSwap pools are accepted here. Non-SOL quote
+assets, unknown fee schedules, special fee modes (mayhem/cashback) and
+stale provider state fail closed. Quotes never authorize execution.
+
+Reserve semantics (Pump public docs, effective quote reserves + fee
+adjustment; operator decision 2026-12-18, boost producer):
+
+- Pricing (buy and sell) uses effective quote reserves:
+  ``quote_vault.amount + Pool.virtual_quote_reserves`` (signed i128).
+  The base side is the raw base vault amount.
+- v2 trades keep protocol/creator fees in the quote vault, booked in
+  ``Pool.protocol_fees`` / ``Pool.creator_fees`` (the fee buckets), and
+  subtract the same amount from ``virtual_quote_reserves``. Waiting fees
+  are therefore never liquidity: spendable (real) quote reserves are
+  ``quote_vault.amount - protocol_fees - creator_fees``.
+- A pool is boosted when the boost sigma
+  ``virtual_quote_reserves + protocol_fees + creator_fees`` is non-zero
+  (graduated pools carry ~17.58 SOL of virtual quote reserve replacing
+  real SOL carved out at migration). Effective reserves equal real
+  reserves plus the boost sigma. The sigma shapes the price but is not
+  in the vault, so a sell whose gross outflow exceeds the real reserves
+  (post-buy) cannot be paid and fails closed here instead of being
+  capped or invented. A negative sigma or fee buckets exceeding the
+  vault have no proven semantics and also fail closed.
 """
 from __future__ import annotations
 
@@ -150,6 +170,21 @@ class PumpSwapRoundTripQuote:
     execution_ready: bool
     cash_requirements_complete: bool
     all_in_cash_pnl_raw: int | None
+    # Quorum reserve state the quote was computed from, persisted so the
+    # envelope can recompute the round trip and sell depth from the same
+    # reserves instead of trusting amounts alone (2026-12-18).
+    base_reserve_raw: int = 0
+    quote_vault_raw: int = 0
+    virtual_quote_reserves_raw: int = 0
+    protocol_fees_raw: int = 0
+    creator_fees_raw: int = 0
+    effective_quote_reserves_raw: int = 0
+    real_quote_reserves_raw: int = 0
+    boost_sigma_raw: int = 0
+    buy_impact_pct_gross: str = "0"
+    sell_impact_pct_gross: str = "0"
+    transfer_fee_bps: int | None = None
+    transfer_fee_maximum_raw: int | None = None
 
 
 def _digest(owner: str, data: bytes) -> str:
@@ -229,10 +264,10 @@ async def fetch_pumpswap_snapshot(
         pool_a.data, actual_owner=pool_a.owner, address=pool_address,
         expected_base_mint=mint, expected_quote_mint=WSOL_MINT,
     )
-    # Plain pools can have negative virtual reserves after v2 fee accrual.
-    # A boosted pool is identified by virtual reserves + accrued protocol/creator
-    # fees being non-zero; do not reject a plain pool merely because its virtual
-    # reserve is negative.
+    # Plain pools can have negative virtual reserves after v2 fee accrual;
+    # boosted pools carry a positive boost sigma (see module docstring).
+    # Neither is rejected here: pricing uses effective reserves and the
+    # sell payout is checked against real reserves in the quote.
     if pool.index != pool_index or pool.creator != pool_authority:
         raise PumpSwapQuoteError("pumpswap_pool_identity_mismatch")
     # Pool state above is byte-identical dual-RPC quorum, so the base
@@ -247,10 +282,9 @@ async def fetch_pumpswap_snapshot(
         "provider_b_slot": pool_b.slot,
         "source": "pumpswap_pool_dual_rpc_quorum",
     }
-    boost_reserves = pool.virtual_quote_reserves + pool.protocol_fees + pool.creator_fees
-    if boost_reserves != 0:
+    if pool.virtual_quote_reserves + pool.protocol_fees + pool.creator_fees < 0:
         raise PumpSwapVaultIdentityError(
-            "pumpswap_boost_pool_not_supported", vault_identity)
+            "pumpswap_boost_sigma_negative_unproven", vault_identity)
     if pool.is_mayhem_mode or pool.is_cashback_coin:
         raise PumpSwapVaultIdentityError(
             "pumpswap_special_fee_mode_not_supported", vault_identity)
@@ -327,6 +361,8 @@ async def fetch_pumpswap_snapshot(
 
     # Pool index zero is the canonical Pump migration pool and uses Pump's
     # dynamic FeeConfig tiers. Other pools use explicit GlobalConfig flat fees.
+    if quote_vault.amount_raw - pool.protocol_fees - pool.creator_fees < 0:
+        raise PumpSwapQuoteError("pumpswap_fee_buckets_exceed_quote_vault")
     effective_quote_reserves = quote_vault.amount_raw + pool.virtual_quote_reserves
     if effective_quote_reserves <= 0:
         raise PumpSwapQuoteError("pumpswap_effective_quote_reserves_invalid")
@@ -527,19 +563,33 @@ def quote_pumpswap_round_trip(
     if isinstance(quote_input_raw, bool) or not isinstance(quote_input_raw, int) or quote_input_raw <= 0:
         raise PumpSwapQuoteError("pumpswap_quote_input_invalid")
     base_reserve = snapshot.base_vault.amount_raw
-    quote_reserve = snapshot.quote_vault.amount_raw + snapshot.pool.virtual_quote_reserves
+    virtual_quote = snapshot.pool.virtual_quote_reserves
+    protocol_fees = getattr(snapshot.pool, "protocol_fees", 0)
+    creator_fees = getattr(snapshot.pool, "creator_fees", 0)
+    for value in (base_reserve, snapshot.quote_vault.amount_raw,
+                  virtual_quote, protocol_fees, creator_fees):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise PumpSwapQuoteError("pumpswap_reserve_state_invalid")
+    if protocol_fees < 0 or creator_fees < 0:
+        raise PumpSwapQuoteError("pumpswap_reserve_state_invalid")
+    # Boost sigma: virtual depth beyond the waiting fee buckets. Zero on
+    # plain pools, positive (~17.58 SOL) on graduated boost pools. A
+    # negative sigma has no proven semantics; fail closed.
+    boost_sigma = virtual_quote + protocol_fees + creator_fees
+    if boost_sigma < 0:
+        raise PumpSwapQuoteError("pumpswap_boost_sigma_negative_unproven")
+    # Spendable quote liquidity: the vault less waiting fee buckets.
+    # Effective (pricing) reserves are real reserves plus the sigma.
+    real_quote_reserve = (
+        snapshot.quote_vault.amount_raw - protocol_fees - creator_fees)
+    if real_quote_reserve < 0:
+        raise PumpSwapQuoteError("pumpswap_fee_buckets_exceed_quote_vault")
+    quote_reserve = snapshot.quote_vault.amount_raw + virtual_quote
     if base_reserve <= 0 or quote_reserve <= 0:
         raise PumpSwapQuoteError("pumpswap_pool_effective_reserves_zero")
     if (getattr(snapshot.pool, "is_mayhem_mode", False)
             or getattr(snapshot.pool, "is_cashback_coin", False)):
         raise PumpSwapQuoteError("pumpswap_special_fee_mode_not_supported")
-    boost_reserves = (
-        snapshot.pool.virtual_quote_reserves
-        + getattr(snapshot.pool, "protocol_fees", 0)
-        + getattr(snapshot.pool, "creator_fees", 0)
-    )
-    if boost_reserves != 0:
-        raise PumpSwapQuoteError("pumpswap_boost_pool_not_supported")
     rates = snapshot.fee_rates
     buy_protocol = _fee(quote_input_raw, rates.protocol_fee_bps)
     buy_lp = _fee(quote_input_raw, rates.lp_fee_bps)
@@ -575,6 +625,28 @@ def quote_pumpswap_round_trip(
     sell_quote_gross = (
         post_buy_quote_reserve * pool_base_in
     ) // (post_buy_base_reserve + pool_base_in)
+    # The sell is priced on effective reserves (boost sigma included)
+    # but paid from the vault: gross outflow must fit the real reserves
+    # after the buy leg. The buy adds pool_quote_in to real reserves
+    # (vault += input - buyback slice, buckets += protocol - buyback
+    # slice + creator, so real += input - protocol - creator exactly).
+    # A larger sell is not capped or synthesised; it fails closed.
+    # (In a same-size round trip the sell gross is bounded by the buy
+    # input, so this binds sell-only/depth reuse, not the round trip.)
+    if sell_quote_gross > real_quote_reserve + pool_quote_in:
+        raise PumpSwapQuoteError("pumpswap_sell_exceeds_real_quote_reserves")
+    # Gross impacts, same definition as the bonding-curve producer:
+    # buy effective price vs pre-buy spot, sell effective price vs
+    # post-buy spot, both on effective reserves before venue fees on
+    # the sell leg (fees are charged in the round-trip cost).
+    spot = Decimal(quote_reserve) / Decimal(base_reserve)
+    buy_effective = Decimal(quote_input_raw) / Decimal(buy_base_gross)
+    buy_impact = max(Decimal(0), (buy_effective / spot - 1) * 100)
+    post_buy_spot = (
+        Decimal(post_buy_quote_reserve) / Decimal(post_buy_base_reserve))
+    sell_effective = Decimal(sell_quote_gross) / Decimal(pool_base_in)
+    sell_impact = max(
+        Decimal(0), (1 - sell_effective / post_buy_spot) * 100)
     sell_protocol = _fee(sell_quote_gross, rates.protocol_fee_bps)
     sell_lp = _fee(sell_quote_gross, rates.lp_fee_bps)
     sell_creator = _fee(sell_quote_gross, rates.creator_fee_bps)
@@ -620,6 +692,13 @@ def quote_pumpswap_round_trip(
         None, PUMPSWAP_PRIORITY_FEE_CU_LIMIT, 0, None, None,
         PUMPSWAP_JITO_TIP_POLICY, False,
         cash_complete, all_in_cash_pnl,
+        base_reserve, snapshot.quote_vault.amount_raw, virtual_quote,
+        protocol_fees, creator_fees, quote_reserve, real_quote_reserve,
+        boost_sigma, str(buy_impact), str(sell_impact),
+        (snapshot.base_transfer_fee.for_epoch(snapshot.fee_epoch).basis_points
+         if snapshot.base_transfer_fee is not None else None),
+        (snapshot.base_transfer_fee.for_epoch(snapshot.fee_epoch).maximum_fee
+         if snapshot.base_transfer_fee is not None else None),
     )
 
 
@@ -653,6 +732,14 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
             "quote_vault_digest": snapshot.quote_vault_digest,
             "mint_digest": snapshot.mint_digest,
             "base_mint_owner": snapshot.base_mint_owner,
+            "base_reserve_raw": str(quote.base_reserve_raw),
+            "quote_vault_raw": str(quote.quote_vault_raw),
+            "virtual_quote_reserves_raw": str(quote.virtual_quote_reserves_raw),
+            "protocol_fees_raw": str(quote.protocol_fees_raw),
+            "creator_fees_raw": str(quote.creator_fees_raw),
+            "effective_quote_reserves_raw": str(quote.effective_quote_reserves_raw),
+            "real_quote_reserves_raw": str(quote.real_quote_reserves_raw),
+            "boost_sigma_raw": str(quote.boost_sigma_raw),
             "provider_a_slot": snapshot.provider_a_slot,
             "provider_b_slot": snapshot.provider_b_slot,
             "source_slots": snapshot.source_slots,

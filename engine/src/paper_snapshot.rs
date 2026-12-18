@@ -1386,7 +1386,10 @@ pub fn parse_jupiter_round_trip_quote(input: &str) -> Result<JupiterRoundTripQuo
 pub fn parse_curve_round_trip_quote(input: &str) -> Result<CurveRoundTripQuote, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
-    if string(root, "venue")? != "pump_bonding_curve" {
+    // Bonding curve pre-graduation, PumpSwap pool after graduation
+    // (boost pools included): same freshness/fee/quote-only bar.
+    let venue = string(root, "venue")?;
+    if venue != "pump_bonding_curve" && venue != "pumpswap" {
         return Err("unexpected_curve_quote_venue".into());
     }
     let quote = CurveRoundTripQuote {
@@ -1955,6 +1958,12 @@ mod tests {
         assert!(parse_curve_round_trip_quote(&stale).is_err());
         let wrong_venue = body.replace("pump_bonding_curve", "jupiter");
         assert!(parse_curve_round_trip_quote(&wrong_venue).is_err());
+        // Graduated boost pool: PumpSwap venue, pool address carried in
+        // curve_address, same bar.
+        let pumpswap = body.replace("pump_bonding_curve", "pumpswap");
+        let quote = parse_curve_round_trip_quote(&pumpswap).unwrap();
+        assert_eq!(quote.sell_output_lamports, 29_100_000);
+        assert!(!quote.execution_ready);
         let incomplete = body.replace(
             "\"network_fees_complete\":true", "\"network_fees_complete\":false");
         assert!(parse_curve_round_trip_quote(&incomplete).is_err());

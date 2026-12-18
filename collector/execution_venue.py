@@ -27,14 +27,19 @@ the producer differs):
   same <=3 s sell-quote freshness gate. ``execution_ready`` stays
   ``False``: no transaction is built or simulated, exactly as with the
   Jupiter quote-only producer.
-- ``pumpswap`` (internal dual-RPC pool quote): NOT an envelope producer.
-  Its persisted payload carries no price-impact or reserve fields, so
-  entry/exit impact and sell depth cannot be proven from it without
-  inventing numbers. It remains the independent economics/route-identity
-  gate for the localnet intent; the typed execution component for a
-  graduated mint comes from Jupiter routing to that pool. If Jupiter
-  cannot route a graduated mint, the component stays missing
-  (fail-closed) rather than being synthesised from the PumpSwap quote.
+- ``pumpswap`` (graduated mints, boost pools included, 2026-12-18):
+  dual-RPC quorum pool state (byte-identical pool/vaults/mint/fee
+  accounts, slot gap <=32), priced on effective quote reserves
+  (vault + signed virtual_quote_reserves) with the sell payout checked
+  against real reserves (vault - protocol/creator fee buckets), a
+  fee-schedule-complete net round trip at the exact 0.03 SOL size,
+  sell depth recomputed from the same persisted reserves at
+  1x/2x/3x/5x under the same 2 pp cap, and the decision-boundary
+  fresh quote for the <=3 s sell-quote freshness gate. The payload
+  must recompute exactly from its persisted reserves; ``execution_ready``
+  stays ``False`` (no transaction built or simulated). Jupiter keeps
+  precedence when it routes; PumpSwap proves the graduated mints
+  Jupiter cannot route (boost pools).
 
 Nothing here lowers a threshold: component age <=120 s, sell-quote
 freshness <=3 s, depth ratio >=2, impact caps 3/5 pp, cost ceiling and
@@ -410,6 +415,380 @@ def select_valid_curve_quote(rows, *, now: datetime, quorum_fields: dict):
     """
     for row in rows or []:
         data = curve_execution_data(row, now=now, quorum_fields=quorum_fields)
+        if data is not None:
+            return row, data
+    return None, None
+
+
+# ---------------------------------------------------------------------------
+# PumpSwap venue (graduated mints, boost pools included; 2026-12-18).
+#
+# The dual-RPC PumpSwap producer now persists the quorum reserve state
+# (base vault, quote vault, signed virtual_quote_reserves, protocol/
+# creator fee buckets, effective/real reserves, boost sigma) and gross
+# impacts in the quote payload, so the envelope can recompute the exact
+# round trip and sell depth from the same reserves instead of trusting
+# amounts alone. Pricing uses effective reserves (vault + virtual);
+# sell payout must fit real reserves (vault - fee buckets, post-buy).
+# Same thresholds as every venue: component age <=120 s, exact 0.03 SOL
+# size, depth ratio >=2 under the 2 pp cap, impacts 3/5 pp, complete
+# fee schedule (venue + Token-2022 transfer + signature + dual-RPC
+# priority + explicit Jito policy-zero + ATA rent cash). The component
+# stays partial and execution_ready False: no transaction is built or
+# simulated. Anything stale, arithmetically inconsistent, negative-
+# sigma, special-fee or priority-incomplete yields None (missing).
+VENUE_PUMPSWAP = "pumpswap"
+PUMPSWAP_QUOTE_SOURCE = "pumpfun_pumpswap_dual_rpc"
+PUMPSWAP_QUOTE_SIZE_LAMPORTS = 30_000_000
+
+
+def _pumpswap_payload(record: dict) -> dict | None:
+    payload = _json_object(record.get("quote_payload"))
+    return payload
+
+
+def _pumpswap_snapshot_stub(payload: dict):
+    """Rebuild the minimal snapshot the quote math reads, or None."""
+    from types import SimpleNamespace
+
+    from .pump_account_decoders import TransferFee, Token2022TransferFeeConfig
+    from .pumpfun_net_quote import PumpFeeRates
+
+    reserves = {
+        key: _whole(payload.get(key)) for key in (
+            "base_reserve_raw", "quote_vault_raw",
+            "virtual_quote_reserves_raw", "protocol_fees_raw",
+            "creator_fees_raw", "effective_quote_reserves_raw",
+            "real_quote_reserves_raw", "boost_sigma_raw",
+        )
+    }
+    if any(value is None for value in reserves.values()):
+        return None
+    if (reserves["base_reserve_raw"] <= 0
+            or reserves["quote_vault_raw"] < 0
+            or reserves["protocol_fees_raw"] < 0
+            or reserves["creator_fees_raw"] < 0
+            or reserves["boost_sigma_raw"] < 0
+            or reserves["real_quote_reserves_raw"] < 0
+            or reserves["effective_quote_reserves_raw"] <= 0):
+        return None
+    if (reserves["effective_quote_reserves_raw"]
+            != reserves["quote_vault_raw"]
+            + reserves["virtual_quote_reserves_raw"]
+            or reserves["real_quote_reserves_raw"]
+            != reserves["quote_vault_raw"]
+            - reserves["protocol_fees_raw"]
+            - reserves["creator_fees_raw"]
+            or reserves["boost_sigma_raw"]
+            != reserves["virtual_quote_reserves_raw"]
+            + reserves["protocol_fees_raw"]
+            + reserves["creator_fees_raw"]
+            or reserves["effective_quote_reserves_raw"]
+            != reserves["real_quote_reserves_raw"]
+            + reserves["boost_sigma_raw"]):
+        return None
+    rates = payload.get("fee_rates")
+    if not isinstance(rates, dict):
+        return None
+    protocol = _whole(rates.get("protocol_fee_bps"))
+    creator = _whole(rates.get("creator_fee_bps"))
+    lp = _whole(rates.get("lp_fee_bps"))
+    if None in (protocol, creator, lp) or min(protocol, creator, lp) < 0 \
+            or max(protocol, creator, lp) > 10_000:
+        return None
+    transfer_bps = payload.get("transfer_fee_bps")
+    transfer_max = payload.get("transfer_fee_maximum_raw")
+    transfer_cfg = None
+    if transfer_bps is not None or transfer_max is not None:
+        bps = _whole(transfer_bps)
+        maximum = _whole(transfer_max)
+        if bps is None or maximum is None or not 0 <= bps <= 10_000 \
+                or maximum < 0:
+            return None
+        fee = TransferFee(epoch=0, maximum_fee=maximum, basis_points=bps)
+        transfer_cfg = Token2022TransferFeeConfig(older=fee, newer=fee)
+    return SimpleNamespace(
+        pool=SimpleNamespace(
+            virtual_quote_reserves=reserves["virtual_quote_reserves_raw"],
+            protocol_fees=reserves["protocol_fees_raw"],
+            creator_fees=reserves["creator_fees_raw"],
+            is_mayhem_mode=False, is_cashback_coin=False,
+        ),
+        base_vault=SimpleNamespace(amount_raw=reserves["base_reserve_raw"]),
+        quote_vault=SimpleNamespace(amount_raw=reserves["quote_vault_raw"]),
+        fee_rates=PumpFeeRates(
+            protocol_fee_bps=protocol, creator_fee_bps=creator,
+            lp_fee_bps=lp),
+        base_transfer_fee=transfer_cfg,
+        fee_epoch=0,
+    )
+
+
+def _validated_pumpswap_quote(record: dict) -> dict | None:
+    """Persisted PumpSwap quote, only if it recomputes exactly.
+
+    The payload is accepted only when the full round trip (venue fees,
+    transfer fees, impacts, reserve identities, sell payout within real
+    reserves) recomputes from the persisted quorum reserves at the
+    exact 0.03 SOL size, and chain costs are complete: signature +
+    dual-RPC priority (common-sample quorum, no error) + explicit Jito
+    policy-zero on both legs, ATA rent cash known.
+    """
+    payload = _pumpswap_payload(record)
+    if payload is None:
+        return None
+    if payload.get("execution_ready") is not False:
+        return None
+    if payload.get("costs_complete") is not True:
+        return None
+    if payload.get("cash_requirements_complete") is not True:
+        return None
+    if payload.get("jito_tip_policy") != "not_routed_in_paper":
+        return None
+    if payload.get("priority_fee_error") is not None:
+        return None
+    common = _whole(payload.get("priority_fee_common_samples"))
+    if common is None or common < 8:
+        return None
+    if _whole(payload.get("priority_fee_cu_price_micro_lamports")) is None:
+        return None
+    quote_input = _whole(payload.get("quote_input_raw"))
+    row_size = _whole(record.get("quote_input_raw"))
+    if quote_input != PUMPSWAP_QUOTE_SIZE_LAMPORTS or row_size != quote_input:
+        return None
+    for key in (
+        "buy_network_fee_raw", "sell_network_fee_raw",
+        "buy_priority_fee_raw", "sell_priority_fee_raw",
+        "buy_jito_tip_raw", "sell_jito_tip_raw",
+        "buy_rent_deposit_raw", "sell_rent_deposit_raw",
+    ):
+        value = _whole(payload.get(key))
+        if value is None or value < 0:
+            return None
+    if _whole(payload.get("buy_jito_tip_raw")) != 0 \
+            or _whole(payload.get("sell_jito_tip_raw")) != 0:
+        return None
+    stub = _pumpswap_snapshot_stub(payload)
+    if stub is None:
+        return None
+    from .pumpswap_quotes import PumpSwapQuoteError, quote_pumpswap_round_trip
+    try:
+        recomputed = quote_pumpswap_round_trip(
+            stub, quote_input,
+            buy_network_fee_raw=_whole(payload["buy_network_fee_raw"]),
+            sell_network_fee_raw=_whole(payload["sell_network_fee_raw"]),
+            buy_priority_fee_raw=_whole(payload["buy_priority_fee_raw"]),
+            sell_priority_fee_raw=_whole(payload["sell_priority_fee_raw"]),
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=_whole(payload["buy_rent_deposit_raw"]),
+            sell_rent_raw=_whole(payload["sell_rent_deposit_raw"]),
+        )
+    except (PumpSwapQuoteError, ValueError, AttributeError):
+        return None
+    for key in (
+        "buy_base_gross_raw", "buy_transfer_fee_raw", "base_received_raw",
+        "sell_transfer_fee_raw", "base_delivered_to_pool_raw",
+        "sell_quote_gross_raw", "buy_protocol_fee_raw", "buy_lp_fee_raw",
+        "buy_creator_fee_raw", "sell_protocol_fee_raw", "sell_lp_fee_raw",
+        "sell_creator_fee_raw", "sell_quote_net_raw",
+        "trading_net_pnl_raw", "trading_net_return_bps",
+    ):
+        if _whole(payload.get(key)) != getattr(recomputed, key):
+            return None
+    if payload.get("buy_impact_pct_gross") != recomputed.buy_impact_pct_gross \
+            or payload.get("sell_impact_pct_gross") \
+            != recomputed.sell_impact_pct_gross:
+        return None
+    if _whole(payload.get("sell_quote_net_raw")) <= 0:
+        return None
+    return payload
+
+
+def pumpswap_round_trip_cost_fraction(payload: dict) -> float | None:
+    """All-in measured cost, same formula as curve/Jupiter producers."""
+    quote_input = _whole(payload.get("quote_input_raw"))
+    sell_net = _whole(payload.get("sell_quote_net_raw"))
+    if quote_input is None or quote_input <= 0 or sell_net is None \
+            or sell_net <= 0:
+        return None
+    legs = []
+    for side in ("buy", "sell"):
+        signature = _whole(payload.get(f"{side}_network_fee_raw"))
+        priority = _whole(payload.get(f"{side}_priority_fee_raw"))
+        jito = _whole(payload.get(f"{side}_jito_tip_raw"))
+        if None in (signature, priority, jito) \
+                or min(signature, priority, jito) < 0:
+            return None
+        legs.append((signature, priority, jito))
+    from .all_in_cost_model import (
+        DECLARED_FAILURE_PRIOR, AttemptCostError,
+        ex_ante_failure_cost_lamports,
+    )
+    failure_lamports = 0
+    for signature, priority, _jito in legs:
+        try:
+            failure_lamports += ex_ante_failure_cost_lamports(
+                signature_fee_lamports=signature,
+                priority_fee_lamports=priority,
+                prior=DECLARED_FAILURE_PRIOR)
+        except AttemptCostError:
+            return None
+    chain_total = sum(sum(leg) for leg in legs)
+    route_loss = max(0.0, 1.0 - sell_net / quote_input)
+    cost = (route_loss + chain_total / quote_input
+            + failure_lamports / quote_input + SLIPPAGE_RESERVE_FRACTION)
+    return cost if math.isfinite(cost) and cost >= 0 else None
+
+
+def pumpswap_execution_data(row, *, now: datetime, quorum_fields: dict) -> dict | None:
+    """Typed execution component data from a persisted PumpSwap quote row."""
+    record = _record(row)
+    if not record:
+        return None
+    pool_address = record.get("pool_address")
+    if not isinstance(pool_address, str) or not pool_address:
+        return None
+    slot = _whole(record.get("slot"))
+    if slot is None or slot <= 0:
+        return None
+    age_ms = curve_quote_age_ms(record, now=now)
+    if age_ms is None or age_ms > CURVE_QUOTE_MAX_AGE_MS:
+        return None
+    payload = _validated_pumpswap_quote(record)
+    if payload is None:
+        return None
+    buy_impact = _finite(payload.get("buy_impact_pct_gross"))
+    sell_impact = _finite(payload.get("sell_impact_pct_gross"))
+    if buy_impact is None or sell_impact is None:
+        return None
+    if not (0.0 <= buy_impact <= 100.0 and 0.0 <= sell_impact <= 100.0):
+        return None
+    cost = pumpswap_round_trip_cost_fraction(payload)
+    if cost is None:
+        return None
+    quote_input = _whole(payload["quote_input_raw"])
+    sell_net = _whole(payload["sell_quote_net_raw"])
+    data = dict(quorum_fields)
+    data["round_trip_cost_fraction"] = cost
+    data.update({
+        "venue": VENUE_PUMPSWAP,
+        "quote_provider": PUMPSWAP_QUOTE_SOURCE,
+        "quote_age_ms": age_ms,
+        "quote_size_sol": str(Decimal(quote_input) / Decimal(1_000_000_000)),
+        "quote_size_lamports": quote_input,
+        "pool_address": pool_address,
+        "pool_slot": slot,
+        "base_reserve_raw": str(_whole(payload["base_reserve_raw"])),
+        "quote_vault_raw": str(_whole(payload["quote_vault_raw"])),
+        "virtual_quote_reserves_raw": str(
+            _whole(payload["virtual_quote_reserves_raw"])),
+        "protocol_fees_raw": str(_whole(payload["protocol_fees_raw"])),
+        "creator_fees_raw": str(_whole(payload["creator_fees_raw"])),
+        "effective_quote_reserves_raw": str(
+            _whole(payload["effective_quote_reserves_raw"])),
+        "real_quote_reserves_raw": str(
+            _whole(payload["real_quote_reserves_raw"])),
+        "boost_sigma_raw": str(_whole(payload["boost_sigma_raw"])),
+        "buy_out_amount_raw": str(_whole(payload["base_received_raw"])),
+        "buy_router": VENUE_PUMPSWAP,
+        "buy_route_labels": ["PumpSwap"],
+        "buy_price_impact_pct": str(buy_impact),
+        "sell_out_amount_lamports": str(sell_net),
+        "sell_router": VENUE_PUMPSWAP,
+        "sell_route_labels": ["PumpSwap"],
+        "sell_price_impact_pct": str(sell_impact),
+        "round_trip_route_return_pct": str(
+            (Decimal(sell_net) / Decimal(quote_input) - 1) * Decimal(100)),
+        "quote_only": True,
+        "transaction_built": False,
+        "simulated": False,
+        "signature_fee_lamports": (
+            _whole(payload["buy_network_fee_raw"])
+            + _whole(payload["sell_network_fee_raw"])),
+        "priority_fee_estimate_lamports": (
+            _whole(payload["buy_priority_fee_raw"])
+            + _whole(payload["sell_priority_fee_raw"])),
+        "rent_and_ata_cost_lamports": (
+            _whole(payload["buy_rent_deposit_raw"])
+            + _whole(payload["sell_rent_deposit_raw"])),
+        "network_fee_total_lamports": sum(
+            _whole(payload[f"{side}_{kind}_fee_raw"])
+            for side in ("buy", "sell")
+            for kind in ("network", "priority")
+        ) + _whole(payload["buy_jito_tip_raw"])
+        + _whole(payload["sell_jito_tip_raw"]),
+        "network_fees_complete": True,
+        "buy_network_fees": {
+            "signature_fee_lamports": _whole(payload["buy_network_fee_raw"]),
+            "priority_fee_lamports": _whole(payload["buy_priority_fee_raw"]),
+            "rent_fee_lamports": _whole(payload["buy_rent_deposit_raw"]),
+            "jito_tip_lamports": _whole(payload["buy_jito_tip_raw"]),
+            "jito_policy": "not_routed_in_paper",
+        },
+        "sell_network_fees": {
+            "signature_fee_lamports": _whole(payload["sell_network_fee_raw"]),
+            "priority_fee_lamports": _whole(payload["sell_priority_fee_raw"]),
+            "rent_fee_lamports": _whole(payload["sell_rent_deposit_raw"]),
+            "jito_tip_lamports": _whole(payload["sell_jito_tip_raw"]),
+            "jito_policy": "not_routed_in_paper",
+        },
+        "transfer_fee_complete": True,
+        "execution_ready": False,
+        "missing": ["transaction_simulation", "landing_confirmation"],
+        "scope": "pumpswap_dual_rpc_net_quote_not_simulated_or_fill_guarantee",
+    })
+    return data
+
+
+def pumpswap_sell_depth_ratio(row, position_lamports: int) -> float | None:
+    """Executable sell depth from the quorum pool reserves.
+
+    Same definition as the Jupiter ladder and curve depth: largest of
+    1x/2x/3x/5x whose sell gross impact stays inside the 2 pp cap, at
+    least two sizes quotable, never larger than a size actually
+    quoted. Each size is the venue's own round-trip math over the
+    persisted reserves, including the real-reserve payout check: a
+    size whose sell cannot be paid from real reserves is not quotable,
+    so boost sigma never inflates depth.
+    """
+    record = _record(row)
+    if not record:
+        return None
+    if (isinstance(position_lamports, bool)
+            or not isinstance(position_lamports, int)
+            or position_lamports <= 0):
+        return None
+    payload = _validated_pumpswap_quote(record)
+    if payload is None:
+        return None
+    stub = _pumpswap_snapshot_stub(payload)
+    if stub is None:
+        return None
+    from .pumpswap_quotes import PumpSwapQuoteError, quote_pumpswap_round_trip
+    quotable = []
+    passed = []
+    for multiple in DEPTH_MULTIPLES:
+        try:
+            quote = quote_pumpswap_round_trip(
+                stub, position_lamports * multiple)
+        except (PumpSwapQuoteError, ValueError, AttributeError):
+            continue
+        quotable.append(multiple)
+        impact = _finite(quote.sell_impact_pct_gross)
+        if impact is not None and Decimal(str(impact)) <= MAX_ROUTE_IMPACT_PCT:
+            passed.append(multiple)
+    if len(quotable) < MIN_SUCCESSFUL_SIZES:
+        return None
+    if not passed:
+        return 0.0
+    return float(max(passed))
+
+
+def select_valid_pumpswap_quote(rows, *, now: datetime, quorum_fields: dict):
+    """First (newest) PumpSwap row passing full validation, or (None, None)."""
+    for row in rows or []:
+        data = pumpswap_execution_data(
+            row, now=now, quorum_fields=quorum_fields)
         if data is not None:
             return row, data
     return None, None
