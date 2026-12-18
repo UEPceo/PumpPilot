@@ -1087,3 +1087,28 @@ def test_related_sold_bound_without_holders_and_curve_settlement_excluded(comple
                ]}
     fields = compute_strategy_evidence(settled)
     assert fields["creator_funding_cluster_detected"] is False
+
+
+def test_census_accounted_replaces_residual_bound_only():
+    provider = [{"owner": f"a{i}", "amount_raw": "10000"} for i in range(20)]
+    fields = compute_strategy_evidence({
+        "supply_raw": "1000000",
+        "holder_supply_raw": "1000000",
+        "holder_accounts": provider,
+        "holder_accounts_by_provider": [provider, provider],
+        "holder_census_accounted_raw": "900000",
+    })
+    # Top-N unchanged (exact largest sample); residual bound drops
+    # from 80% to the census-proven 10% unseen supply.
+    assert fields["top10_holder_pct"] == 10.0
+    assert fields["holder_top20_accounted_pct"] == 90.0
+    assert fields["related_wallet_residual_bound_pct"] == 10.0
+    # Census above supply is invalid evidence, bound stays top-20.
+    bad = compute_strategy_evidence({
+        "supply_raw": "1000000",
+        "holder_supply_raw": "1000000",
+        "holder_accounts": provider,
+        "holder_accounts_by_provider": [provider, provider],
+        "holder_census_accounted_raw": "1000001",
+    })
+    assert bad["related_wallet_residual_bound_pct"] == 80.0

@@ -44,6 +44,20 @@ HOLDER_METHOD_COSTS = {
     # internal units (1 per call) with a prudent self-imposed cap.
     "orbitflare": {"getTokenLargestAccounts": 1, "getMultipleAccounts": 1},
 }
+# Census (operator decision 2026-12-18): one getProgramAccounts per
+# provider, hot set only, only when top-20 accounted <=75% of supply.
+# Alchemy getProgramAccounts 20 CU; OrbitFlare/Helius/SolanaTracker
+# 1 unit/credit; Ankr 500. At 2 hot mints per ~80 s cycle worst case
+# that is ~65k censuses/month/provider: Alchemy +1.3M CU (inside the
+# 3M holders cap and 5M shared), OrbitFlare +65k units (cap 400k).
+HOLDER_CENSUS_COSTS = {
+    "alchemy": {"getProgramAccounts": 20},
+    "helius": {"getProgramAccounts": 1},
+    "ankr": {"getProgramAccounts": 500},
+    "solanatracker": {"getProgramAccounts": 1},
+    "orbitflare": {"getProgramAccounts": 1},
+}
+HOLDER_CENSUS_ACCOUNT_CAP = 20000
 HOLDER_CAP_ENV = {
     "alchemy": ("HOLDERS_ALCHEMY_MONTHLY_CU_CAP", 3_000_000),
     "helius": ("HOLDERS_HELIUS_MONTHLY_CREDIT_CAP", 200_000),
@@ -486,7 +500,8 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
     }
 
 
-async def _charge_holder_budget(pool, provider: HolderProvider) -> bool:
+async def _charge_holder_budget(pool, provider: HolderProvider,
+                                methods: dict | None = None) -> bool:
     """Charge one sample (both methods) against the monthly cap.
 
     The charge is recorded before the calls, so attempted usage is what
@@ -497,7 +512,8 @@ async def _charge_holder_budget(pool, provider: HolderProvider) -> bool:
     provider-C meter. Returns False (named gap) when a cap would break.
     """
     cap = holder_monthly_cap(provider.kind)
-    cost = holder_sample_cost(provider.kind)
+    methods = methods or HOLDER_METHOD_COSTS[provider.kind]
+    cost = sum(methods.values())
     month = datetime.now(timezone.utc).strftime("%Y-%m")
     async with pool.acquire() as conn:
         used = await conn.fetchval(
@@ -521,9 +537,9 @@ async def _charge_holder_budget(pool, provider: HolderProvider) -> bool:
                     provider.provider_id, used, cap,
                 )
                 return False
-            for method, method_cost in HOLDER_METHOD_COSTS["alchemy"].items():
+            for method, method_cost in methods.items():
                 await record_tiebreaker_cu(method, method_cost)
-        for method, method_cost in HOLDER_METHOD_COSTS[provider.kind].items():
+        for method, method_cost in methods.items():
             await conn.execute(
                 """INSERT INTO collector_holder_provider_usage
                      (usage_day, provider_id, method, units_spent, call_count, updated_at)
@@ -548,6 +564,141 @@ async def _charge_holder_budget(pool, provider: HolderProvider) -> bool:
     )
     return True
 
+
+async def fetch_holder_census(session, provider, mint: str, owner_program: str,
+                              supply_raw: str) -> dict:
+    """Enumerate the mint's token accounts on one provider.
+
+    dataSlice keeps only mint+owner+amount (72 bytes/account) so a
+    dispersed mint stays a bounded response; accounts beyond the cap
+    fail closed instead of silently truncating the accounted supply.
+    """
+    result = await _rpc(session, provider, "getProgramAccounts", [
+        owner_program,
+        {"encoding": "base64", "commitment": "confirmed", "withContext": True,
+         "dataSlice": {"offset": 0, "length": 72},
+         "filters": [{"memcmp": {"offset": 0, "bytes": mint}}]},
+    ])
+    slot = result["context"].get("slot")
+    values = result.get("value")
+    if not isinstance(slot, int) or not isinstance(values, list):
+        raise HolderSampleError("census_unavailable")
+    if len(values) > HOLDER_CENSUS_ACCOUNT_CAP:
+        raise HolderSampleError("census_account_cap_exceeded")
+    supply = int(supply_raw)
+    accounted = 0
+    seen = set()
+    for item in values:
+        if not isinstance(item, dict) or not isinstance(item.get("pubkey"), str):
+            raise HolderSampleError("census_invalid_item")
+        if item["pubkey"] in seen:
+            raise HolderSampleError("census_duplicate_account")
+        seen.add(item["pubkey"])
+        account = item.get("account") or {}
+        if account.get("owner") != owner_program:
+            raise HolderSampleError("census_owner_program_mismatch")
+        encoded = account.get("data")
+        if not isinstance(encoded, list) or len(encoded) < 2 or encoded[1] != "base64":
+            raise HolderSampleError("census_unexpected_encoding")
+        raw = base64.b64decode(encoded[0], validate=True)
+        if len(raw) < 72 or raw[0:32] != _b58decode(mint):
+            raise HolderSampleError("census_mint_mismatch")
+        accounted += int.from_bytes(raw[64:72], "little")
+    if accounted > supply:
+        raise HolderSampleError("census_accounted_exceeds_supply")
+    return {
+        "provider_id": provider.provider_id, "mint": mint, "slot": slot,
+        "observed_at": datetime.now(timezone.utc),
+        "accounted_raw": str(accounted), "account_count": len(values),
+        "supply_raw": str(supply),
+    }
+
+
+def census_agreement(first: dict, second: dict) -> dict:
+    """Dual census agreement: same supply, slot spread <=32, accounted
+    share within 0.50pp. Reported accounted is the smaller (bound
+    stays conservative)."""
+    slot_spread = abs(int(first["slot"]) - int(second["slot"]))
+    supply = int(first["supply_raw"])
+    reasons = []
+    if str(first.get("supply_raw")) != str(second.get("supply_raw")):
+        reasons.append("supply")
+    if slot_spread > HOLDER_SLOT_SPREAD_MAX:
+        reasons.append("slot_spread")
+    pcts = [Decimal(int(x["accounted_raw"])) * 100 / Decimal(supply)
+            for x in (first, second)] if supply > 0 else []
+    if len(pcts) != 2 or abs(pcts[0] - pcts[1]) > HOLDER_TOP10_TOLERANCE_PCT:
+        reasons.append("accounted_tolerance")
+    agreement = not reasons
+    return {
+        "agreement": agreement,
+        "reason": None if agreement else "census_dual_disagreement:" + ",".join(reasons),
+        "slot_spread": slot_spread,
+        "accounted_raw": str(min(int(first["accounted_raw"]),
+                                 int(second["accounted_raw"]))) if agreement else None,
+        "accounted_pct": str(min(pcts).quantize(Decimal("0.0001"))) if agreement else None,
+    }
+
+
+async def _persist_holder_census(pool, census: dict, status: str,
+                                 reason: str | None) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE collector_holder_sample_observations
+               SET census_accounted_raw=$3::numeric,census_account_count=$4,
+                   census_slot=$5,census_observed_at=$6,census_status=$7,
+                   census_reason=$8
+               WHERE mint=$1 AND provider_id=$2""",
+            census["mint"], census["provider_id"],
+            census.get("accounted_raw"), census.get("account_count"),
+            census.get("slot"), census.get("observed_at"), status, reason,
+        )
+
+
+async def _observe_holder_census(pool, session, providers, mint, owner_program,
+                                 supply_raw, sample_accounts) -> dict:
+    """Census only when the top-20 bound cannot pass (accounted <=75%).
+
+    Charged before calling, both providers or neither; any failure
+    keeps the top-20 bound intact with a named reason.
+    """
+    supply = int(supply_raw)
+    top20 = sum(int(a["amount_raw"]) for a in sample_accounts)
+    if supply <= 0 or top20 * 4 > supply * 3:
+        return {"status": "not_needed_top20_accounted_above_75"}
+    for provider in providers:
+        if not await _charge_holder_budget(
+                pool, provider, HOLDER_CENSUS_COSTS[provider.kind]):
+            return {"status": "failed",
+                    "reason": f"census_monthly_cap_exhausted:{provider.kind}"}
+    results = await asyncio.gather(
+        *(fetch_holder_census(session, p, mint, owner_program, supply_raw)
+          for p in providers), return_exceptions=True)
+    censuses, failures = [], []
+    for provider, result in zip(providers, results):
+        if isinstance(result, Exception):
+            failures.append({"provider_id": provider.provider_id,
+                             "reason": _safe_failure_reason(result)})
+        else:
+            censuses.append(result)
+    if len(censuses) != 2:
+        reason = failures[0]["reason"] if failures else "census_partial"
+        LOG.warning("holders_census_failed mint=%s failures=%s", mint[:10], failures)
+        return {"status": "failed", "reason": reason, "failure_reasons": failures}
+    verdict = census_agreement(censuses[0], censuses[1])
+    fresh = all(0 <= (datetime.now(timezone.utc) - c["observed_at"]).total_seconds() <= 120
+                for c in censuses)
+    status = "available" if verdict["agreement"] and fresh else "failed"
+    reason = verdict["reason"] or (None if fresh else "census_stale")
+    for census in censuses:
+        await _persist_holder_census(pool, census, status, reason)
+    LOG.info(
+        "holders_census mint=%s status=%s accounted_pct=%s accounts=%s slot_spread=%s reason=%s",
+        mint[:10], status, verdict["accounted_pct"],
+        [c["account_count"] for c in censuses], verdict["slot_spread"], reason,
+    )
+    return {"status": status, "reason": reason, **verdict,
+            "account_counts": [c["account_count"] for c in censuses]}
 
 async def observe_holder_sample_external(pool, session, mint: str,
                                          owner_program: str, supply_raw: str) -> dict:
@@ -602,6 +753,11 @@ async def observe_holder_sample_external(pool, session, mint: str,
     result = await observe_holder_sample_with_quorum(
         pool, session, providers, mint, owner_program, supply_raw,
     )
+    if result.get("status") == "available":
+        result["census"] = await _observe_holder_census(
+            pool, session, providers, mint, owner_program, supply_raw,
+            result.get("accounts") or [],
+        )
     if result.get("status") == "available":
         _HOLDER_MINT_BACKOFF_UNTIL.pop(mint, None)
         _HOLDER_MINT_BACKOFF_FAILURES.pop(mint, None)

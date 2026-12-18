@@ -2039,7 +2039,9 @@ async def _internal_json_body(
         await authenticate_internal_paper(request, raw)
     try:
         value = json.loads(raw)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError) as exc:
+        LOG.warning("internal_json_rejected path=%s bytes=%s error=%s",
+                    request.path, len(raw), type(exc).__name__)
         raise web.HTTPBadRequest(text="invalid internal paper JSON")
     if not isinstance(value, dict):
         raise web.HTTPBadRequest(text="internal paper body must be an object")
@@ -2147,6 +2149,8 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
     required = {"account_id", "observation_id", "mint", "decision", "evidence",
                 "engine_version", "observed_at_ms"}
     if set(body) != required:
+        LOG.warning("strategy_observation_rejected mint=%s reason=fields keys=%s",
+                    str(body.get("mint"))[:10], sorted(body))
         raise web.HTTPBadRequest(text="invalid_strategy_observation_fields")
     try:
         account_id = uuid.UUID(body["account_id"])
@@ -4146,13 +4150,19 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
                       latest.supply_raw,latest.account_count,latest.top10_account_balance_pct,
                       latest.mapped_owner_count,latest.mapped_account_count,
-                      latest.owner_mapping_coverage_pct,latest.accounts
+                      latest.owner_mapping_coverage_pct,latest.accounts,
+                      latest.census_accounted_raw,latest.census_account_count,
+                      latest.census_slot,latest.census_observed_at,
+                      latest.census_status,latest.census_reason
                FROM unnest($2::text[]) AS wanted(provider_id)
                JOIN LATERAL (
                  SELECT provider_id,slot,observed_at,owner_program,supply_raw::text AS supply_raw,
                         account_count,top10_account_balance_pct::text AS top10_account_balance_pct,
                         mapped_owner_count,mapped_account_count,
-                        owner_mapping_coverage_pct::text AS owner_mapping_coverage_pct,accounts
+                        owner_mapping_coverage_pct::text AS owner_mapping_coverage_pct,accounts,
+                        census_accounted_raw::text AS census_accounted_raw,
+                        census_account_count,census_slot,census_observed_at,
+                        census_status,census_reason
                  FROM collector_holder_sample_observations
                  WHERE mint=$1 AND provider_id=wanted.provider_id
                  ORDER BY observed_at DESC LIMIT 1
@@ -4423,8 +4433,34 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                     len(_json_value(first_holder["accounts"]) or []),
                     len(_json_value(second_holder["accounts"]) or [])],
             }
+            census_rows = [first_holder, second_holder]
+            census_ok = all(
+                row.get("census_status") == "available"
+                and row.get("census_accounted_raw") is not None
+                and row.get("census_observed_at") is not None
+                and 0 <= (now - row["census_observed_at"]).total_seconds() <= 120
+                for row in census_rows)
+            census_accounted = None
+            if census_ok:
+                census_accounted = str(min(
+                    int(row["census_accounted_raw"]) for row in census_rows))
+                holder_data["census"] = {
+                    "status": "available",
+                    "accounted_raw": census_accounted,
+                    "account_counts": [row.get("census_account_count")
+                                       for row in census_rows],
+                    "slot_spread": abs(int(first_holder["census_slot"])
+                                       - int(second_holder["census_slot"])),
+                }
+            elif any(row.get("census_status") for row in census_rows):
+                holder_data["census"] = {
+                    "status": "failed",
+                    "reason": next((row.get("census_reason") for row in census_rows
+                                    if row.get("census_reason")), "census_unavailable"),
+                }
             holder_data_raw = {
                 **holder_data,
+                "census_accounted_raw": census_accounted,
                 "accounts": first_holder["accounts"],
                 "accounts_by_provider": [
                     first_holder["accounts"], second_holder["accounts"]],

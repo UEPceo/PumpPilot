@@ -164,3 +164,21 @@ SOLANA_PROVIDER_D_HTTP=<endpoint dashboard con license key>
 Verificación: `holders_usage provider=orbitflare kind=orbitflare
 sample_cost=2 ... cap=400000`, `holders_dual_agreement` y
 `hot_evidence_gaps` sin `token_snapshot.top10_holder_pct`.
+
+## Censo dual solo-hot (decisión del operador 2026-12-18)
+
+Si la muestra top-20 contabiliza ≤75 % del supply, el bound related
+bloquea por aritmética aunque lo observado sea 0 %. Solo para el set
+hot (≤2 mints) y solo en ese caso, ambos proveedores enumeran las
+cuentas del mint (`getProgramAccounts`, memcmp en mint, dataSlice
+72 B) y el supply contabilizado se registra por proveedor
+(migración 112). Acuerdo dual: mismo supply, spread ≤32 slots,
+accounted dentro de 0,50 pp, frescura ≤120 s; se reporta el menor.
+Sin acuerdo o sin cuota, bound top-20 intacto, fail-closed.
+
+Coste por censo: Alchemy 20 CU, OrbitFlare 1 unidad, cargado antes
+de llamar contra los caps existentes. Peor caso cadencia plena
+~65k censos/mes/proveedor: Alchemy +1,3M CU (cap holders 3M, dentro
+del compartido 5M), OrbitFlare +65k (cap 400k). Verificación:
+`holders_census mint=... status=available accounted_pct=...` y
+`hot_evidence_gaps` con `related_bound_pct` ya no ~98 % en dispersos.

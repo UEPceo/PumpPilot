@@ -873,6 +873,17 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         if supply is None and holder_supply is not None and concentration:
             evidence = {**evidence, "supply_raw": holder_supply}
             supply = holder_supply
+    # Dual census (2026-12-18): accounted supply proven by both
+    # providers enumerating the mint's token accounts replaces the
+    # top-20 accounted total for the residual bound only; top1/5/10
+    # still come from the exact largest sample. Unproven/absent
+    # census keeps the top-20 bound, fail-closed.
+    census_accounted = _whole(evidence.get("holder_census_accounted_raw"))
+    if (concentration is not None and census_accounted is not None
+            and (supply or holder_supply) and 0 < census_accounted <= (supply or holder_supply)
+            and census_accounted > concentration.get("accounted_raw", 0)):
+        concentration = {**concentration, "accounted_raw": census_accounted,
+                         "census_accounted_raw": census_accounted}
     controls = evidence.get("mint_controls") if isinstance(evidence.get("mint_controls"), dict) else None
     sold_60, pct_60 = _creator_sold(evidence, WINDOW_60S_MS)
     _sold_5, pct_5 = _creator_sold(evidence, WINDOW_5M_MS)
@@ -1643,6 +1654,7 @@ def build_evidence_input(
     holder_accounts = None
     holder_accounts_by_provider = None
     holder_supply = None
+    holder_census_accounted = None
     if isinstance(holder_data, dict):
         def _accounts_list(value):
             if isinstance(value, str):
@@ -1659,6 +1671,7 @@ def build_evidence_input(
             if all(item is not None for item in parsed):
                 holder_accounts_by_provider = parsed
         holder_supply = holder_data.get("supply_raw")
+        holder_census_accounted = holder_data.get("census_accounted_raw")
     supply = None
     controls = None
     if authority_quorum and authority_rows:
@@ -1729,6 +1742,7 @@ def build_evidence_input(
         "holder_supply_raw": holder_supply,
         "holder_accounts": holder_accounts,
         "holder_accounts_by_provider": holder_accounts_by_provider,
+        "holder_census_accounted_raw": holder_census_accounted,
         "mint_controls": controls,
         "prior_count": fetched.get("prior_count"),
         "prior_60m_complete": fetched.get("prior_60m_complete"),
