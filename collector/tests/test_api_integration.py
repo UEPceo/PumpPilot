@@ -592,6 +592,12 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(feed_by_id["integration-provider"]["decoded_events_5m"], 1)
         self.assertGreaterEqual(result["provider_agreement"]["dual_provider_event_keys"], 1)
         self.assertIn(result["provider_agreement"]["status"], {"partial", "quorum"})
+        observability = result["audit_observability"]
+        self.assertEqual(observability["status"], "reported")
+        self.assertIn("venues", observability["venue_coverage"])
+        self.assertIn("event_to_quote", observability["stage_latency"]["segments"])
+        self.assertEqual(observability["database_slo"]["status"], "reported")
+        self.assertIsNotNone(observability["database_slo"]["temp_bytes"])
 
     async def test_strategy_telemetry_exposes_paper_account_snapshot(self):
         _, paired = await self.pair_device()

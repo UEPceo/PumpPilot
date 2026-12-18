@@ -7,6 +7,8 @@ import pytest
 from collector.closed_trade_walk_forward import (
     analyze,
     build_report,
+    graduation_verdict,
+    max_drawdown_fraction,
     normalize_ledger_row,
     main,
 )
@@ -27,10 +29,10 @@ def ledger_row(index, *, status="closed", buy="100", sell="100", net="0.10"):
         "outcome_closed_at": closed if status == "closed" else None,
         "source": "reconciled_paper_fill_ledger" if status == "closed" else None,
         "scored_net_return_fraction": net if status == "closed" else None,
-        "scored_net_pnl_sol": "0.5" if status == "closed" else "0",
-        "scored_entry_notional_sol": str(0.5 / float(net)) if status == "closed" else "0",
-        "fills_net_pnl_sol": "0.5" if status == "closed" else "0",
-        "position_net_pnl_sol": "0.5" if status == "closed" else "0",
+        "scored_net_pnl_sol": str(0.5 if float(net) >= 0 else -0.5) if status == "closed" else "0",
+        "scored_entry_notional_sol": str(abs(0.5 / float(net))) if status == "closed" else "0",
+        "fills_net_pnl_sol": str(0.5 if float(net) >= 0 else -0.5) if status == "closed" else "0",
+        "position_net_pnl_sol": str(0.5 if float(net) >= 0 else -0.5) if status == "closed" else "0",
         "buy_qty": buy,
         "sell_qty": sell,
         "fill_count": 2,
@@ -135,3 +137,80 @@ def test_candidate_cohort_reports_failed_launches_and_unsellable_without_return_
     assert cohort["candidate_entry_authorized"] == 0
     assert report["oos_selected_closed_trades"] == 0
     json.dumps(report, allow_nan=False)
+
+
+def _normalized_series(nets):
+    rows = []
+    for index, net in enumerate(nets):
+        row, reason = normalize_ledger_row(ledger_row(index, net=str(net)))
+        assert reason is None
+        rows.append(row)
+    return rows
+
+
+def test_max_drawdown_compounds_chronological_equity():
+    # 1.0 -> 1.2 -> 0.96 -> 1.056: peak 1.2, trough 0.96 => DD 20%.
+    assert abs(max_drawdown_fraction([0.20, -0.20, 0.10]) - 0.20) < 1e-12
+    # Order matters: same returns reordered give a different drawdown.
+    assert abs(max_drawdown_fraction([-0.20, 0.20, 0.10]) - 0.20) < 1e-12
+    assert max_drawdown_fraction([0.01, 0.02]) == 0.0
+    assert max_drawdown_fraction([]) is None
+    # A wipeout stays wiped; later gains cannot resurrect zero equity.
+    assert max_drawdown_fraction([0.50, -1.0, 5.0]) == 1.0
+
+
+def test_graduation_verdict_names_every_failed_gate():
+    verdict = graduation_verdict({
+        "n": 299, "profit_factor": 1.20, "profit_factor_infinite": False,
+        "max_drawdown_fraction": 0.20, "hac_lcb95": -0.001,
+    })
+    assert verdict["passed"] is False
+    assert verdict["failures"] == [
+        "insufficient_oos_closed_trades",
+        "profit_factor_below_1_35",
+        "max_drawdown_above_15pct",
+        "hac_lcb95_not_positive",
+    ]
+    # Uncomputable metrics fail closed by name, never pass silently.
+    verdict = graduation_verdict({"n": 300})
+    assert verdict["passed"] is False
+    assert "profit_factor_unavailable" in verdict["failures"]
+    assert "max_drawdown_unavailable" in verdict["failures"]
+    assert "hac_lcb95_unavailable" in verdict["failures"]
+
+
+def test_graduation_passes_only_when_all_gates_met():
+    verdict = graduation_verdict({
+        "n": 300, "profit_factor": 1.35, "profit_factor_infinite": False,
+        "max_drawdown_fraction": 0.15, "hac_lcb95": 0.0001,
+    })
+    assert verdict["passed"] is True
+    assert verdict["failures"] == []
+    # Zero losing OOS trades: PF infinite satisfies the finite PF gate.
+    verdict = graduation_verdict({
+        "n": 300, "profit_factor": None, "profit_factor_infinite": True,
+        "max_drawdown_fraction": 0.0, "hac_lcb95": 0.01,
+    })
+    assert verdict["passed"] is True
+
+
+def test_reported_status_requires_graduation_not_just_sample_size():
+    # 600 trades -> 300 OOS, but alternating wins/losses keep PF ~1 and
+    # HAC LCB negative: sample size alone must not report edge.
+    nets = [0.05 if i % 2 == 0 else -0.05 for i in range(600)]
+    # Training buckets need mean>0 and HAC>0 to be selected; use a series
+    # whose training half is positive and OOS half is not.
+    nets = [0.09 + ((i * 37) % 101) * 0.0002 for i in range(300)] + \
+           [0.04 if i % 2 == 0 else -0.04 for i in range(300)]
+    report = analyze(_normalized_series(nets))
+    assert report["oos_selected_closed_trades"] == 300
+    assert report["graduation"]["passed"] is False
+    assert report["status"] == "failed"
+    assert report["graduation"]["failures"]
+    json.dumps(report, allow_nan=False)
+
+
+def test_insufficient_sample_stays_insufficient_data_with_named_failures():
+    report = analyze(_normalized_series([0.10] * 10))
+    assert report["status"] == "insufficient_data"
+    assert "insufficient_oos_closed_trades" in report["graduation"]["failures"]

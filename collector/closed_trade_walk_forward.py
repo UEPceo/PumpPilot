@@ -21,6 +21,12 @@ from collector.portfolio_allocation import _lcb95, _profit_factor
 
 MIN_TRAINING_PER_BUCKET = 30
 MIN_OOS_CLOSED_TRADES = 300
+# Graduation gates (ChatGPT audit 2026-12-19 §6). Acceptance criteria only:
+# meeting them is research evidence, never LIVE authorization. Fail-closed:
+# a missing/uncomputable metric fails its gate by name, never passes silently.
+GRADUATION_MIN_PROFIT_FACTOR = 1.35
+GRADUATION_MAX_DRAWDOWN_FRACTION = 0.15
+GRADUATION_MIN_HAC_LCB95 = 0.0
 MAX_ROWS = 1_000_000
 FOLD_FRACTIONS = ((0.50, 0.65), (0.65, 0.80), (0.80, 1.00))
 
@@ -141,11 +147,39 @@ def normalize_ledger_row(row):
     }, None
 
 
+def max_drawdown_fraction(values):
+    """Max peak-to-trough drawdown of chronological compounded equity.
+
+    ``values`` must already be in chronological (closed_at) order; each is a
+    net return fraction applied multiplicatively to a unit equity curve.
+    A return <= -1 wipes the curve out (drawdown 1.0) and it stays wiped:
+    later returns cannot resurrect equity that no longer exists.
+    Returns None for an empty series (unknown, never a fabricated zero).
+    """
+    if not values:
+        return None
+    equity = 1.0
+    peak = 1.0
+    worst = 0.0
+    for value in values:
+        if not math.isfinite(value):
+            return None
+        equity *= max(0.0, 1.0 + value)
+        peak = max(peak, equity)
+        if peak > 0:
+            worst = max(worst, 1.0 - equity / peak)
+    return worst
+
+
 def _metrics(values):
     if not values:
         return {"n": 0, "mean_net_return": None, "hac_lcb95": None,
-                "win_rate": None, "profit_factor": None}
+                "win_rate": None, "profit_factor": None,
+                "max_drawdown_fraction": None, "final_equity_multiple": None}
     profit_factor = _profit_factor(values)
+    equity = 1.0
+    for value in values:
+        equity *= max(0.0, 1.0 + value)
     return {
         "n": len(values),
         "mean_net_return": mean(values),
@@ -153,6 +187,62 @@ def _metrics(values):
         "win_rate": sum(value > 0 for value in values) / len(values),
         "profit_factor": profit_factor if math.isfinite(profit_factor) else None,
         "profit_factor_infinite": not math.isfinite(profit_factor),
+        "max_drawdown_fraction": max_drawdown_fraction(values),
+        "final_equity_multiple": equity,
+    }
+
+
+def graduation_verdict(metrics):
+    """Fail-closed graduation verdict over pooled selected OOS metrics.
+
+    Gates: n>=300 reconciled closed OOS trades, net profit factor >=1.35,
+    compounded-equity max drawdown <=15%, HAC LCB95 > 0. Every unmet or
+    uncomputable gate is named in ``failures``; ``passed`` is True only
+    when the list is empty. An infinite profit factor (zero losing trades
+    in the OOS series) satisfies the PF gate and is flagged as such.
+    """
+    failures = []
+    n = metrics.get("n") or 0
+    if n < MIN_OOS_CLOSED_TRADES:
+        failures.append("insufficient_oos_closed_trades")
+    profit_factor = metrics.get("profit_factor")
+    if metrics.get("profit_factor_infinite"):
+        pass  # no losing OOS trade: PF is unbounded, above any finite gate
+    elif profit_factor is None or not math.isfinite(profit_factor):
+        failures.append("profit_factor_unavailable")
+    elif profit_factor < GRADUATION_MIN_PROFIT_FACTOR:
+        failures.append("profit_factor_below_1_35")
+    drawdown = metrics.get("max_drawdown_fraction")
+    if drawdown is None or not math.isfinite(drawdown):
+        failures.append("max_drawdown_unavailable")
+    elif drawdown > GRADUATION_MAX_DRAWDOWN_FRACTION:
+        failures.append("max_drawdown_above_15pct")
+    hac = metrics.get("hac_lcb95")
+    if hac is None or not math.isfinite(hac):
+        failures.append("hac_lcb95_unavailable")
+    elif hac <= GRADUATION_MIN_HAC_LCB95:
+        failures.append("hac_lcb95_not_positive")
+    return {
+        "passed": not failures,
+        "failures": failures,
+        "thresholds": {
+            "min_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
+            "min_profit_factor": GRADUATION_MIN_PROFIT_FACTOR,
+            "max_drawdown_fraction": GRADUATION_MAX_DRAWDOWN_FRACTION,
+            "hac_lcb95_must_exceed": GRADUATION_MIN_HAC_LCB95,
+        },
+        "observed": {
+            "oos_closed_trades": n,
+            "profit_factor": profit_factor,
+            "profit_factor_infinite": bool(metrics.get("profit_factor_infinite")),
+            "max_drawdown_fraction": drawdown,
+            "hac_lcb95": hac,
+        },
+        "interpretation": (
+            "Graduation is a research acceptance gate over reconciled PAPER "
+            "OOS closes. Passing it is not LIVE authorization; failing it "
+            "keeps the study unreported as edge evidence."
+        ),
     }
 
 
@@ -243,6 +333,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
             "oos_selected_closed_trades": 0,
             "minimum_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
             "pooled_selected_oos": _metrics([]),
+            "graduation": graduation_verdict(_metrics([])),
             "folds": [], "excluded": dict(excluded or {}),
             "latency_sensitivity": {
                 "status": "not_evaluable",
@@ -288,8 +379,16 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
     # The OOS folds are disjoint by construction; deduplicate defensively by position.
     unique = {row["position_id"]: row for row in all_oos}
     oos_rows = sorted(unique.values(), key=lambda row: (row["closed_at"], row["outcome_id"]))
+    # oos_rows are chronological, so the compounded-equity drawdown inside
+    # _metrics follows real event time, not fold or bucket order.
     metrics = _metrics([row["net_return_fraction"] for row in oos_rows])
-    status = "reported" if metrics["n"] >= MIN_OOS_CLOSED_TRADES else "insufficient_data"
+    graduation = graduation_verdict(metrics)
+    if graduation["passed"]:
+        status = "reported"
+    elif metrics["n"] < MIN_OOS_CLOSED_TRADES:
+        status = "insufficient_data"
+    else:
+        status = "failed"
     return {
         "status": status,
         "method": "expanding_walk_forward_realized_closed_paper_ledger",
@@ -300,6 +399,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
         "oos_selected_closed_trades": metrics["n"],
         "minimum_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
         "pooled_selected_oos": metrics,
+        "graduation": graduation,
         "folds": folds,
         "excluded": dict(excluded or {}),
         "latency_sensitivity": {
