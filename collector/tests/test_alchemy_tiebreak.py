@@ -20,6 +20,21 @@ from collector.alchemy_tiebreak import (
 from collector.rpc_rate_limit import reset_provider_rate_limits_for_tests
 from collector.worker import Provider
 
+# The production Alchemy gate floors pacing at 5 s; tests patch the
+# constant (never env, which cannot lower it) to stay fast.
+_ALCHEMY_PACING_PATCH = None
+
+
+def setUpModule():
+    global _ALCHEMY_PACING_PATCH
+    _ALCHEMY_PACING_PATCH = patch(
+        "collector.rpc_rate_limit.ALCHEMY_MIN_INTERVAL_SECONDS", 0.05)
+    _ALCHEMY_PACING_PATCH.start()
+
+
+def tearDownModule():
+    _ALCHEMY_PACING_PATCH.stop()
+
 C_ENV = {
     "SOLANA_PROVIDER_A_ID": "solana-public",
     "SOLANA_PROVIDER_B_ID": "publicnode",

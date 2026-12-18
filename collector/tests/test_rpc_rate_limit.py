@@ -44,7 +44,8 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             state = _PROVIDER_RATE_STATES["helius"]
             self.assertEqual(delay, 45.0)
             self.assertGreater(state.cooldown_until, asyncio.get_running_loop().time())
-            self.assertEqual(_record_provider_rate_limit("helius", "5"), 30.0)
+            # Second consecutive 429 doubles the shared cooldown.
+            self.assertEqual(_record_provider_rate_limit("helius", "5"), 60.0)
 
     async def test_unknown_url_uses_its_host_as_isolated_provider_key(self):
         self.assertEqual(
@@ -73,12 +74,49 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 provider_id_for_url("https://api.mainnet-beta.solana.com"), "solana-public")
 
     async def test_tiebreaker_url_without_id_falls_back_to_the_suffix(self):
+        # Alchemy hosts canonicalize to the one global gate state even
+        # without a configured id or with a different URL spelling, so
+        # holders/census/tiebreak/witness can never split the rate.
         env = {
             "SOLANA_PROVIDER_C_HTTP": "https://solana-mainnet.g.alchemy.com/v2/key",
         }
         with patch.dict("os.environ", env, clear=True):
             self.assertEqual(
-                provider_id_for_url("https://solana-mainnet.g.alchemy.com/v2/key"), "c")
+                provider_id_for_url("https://solana-mainnet.g.alchemy.com/v2/key"),
+                "alchemy")
+            self.assertEqual(
+                provider_id_for_url(
+                    "https://solana-mainnet.g.alchemy.com/v2/other-key/"),
+                "alchemy")
+
+    def test_alchemy_interval_floor_cannot_be_lowered_by_env(self):
+        env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
+               "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C": "0.05",
+               "SOLANA_PROVIDER_C_ID": "alchemy"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(_minimum_interval_seconds("alchemy"), 5.0)
+            self.assertEqual(
+                _minimum_interval_seconds("solana-mainnet.g.alchemy.com"), 5.0)
+            self.assertEqual(_minimum_interval_seconds("publicnode"), 0.05)
+
+    async def test_alchemy_429_backoff_doubles_and_opens_method_circuit(self):
+        from collector.rpc_rate_limit import provider_method_cooldown_remaining
+        with patch.dict("os.environ",
+                        {"COLLECTOR_RPC_429_COOLDOWN_SECONDS": "60"}, clear=True):
+            self.assertEqual(
+                record_provider_rate_limit("alchemy", method="getProgramAccounts"),
+                60.0)
+            self.assertEqual(
+                record_provider_rate_limit(
+                    "solana-mainnet.g.alchemy.com", method="getProgramAccounts"),
+                120.0)
+            self.assertEqual(list(_PROVIDER_RATE_STATES), ["alchemy"])
+            remaining = provider_method_cooldown_remaining(
+                "alchemy", "getProgramAccounts")
+            self.assertGreater(remaining, 590.0)
+            self.assertLessEqual(remaining, 600.0)
+            self.assertEqual(
+                provider_method_cooldown_remaining("alchemy", "getSlot"), 0.0)
 
     async def test_unknown_priority_is_rejected(self):
         with self.assertRaises(ValueError):

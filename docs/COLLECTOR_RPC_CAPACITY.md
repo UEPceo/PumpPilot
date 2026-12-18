@@ -173,6 +173,19 @@ stays tiebreaker/witness-only inside its measured CU budget
 to the shared interval and must not be used to turn C into a third
 hydration path.
 
+Alchemy global pacing gate (2026-12-18, after the first free-tier
+throughput rate-limit email at ~62k/3M monthly CU — a CU/second
+limit, not the monthly cap; no upgrade): every Alchemy caller
+(holders, census, tiebreak `getTransaction`, witness `getSlot`,
+slot-coverage `getBlock`) shares one canonical limiter state
+regardless of id/host spelling, at most one request per 5 s and at
+most 50 declared CU/s (<=8 CU/s sustained at the dearest 40 CU
+method, far below the 300 CU/s free ceiling; env pacing may only
+slow it further). A 429 doubles the shared cooldown exponentially
+(60 s base, 900 s cap, Retry-After as floor) and opens a per-method
+circuit (300 s doubling to 3600 s) so a rejected method such as
+census `getProgramAccounts` is not retried every hot cycle.
+
 ### Free vs premium settings
 
 | Setting | Free providers (current) | Premium RPC (guide) |

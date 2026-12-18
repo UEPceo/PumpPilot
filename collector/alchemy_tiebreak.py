@@ -272,11 +272,13 @@ async def _fetch_tiebreaker_transaction(
         }],
     }
     try:
-        await wait_for_rpc_url(url, priority=DECODE_PRIORITY, caller="alchemy_tiebreak")
+        await wait_for_rpc_url(url, priority=DECODE_PRIORITY, caller="alchemy_tiebreak",
+                               cu_cost=GET_TRANSACTION_CU, method="getTransaction")
         timeout = aiohttp.ClientTimeout(total=TIEBREAK_REQUEST_TIMEOUT_SECONDS)
         async with session.post(url, json=request, timeout=timeout) as response:
             if response.status == 429:
-                record_rpc_rate_limit(url, response.headers.get("Retry-After"))
+                record_rpc_rate_limit(url, response.headers.get("Retry-After"),
+                                      method="getTransaction")
                 LOG.info(
                     "alchemy_tiebreak_unresolved signature=%s reason=http_429",
                     signature[:10],

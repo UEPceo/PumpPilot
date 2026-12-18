@@ -50,7 +50,8 @@ class SharedRpcLimiterObserverTests(unittest.IsolatedAsyncioTestCase):
              patch("collector.holder_samples.record_provider_rate_limit") as record:
             with self.assertRaises(HolderSampleError):
                 await holder_rpc(_Session(), self.provider, "getTokenLargestAccounts", ["mint"])
-        wait.assert_awaited_once_with("helius", priority="background", caller="holder_samples")
+        wait.assert_awaited_once_with("helius", priority="background", caller="holder_samples",
+                                      cu_cost=1, method="getTokenLargestAccounts")
         record.assert_not_called()
 
 

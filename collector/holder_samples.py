@@ -16,7 +16,11 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from .provider_pair import configured_holder_providers, holder_provider_gap_reasons
-from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
+from .rpc_rate_limit import (
+    provider_method_cooldown_remaining,
+    record_provider_rate_limit,
+    wait_for_provider_slot,
+)
 
 LOG = logging.getLogger("pumppilot.collector")
 
@@ -288,9 +292,21 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
             raise HolderSampleError(f"holder_provider_method_cooldown:{cause}")
         _HOLDER_PROVIDER_FORBIDDEN_UNTIL.pop(provider.provider_id, None)
         _HOLDER_PROVIDER_COOLDOWN_REASON.pop(provider.provider_id, None)
+    # Global Alchemy gate: a method on its 429 circuit is not called
+    # at all (census getProgramAccounts was retried every hot cycle);
+    # the caller falls back / fails closed with a named reason.
+    if provider_method_cooldown_remaining(provider.provider_id, method) > 0:
+        raise HolderSampleError(f"holder_provider_method_circuit_open:{method}")
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
-    await wait_for_provider_slot(provider.provider_id, priority="background", caller="holder_samples")
+    kind = getattr(provider, "kind", provider.provider_id)
+    cu_cost = (
+        HOLDER_METHOD_COSTS.get(kind, {}).get(method)
+        or HOLDER_CENSUS_COSTS.get(kind, {}).get(method)
+        or 0)
+    await wait_for_provider_slot(
+        provider.provider_id, priority="background", caller="holder_samples",
+        cu_cost=cu_cost, method=method)
     if method == "getTokenLargestAccounts":
         # Re-check after the pacing wait: a sibling mint may have hit
         # the method limit while this call queued, and firing anyway
@@ -306,7 +322,21 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
                     provider.provider_id, reason=f"http_{response.status}")
             raise HolderSampleError(f"holder_provider_http_{response.status}")
         if response.status == 429:
-            if method == "getTokenLargestAccounts":
+            if getattr(provider, "kind", provider.provider_id) == "alchemy":
+                # Throughput 429 on the free tier (2026-12-18 email):
+                # back off the whole Alchemy gate exponentially and
+                # open this method's circuit, whatever the method.
+                record_provider_rate_limit(
+                    provider.provider_id,
+                    response.headers.get("Retry-After"), method=method)
+                if method == "getTokenLargestAccounts":
+                    _record_holder_provider_forbidden(
+                        provider.provider_id, rate_limited=True,
+                        reason="http_429")
+                LOG.warning(
+                    "holders_provider_http_429 provider=%s method=%s",
+                    provider.provider_id, method)
+            elif method == "getTokenLargestAccounts":
                 # Method-specific limit, not a provider limit: authority
                 # and decode calls on the same provider keep succeeding in
                 # the same cycle (2026-12-17 production). Recording the
@@ -331,7 +361,9 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
                     "holders_provider_http_429 provider=%s retry_after=%s detail=%s",
                     provider.provider_id, retry_after, detail.replace("\n", " "))
             else:
-                record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
+                record_provider_rate_limit(
+                    provider.provider_id,
+                    response.headers.get("Retry-After"), method=method)
             raise HolderSampleError("holder_provider_http_429")
         body = await response.json(content_type=None)
     if body.get("error"):
@@ -342,11 +374,19 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
                 _record_holder_provider_forbidden(provider.provider_id, reason="rpc_-32601")
             raise HolderSampleError("holder_provider_method_unsupported")
         if code in (429, -32005, -32029):
-            if method == "getTokenLargestAccounts":
+            if getattr(provider, "kind", provider.provider_id) == "alchemy":
+                record_provider_rate_limit(
+                    provider.provider_id, None, method=method)
+                if method == "getTokenLargestAccounts":
+                    _record_holder_provider_forbidden(
+                        provider.provider_id, rate_limited=True,
+                        reason=f"rpc_{code}")
+            elif method == "getTokenLargestAccounts":
                 _record_holder_provider_forbidden(
                     provider.provider_id, rate_limited=True, reason=f"rpc_{code}")
             else:
-                record_provider_rate_limit(provider.provider_id, None)
+                record_provider_rate_limit(
+                    provider.provider_id, None, method=method)
             raise HolderSampleError("holder_provider_http_429")
         raise HolderSampleError("rpc_" + method + "_error")
     result = body.get("result")

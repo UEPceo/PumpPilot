@@ -368,12 +368,14 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int,
     try:
         await wait_for_provider_slot(
             provider.provider_id, priority=priority, caller=caller,
+            cu_cost=40, method="getBlock",
         )
         async with session.post(provider.http_url, json=request, headers=headers) as response:
             if response.status != 200:
                 if response.status == 429:
                     record_provider_rate_limit(
                         provider.provider_id, response.headers.get("Retry-After"),
+                        method="getBlock",
                     )
                     return fail("http_429")
                 return fail(f"http_{response.status}")
@@ -400,7 +402,7 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int,
     if error:
         code = error.get("code") if isinstance(error, dict) else None
         if code == -32005:
-            record_provider_rate_limit(provider.provider_id)
+            record_provider_rate_limit(provider.provider_id, method="getBlock")
         return fail(f"rpc_{code}" if isinstance(code, int) else "rpc_error")
     result = payload.get("result")
     if not isinstance(result, dict):

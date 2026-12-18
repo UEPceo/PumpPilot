@@ -49,6 +49,23 @@ TARGET_HOST = "api.mainnet-beta.solana.com"
 PEER_HOST = "solana-rpc.publicnode.com"
 
 
+
+# The production Alchemy gate floors pacing at 5 s; tests patch the
+# constant (never env, which cannot lower it) to stay fast.
+_ALCHEMY_PACING_PATCH = None
+
+
+def setUpModule():
+    global _ALCHEMY_PACING_PATCH
+    _ALCHEMY_PACING_PATCH = patch(
+        "collector.rpc_rate_limit.ALCHEMY_MIN_INTERVAL_SECONDS", 0.05)
+    _ALCHEMY_PACING_PATCH.start()
+
+
+def tearDownModule():
+    _ALCHEMY_PACING_PATCH.stop()
+
+
 class FakeResponse:
     def __init__(self, status=200, body=None, headers=None):
         self.status = status
