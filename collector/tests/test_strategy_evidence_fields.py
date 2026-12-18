@@ -613,7 +613,9 @@ def test_unavailable_payload_leaves_rust_fields_missing(empty_components):
     launch = empty_components["launch_behaviour"]["data"]
     assert launch["creator_sold_within_60s"] is None
     assert launch["wash_trade_suspected"] is None
-    assert "checkpoint" not in launch or launch.get("checkpoint") in (None, {})
+    # unique_buyers is written explicitly as None without a live
+    # count, so no stale checkpoint value can pass the gate.
+    assert launch["checkpoint"]["unique_buyers"] is None
 
 
 class _FakeConn:
@@ -1122,3 +1124,57 @@ def test_census_accounted_replaces_residual_bound_only():
         "holder_census_accounted_raw": "1000001",
     })
     assert bad["related_wallet_residual_bound_pct"] == 80.0
+
+
+def _evidence_input(slot_rows, launch_flow):
+    now = datetime.now(timezone.utc)
+    return build_evidence_input(
+        now=now,
+        launch={"creator": "creator",
+                "created_at": now - timedelta(minutes=10),
+                "created_slot": 100, "completeness": "complete"},
+        feed_healthy=True,
+        provider_ids=["prov-a", "prov-b"],
+        authority_rows=[], authority_quorum=False,
+        holder_data=None, market=None, route_quote=None,
+        launch_flow=launch_flow,
+        fetched={"slot_rows": slot_rows},
+    )
+
+
+def test_slot_covered_accepts_survivor_plus_fallback_witnesses():
+    # Complete row witnessed by B + OrbitFlare (A archival-dead):
+    # dual agreement + A/B terminal proof already gated the row.
+    evidence = _evidence_input(
+        [{"slot": 100, "complete": True,
+          "observed_by": ["prov-b", "orbitflare"]}],
+        {"organic_buyers_30s": 4, "unique_buyers_5m": 9})
+    assert evidence["slot_covered"][100] is True
+
+
+def test_slot_covered_rejects_single_or_duplicated_witness():
+    for observed in (["prov-b"], ["prov-b", "prov-b"], [], None):
+        evidence = _evidence_input(
+            [{"slot": 100, "complete": True, "observed_by": observed}],
+            {"organic_buyers_30s": 4, "unique_buyers_5m": 9})
+        assert evidence["slot_covered"][100] is False
+    incomplete = _evidence_input(
+        [{"slot": 100, "complete": False,
+          "observed_by": ["prov-a", "prov-b"]}],
+        {"organic_buyers_30s": 4, "unique_buyers_5m": 9})
+    assert incomplete["slot_covered"][100] is False
+
+
+def test_unique_buyers_none_is_explicit_not_zero_or_stale(empty_components):
+    # No live count in the flow row: stays None, never coerced to 0.
+    evidence = _evidence_input([], {"organic_buyers_30s": None,
+                                    "unique_buyers_5m": None})
+    assert evidence["unique_buyers_5m"] is None
+    assert evidence["organic_buyers_30s"] is None
+    # Overlay overwrites a stale checkpoint value with explicit None.
+    launch = empty_components["launch_behaviour"]["data"]
+    launch["checkpoint"] = {"unique_buyers": 40}
+    apply_strategy_evidence(empty_components, compute_strategy_evidence({}))
+    assert launch["checkpoint"]["unique_buyers"] is None
+    assert "launch_behaviour.checkpoint.unique_buyers" in (
+        missing_rust_completeness_fields(empty_components))

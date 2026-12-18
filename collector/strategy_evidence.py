@@ -998,12 +998,15 @@ def apply_strategy_evidence(components: dict, fields: dict) -> None:
         overlay = {
             key: fields.get(key) for key in CHECKPOINT_OVERLAY_KEYS if fields.get(key) is not None
         }
-        if overlay:
-            checkpoint = launch.get("checkpoint")
-            if not isinstance(checkpoint, dict):
-                checkpoint = {}
-            checkpoint.update(overlay)
-            launch["checkpoint"] = checkpoint
+        # unique_buyers is written even when None: without a live
+        # count the checkpoint must say so explicitly instead of
+        # keeping a stale value from an earlier, more active window.
+        overlay["unique_buyers"] = fields.get("unique_buyers")
+        checkpoint = launch.get("checkpoint")
+        if not isinstance(checkpoint, dict):
+            checkpoint = {}
+        checkpoint.update(overlay)
+        launch["checkpoint"] = checkpoint
     risk = _data(components, "token_control_and_ownership_risk")
     if risk is not None:
         for key in (
@@ -1666,14 +1669,21 @@ def build_evidence_input(
     created_ms = _ms(created_at)
     now_ms = _ms(now)
     slot_covered = {}
-    providers = set(provider_ids)
     for row in fetched.get("slot_rows") or []:
         observed = row.get("observed_by") or []
         if isinstance(observed, str):
             observed = [item.strip() for item in observed.strip("{}").split(",") if item.strip()]
         slot = int(row["slot"])
+        # A complete row already required dual block agreement plus
+        # A/B terminal decode proof when it was written; the block
+        # witnesses may be survivor+fallback (e.g. B+OrbitFlare when
+        # A is archival-dead on the launch slot), so requiring the
+        # A/B pair in observed_by rejected exactly the coverage the
+        # fallback proved. Two distinct witnesses remain mandatory:
+        # one witness, or the same witness twice, never covers.
+        witnesses = {str(item) for item in observed if item}
         slot_covered[slot] = slot_covered.get(slot, False) or (
-            bool(row.get("complete")) and providers.issubset(set(observed))
+            bool(row.get("complete")) and len(witnesses) >= 2
         )
     holder_accounts = None
     holder_accounts_by_provider = None
@@ -1735,12 +1745,12 @@ def build_evidence_input(
     unique = None
     if feed_healthy and launch_flow is not None:
         flow = _record(launch_flow)
+        # No live count stays None (missing evidence), never a
+        # manufactured 0: the checkpoint overlay below writes the
+        # None explicitly so a stale checkpoint value cannot pass
+        # the unique-buyers gate on old activity.
         organic = _whole(flow.get("organic_buyers_30s"))
         unique = _whole(flow.get("unique_buyers_5m"))
-        if organic is None:
-            organic = 0
-        if unique is None:
-            unique = 0
     same_market = bool(
         then and market
         and then.get("quote_token_address") == market.get("quote_token_address")

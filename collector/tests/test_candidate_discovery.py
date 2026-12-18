@@ -354,10 +354,39 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertIn(
             "OR q.hot_since_at < now()-($2::int*interval '1 minute')", sql)
         self.assertIn("THEN now() ELSE q.hot_since_at END", sql)
+        # Activity ranking (2026-12-18): latest fresh snapshot
+        # buys_m5, non-lease rows only, before coverage and score;
+        # proven-dead lease (known buys_m5<20, zero unique buyers)
+        # loses stickiness, missing snapshot never evicts.
+        self.assertIn("collector_market_snapshots ms", sql)
+        self.assertIn("ms.target_is_base=TRUE", sql)
+        self.assertIn("ms.observed_at >= now()-interval '10 minutes'", sql)
+        self.assertIn("ms.observed_at <= now()", sql)
+        self.assertIn("AS buys_m5", sql)
+        self.assertIn(
+            "AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 20", sql)
+        self.assertIn("COALESCE(unique_buyers_5m,0) = 0", sql)
+        self.assertLess(
+            sql.index("lease_tier ASC"),
+            sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"))
+        self.assertLess(
+            sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"),
+            sql.index("coverage_tier ASC"))
+        self.assertLess(
+            sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"),
+            sql.index("(CASE WHEN lease_tier=1 THEN preselection_score END)"))
         # The rest of the awaiting pool is demoted and its lease cleared.
         self.assertIn(
             "SET candidate_state='awaiting_evidence',hot_since_at=NULL", sql)
         self.assertIn("q.mint NOT IN (SELECT mint FROM hot)", sql)
+
+    def test_discovery_flow_window_is_bounded_above(self):
+        import inspect
+
+        from collector.candidate_discovery import discover_candidates
+        source = inspect.getsource(discover_candidates)
+        self.assertIn(
+            "COALESCE(e.observed_at,e.received_at) <= now()", source)
 
     def test_route_hot_candidates_passes_cap_and_lease(self):
         class FakeConnection:

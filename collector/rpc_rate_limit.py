@@ -16,10 +16,16 @@ access to that slot:
   Jupiter mint checks) can otherwise saturate the shared budget (~39 of 40
   calls/min/provider at full tilt) and starve it.
 - ``"background"`` — everything else. Under contention decode receives a
-  bounded weighted share (default four decode grants per background grant);
-  a background caller also becomes due after
-  ``COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS`` (default 5 s), so neither
-  class can monopolize the fixed slot budget indefinitely.
+  bounded weighted share (default four decode grants per background
+  grant). The ratio itself guarantees background one grant in every
+  ratio+1, so background age no longer overrides it while decode is
+  waiting: with 1.5 s pacing a 5 s defer cap fired after ~3 grants and
+  annulled the 4:1 ratio, giving background >50% under backlog
+  (2026-12-18). ``COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS`` remains
+  validated config but no longer reorders grants. Within background,
+  grants are fair by caller (fewest grants in the last minute, FIFO
+  tiebreak) so one caller's queue (pump_fee_evidence) cannot make
+  another caller (slot_coverage) wait behind all of its waiters.
 """
 from __future__ import annotations
 
@@ -37,6 +43,7 @@ DEFAULT_MIN_INTERVAL_SECONDS = 1.5
 DEFAULT_429_COOLDOWN_SECONDS = 60.0
 DEFAULT_BACKGROUND_MAX_DEFER_SECONDS = 5.0
 DEFAULT_DECODE_BACKGROUND_RATIO = 4
+BACKGROUND_FAIRNESS_WINDOW_SECONDS = 60.0
 _CALLER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 DECODE_PRIORITY = "decode"
@@ -57,6 +64,9 @@ class ProviderRateState:
     waiters: deque = None
     scheduler_task: asyncio.Task | None = None
     decode_grants_since_background: int = 0
+    # (granted_at, caller) for recent background grants; the fairness
+    # window that decides which background caller goes next.
+    background_grant_history: deque = None
     caller_slot_grants: dict = None
     slot_grants: int = 0
     decode_slot_grants: int = 0
@@ -70,6 +80,8 @@ class ProviderRateState:
     def __post_init__(self):
         if self.waiters is None:
             self.waiters = deque()
+        if self.background_grant_history is None:
+            self.background_grant_history = deque()
         if self.caller_slot_grants is None:
             self.caller_slot_grants = {}
 
@@ -197,21 +209,47 @@ class _SlotWaiter:
     future: asyncio.Future
 
 
+def _fairest_background(state: ProviderRateState,
+                        background: list, now: float) -> _SlotWaiter:
+    """Background waiter whose caller got fewest recent grants.
+
+    FIFO within a caller and as tiebreak. Without this, background
+    was pure FIFO across callers: a caller queueing many waiters at
+    once (pump_fee_evidence) held every background turn while
+    slot_coverage's single waiter aged behind the whole queue, so
+    its effective batch was 1-1.5 slots/min instead of 4.
+    """
+    cutoff = now - BACKGROUND_FAIRNESS_WINDOW_SECONDS
+    while (state.background_grant_history
+           and state.background_grant_history[0][0] < cutoff):
+        state.background_grant_history.popleft()
+    recent: dict[str, int] = {}
+    for _granted_at, caller in state.background_grant_history:
+        recent[caller] = recent.get(caller, 0) + 1
+    return min(
+        background,
+        key=lambda waiter: (recent.get(waiter.caller, 0),
+                            waiter.requested_at),
+    )
+
+
 def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
     live = [waiter for waiter in state.waiters if not waiter.future.done()]
     if not live:
         return None
     decode = next((w for w in live if w.priority == DECODE_PRIORITY), None)
-    background = next((w for w in live if w.priority == BACKGROUND_PRIORITY), None)
+    background_waiters = [w for w in live if w.priority == BACKGROUND_PRIORITY]
+    if not background_waiters:
+        return decode
+    background = _fairest_background(state, background_waiters, now)
     if decode is None:
         return background
-    if background is None:
-        return decode
-    # Weighted fair share under contention, with an age bound so a sustained
-    # decode backlog cannot starve evidence/quote refresh indefinitely.
+    # Weighted fair share under contention. The ratio already bounds
+    # background deferral to `ratio` decode grants, so age must not
+    # override it: at 1.5 s pacing the old 5 s defer cap fired before
+    # 4 decode grants elapsed and background took >50% of slots under
+    # a decode backlog, starving the decode the ratio exists to feed.
     if state.decode_grants_since_background >= _decode_background_ratio():
-        return background
-    if now - background.requested_at >= _background_max_defer_seconds():
         return background
     return decode
 
@@ -261,6 +299,8 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             else:
                 state.background_slot_grants += 1
                 state.decode_grants_since_background = 0
+                state.background_grant_history.append(
+                    (granted_at, waiter.caller))
             state.decode_waiters = sum(
                 item.priority == DECODE_PRIORITY for item in state.waiters
                 if not item.future.done()

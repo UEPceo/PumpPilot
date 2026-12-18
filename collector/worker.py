@@ -3662,7 +3662,17 @@ async def main() -> None:
             ("monitor-loop", lambda: monitor_loop(pool)),
             ("discovery-loop", lambda: discovery_loop(pool)),
             ("launch-checkpoint-loop", lambda: launch_checkpoint_loop(pool)),
-            ("slot-coverage-loop", lambda: slot_coverage_loop(pool, providers, registry)),
+            # Fallback block witnesses for slot coverage: D
+            # (OrbitFlare) first, C (Alchemy) only if D is absent or
+            # fails to return a block. configured_holder_providers
+            # returns C-then-D (id, url, kind) tuples; reorder so D
+            # leads. Attempts are charged to the shared holders cap
+            # and offered only to hot/maturity-reachable rows.
+            ("slot-coverage-loop", lambda: slot_coverage_loop(
+                pool, providers, registry,
+                fallback_providers=sorted(
+                    configured_holder_providers(),
+                    key=lambda item: item[2] == "alchemy"))),
             ("launch-repair-loop",
              lambda: launch_repair_loop(pool, session, providers, registry)),
             ("market-observer-loop", lambda: market_observer_loop(pool)),

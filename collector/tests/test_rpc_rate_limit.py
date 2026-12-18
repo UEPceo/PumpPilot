@@ -4,6 +4,8 @@ from unittest.mock import AsyncMock, patch
 
 from collector.rpc_rate_limit import (
     _PROVIDER_RATE_STATES,
+    _SlotWaiter,
+    _choose_waiter,
     ProviderRateState,
     provider_id_for_url,
     record_provider_rate_limit,
@@ -132,11 +134,16 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             # the decode burst drains.
             self.assertGreater(background_slots, background_before)
 
-    async def test_background_proceeds_after_defer_cap_under_decode_contention(self):
+    async def test_background_age_does_not_annul_ratio_under_decode_backlog(self):
+        # 2026-12-18: the 5 s defer cap fired after ~3 grants at
+        # 1.5 s pacing and annulled the 4:1 ratio (background >50%
+        # under backlog). The ratio itself guarantees background one
+        # grant in every ratio+1; age no longer overrides it while
+        # decode is waiting.
         env = {
             "COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
-            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "0.12",
-            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "16",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS": "0.01",
+            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "4",
         }
         with patch.dict("os.environ", env, clear=True):
             await wait_for_provider_slot("helius", priority="background")
@@ -145,12 +152,67 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 await wait_for_provider_slot("helius", priority=priority, caller=name)
                 order.append(name)
             background = asyncio.create_task(call("background_old", "background"))
-            await asyncio.sleep(0)
-            decodes = [asyncio.create_task(call(f"decode_{i}", "decode")) for i in range(6)]
+            await asyncio.sleep(0.03)  # aged past the old defer cap
+            decodes = [asyncio.create_task(call(f"decode_{i}", "decode")) for i in range(5)]
             await asyncio.wait_for(asyncio.gather(background, *decodes), timeout=5)
-            # Decode jumps initially, but aged background is not starved by ratio 16.
-            self.assertLess(order.index("background_old"), 6)
-            self.assertEqual(order[-1], "decode_5")
+            self.assertEqual(
+                order,
+                ["decode_0", "decode_1", "decode_2", "decode_3",
+                 "background_old", "decode_4"])
+
+    async def test_choose_waiter_age_and_caller_fairness_units(self):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        with patch.dict("os.environ",
+                        {"COLLECTOR_RPC_DECODE_BACKGROUND_RATIO": "4"},
+                        clear=True):
+            state = ProviderRateState(asyncio.Lock())
+            aged = _SlotWaiter("background", "slot_coverage",
+                               now - 3600, loop.create_future())
+            decode = _SlotWaiter("decode", "decode_get_transaction",
+                                 now, loop.create_future())
+            state.waiters.extend([aged, decode])
+            # Aged background does not jump a waiting decode before
+            # the ratio is spent...
+            self.assertIs(_choose_waiter(state, now), decode)
+            # ...but the ratio turn is background's.
+            state.decode_grants_since_background = 4
+            self.assertIs(_choose_waiter(state, now), aged)
+            aged.future.cancel()
+            decode.future.cancel()
+
+            # Caller fairness: pump_fee_evidence already took recent
+            # background grants, so slot_coverage goes before its
+            # queued waiters despite arriving later.
+            state = ProviderRateState(asyncio.Lock())
+            state.background_grant_history.extend(
+                [(now - 1, "pump_fee_evidence")] * 3)
+            pump = _SlotWaiter("background", "pump_fee_evidence",
+                               now - 10, loop.create_future())
+            coverage = _SlotWaiter("background", "slot_coverage",
+                                   now, loop.create_future())
+            state.waiters.extend([pump, coverage])
+            self.assertIs(_choose_waiter(state, now), coverage)
+            pump.future.cancel()
+            coverage.future.cancel()
+
+    async def test_background_caller_fairness_integration(self):
+        env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"}
+        with patch.dict("os.environ", env, clear=True):
+            await wait_for_provider_slot(
+                "helius", priority="background", caller="pump_fee_evidence")
+            order = []
+            async def call(name):
+                await wait_for_provider_slot(
+                    "helius", priority="background", caller=name)
+                order.append(name)
+            tasks = [asyncio.create_task(call("pump_fee_evidence"))
+                     for _ in range(3)]
+            await asyncio.sleep(0)
+            tasks.append(asyncio.create_task(call("slot_coverage")))
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+            # slot_coverage does not wait behind pump_fee's queue.
+            self.assertEqual(order[0], "slot_coverage")
 
     async def test_weighted_share_bounds_background_under_sustained_contention(self):
         env = {
