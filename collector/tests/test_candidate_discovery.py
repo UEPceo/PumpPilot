@@ -314,7 +314,10 @@ class HotSetRouterTests(unittest.TestCase):
         # Lease stickiness requires maturity: a young sticky member
         # cannot block a mature arrival.
         self.assertIn("AND is_mature\n                THEN 0 ELSE 1 END AS lease_tier", sql)
-        self.assertIn("pumpswap_boost_pool_not_supported", sql)
+        # Boost pools are quotable since 2026-12-18, never known-nonquotable.
+        self.assertNotIn("pumpswap_boost_pool_not_supported", sql)
+        self.assertIn("pumpfun_pumpswap_quotes", sql)
+        self.assertIn("pq.quote_input_raw=30000000", sql)
         self.assertIn("pumpswap_special_fee_mode_not_supported", sql)
         self.assertIn("pump_curve_non_sol_quote_not_supported", sql)
         self.assertLess(sql.index("reachability_tier ASC"),

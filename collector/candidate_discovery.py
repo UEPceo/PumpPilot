@@ -126,19 +126,40 @@ ROUTE_QUOTABLE_EXISTS_SQL = """EXISTS (
       AND jq.transfer_fee_complete=TRUE
       AND jq.buy_out_amount_raw > 0 AND jq.sell_out_amount_raw > 0
   )"""
-QUOTABLE_EXISTS_SQL = f"({CURVE_QUOTABLE_EXISTS_SQL} OR {ROUTE_QUOTABLE_EXISTS_SQL})"
+# PumpSwap graduated pools (boost included, 2026-12-18): the envelope
+# accepts a fresh exact-0.03-SOL dual-RPC quote whose payload carries
+# the quorum reserves and complete chain costs (execution_venue
+# recomputes it exactly; SQL mirrors the cheap predicates).
+PUMPSWAP_QUOTABLE_EXISTS_SQL = """EXISTS (
+    SELECT 1 FROM pumpfun_pumpswap_quotes pq
+    WHERE pq.mint=q.mint
+      AND pq.quote_input_raw=30000000
+      AND pq.quote_payload->'execution_ready'='false'::jsonb
+      AND pq.quote_payload->'costs_complete'='true'::jsonb
+      AND pq.quote_payload->'cash_requirements_complete'='true'::jsonb
+      AND pq.quote_payload->'priority_fee_error'='null'::jsonb
+      AND pq.quote_payload ? 'boost_sigma_raw'
+      AND pq.quote_payload ? 'effective_quote_reserves_raw'
+      AND pq.quote_payload ? 'real_quote_reserves_raw'
+      AND (pq.quote_payload->>'sell_quote_net_raw')::bigint > 0
+      AND pq.observed_at >= now()-interval '120 seconds'
+      AND pq.observed_at <= now()
+  )"""
+QUOTABLE_EXISTS_SQL = (
+    f"({CURVE_QUOTABLE_EXISTS_SQL} OR {ROUTE_QUOTABLE_EXISTS_SQL}"
+    f" OR {PUMPSWAP_QUOTABLE_EXISTS_SQL})")
 # Venue traits no producer can quote today, proven by the curve/PumpSwap
-# poll state: graduated boost pools and special-fee pools are rejected
-# by the PumpSwap producer and Jupiter does not route them, and a
-# non-SOL quote mint is rejected by the curve producer. Promoting such
-# a mint burned the whole 8-minute hot lease on an empty intersection
-# (eligible_complete \u2229 quotable = \u2205, 2026-12-17 22:32 UTC) while
-# quotable young mints sat partial outside the hot set.
+# poll state: special-fee (mayhem/cashback) pools are rejected by the
+# PumpSwap producer and Jupiter does not route them, and a non-SOL
+# quote mint is rejected by the curve producer. Boost pools left this
+# set on 2026-12-18 when the PumpSwap producer learned their reserve
+# semantics. Promoting such a mint burned the whole 8-minute hot lease
+# on an empty intersection while quotable young mints sat partial
+# outside the hot set (2026-12-17 22:32 UTC).
 KNOWN_NONQUOTABLE_EXISTS_SQL = """EXISTS (
     SELECT 1 FROM pump_quote_poll_state ps
     WHERE ps.mint=q.mint
       AND ps.last_result IN (
-        'pumpswap_boost_pool_not_supported',
         'pumpswap_special_fee_mode_not_supported',
         'pump_curve_non_sol_quote_not_supported')
   )"""

@@ -96,17 +96,53 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         self.assertEqual(quote.buy_lp_fee_raw, lp)
         self.assertNotEqual(pool_quote_in, 1_000_000 - protocol - creator - lp)
 
-    def test_boosted_virtual_reserve_state_fails_closed(self):
-        snapshot = self._snapshot()
+    def test_boosted_pool_quotes_on_effective_reserves(self):
+        # Boost sigma = virtual + fee buckets = 3000; pricing reserves
+        # are vault + virtual, real (spendable) reserves vault - buckets.
         snapshot = replace(
-            snapshot,
+            self._snapshot(),
             pool=SimpleNamespace(
                 index=0, virtual_quote_reserves=1000,
                 protocol_fees=1000, creator_fees=1000,
                 is_mayhem_mode=False, is_cashback_coin=False,
             ),
         )
-        with self.assertRaisesRegex(PumpSwapQuoteError, "boost_pool_not_supported"):
+        quote = quote_pumpswap_round_trip(snapshot, 1_000_000)
+        self.assertEqual(quote.boost_sigma_raw, 3000)
+        self.assertEqual(
+            quote.effective_quote_reserves_raw,
+            snapshot.quote_vault.amount_raw + 1000)
+        self.assertEqual(
+            quote.real_quote_reserves_raw,
+            snapshot.quote_vault.amount_raw - 2000)
+        self.assertEqual(
+            quote.effective_quote_reserves_raw,
+            quote.real_quote_reserves_raw + quote.boost_sigma_raw)
+        self.assertGreater(quote.sell_quote_net_raw, 0)
+        self.assertFalse(quote.execution_ready)
+
+    def test_negative_boost_sigma_and_bucket_overflow_fail_closed(self):
+        snapshot = replace(
+            self._snapshot(),
+            pool=SimpleNamespace(
+                index=0, virtual_quote_reserves=-5000,
+                protocol_fees=1000, creator_fees=1000,
+                is_mayhem_mode=False, is_cashback_coin=False,
+            ),
+        )
+        with self.assertRaisesRegex(
+                PumpSwapQuoteError, "boost_sigma_negative_unproven"):
+            quote_pumpswap_round_trip(snapshot, 1_000_000)
+        snapshot = replace(
+            self._snapshot(),
+            pool=SimpleNamespace(
+                index=0, virtual_quote_reserves=20_000_000,
+                protocol_fees=6_000_000, creator_fees=6_000_000,
+                is_mayhem_mode=False, is_cashback_coin=False,
+            ),
+        )
+        with self.assertRaisesRegex(
+                PumpSwapQuoteError, "fee_buckets_exceed_quote_vault"):
             quote_pumpswap_round_trip(snapshot, 1_000_000)
 
     def test_quote_without_observed_network_fees_withholds_all_in_pnl(self):

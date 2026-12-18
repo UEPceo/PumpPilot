@@ -47,8 +47,11 @@ from .strategy_evidence import (
     missing_rust_completeness_fields,
 )
 from .execution_venue import (
-    CURVE_QUOTE_SOURCE, VENUE_JUPITER, VENUE_PUMP_BONDING_CURVE,
+    CURVE_QUOTE_SOURCE, PUMPSWAP_QUOTE_SOURCE, VENUE_JUPITER,
+    VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP,
     curve_execution_data, select_valid_curve_quote, curve_sell_depth_ratio,
+    pumpswap_execution_data, select_valid_pumpswap_quote,
+    pumpswap_sell_depth_ratio,
 )
 
 REFRESH_TTL_DAYS = 30
@@ -90,7 +93,7 @@ EVIDENCE_SECTIONS = (
     "auth", "launch", "market", "checkpoint", "graph", "candles",
     "authority", "holder", "cohort", "route_quote", "curve_quote", "feeds",
     "account_risk", "launch_flow", "evidence_rows", "sell_depth",
-    "vault_identity",
+    "vault_identity", "pumpswap_quote",
 )
 
 LOG = logging.getLogger(__name__)
@@ -2777,7 +2780,7 @@ _curve_decision_quote_last_attempt: dict[str, float] = {}
 
 
 async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Response:
-    """Fresh exact-size bonding-curve round trip at the decision boundary.
+    """Fresh exact-size curve/PumpSwap round trip at the decision boundary.
 
     Venue counterpart of internal_paper_round_trip_quote: Jupiter cannot
     route pre-graduation mints, so the <=3 s sell-quote freshness gate
@@ -2837,7 +2840,53 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             mint,
         )
     if row is None or row["curve_complete"] is not False:
-        raise web.HTTPConflict(text="curve_quote_not_bonding_curve_venue")
+        # Graduated mint: observe_curve_mint persisted a dual-RPC
+        # PumpSwap quote instead (boost pools included, 2026-12-18).
+        # Same <=3 s freshness and complete-cost bar; validated by
+        # exact recomputation from the persisted quorum reserves.
+        async with pool.acquire() as conn:
+            pool_row = await conn.fetchrow(
+                """SELECT quote_id,mint,pool_address,slot,quote_input_raw,
+                          quote_payload,fee_provenance,observed_at,
+                          GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+                   FROM pumpfun_pumpswap_quotes
+                   WHERE mint=$1 AND quote_input_raw=30000000
+                   ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+                mint,
+            )
+        if pool_row is None:
+            raise web.HTTPConflict(text="curve_quote_not_bonding_curve_venue")
+        if pool_row["age_ms"] > 3_000:
+            raise web.HTTPConflict(
+                text=f"pumpswap_quote_stale:outcome={outcome}:age_ms={pool_row['age_ms']}")
+        pool_data = pumpswap_execution_data(
+            dict(pool_row), now=datetime.now(timezone.utc),
+            quorum_fields={})
+        if pool_data is None:
+            raise web.HTTPConflict(
+                text=f"pumpswap_quote_incomplete:outcome={outcome}")
+        payload = _json_object(pool_row["quote_payload"])
+        return web.json_response({
+            "venue": VENUE_PUMPSWAP,
+            "quote_id": int(pool_row["quote_id"]),
+            "mint": mint,
+            "curve_address": pool_row["pool_address"],
+            "pool_address": pool_row["pool_address"],
+            "slot": int(pool_row["slot"]),
+            "observed_at": pool_row["observed_at"].isoformat(),
+            "age_ms": int(pool_row["age_ms"]),
+            "quote_size_lamports": int(pool_row["quote_input_raw"]),
+            "buy_tokens_received_raw": str(payload.get("base_received_raw")),
+            "sell_output_lamports": int(payload["sell_quote_net_raw"]),
+            "sell_price_impact_pct": payload.get("sell_impact_pct_gross"),
+            "network_fees_complete": True,
+            "transfer_fee_complete": True,
+            "quote_only": True,
+            "transaction_built": False,
+            "simulated": False,
+            "execution_ready": False,
+            "indicative_only": True,
+        })
     if row["age_ms"] > 3_000:
         raise web.HTTPConflict(
             text=f"curve_quote_stale:outcome={outcome}:age_ms={row['age_ms']}")
@@ -4137,6 +4186,19 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                  AND observed_at >= now() - interval '120 seconds'
                ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
         )
+    async def _sec_pumpswap_quote(conn):
+        # Latest dual-RPC PumpSwap quotes: execution producer for
+        # graduated (boost) mints Jupiter cannot route. Exact 0.03 SOL
+        # size only; execution_venue recomputes the payload exactly.
+        return await conn.fetch(
+            """SELECT mint,pool_address,slot,quote_input_raw,
+                      quote_payload,fee_provenance,observed_at
+               FROM pumpfun_pumpswap_quotes
+               WHERE mint=$1 AND quote_input_raw=30000000
+                 AND observed_at >= now() - interval '120 seconds'
+                 AND observed_at <= now()
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
+        )
     async def _sec_vault_identity(conn):
         # Dual-RPC venue vault identity (migration 111): quorum curve
         # state or quorum pool state (boost pools included, recorded
@@ -4202,7 +4264,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
      holder_rows, cohort_rows, route_quote, curve_quote_rows, feed_rows,
-     account_risk, vault_identity_rows) = await asyncio.gather(
+     account_risk, vault_identity_rows, pumpswap_quote_rows) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
         _evidence_section(pool, slots, timings, "market", _sec_market),
         _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
@@ -4219,6 +4281,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                         lambda: _account_risk_snapshot(pool, paper_account["account_id"])),
         _evidence_section(pool, slots, timings, "vault_identity",
                           _sec_vault_identity),
+        _evidence_section(pool, slots, timings, "pumpswap_quote",
+                          _sec_pumpswap_quote),
     )
     # Graduation is terminal: a fresh pool identity wins over a curve
     # identity from before migration; otherwise the freshest row.
@@ -4626,6 +4690,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     )
     execution_data = None
     curve_quote = dict(curve_quote_rows[0]) if curve_quote_rows else None
+    pumpswap_quote = (
+        dict(pumpswap_quote_rows[0]) if pumpswap_quote_rows else None)
     execution_venue = None
     execution_observed_at = None
     if quote_is_fresh:
@@ -4696,11 +4762,33 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         if execution_data is not None:
             execution_venue = VENUE_PUMP_BONDING_CURVE
             execution_observed_at = curve_quote["observed_at"]
+        else:
+            # Graduated (boost) mints: Jupiter cannot route them and
+            # the curve is complete, so the dual-RPC PumpSwap producer
+            # is the execution venue (2026-12-18). Same thresholds;
+            # component stays partial, execution_ready false.
+            pumpswap_quote, execution_data = select_valid_pumpswap_quote(
+                [dict(row) for row in (pumpswap_quote_rows or [])],
+                now=now,
+                quorum_fields=execution_quorum_and_costs(
+                    feed_rows=feed_rows,
+                    provider_ids=provider_ids,
+                    authority_rows=authority_rows,
+                    graph_coverage_pct=graph_coverage_pct,
+                    route_quote=None,
+                    quote_fresh=False,
+                    now=now,
+                ),
+            )
+            if execution_data is not None:
+                execution_venue = VENUE_PUMPSWAP
+                execution_observed_at = pumpswap_quote["observed_at"]
     components["execution_readiness"] = {
         "status": "partial" if execution_data is not None else "missing",
         "source": (
             "jupiter_swap_v2_order" if execution_venue == VENUE_JUPITER
             else CURVE_QUOTE_SOURCE if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else PUMPSWAP_QUOTE_SOURCE if execution_venue == VENUE_PUMPSWAP
             else None
         ),
         "observed_at_ms": (
@@ -4712,6 +4800,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         "missing_reason": (
             "curve_quote_simulation_and_landing_incomplete"
             if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else "pumpswap_quote_simulation_and_landing_incomplete"
+            if execution_venue == VENUE_PUMPSWAP
             else "transfer_fee_simulation_and_landing_incomplete"
             if execution_data is not None and execution_data["network_fees_complete"]
             else "network_fee_transfer_fee_simulation_and_landing_incomplete"
@@ -4764,12 +4854,24 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     # gateway. The ladder remains the depth producer for Jupiter venue
     # (and for unknown venue, where a route may exist).
     curve_depth_ratio = None
+    venue_depth_source = None
     if (execution_venue == VENUE_PUMP_BONDING_CURVE
             and position_lamports is not None and curve_quote is not None):
         curve_depth_ratio = curve_sell_depth_ratio(
             dict(curve_quote), position_lamports)
+        venue_depth_source = (
+            "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position")
+    elif (execution_venue == VENUE_PUMPSWAP
+            and position_lamports is not None and pumpswap_quote is not None):
+        # Same reserves as the quote, real-reserve payout check
+        # included; no Jupiter ladder turns burned on an unroutable
+        # boost pool.
+        curve_depth_ratio = pumpswap_sell_depth_ratio(
+            dict(pumpswap_quote), position_lamports)
+        venue_depth_source = (
+            "pumpswap_quorum_reserves_at_1x_2x_3x_5x_position")
     if (position_lamports is not None and is_hot_candidate
-            and execution_venue != VENUE_PUMP_BONDING_CURVE):
+            and execution_venue not in (VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP)):
         # Bounded wait: whatever of the envelope budget the database
         # sections left, capped short. Missing depth is fail-closed
         # (ratio None); queueing unbounded behind other mints' serialized
@@ -4806,7 +4908,10 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         launch_flow=launch_flow, fetched=evidence_rows,
         sell_depth_quotes=sell_depth_quotes,
         curve_quote=dict(curve_quote) if curve_quote is not None else None,
+        pumpswap_quote=(
+            dict(pumpswap_quote) if pumpswap_quote is not None else None),
         sell_depth_ratio=curve_depth_ratio,
+        sell_depth_source=venue_depth_source,
         mint=mint, vault_identity=vault_identity,
     ))
     apply_strategy_evidence(components, evidence_fields)

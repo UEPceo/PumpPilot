@@ -945,7 +945,8 @@ def compute_strategy_evidence(evidence: dict) -> dict:
             "sell_depth_to_position_ratio": (
                 "jupiter_sell_quotes_at_1x_2x_3x_5x_position"
                 if evidence.get("sell_depth_quotes") else
-                "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position"
+                evidence.get("sell_depth_source")
+                or "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position"
                 if evidence.get("sell_depth_ratio") is not None else
                 "sell_depth_quotes_unavailable"
             ),
@@ -1621,6 +1622,7 @@ def build_evidence_input(
     authority_rows, authority_quorum: bool, holder_data, market, route_quote,
     launch_flow, fetched: dict, sell_depth_quotes=None,
     curve_quote=None, sell_depth_ratio=None, mint=None, vault_identity=None,
+    pumpswap_quote=None, sell_depth_source=None,
 ) -> dict:
     """Normalize DB rows into the dict compute_strategy_evidence accepts."""
     launch = _record(launch) if launch is not None else {}
@@ -1758,7 +1760,14 @@ def build_evidence_input(
             "agreement": row.get("provider_agreement_count"),
         } for row in fetched.get("funding_links") or []],
         "funding_query_ok": bool(fetched.get("funding_query_ok")),
-        "excluded_wallets": [curve_quote.get("curve_address")] if isinstance(curve_quote, dict) else [],
+        "excluded_wallets": [
+            address for address in (
+                curve_quote.get("curve_address")
+                if isinstance(curve_quote, dict) else None,
+                pumpswap_quote.get("pool_address")
+                if isinstance(pumpswap_quote, dict) else None,
+            ) if address
+        ],
         "graph_edges": [{
             "a": row.get("from_entity_id"),
             "b": row.get("to_entity_id"),
@@ -1772,15 +1781,16 @@ def build_evidence_input(
         "liquidity_then_same_market": same_market,
         "price_now": market.get("price_native"),
         "price_then": None if then is None else then.get("price_native"),
-        **_venue_sell_quote(quote, curve_quote, now_ms),
+        **_venue_sell_quote(quote, curve_quote, now_ms, pumpswap_quote),
         "organic_buyers_30s": organic,
         "unique_buyers_5m": unique,
         "sell_depth_quotes": sell_depth_quotes,
         "sell_depth_ratio": sell_depth_ratio,
+        "sell_depth_source": sell_depth_source,
     }
 
 
-def _venue_sell_quote(route_quote, curve_quote, now_ms) -> dict:
+def _venue_sell_quote(route_quote, curve_quote, now_ms, pumpswap_quote=None) -> dict:
     """Checkpoint sell quote from the venue that proves executability.
 
     Same precedence as the execution component: a fresh (<=120 s)
@@ -1809,12 +1819,12 @@ def _venue_sell_quote(route_quote, curve_quote, now_ms) -> dict:
             }
     curve = _record(curve_quote) if curve_quote is not None else None
     if not curve:
-        return missing
+        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
     if (curve.get("provider_quorum") is not True
             or curve.get("fee_schedule_complete") is not True
             or curve.get("curve_complete") is not False
             or curve.get("quote_mint") is not None):
-        return missing
+        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
     net = curve.get("net_quote_payload")
     if isinstance(net, str):
         try:
@@ -1822,12 +1832,46 @@ def _venue_sell_quote(route_quote, curve_quote, now_ms) -> dict:
         except ValueError:
             return missing
     if not isinstance(net, dict) or net.get("venue") != "pump_bonding_curve":
-        return missing
+        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
     sell_net = _whole(net.get("sell_quote_net_lamports"))
     if sell_net is None or sell_net <= 0:
-        return missing
+        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
     return {
         "sell_quote_out_raw": sell_net,
         "sell_quote_impact_pct": curve.get("sell_impact_pct_gross"),
         "sell_quote_observed_at_ms": _ms(curve.get("observed_at")),
+    }
+
+
+def _pumpswap_sell_quote(pumpswap_quote, now_ms, missing) -> dict:
+    """Checkpoint sell quote from the dual-RPC PumpSwap producer.
+
+    Graduated (boost) mints Jupiter cannot route: the exact-size net
+    sell quote from quorum pool reserves is the size-specific sell
+    quote, judged by the same freshness bound in ``_sell_quote``.
+    Incomplete/stale payloads stay missing (fail-closed).
+    """
+    record = _record(pumpswap_quote) if pumpswap_quote is not None else None
+    if not record:
+        return missing
+    payload = record.get("quote_payload")
+    if isinstance(payload, str):
+        try:
+            payload = json.loads(payload)
+        except ValueError:
+            return missing
+    if not isinstance(payload, dict):
+        return missing
+    if (payload.get("execution_ready") is not False
+            or payload.get("costs_complete") is not True
+            or payload.get("cash_requirements_complete") is not True
+            or _whole(payload.get("quote_input_raw")) != 30_000_000):
+        return missing
+    sell_net = _whole(payload.get("sell_quote_net_raw"))
+    if sell_net is None or sell_net <= 0:
+        return missing
+    return {
+        "sell_quote_out_raw": sell_net,
+        "sell_quote_impact_pct": payload.get("sell_impact_pct_gross"),
+        "sell_quote_observed_at_ms": _ms(record.get("observed_at")),
     }

@@ -564,9 +564,10 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
         state = await fetch_quorum_curve(session, mint)
         if state.complete:
             from .pumpswap_quotes import (
-                PumpSwapVaultIdentityError, fetch_pumpswap_snapshot,
-                quote_pumpswap_round_trip, persist_pool_vault_identity,
-                persist_pumpswap_quote, fetch_dual_rpc_priority_fee_quote,
+                ATA_RENT_EXEMPT_LAMPORTS, PumpSwapVaultIdentityError,
+                fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
+                persist_pool_vault_identity, persist_pumpswap_quote,
+                fetch_dual_rpc_priority_fee_quote,
             )
             rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
             rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
@@ -578,9 +579,10 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                     bearer_a=bearer_a, bearer_b=bearer_b,
                 )
             except PumpSwapVaultIdentityError as identity_exc:
-                # Boost/mayhem pool: still non-quotable (outcome below
-                # is the same rejection), but the quorum pool state
-                # proved the vault identity; record it, no extra RPC.
+                # Special-fee/unproven pool: still non-quotable
+                # (outcome below is the same rejection), but the quorum
+                # pool state proved the vault identity; record it, no
+                # extra RPC. Boost pools quote normally (2026-12-18).
                 async with pool.acquire() as conn:
                     await persist_pool_vault_identity(
                         conn, identity_exc.identity)
@@ -612,6 +614,10 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                 buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                 sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
                 buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+                # Same ATA rent cash requirement as pumpswap_quote_loop;
+                # without it cash_requirements_complete was permanently
+                # false on this producer path.
+                buy_rent_raw=ATA_RENT_EXEMPT_LAMPORTS, sell_rent_raw=0,
             )
             quote = replace(
                 quote,

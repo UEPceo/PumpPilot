@@ -16,7 +16,8 @@ from datetime import datetime, timedelta, timezone
 from collector.execution_venue import (
     CURVE_QUOTE_MAX_AGE_MS, SLIPPAGE_RESERVE_FRACTION,
     curve_execution_data, curve_round_trip_cost_fraction, select_valid_curve_quote,
-    curve_sell_depth_ratio,
+    curve_sell_depth_ratio, pumpswap_execution_data,
+    pumpswap_sell_depth_ratio, select_valid_pumpswap_quote,
 )
 from collector.pumpfun_curve_quotes import (
     CurveState, quote_curve_net_round_trip, quote_curve_round_trip,
@@ -257,6 +258,115 @@ class VenueSellQuoteEvidenceTests(unittest.TestCase):
         self.assertIsNone(fields["sell_quote_available"])
 
 
+class PumpSwapBoostExecutionDataTests(unittest.TestCase):
+    """Graduated boost pool: 67.41 SOL real + 17.58 SOL boost sigma."""
+
+    def _pumpswap_row(self, **overrides):
+        import json as json_module
+        from dataclasses import asdict, replace as dc_replace
+        from types import SimpleNamespace
+
+        from collector.pumpswap_quotes import (
+            PumpSwapSnapshot, quote_pumpswap_round_trip,
+        )
+        snapshot = PumpSwapSnapshot(
+            mint="mint", pool_address="pool", slot=200,
+            provider_a_slot=200, provider_b_slot=201,
+            pool=SimpleNamespace(
+                index=0, virtual_quote_reserves=17_565_000_000,
+                protocol_fees=10_000_000, creator_fees=5_000_000,
+                is_mayhem_mode=False, is_cashback_coin=False),
+            base_vault=SimpleNamespace(amount_raw=206_900_000_000_000),
+            quote_vault=SimpleNamespace(amount_raw=67_410_000_000),
+            base_mint_owner="Tokenkeg", base_mint_supply_raw=1_000_000_000_000_000,
+            base_mint_decimals=6, base_transfer_fee=None,
+            fee_rates=PumpFeeRates(95, 30, 20),
+            fee_config_digest="a" * 64, global_config_digest="b" * 64,
+            pool_digest="c" * 64, base_vault_digest="d" * 64,
+            quote_vault_digest="e" * 64, mint_digest="f" * 64,
+            fee_epoch=0, source_slots={},
+        )
+        quote = quote_pumpswap_round_trip(
+            snapshot, QUOTE_LAMPORTS,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+            buy_priority_fee_raw=2_000, sell_priority_fee_raw=2_000,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=2_039_280, sell_rent_raw=0,
+        )
+        quote = dc_replace(
+            quote, priority_fee_cu_price_micro_lamports=100,
+            priority_fee_common_samples=10,
+            priority_fee_latest_common_slot=201)
+        payload = json_module.loads(json_module.dumps(
+            asdict(quote), default=str))
+        row = {
+            "mint": "mint", "pool_address": "pool", "slot": 200,
+            "quote_input_raw": QUOTE_LAMPORTS,
+            "quote_payload": payload, "fee_provenance": {},
+            "observed_at": NOW - timedelta(seconds=30),
+        }
+        row.update(overrides)
+        return row
+
+    def test_boost_row_produces_typed_partial_component(self):
+        row = self._pumpswap_row()
+        data = pumpswap_execution_data(row, now=NOW, quorum_fields=_quorum())
+        self.assertIsNotNone(data)
+        self.assertEqual(data["venue"], "pumpswap")
+        self.assertEqual(data["quote_provider"], "pumpfun_pumpswap_dual_rpc")
+        self.assertEqual(data["boost_sigma_raw"], "17580000000")
+        self.assertEqual(data["effective_quote_reserves_raw"], "84975000000")
+        self.assertEqual(data["real_quote_reserves_raw"], "67395000000")
+        self.assertFalse(data["execution_ready"])
+        self.assertTrue(data["network_fees_complete"])
+        self.assertTrue(data["transfer_fee_complete"])
+        self.assertGreater(data["round_trip_cost_fraction"], 0)
+        self.assertLessEqual(data["round_trip_cost_fraction"], 0.20)
+        data["sell_depth_to_position_ratio"] = pumpswap_sell_depth_ratio(
+            row, QUOTE_LAMPORTS)
+        self.assertGreaterEqual(data["sell_depth_to_position_ratio"], 2.0)
+        missing = missing_execution_completeness_fields(data)
+        self.assertEqual(missing, [
+            "execution_readiness.sell_quote_fresh",
+            "execution_readiness.expected_gross_edge_fraction",
+        ])
+
+    def test_select_valid_and_fail_closed_variants(self):
+        valid = self._pumpswap_row()
+        row, data = select_valid_pumpswap_quote(
+            [valid], now=NOW, quorum_fields=_quorum())
+        self.assertIs(row, valid)
+        self.assertIsNotNone(data)
+        stale = self._pumpswap_row(
+            observed_at=NOW - timedelta(
+                milliseconds=CURVE_QUOTE_MAX_AGE_MS + 1))
+        self.assertIsNone(pumpswap_execution_data(
+            stale, now=NOW, quorum_fields=_quorum()))
+        wrong_size = self._pumpswap_row(quote_input_raw=QUOTE_LAMPORTS + 1)
+        self.assertIsNone(pumpswap_execution_data(
+            wrong_size, now=NOW, quorum_fields=_quorum()))
+        tampered = self._pumpswap_row()
+        tampered["quote_payload"] = dict(tampered["quote_payload"])
+        tampered["quote_payload"]["sell_quote_net_raw"] += 1_000_000
+        self.assertIsNone(pumpswap_execution_data(
+            tampered, now=NOW, quorum_fields=_quorum()))
+        no_priority = self._pumpswap_row()
+        no_priority["quote_payload"] = dict(no_priority["quote_payload"])
+        no_priority["quote_payload"]["priority_fee_error"] = "unavailable"
+        self.assertIsNone(pumpswap_execution_data(
+            no_priority, now=NOW, quorum_fields=_quorum()))
+        legacy = self._pumpswap_row()
+        legacy["quote_payload"] = {
+            k: v for k, v in legacy["quote_payload"].items()
+            if k != "boost_sigma_raw"}
+        self.assertIsNone(pumpswap_execution_data(
+            legacy, now=NOW, quorum_fields=_quorum()))
+
+    def test_depth_fail_closed_without_position(self):
+        self.assertIsNone(pumpswap_sell_depth_ratio(self._pumpswap_row(), 0))
+        self.assertIsNone(pumpswap_sell_depth_ratio(None, QUOTE_LAMPORTS))
+
+
 class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
     def test_endpoint_persists_via_producer_and_throttles(self):
         import asyncio
@@ -331,7 +441,7 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
             Path(__file__).resolve().parents[1] / "api.py").read_text()
         self.assertIn("select_valid_curve_quote(", api_source)
         self.assertIn(
-            "execution_venue != VENUE_PUMP_BONDING_CURVE", api_source)
+            "VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP", api_source)
         self.assertIn("paper-curve-round-trip-quote", api_source)
         self.assertIn(
             "no_fresh_size_specific_buy_sell_quote_any_venue", api_source)
