@@ -29,6 +29,7 @@ from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 from .calibration_status import (
     fetch_calibration_counts, unavailable_calibration,
 )
+from .audit_observability import fetch_audit_observability
 from .entry_freeze import directive_freeze_command
 from .learner_snapshot import MAX_LEARNER_SNAPSHOT_BYTES, validate_learner_snapshot
 from .live_kill_switch import (
@@ -482,6 +483,24 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                    ORDER BY w.verified_at DESC LIMIT 1""",
                 account["account_id"],
             )
+        # Audit 2026-12-19 observability (venue coverage, DB SLO, stage
+        # latency): read-only aggregates over persisted rows, no RPC.
+        # Last use of the connection, bounded and fail-soft so telemetry
+        # itself never breaks or stalls on it; failure is named, never
+        # reported as healthy zeros.
+        try:
+            audit_observability = await asyncio.wait_for(
+                fetch_audit_observability(
+                    conn,
+                    disk_path=os.getenv("PUMPPILOT_OBSERVABILITY_DISK_PATH") or None,
+                ),
+                timeout=5,
+            )
+        except Exception:
+            audit_observability = {
+                "status": "unavailable",
+                "reason": "audit_observability_query_failed_or_timed_out",
+            }
     return web.json_response({
         "account_id": str(account["account_id"]) if account else None,
         "strategy_health_status": account["strategy_health_status"] if account else "unavailable",
@@ -490,6 +509,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
         "paper_account": paper_account,
         "learning_calibration": learning_calibration,
+        "audit_observability": audit_observability,
         "health_report": dict(health) if health else None,
         "recent_decisions": [{
             "mint": row["mint"], "action": row["action"], "score": row["score"],
