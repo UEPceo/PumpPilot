@@ -192,6 +192,13 @@ class SlotCoverageSqlShapeTests(unittest.TestCase):
         self.assertNotIn("(offset)", SELECTION_SQL)
         self.assertIn("o(slot_offset)", SELECTION_SQL)
         self.assertIn("collector_mint_slot_coverage", SELECTION_SQL)
+        # Maturity-reachable awaiting before young awaiting, after
+        # the hot priority: getBlock budget goes to mints that can
+        # validate inside the hot lease (2026-12-18).
+        self.assertIn("c.candles_1m_count>=35", SELECTION_SQL)
+        order = SELECTION_SQL[SELECTION_SQL.index("ORDER BY priority,"):]
+        self.assertLess(order.index("c.candles_1m_count>=35"),
+                        order.index("cov.last_seen_at"))
 
     def test_backfill_only_revives_stale_non_terminal_rows(self):
         self.assertIn("received_at=now()", BACKFILL_SQL)

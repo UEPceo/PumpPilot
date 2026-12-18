@@ -24,6 +24,7 @@ from solders.pubkey import Pubkey
 from .pump_fee_quote_integration import (
     fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
 )
+from .candidate_discovery import maturity_reachable_sql
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 from .pumpswap_quotes import BASE_FEE_LAMPORTS_PER_SIGNATURE
 
@@ -48,6 +49,17 @@ QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_REFRESH_SECON
 # and envelope assembly time.
 HOT_QUOTE_REFRESH_SECONDS = max(
     60, min(90, int(os.getenv("PUMPFUN_CURVE_HOT_QUOTE_REFRESH_SECONDS", "90"))))
+# A mint quoted while non-hot is scheduled +180 s; if the router then
+# promotes it, next_attempt_at alone left a 60 s hole past the 120 s
+# envelope freshness bound before the producer would re-quote it
+# (2026-12-18; the Jupiter producer already overrides hot due time).
+# Hot mints become due again 75 s after the last attempt regardless
+# of the stored next_attempt_at, leaving 45 s of slack to land the
+# fresh quote inside the bound. Hot failures retry from 15 s
+# (15/30/60 backoff) instead of 30 s for the same reason.
+HOT_QUOTE_DUE_OVERRIDE_SECONDS = 75
+HOT_QUOTE_RETRY_BASE_SECONDS = 15
+HOT_QUOTE_RETRY_MAX_SECONDS = 60
 QUOTE_RETRY_BASE_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_BASE_SECONDS", "300")))
 QUOTE_RETRY_MAX_SECONDS = max(QUOTE_RETRY_BASE_SECONDS, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_MAX_SECONDS", "1800")))
 QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPFUN_CURVE_QUOTE_SIZE_SOL", "0.03"))
@@ -495,8 +507,9 @@ async def record_quote_poll_result(
                  last_result=$2,updated_at=now()""",
             mint, result,
             HOT_QUOTE_REFRESH_SECONDS if hot else QUOTE_REFRESH_SECONDS,
-            (QUOTE_RETRY_BASE_SECONDS if rate_limited else 120) if not hot else 30,
-            60 if hot else QUOTE_RETRY_MAX_SECONDS,
+            (QUOTE_RETRY_BASE_SECONDS if rate_limited else 120)
+            if not hot else HOT_QUOTE_RETRY_BASE_SECONDS,
+            HOT_QUOTE_RETRY_MAX_SECONDS if hot else QUOTE_RETRY_MAX_SECONDS,
         )
 
 
@@ -650,26 +663,40 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     return outcome
 
 
-# Hot set first, then eligible-complete awaiting candidates (the
-# intersection the hot router can promote next), then other awaiting,
-# then the generic launch universe. Young partial launches were quoted
-# ahead of eligible-complete awaiting mints, so the quotable set and
-# the eligible set never intersected (2026-12-17).
-CURVE_QUOTE_CANDIDATE_SQL = """SELECT l.mint,
+# Hot set first, then awaiting candidates by maturity-reachable
+# (2026-12-18): mature complete (router tier 0 once quotable), mature
+# partial (launch repair can create the tier-0 intersection), young
+# complete, young partial, then the generic launch universe. Quoting
+# young partials ahead of mature awaiting mints made the quotable set
+# and the mature set disjoint, so the router promoted mints that
+# could not reach 35 candles inside the hot lease. Hot mints are due
+# HOT_QUOTE_DUE_OVERRIDE_SECONDS after their last attempt even when a
+# pre-promotion non-hot schedule stored a later next_attempt_at.
+CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
           COALESCE(c.candidate_state='awaiting_engine_input',FALSE) AS is_hot
    FROM token_launches l
    LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
    LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
    WHERE l.program_id=$1 AND l.completeness<>'invalid'
-     AND (p.mint IS NULL OR p.next_attempt_at<=now())
+     AND (p.mint IS NULL OR p.next_attempt_at<=now()
+          OR (c.candidate_state='awaiting_engine_input'
+              AND p.last_attempt_at
+                    <= now()-interval '{HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
    ORDER BY CASE
               WHEN c.candidate_state='awaiting_engine_input' THEN 0
               WHEN c.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL
-                   AND l.created_at IS NOT NULL THEN 1
-              WHEN c.candidate_state='awaiting_evidence' THEN 2
-              ELSE 3 END,
+                   AND l.created_at IS NOT NULL
+                   AND {maturity_reachable_sql('c', 'l')} THEN 1
+              WHEN c.candidate_state='awaiting_evidence'
+                   AND {maturity_reachable_sql('c', 'l')} THEN 2
+              WHEN c.candidate_state='awaiting_evidence'
+                   AND l.completeness='complete'
+                   AND l.created_slot IS NOT NULL
+                   AND l.created_at IS NOT NULL THEN 3
+              WHEN c.candidate_state='awaiting_evidence' THEN 4
+              ELSE 5 END,
             p.last_attempt_at ASC NULLS FIRST,
             l.created_record_at DESC
    LIMIT $2"""

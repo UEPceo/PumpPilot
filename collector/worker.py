@@ -40,7 +40,9 @@ from .onchain_transfers import decode_direct_transfers
 from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
-    CURVE_QUOTABLE_EXISTS_SQL, discovery_loop, emit_trade_event_wakeup,
+    CURVE_QUOTABLE_EXISTS_SQL, MATURITY_CANDLES_1M,
+    MATURITY_NEAR_CANDLES_1M, discovery_loop, emit_trade_event_wakeup,
+    maturity_reachable_sql,
 )
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
@@ -2672,25 +2674,33 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
     WHERE provider_id = ANY($4::text[])
     GROUP BY mint
 ), recent_sources AS (
-    SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score
+    SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score,
+           1 AS maturity_tier
     FROM collector_decoded_events
     WHERE received_at >= now()-interval '2 hours'
       AND mint <> ALL($2::text[])
     GROUP BY mint
     UNION ALL
-    SELECT mint,
+    SELECT q.mint,
            -- Hot tier first: the adapter needs authority/holder evidence
            -- <=120 s old and this loop refreshes at 90 s, but ordering was
            -- random (md5) across every queue candidate, so ready
            -- candidates almost never won the single batch slot.
-           CASE WHEN candidate_state='awaiting_engine_input' THEN 0 ELSE 1 END AS priority,
-           last_seen_at AS last_seen, preselection_score AS score
-    FROM paper_candidate_queue
-    WHERE last_seen_at >= now()-interval '2 hours'
-      AND candidate_state IN ('awaiting_evidence','awaiting_engine_input')
-      AND mint <> ALL($2::text[])
+           CASE WHEN q.candidate_state='awaiting_engine_input' THEN 0 ELSE 1 END AS priority,
+           q.last_seen_at AS last_seen, q.preselection_score AS score,
+           -- Maturity-reachable before young within each priority
+           -- (2026-12-18): authority/holder refresh spent on a young
+           -- mint cannot validate inside the hot lease.
+           CASE WHEN {maturity_reachable_sql('q', 'l')}
+                THEN 0 ELSE 1 END AS maturity_tier
+    FROM paper_candidate_queue q
+    LEFT JOIN token_launches l ON l.mint=q.mint
+    WHERE q.last_seen_at >= now()-interval '2 hours'
+      AND q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
+      AND q.mint <> ALL($2::text[])
 ), recent AS (
-    SELECT mint,MIN(priority) AS priority,MAX(last_seen) AS last_seen,MAX(score) AS score
+    SELECT mint,MIN(priority) AS priority,MAX(last_seen) AS last_seen,MAX(score) AS score,
+           MIN(maturity_tier) AS maturity_tier
     FROM recent_sources
     GROUP BY mint
 )
@@ -2716,6 +2726,7 @@ WHERE (
 -- kept re-refreshing the top-scored mint while the rest of the hot set
 -- aged past the 120 s adapter bound. Missing evidence is most overdue.
 ORDER BY r.priority ASC,
+         r.maturity_tier ASC,
          LEAST(COALESCE(a.authority_oldest_at,'-infinity'::timestamptz),
                COALESCE(h.oldest_at,'-infinity'::timestamptz)) ASC,
          r.score DESC,r.last_seen DESC
@@ -3300,10 +3311,15 @@ async def _launch_repair_attempt(
     )
 
 
-# Partial launches with a fresh envelope-valid curve quote first:
-# repairing one creates the eligible_complete \u2229 quotable
-# intersection the hot router promotes, instead of completing a
-# launch nothing can quote (2026-12-17). Then candle-ready, then score.
+# Maturity first, then quotable (2026-12-18): repairing a young
+# quotable partial (candles=0) created a launch-complete mint that
+# still could not reach 35 candles inside the 8-minute hot lease, so
+# it burned the lease and holder quota ahead of mature partials.
+# Priority: candle-mature \u2227 curve-quotable (repair creates the
+# tier-0 intersection immediately) > candle-mature > curve-quotable
+# \u2227 near-mature (>=29 candles, matures inside the lease) > score.
+# Partials prove maturity by candles here: created_at is exactly
+# what repair is trying to recover, so it cannot be trusted yet.
 LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                               p.cursor_signature, p.oldest_signature,
                               p.oldest_slot, p.pages_scanned,
@@ -3324,8 +3340,14 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                              ('awaiting_engine_input','awaiting_evidence')
                          AND (l.mint IS NULL OR l.completeness<>'complete')
                          AND COALESCE(p.status,'paging')<>'exhausted'
-                       ORDER BY ({CURVE_QUOTABLE_EXISTS_SQL}) DESC,
-                                (q.candles_1m_count>=35) DESC,
+                       ORDER BY CASE
+                                  WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
+                                       AND {CURVE_QUOTABLE_EXISTS_SQL} THEN 0
+                                  WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
+                                       THEN 1
+                                  WHEN q.candles_1m_count>={MATURITY_NEAR_CANDLES_1M}
+                                       AND {CURVE_QUOTABLE_EXISTS_SQL} THEN 2
+                                  ELSE 3 END ASC,
                                 q.preselection_score DESC NULLS LAST,
                                 q.last_seen_at DESC, q.mint ASC
                        LIMIT 16"""

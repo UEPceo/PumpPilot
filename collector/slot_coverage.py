@@ -16,6 +16,7 @@ from typing import Any
 
 import aiohttp
 
+from .candidate_discovery import maturity_reachable_sql
 from .rpc_rate_limit import record_provider_rate_limit, wait_for_provider_slot
 
 LOG = logging.getLogger("pumppilot.slot_coverage")
@@ -44,7 +45,11 @@ STALE_PENDING_REFRESH_SECONDS = 900
 # PostgresSyntaxError after migration 108 deployed (2026-12-17: 7/7
 # cycles failed, collector_mint_slot_coverage stayed empty, both hot
 # mints incomplete). Keep the alias slot_offset.
-SELECTION_SQL = """SELECT c.mint, l.created_slot + o.slot_offset AS slot,
+# Hot first, then maturity-reachable awaiting before young awaiting
+# (2026-12-18): getBlock coverage spent on a young mint cannot make
+# it validate inside the hot lease, while a mature mint's launch
+# fields wait on exactly these slots.
+SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
           CASE WHEN c.candidate_state='awaiting_engine_input'
                THEN 0 ELSE 1 END AS priority,
           cov.complete, cov.last_seen_at
@@ -63,6 +68,8 @@ SELECTION_SQL = """SELECT c.mint, l.created_slot + o.slot_offset AS slot,
                - ($1::int * interval '1 minute'))
      AND COALESCE(cov.complete, FALSE) = FALSE
    ORDER BY priority,
+            (CASE WHEN {maturity_reachable_sql('c', 'l')}
+                  THEN 0 ELSE 1 END) ASC,
             cov.last_seen_at ASC NULLS FIRST,
             c.preselection_score DESC NULLS LAST
    LIMIT $2"""
