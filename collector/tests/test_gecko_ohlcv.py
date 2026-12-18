@@ -344,8 +344,13 @@ class ClaimRetryTests(unittest.IsolatedAsyncioTestCase):
                 raise asyncio.TimeoutError("pool acquire timed out")
             return None
 
+        async def reserve_now(pool):
+            return datetime.now(timezone.utc)
+
         with (
             patch("collector.gecko_ohlcv.claim_next_pair", side_effect=flaky_claim),
+            patch("collector.gecko_ohlcv.reserve_global_request_slot",
+                  side_effect=reserve_now),
             patch("collector.gecko_ohlcv.CLAIM_RETRY_DELAY_SECONDS", 0.01),
         ):
             # The loop must survive the failed claim and keep polling; the
@@ -359,11 +364,13 @@ class ClaimRetryTests(unittest.IsolatedAsyncioTestCase):
 
         async def flaky_claim(pool):
             calls["claim"] += 1
-            return ("Mint1", "Pair1") if calls["claim"] == 1 else None
+            return None
 
         async def flaky_reserve(pool):
             calls["reserve"] += 1
-            raise asyncio.TimeoutError("pool acquire timed out")
+            if calls["reserve"] == 1:
+                raise asyncio.TimeoutError("pool acquire timed out")
+            return datetime.now(timezone.utc)
 
         with (
             patch("collector.gecko_ohlcv.claim_next_pair", side_effect=flaky_claim),
@@ -373,8 +380,8 @@ class ClaimRetryTests(unittest.IsolatedAsyncioTestCase):
         ):
             with self.assertRaises(asyncio.TimeoutError):
                 await asyncio.wait_for(run_ohlcv_loop(object(), object()), timeout=0.5)
-        self.assertEqual(calls["reserve"], 1)
-        self.assertGreaterEqual(calls["claim"], 2)
+        self.assertGreaterEqual(calls["reserve"], 2)
+        self.assertGreaterEqual(calls["claim"], 1)
 
 
 if __name__ == "__main__":
