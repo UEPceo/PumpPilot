@@ -2085,7 +2085,7 @@ fn process_candidate_preselection(
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
-        let evidence_json = format!(
+        let mut evidence_json = format!(
             "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
@@ -2093,6 +2093,20 @@ fn process_candidate_preselection(
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
             curve_mirror_observation_json, curve_mirror_round_trip_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
+        // Evidence cap is 48 KiB at the API; a full collector envelope
+        // (census/holders/quotes) can exceed it and decision persistence
+        // fails exactly when evidence is richest. Slim to a digest of
+        // the envelope instead of losing the observation.
+        if evidence_json.len() > 44 * 1024 {
+            let digest = audit_source_envelope.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+                (h ^ b as u64).wrapping_mul(0x100000001b3)
+            });
+            let slim_envelope = format!(
+                "{{\"status\":\"digest_only\",\"bytes\":{},\"fnv1a64\":\"{:016x}\"}}",
+                audit_source_envelope.len(), digest
+            );
+            evidence_json = evidence_json.replace(&audit_source_envelope, &slim_envelope);
+        }
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
         let intent_creation_enabled = std::env::var("PAPER_LOCALNET_INTENT_CREATION_ENABLED").map(|v| v=="true"||v=="1").unwrap_or(false);
