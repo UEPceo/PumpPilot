@@ -759,7 +759,7 @@ pub fn adapt_collector_strategy_input_with_max_age(
         if sources.iter().any(|p| p.observed_at_ms > now_ms) {
             return Err(CollectorAdapterError::FutureObservation);
         }
-        let max_age_ms = if *component == "ohlcv_history" {
+        let max_age_ms = if component == "ohlcv_history" {
             MAX_OHLCV_COMPONENT_AGE_MS
         } else {
             MAX_COMPONENT_AGE_MS
