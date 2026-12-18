@@ -29,6 +29,16 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.priority=0 AND", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_mint_authority_observations", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_holder_sample_observations", TOKEN_RISK_CANDIDATE_SQL)
+        # Maturity-reachable before young within each priority, so
+        # authority/holder budget is not spent on mints that cannot
+        # reach 35 candles inside the hot lease (2026-12-18).
+        self.assertIn("q.candles_1m_count>=35", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("MIN(maturity_tier) AS maturity_tier",
+                      TOKEN_RISK_CANDIDATE_SQL)
+        order = TOKEN_RISK_CANDIDATE_SQL[
+            TOKEN_RISK_CANDIDATE_SQL.index("ORDER BY r.priority ASC,"):]
+        self.assertLess(order.index("r.maturity_tier ASC"),
+                        order.index("LEAST(COALESCE"))
 
     async def test_holder_sample_waits_for_dual_provider_mint_authority(self):
         with patch("collector.worker.observe_mint_with_quorum", new=AsyncMock(return_value={

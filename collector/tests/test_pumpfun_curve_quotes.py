@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock, patch
 from solders.pubkey import Pubkey
 
 from collector.pumpfun_curve_quotes import (
-    BONDING_CURVE_DISCRIMINATOR, PUMP_PROGRAM_ID,
+    BONDING_CURVE_DISCRIMINATOR, HOT_QUOTE_DUE_OVERRIDE_SECONDS,
+    HOT_QUOTE_RETRY_BASE_SECONDS, PUMP_PROGRAM_ID,
     CurveState, curve_authorization_failure, decode_curve_account, derive_bonding_curve,
     CURVE_QUOTE_CANDIDATE_SQL,
     quote_curve_round_trip, _record_quote_poll_result, _rpc_curve,
@@ -161,9 +162,57 @@ if __name__ == "__main__":
 
 
 class CurveQuoteCandidatePriorityTests(unittest.TestCase):
-    def test_eligible_complete_awaiting_is_intermediate_tier(self):
+    def test_mature_awaiting_tiers_before_young_awaiting(self):
         sql = CURVE_QUOTE_CANDIDATE_SQL
         self.assertIn("c.candidate_state='awaiting_engine_input' THEN 0", sql)
         self.assertIn("l.completeness='complete'", sql)
-        self.assertIn("THEN 1", sql)
-        self.assertIn("c.candidate_state='awaiting_evidence' THEN 2", sql)
+        # Mature complete (1) > mature partial (2) > young complete
+        # (3) > young partial (4): a young partial must not be
+        # quoted ahead of a mature partial launch repair can turn
+        # into the router's tier-0 intersection.
+        self.assertIn("c.candles_1m_count>=35", sql)
+        self.assertLess(sql.index(") THEN 1"), sql.index(") THEN 2"))
+        self.assertLess(sql.index(") THEN 2"),
+                        sql.index("l.created_at IS NOT NULL THEN 3"))
+        self.assertIn("c.candidate_state='awaiting_evidence' THEN 4", sql)
+        self.assertIn("ELSE 5 END", sql)
+
+    def test_hot_mint_due_override_requotes_before_120s_bound(self):
+        # A pre-promotion non-hot schedule stored next_attempt_at
+        # +180 s; hot mints are due again 75 s after the last
+        # attempt so the fresh quote lands inside the 120 s
+        # envelope freshness bound.
+        self.assertEqual(HOT_QUOTE_DUE_OVERRIDE_SECONDS, 75)
+        self.assertLess(HOT_QUOTE_DUE_OVERRIDE_SECONDS, 120)
+        sql = CURVE_QUOTE_CANDIDATE_SQL
+        self.assertIn("p.next_attempt_at<=now()", sql)
+        self.assertIn(
+            "OR (c.candidate_state='awaiting_engine_input'\n"
+            "              AND p.last_attempt_at\n"
+            "                    <= now()-interval '75 seconds')", sql)
+
+
+class HotQuoteRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_hot_failure_retries_from_15_seconds(self):
+        class Connection:
+            async def execute(self, query, *args):
+                self.query, self.args = query, args
+        class Acquire:
+            def __init__(self, conn):
+                self.conn = conn
+            async def __aenter__(self):
+                return self.conn
+            async def __aexit__(self, *args):
+                return False
+        class Pool:
+            def __init__(self):
+                self.conn = Connection()
+            def acquire(self):
+                return Acquire(self.conn)
+
+        pool = Pool()
+        await _record_quote_poll_result(
+            pool, MINT, "rpc_http_429", hot=True)
+        self.assertEqual(HOT_QUOTE_RETRY_BASE_SECONDS, 15)
+        self.assertEqual(pool.conn.args[3], 15)
+        self.assertEqual(pool.conn.args[4], 60)

@@ -50,6 +50,51 @@ EXCLUDED_QUOTE_MINTS = tuple(QUOTE_MINTS)
 HOT_SET_MAX = 2
 HOT_LEASE_MINUTES = 8
 
+# Maturity: evidence validation needs 35 one-minute candles, i.e. a
+# mint at least ~35 minutes old, but the hot lease is only 8 minutes.
+# The reachability layer (2026-12-17) optimised quotable \u2229
+# launch-complete without asking whether maturity was reachable
+# inside the lease, so freshly repaired young mints (candles=0)
+# burned the whole lease plus the holder-sample quota while mature
+# candidates waited outside (2026-12-18). A mint is maturity-
+# reachable when it already has the candles, is already old enough
+# for them to exist, or will mature inside the lease with a buffer
+# to spare (lease 8m - buffer 2m = matures within 6m, so at least
+# 35-6=29 candles already). Thresholds are unchanged: this only
+# ranks who can possibly validate first. Partials without
+# created_at can only prove maturity through the candle count
+# (NULL created_at makes the age clauses NULL, never true).
+MATURITY_CANDLES_1M = 35
+MATURITY_AGE_MINUTES = 35
+MATURITY_LEASE_BUFFER_MINUTES = 2
+MATURITY_REACHABLE_WITHIN_MINUTES = (
+    HOT_LEASE_MINUTES - MATURITY_LEASE_BUFFER_MINUTES)
+MATURITY_NEAR_CANDLES_1M = (
+    MATURITY_CANDLES_1M - MATURITY_REACHABLE_WITHIN_MINUTES)
+
+
+def maturity_reachable_sql(queue_alias: str = "q",
+                           launch_alias: str = "l") -> str:
+    """Shared maturity-reachable predicate for router and producers.
+
+    ``queue_alias`` is the paper_candidate_queue row (candles_1m_count)
+    and ``launch_alias`` the token_launches row (created_at, may be a
+    LEFT JOIN: a missing/partial launch without created_at can only
+    qualify through candles). Aliases are code constants, never input.
+    """
+    if not queue_alias.isidentifier() or not launch_alias.isidentifier():
+        raise ValueError("maturity_reachable_alias_invalid")
+    return f"""({queue_alias}.candles_1m_count>={MATURITY_CANDLES_1M}
+      OR {launch_alias}.created_at
+           <= now()-interval '{MATURITY_AGE_MINUTES} minutes'
+      OR ({launch_alias}.created_at
+            + interval '{MATURITY_AGE_MINUTES} minutes'
+            <= now()+interval '{MATURITY_REACHABLE_WITHIN_MINUTES} minutes'
+          AND {queue_alias}.candles_1m_count>={MATURITY_NEAR_CANDLES_1M}))"""
+
+
+MATURITY_REACHABLE_SQL = maturity_reachable_sql()
+
 # Quotable predicates mirror the envelope producers exactly
 # (collector/api.py quote_is_fresh + _sec_curve_quote, execution_venue
 # validation): a fresh (<=120 s) size-specific quote the envelope
@@ -106,30 +151,32 @@ COVERAGE_COMPLETE_EXISTS_SQL = """EXISTS (
 # Runs in the discovery transaction after the per-cycle upsert, which
 # overwrites candidate_state from assess_candidate every cycle; the lease
 # survives because the upsert never touches hot_since_at. Ranking is by
-# reachability tier first: quotable (a fresh envelope-valid quote exists
-# right now) > unknown > known-non-quotable (poll-proven boost /
-# special-fee / non-SOL venue). A known-non-quotable member loses lease
-# stickiness (evicted as soon as any quotable/unknown candidate exists;
-# it only fills the set when nothing else is eligible). Within a tier,
-# lease-sticky members rank first, then created-slot coverage complete
-# (launch fields can populate), then old enough for the 5m window, then
-# preselection score. Every other awaiting row is demoted to
-# awaiting_evidence with its lease cleared. Blocked/expired rows are
-# never promoted or demoted here. Promotion stamps hot_since_at=now()
-# only when it was NULL or the lease had expired, so a sticky member's
-# lease is not renewed by merely surviving a cycle. This queue cannot
-# authorize an entry; Rust gates still judge the real evidence.
+# reachability tier first, quotable \u00d7 maturity-reachable (2026-12-18):
+#   0 quotable \u2227 mature, 1 unknown \u2227 mature, 2 quotable \u2227 young,
+#   3 unknown \u2227 young, 4 known-non-quotable (poll-proven boost /
+#   special-fee / non-SOL venue, any maturity).
+# A young quotable mint cannot reach 35 candles inside the 8-minute
+# lease, so it must not displace a mature candidate that can validate
+# now; it only fills the set when no mature candidate exists. Lease
+# stickiness requires maturity (tiers 0-1 are mature by construction),
+# so a young member never blocks a mature arrival and a
+# known-non-quotable member is evicted as soon as any better tier
+# exists. Within a tier, lease-sticky members rank first, then
+# created-slot coverage complete (launch fields can populate), then
+# old enough for the 5m window, then preselection score. Every other
+# awaiting row is demoted to awaiting_evidence with its lease cleared.
+# Blocked/expired rows are never promoted or demoted here. Promotion
+# stamps hot_since_at=now() only when it was NULL or the lease had
+# expired, so a sticky member's lease is not renewed by merely
+# surviving a cycle. This queue cannot authorize an entry; Rust gates
+# still judge the real evidence.
 HOT_ROUTER_SQL = f"""WITH eligible AS (
     SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
-           CASE WHEN {QUOTABLE_EXISTS_SQL} THEN 0
-                WHEN {KNOWN_NONQUOTABLE_EXISTS_SQL} THEN 2
-                ELSE 1 END AS quotable_tier,
+           {QUOTABLE_EXISTS_SQL} AS is_quotable,
+           {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
+           {MATURITY_REACHABLE_SQL} AS is_mature,
            CASE WHEN {COVERAGE_COMPLETE_EXISTS_SQL} THEN 0 ELSE 1 END
-             AS coverage_tier,
-           CASE WHEN q.hot_since_at IS NOT NULL
-                     AND q.hot_since_at >= now()-($2::int*interval '1 minute')
-                     AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
-                THEN 0 ELSE 1 END AS lease_tier
+             AS coverage_tier
     FROM paper_candidate_queue q
     -- A mint whose launch record is partial (creator/created_slot/
     -- created_at missing) can never complete launch-behaviour
@@ -140,9 +187,21 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
       AND l.completeness='complete'
       AND l.created_slot IS NOT NULL AND l.created_at IS NOT NULL
     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+), tiered AS (
+    SELECT *,
+           CASE WHEN is_quotable AND is_mature THEN 0
+                WHEN is_known_nonquotable THEN 4
+                WHEN is_mature THEN 1
+                WHEN is_quotable THEN 2
+                ELSE 3 END AS reachability_tier,
+           CASE WHEN hot_since_at IS NOT NULL
+                     AND hot_since_at >= now()-($2::int*interval '1 minute')
+                     AND is_mature
+                THEN 0 ELSE 1 END AS lease_tier
+    FROM eligible
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (
-             ORDER BY quotable_tier ASC,
+             ORDER BY reachability_tier ASC,
                       lease_tier ASC,
                       coverage_tier ASC,
                       -- 5m window fields cannot close before created+5m;
@@ -153,7 +212,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       (CASE WHEN lease_tier=1 THEN preselection_score END) DESC NULLS LAST,
                       last_seen_at DESC,mint ASC
            ) AS rn
-    FROM eligible
+    FROM tiered
 ), hot AS (
     SELECT mint FROM ranked WHERE rn <= $1::int
 ), promoted AS (
@@ -185,6 +244,20 @@ HOT_ELIGIBILITY_COUNTS_SQL = f"""SELECT
                        AND l.created_slot IS NOT NULL
                        AND l.created_at IS NOT NULL
                        AND {QUOTABLE_EXISTS_SQL}) AS quotable,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND {MATURITY_REACHABLE_SQL}) AS mature_complete,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND {QUOTABLE_EXISTS_SQL}
+                       AND {MATURITY_REACHABLE_SQL}) AS quotable_mature,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND {QUOTABLE_EXISTS_SQL}
+                       AND NOT {MATURITY_REACHABLE_SQL}) AS quotable_young,
     count(*) FILTER (WHERE l.completeness='complete'
                        AND l.created_slot IS NOT NULL
                        AND l.created_at IS NOT NULL
@@ -237,12 +310,15 @@ async def route_hot_candidates(conn) -> None:
     )
     LOG.info(
         "hot_eligibility awaiting=%s eligible_complete=%s quotable=%s "
+        "mature_complete=%s quotable_mature=%s quotable_young=%s "
         "unknown_quotable=%s known_nonquotable=%s coverage_complete=%s "
         "partial=%s "
         "partial_creator_slot_no_created_at=%s partial_missing_creator=%s "
         "partial_missing_slot=%s no_launch_row=%s candles_ge_35=%s "
         "candles_ge_35_complete=%s hot_after=%s",
         counts["awaiting"], counts["eligible_complete"], counts["quotable"],
+        counts["mature_complete"], counts["quotable_mature"],
+        counts["quotable_young"],
         counts["unknown_quotable"], counts["known_nonquotable"],
         counts["coverage_complete"], counts["partial"],
         counts["partial_creator_slot_no_created_at"],

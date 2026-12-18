@@ -145,3 +145,46 @@ These block by measured value and are **not** changed here:
   upstream cause; poll-state rows persist across restarts.
 - `hot_evidence_gaps` attributes holder/coverage/related blockers by
   name and value.
+
+## Maturity layer (2026-12-18)
+
+Root cause verified after the reachability layer: router and launch
+repair optimised `quotable ∩ launch-complete` without asking whether
+maturity was reachable. Evidence needs 35 one-minute candles
+(≥35 minutes old) but the hot lease is 8 minutes, so freshly repaired
+young mints (`candles=0`) burned the whole lease plus the
+holder-sample quota while mature candidates waited outside. The
+curve producer also had no hot override on `next_attempt_at`: a mint
+quoted while non-hot was scheduled +180 s, and promotion left a 60 s
+hole past the 120 s envelope freshness bound. No threshold was
+lowered (35 candles, 120/240 s freshness unchanged), no vault
+semantics, no PumpSwap boost support, LIVE untouched.
+
+- Shared predicate `maturity_reachable_sql` in
+  `collector/candidate_discovery.py`: `candles_1m_count>=35` OR
+  `created_at<=now-35m` OR matures inside the lease with a 2-minute
+  buffer (`created_at+35m<=now+6m` AND `candles>=29`). Partials
+  without `created_at` qualify only through candles.
+- Hot router tiers: 0 quotable∧mature, 1 unknown∧mature,
+  2 quotable∧young, 3 unknown∧young, 4 known-non-quotable; within a
+  tier lease > coverage > age≥5m > score. Lease stickiness requires
+  maturity, so a young member never blocks a mature arrival.
+  `hot_eligibility` now also counts `mature_complete`,
+  `quotable_mature`, `quotable_young`.
+- Launch repair priority: (candles≥35 ∧ curve-quotable) >
+  (candles≥35) > (curve-quotable ∧ candles≥29) > score, so a young
+  quotable partial no longer jumps ahead of a mature partial.
+- Curve producer: hot mints are due again 75 s after the last
+  attempt regardless of a pre-promotion `next_attempt_at` (fresh
+  quote lands inside the 120 s bound), hot retry starts at 15 s,
+  and awaiting tiers rank mature complete > mature partial > young
+  complete > young partial.
+- Slot coverage and token-risk awaiting selection rank
+  maturity-reachable before young within their existing priority
+  (hot still first), so getBlock/authority budget is not spent on
+  mints that cannot validate inside the lease.
+
+Verification expected after deploy: `hot_eligibility
+quotable_mature>0` with hot members drawn from tier 0/1 while
+`quotable_young` mints stay out; launch repair completes mature
+partials first; hot curve quotes refresh before 120 s of age.

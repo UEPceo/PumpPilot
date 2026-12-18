@@ -1,10 +1,13 @@
 import unittest
 
 from collector.candidate_discovery import (
-    HOT_LEASE_MINUTES, HOT_ROUTER_SQL, HOT_SET_MAX,
+    HOT_ELIGIBILITY_COUNTS_SQL, HOT_LEASE_MINUTES, HOT_ROUTER_SQL,
+    HOT_SET_MAX, MATURITY_AGE_MINUTES, MATURITY_CANDLES_1M,
+    MATURITY_LEASE_BUFFER_MINUTES, MATURITY_NEAR_CANDLES_1M,
+    MATURITY_REACHABLE_SQL, MATURITY_REACHABLE_WITHIN_MINUTES,
     assess_candidate, is_candidate_mint, block_stale_quote_asset_candidates,
     expire_stale_candidates, emit_candidate_wakeup, emit_trade_event_wakeup,
-    route_hot_candidates,
+    maturity_reachable_sql, route_hot_candidates,
 )
 
 
@@ -247,6 +250,40 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertEqual(HOT_SET_MAX, 2)
         self.assertEqual(HOT_LEASE_MINUTES, 8)
 
+    def test_maturity_reachable_predicate_constants_and_shape(self):
+        # 35 candles / 35 minutes is the unchanged evidence bar; the
+        # near clause only admits mints that mature inside the
+        # 8-minute lease with a 2-minute buffer (within 6m, >=29
+        # candles already).
+        self.assertEqual(MATURITY_CANDLES_1M, 35)
+        self.assertEqual(MATURITY_AGE_MINUTES, 35)
+        self.assertEqual(MATURITY_LEASE_BUFFER_MINUTES, 2)
+        self.assertEqual(MATURITY_REACHABLE_WITHIN_MINUTES,
+                         HOT_LEASE_MINUTES - MATURITY_LEASE_BUFFER_MINUTES)
+        self.assertEqual(MATURITY_NEAR_CANDLES_1M, 29)
+        sql = MATURITY_REACHABLE_SQL
+        self.assertIn("q.candles_1m_count>=35", sql)
+        self.assertIn("l.created_at\n           <= now()-interval '35 minutes'", sql)
+        self.assertIn("+ interval '35 minutes'\n            <= now()+interval '6 minutes'", sql)
+        self.assertIn("q.candles_1m_count>=29", sql)
+        # Alias-parameterised for producers whose queue/launch rows
+        # carry different aliases; partials without created_at only
+        # qualify through candles (NULL age clauses are never true).
+        aliased = maturity_reachable_sql("c", "l")
+        self.assertIn("c.candles_1m_count>=35", aliased)
+        self.assertNotIn("q.candles_1m_count", aliased)
+        with self.assertRaises(ValueError):
+            maturity_reachable_sql("q; DROP TABLE x", "l")
+
+    def test_hot_eligibility_counts_maturity_split(self):
+        for field in ("mature_complete", "quotable_mature",
+                      "quotable_young"):
+            self.assertIn(f"AS {field}", HOT_ELIGIBILITY_COUNTS_SQL)
+        # quotable_young is quotable AND NOT maturity-reachable, so
+        # mature + young partition the quotable eligible set.
+        self.assertIn("AND NOT (q.candles_1m_count>=35",
+                      HOT_ELIGIBILITY_COUNTS_SQL)
+
     def test_router_sql_shape_sticky_then_score_fill_capped(self):
         sql = HOT_ROUTER_SQL
         # Eligible pool is only the awaiting states: blocked/expired rows
@@ -256,17 +293,31 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertNotIn("'blocked'", sql)
         self.assertNotIn("'expired'", sql)
         # Sticky tier: lease still valid, oldest lease first.
-        self.assertIn("q.hot_since_at >= now()-($2::int*interval '1 minute')", sql)
+        self.assertIn("hot_since_at >= now()-($2::int*interval '1 minute')", sql)
         self.assertIn("(CASE WHEN lease_tier=0 THEN hot_since_at END) ASC NULLS LAST", sql)
         # Reachability tiers rank before lease/coverage/score:
-        # quotable > unknown > known-non-quotable, and a
-        # known-non-quotable member loses lease stickiness.
-        self.assertIn("AS quotable_tier", sql)
+        # quotable x maturity-reachable, so a young quotable mint
+        # (tier 2) never displaces a mature candidate (tiers 0-1)
+        # that can reach 35 candles inside the lease, and
+        # known-non-quotable is last at any maturity (tier 4).
+        self.assertIn("AS reachability_tier", sql)
+        self.assertIn("WHEN is_quotable AND is_mature THEN 0", sql)
+        self.assertIn("WHEN is_known_nonquotable THEN 4", sql)
+        self.assertIn("WHEN is_mature THEN 1", sql)
+        self.assertIn("WHEN is_quotable THEN 2", sql)
+        self.assertIn("ELSE 3 END AS reachability_tier", sql)
+        self.assertLess(
+            sql.index("WHEN is_quotable AND is_mature THEN 0"),
+            sql.index("WHEN is_mature THEN 1"))
+        self.assertLess(sql.index("WHEN is_mature THEN 1"),
+                        sql.index("WHEN is_quotable THEN 2"))
+        # Lease stickiness requires maturity: a young sticky member
+        # cannot block a mature arrival.
+        self.assertIn("AND is_mature\n                THEN 0 ELSE 1 END AS lease_tier", sql)
         self.assertIn("pumpswap_boost_pool_not_supported", sql)
         self.assertIn("pumpswap_special_fee_mode_not_supported", sql)
         self.assertIn("pump_curve_non_sol_quote_not_supported", sql)
-        self.assertIn("AND NOT EXISTS (", sql)
-        self.assertLess(sql.index("quotable_tier ASC"),
+        self.assertLess(sql.index("reachability_tier ASC"),
                         sql.index("lease_tier ASC"))
         self.assertLess(sql.index("lease_tier ASC"),
                         sql.index("coverage_tier ASC"))
@@ -302,7 +353,9 @@ class HotSetRouterTests(unittest.TestCase):
                 self.calls.append(("fetchrow", sql, args))
                 return {
                     "awaiting": 64, "eligible_complete": 0,
-                    "quotable": 0, "unknown_quotable": 0,
+                    "quotable": 0, "mature_complete": 0,
+                    "quotable_mature": 0, "quotable_young": 0,
+                    "unknown_quotable": 0,
                     "known_nonquotable": 0, "coverage_complete": 0,
                     "partial": 64,
                     "partial_creator_slot_no_created_at": 0,
@@ -332,6 +385,9 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertTrue(any(
             "hot_eligibility awaiting=64 eligible_complete=0" in line
             and "quotable=0" in line
+            and "mature_complete=0" in line
+            and "quotable_mature=0" in line
+            and "quotable_young=0" in line
             and "known_nonquotable=0" in line
             and "hot_after=0" in line
             for line in logs.output

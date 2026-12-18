@@ -190,7 +190,8 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('priority="background"', source)
         self.assertIn("launch_repair_progress", source)
         self.assertIn("anchor_signature", source)
-        self.assertIn("(q.candles_1m_count>=35) DESC", source)
+        self.assertIn("q.candles_1m_count>={MATURITY_CANDLES_1M}", source)
+        self.assertIn("q.candles_1m_count>={MATURITY_NEAR_CANDLES_1M}", source)
         # Per-mint isolation and named origin outcomes: one mint's
         # failure must not kill the cycle, and a transient decode
         # must not be marked exhausted.
@@ -204,6 +205,7 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
             "eligible_complete", "partial_creator_slot_no_created_at",
             "partial_missing_creator", "partial_missing_slot",
             "no_launch_row", "candles_ge_35_complete",
+            "mature_complete", "quotable_mature", "quotable_young",
         ):
             self.assertIn(field, HOT_ELIGIBILITY_COUNTS_SQL)
         source = (ROOT / "collector/candidate_discovery.py").read_text()
@@ -216,12 +218,24 @@ if __name__ == "__main__":
 
 
 class LaunchRepairQuotablePriorityTests(unittest.TestCase):
-    def test_partial_with_fresh_curve_quote_repairs_first(self):
+    def test_mature_partial_repairs_before_young_quotable_partial(self):
         sql = LAUNCH_REPAIR_CANDIDATE_SQL
         self.assertIn("pumpfun_curve_quotes", sql)
         self.assertIn("cq.net_quote_payload IS NOT NULL", sql)
-        # Quotable partials outrank candle count and score.
-        self.assertLess(sql.index("pumpfun_curve_quotes"),
-                        sql.index("q.candles_1m_count>=35"))
-        self.assertLess(sql.index("q.candles_1m_count>=35"),
-                        sql.index("q.preselection_score"))
+        # Maturity first, then quotable (2026-12-18): candle-mature
+        # + curve-quotable (0) > candle-mature (1) > near-mature
+        # quotable (2) > score (3). A young quotable partial
+        # (candles=0) must not jump ahead of a mature partial: after
+        # repair it still cannot reach 35 candles inside the lease.
+        order = sql[sql.rindex("ORDER BY CASE"):]
+        self.assertIn("WHEN q.candles_1m_count>=35", order)
+        self.assertIn(") THEN 0", order)
+        self.assertLess(order.index(") THEN 0"),
+                        order.index("THEN 1"))
+        self.assertIn("WHEN q.candles_1m_count>=29", order)
+        self.assertLess(order.index("THEN 1"),
+                        order.index("WHEN q.candles_1m_count>=29"))
+        self.assertLess(order.index(") THEN 2"),
+                        order.index("ELSE 3 END ASC"))
+        self.assertLess(order.index("ELSE 3 END ASC"),
+                        order.index("q.preselection_score"))
