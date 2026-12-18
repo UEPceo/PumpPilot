@@ -60,7 +60,8 @@ def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
 
 
 async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_prefix: str,
-                         *, priority: str = "background", caller: str = "pump_fee_evidence"):
+                         *, priority: str = "background", caller: str = "pump_fee_evidence",
+                         aged: bool = False):
     """Bounded retry for transient 5xx; 429 defers to shared cooldown.
 
     Retrying a 429 inline would spend another scarce background slot and
@@ -71,7 +72,8 @@ async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_pre
     last_status = None
     for attempt in range(3):
         try:
-            await wait_for_rpc_url(url, priority=priority, caller=caller)
+            await wait_for_rpc_url(url, priority=priority, caller=caller,
+                                   aged=aged and attempt == 0)
             async with session.post(url, headers=headers, json=body) as response:
                 if response.status == 200:
                     return await response.json(content_type=None)
@@ -143,7 +145,7 @@ async def _rpc_account(
 async def _rpc_multiple_accounts(
     session: aiohttp.ClientSession, url: str, bearer: str,
     addresses: list[str], min_context_slot: int | None = None,
-    *, priority: str = "background",
+    *, priority: str = "background", aged: bool = False,
 ) -> list[RpcAccountEvidence]:
     """Fetch a bounded account set at one provider context slot."""
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
@@ -155,7 +157,7 @@ async def _rpc_multiple_accounts(
             session, url, headers,
             {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
              "params": [addresses, config]},
-            "rpc_multiple_accounts", priority=priority,
+            "rpc_multiple_accounts", priority=priority, aged=aged,
         )
     except PumpFeeEvidenceError:
         raise
@@ -252,20 +254,22 @@ async def fetch_dual_rpc_account_batch(
             rows_a = await _aligned_reread(
                 _rpc_multiple_accounts(
                     session, rpc_a, bearer_a, addresses, rows_b[0].slot,
-                    priority=priority),
+                    priority=priority, aged=True),
                 "rpc_account_batch_provider_slot_gap")
         else:
             rows_b = await _aligned_reread(
                 _rpc_multiple_accounts(
                     session, rpc_b, bearer_b, addresses, rows_a[0].slot,
-                    priority=priority),
+                    priority=priority, aged=True),
                 "rpc_account_batch_provider_slot_gap")
     if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
         raise PumpFeeEvidenceError("rpc_account_batch_provider_slot_gap")
     result = {}
     for address, account_a, account_b in zip(addresses, rows_a, rows_b):
         if account_a.owner != account_b.owner or account_a.data != account_b.data:
-            raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
+            raise PumpFeeEvidenceError(
+                f"fee_account_provider_state_conflict:{address[:10]}"
+                f":slots={account_a.slot}/{account_b.slot}")
         result[address] = (account_a, account_b)
     return result
 

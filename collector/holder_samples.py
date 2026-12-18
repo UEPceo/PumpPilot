@@ -501,7 +501,11 @@ async def persist_holder_sample(pool, sample: dict) -> None:
                  mapped_owner_count=EXCLUDED.mapped_owner_count,
                  mapped_account_count=EXCLUDED.mapped_account_count,
                  owner_mapping_coverage_pct=EXCLUDED.owner_mapping_coverage_pct,
-                 accounts=EXCLUDED.accounts""",
+                 accounts=EXCLUDED.accounts,
+                 census_accounted_raw=NULL,census_account_count=NULL,
+                 census_slot=NULL,census_observed_at=NULL,
+                 census_status=NULL,census_reason=NULL,
+                 census_provider_id=NULL""",
             sample["mint"], sample["provider_id"], sample["slot"], sample["observed_at"],
             sample["owner_program"], sample["supply_raw"], sample["account_count"],
             sample["top10_account_balance_pct"], sample["mapped_owner_count"],
@@ -750,7 +754,7 @@ def census_agreement(first: dict, second: dict) -> dict:
 async def _persist_holder_census(pool, census: dict, status: str,
                                  reason: str | None) -> None:
     async with pool.acquire() as conn:
-        await conn.execute(
+        result = await conn.execute(
             """UPDATE collector_holder_sample_observations
                SET census_accounted_raw=$3::numeric,census_account_count=$4,
                    census_slot=$5,census_observed_at=$6,census_status=$7,
@@ -761,6 +765,13 @@ async def _persist_holder_census(pool, census: dict, status: str,
             census.get("slot"), census.get("observed_at"), status, reason,
             census["provider_id"],
         )
+    # A census persisted onto a row that does not exist is silently
+    # lost evidence (2026-12-18: substituted solana-public census
+    # updated 0 rows, bound stayed arithmetic forever). Fail named.
+    if not str(result).endswith(" 1"):
+        raise RuntimeError(
+            "census_persist_row_missing:"
+            f"{census.get('row_provider_id', census['provider_id'])}")
 
 
 async def _observe_holder_census(pool, session, providers, mint, owner_program,
@@ -775,31 +786,40 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     if supply <= 0 or top20 * 4 > supply * 3:
         return {"status": "not_needed_top20_accounted_above_75"}
     # Alchemy free 429s getProgramAccounts: substitute solana-public
-    # upfront instead of burning a charged 429 every hot cycle.
-    providers = [
+    # upfront instead of burning a charged 429 every hot cycle. The
+    # census still persists onto the *sample row* of the provider it
+    # substitutes (row_providers), with census_provider_id recording
+    # who actually enumerated; substituting the row identity too made
+    # the UPDATE hit 0 rows and silently lost every census
+    # (2026-12-18 production: bound stayed arithmetic at 80%).
+    row_providers = list(providers)
+    actual_providers = [
         HolderProvider("solana-public",
                        os.getenv("SOLANA_PROVIDER_B_HTTP",
                                  "https://api.mainnet-beta.solana.com"),
                        "solana-public")
         if provider.kind == "alchemy" else provider
         for provider in providers]
-    for provider in providers:
+    for provider in actual_providers:
         if not await _charge_holder_budget(
                 pool, provider, HOLDER_CENSUS_COSTS[provider.kind]):
             return {"status": "failed",
                     "reason": f"census_monthly_cap_exhausted:{provider.kind}"}
     results = await asyncio.gather(
         *(fetch_holder_census(session, p, mint, owner_program, supply_raw)
-          for p in providers), return_exceptions=True)
+          for p in actual_providers), return_exceptions=True)
     censuses, failures = [], []
-    for provider, result in zip(providers, results):
+    census_providers, census_actual = [], []
+    for row_provider, provider, result in zip(
+            row_providers, actual_providers, results):
         if isinstance(result, Exception):
             failures.append({"provider_id": provider.provider_id,
                              "reason": _safe_failure_reason(result)})
         else:
             censuses.append(result)
-    census_providers = list(providers)
-    actual_providers = list(providers)
+            census_providers.append(row_provider)
+            census_actual.append(provider)
+    actual_providers = census_actual
     if len(censuses) == 1:
         # Alchemy free tier 429s getProgramAccounts (2026-12-18
         # production); solana-public (provider B) serves it inside
@@ -814,8 +834,10 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
         # Charged against its own named cap before the call; an
         # exhausted/unknown quota means no fallback, never an
         # uncharged getProgramAccounts on the decode pair.
-        if not await _charge_holder_budget(
-                pool, fallback, HOLDER_CENSUS_COSTS[fallback.kind]):
+        if (not any(p.provider_id == fallback.provider_id
+                    for p in actual_providers)
+                and not await _charge_holder_budget(
+                pool, fallback, HOLDER_CENSUS_COSTS[fallback.kind])):
             failures.append({
                 "provider_id": "solana-public",
                 "reason": "census_monthly_cap_exhausted:solana-public"})
@@ -823,22 +845,24 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
             return {"status": "failed",
                     "reason": "census_monthly_cap_exhausted:solana-public",
                     "failure_reasons": failures}
-        try:
-            censuses.append(await fetch_holder_census(
-                session, fallback, mint, owner_program, supply_raw))
-            failed_provider = next(
-                p for p in providers
-                if p.provider_id != censuses[0]["provider_id"])
-            census_providers = [
-                next(p for p in providers
-                     if p.provider_id == censuses[0]["provider_id"]),
-                failed_provider,
-            ]
-            actual_providers = [census_providers[0], fallback]
-            failures = []
-        except Exception as exc:
-            failures.append({"provider_id": "solana-public",
-                             "reason": _safe_failure_reason(exc)})
+        if any(p.provider_id == fallback.provider_id
+               for p in actual_providers):
+            # The surviving witness already is solana-public; a second
+            # solana-public census would not be dual agreement.
+            pass
+        else:
+            try:
+                censuses.append(await fetch_holder_census(
+                    session, fallback, mint, owner_program, supply_raw))
+                failed_row = next(
+                    p for p in row_providers
+                    if p.provider_id != census_providers[0].provider_id)
+                census_providers = [census_providers[0], failed_row]
+                actual_providers = [actual_providers[0], fallback]
+                failures = []
+            except Exception as exc:
+                failures.append({"provider_id": "solana-public",
+                                 "reason": _safe_failure_reason(exc)})
     if len(censuses) != 2:
         reason = failures[0]["reason"] if failures else "census_partial"
         LOG.warning("holders_census_failed mint=%s failures=%s", mint[:10], failures)
