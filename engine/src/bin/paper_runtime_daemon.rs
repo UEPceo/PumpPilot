@@ -143,6 +143,16 @@ fn safe_heartbeat_error(value: &str) -> String {
     // The full response can contain implementation details and must never enter telemetry.
     let code = if value.contains("strategy_observation_idempotency_conflict") {
         "candidate_observation_idempotency_conflict"
+    } else if value.contains("invalid_strategy_observation_fields") {
+        "candidate_observation_http_400_fields"
+    } else if value.contains("invalid internal paper JSON") {
+        "candidate_observation_http_400_json"
+    } else if value.contains("sensitive_evidence_field_rejected") {
+        "candidate_observation_http_400_sensitive"
+    } else if value.contains("strategy_observation_evidence_too_large") {
+        "candidate_observation_http_400_too_large"
+    } else if value.contains("invalid_internal_strategy_observation") {
+        "candidate_observation_http_400_invalid"
     } else if value.contains("HTTP 400") {
         "candidate_observation_http_400"
     } else if value.contains("HTTP 404") {
