@@ -12,6 +12,7 @@ import base64
 import json
 import logging
 import os
+import time
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from datetime import datetime, timezone
@@ -444,6 +445,7 @@ async def persist_quote(
     priority_fee_lamports: int | None = None,
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
+    sampled_at: datetime | None = None,
 ) -> None:
     quote_lamports = int((quote_size_sol * LAMPORTS_PER_SOL).to_integral_value(rounding=ROUND_CEILING))
     quote = quote_curve_round_trip(state, quote_lamports)
@@ -482,7 +484,7 @@ async def persist_quote(
                     round_trip_gross_return_pct,provider_quorum,fee_schedule_complete,
                     execution_ready,fee_schedule_evidence_id,net_quote_payload,fee_evidence_error,observed_at)
                    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                          TRUE,$18,FALSE,$19,$20::jsonb,$21,now())""",
+                          TRUE,$18,FALSE,$19,$20::jsonb,$21,$22)""",
                 state.mint, state.address, state.slot, state.virtual_token_reserves,
                 state.virtual_quote_reserves, state.real_token_reserves, state.real_quote_reserves,
                 state.token_total_supply, state.complete, state.creator, state.quote_mint,
@@ -492,6 +494,9 @@ async def persist_quote(
                 fee_evidence is not None, fee_evidence_id,
                 json.dumps(net_quote, sort_keys=True, separators=(",", ":")) if net_quote else None,
                 fee_evidence_error,
+                # observed_at is when sampling started, not persist
+                # time (audit v2: age excluded sampling latency).
+                sampled_at or datetime.now(timezone.utc),
             )
             # Vault identity for holder-concentration exclusion: only
             # a quorum state (both provider slots) on a non-graduated
@@ -597,6 +602,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     persist nothing new (fail-closed); CancelledError propagates.
     """
     outcome = "ok"
+    sampled_at = datetime.now(timezone.utc)
     # Hot evidence jumps the decode queue (share-bounded in the
     # limiter) so the dual pair samples inside the quorum window;
     # background mints keep the background class and its budget.
@@ -678,6 +684,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                     priority_fee["latest_common_slot"] if priority_fee else None
                 ),
                 priority_fee_error=priority_error,
+                sampled_at=sampled_at,
             )
             async with pool.acquire() as conn:
                 async with conn.transaction():
@@ -731,6 +738,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                 ),
                 priority_fee_provenance=priority_fee,
                 priority_fee_error=priority_error,
+                sampled_at=sampled_at,
             )
     except asyncio.CancelledError:
         raise
@@ -811,6 +819,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
     semaphore = asyncio.Semaphore(2)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
+            cycle_started = time.monotonic()
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
@@ -820,10 +829,18 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
 
                 async def observe(mint: str, is_hot: bool) -> None:
                     async with semaphore:
+                        observe_started = time.monotonic()
                         outcome = await observe_curve_mint(
                             pool, session, mint, hot=is_hot)
                         await record_quote_poll_result(
                             pool, mint, outcome, hot=is_hot)
+                        from .acceptance import record_acceptance_event
+                        await record_acceptance_event(
+                            pool, kind="quote_attempt", mint=mint,
+                            venue="curve_or_pumpswap", source="poller",
+                            outcome="served_fresh" if outcome == "ok" else outcome,
+                            fetch_ms=int((time.monotonic() - observe_started) * 1000),
+                            reused=False, detail={"hot": is_hot})
 
                 await asyncio.gather(*(
                     observe(row["mint"], bool(row["is_hot"])) for row in rows))
@@ -831,7 +848,8 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                 raise
             except Exception as exc:
                 LOG.warning("pump_curve_quote_cycle_failed error=%s", type(exc).__name__)
-            await asyncio.sleep(POLL_SECONDS)
+            await asyncio.sleep(max(
+                0.0, POLL_SECONDS - (time.monotonic() - cycle_started)))
 
 
 async def start_quote_task(pool: asyncpg.Pool) -> asyncio.Task:

@@ -326,6 +326,35 @@ class DecoderTests(unittest.TestCase):
         self.assertIsNone(event["instruction_quote_amount_raw"])
         self.assertIsNone(event["instruction_quote_source"])
 
+    def test_pumpswap_buy_exact_quote_in_non_v2_decodes_as_bought(self):
+        # Audit v2 root cause: buy_exact_quote_in (no _v2) was absent
+        # from the pinned IDL, so hot-mint buys were skipped and
+        # unique_buyers_5m stayed 0 while dual_flow>0.
+        program = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
+        definition = next(v for v in self.registry.values()
+                          if v["program_id"] == program
+                          and v["name"] == "buy_exact_quote_in")
+        amount = 12_589_891
+        raw = (bytes(definition["discriminator"])
+               + amount.to_bytes(8, "little")
+               + (690_494_840).to_bytes(8, "little"))
+        # On-chain txs carry trailing accounts beyond the pinned prefix.
+        keys = [f"amm-{i}" for i in range(len(definition["accounts"]) + 3)]
+        keys[1] = "UserWallet111111111111111111111111111111"
+        keys[3] = "TradeTokenMint1111111111111111111111111111"
+        keys[4] = "So11111111111111111111111111111111111111112"
+        ix = {"programId": program, "accounts": keys, "data": b58encode(raw)}
+        tx = {"result": {"transaction": {"message": {
+            "accountKeys": keys, "instructions": [ix]}},
+            "meta": {"err": None}}}
+        event = decode_transaction(tx, self.registry)[0]
+        self.assertEqual(event["instruction_name"], "buy_exact_quote_in")
+        self.assertEqual(event["relation"], "bought")
+        self.assertEqual(event["actor_wallet"], keys[1])
+        self.assertEqual(event["instruction_quote_amount_raw"], str(amount))
+        self.assertEqual(event["instruction_quote_source"],
+                         "pumpswap_idl_buy_exact_quote_in")
+
     def test_pumpswap_reverse_mint_order_is_normalized_and_ambiguous_pools_are_ignored(self):
         from collector.decoder import _resolve_trade_and_quote_mints
         token = "TradeTokenMint1111111111111111111111111111"

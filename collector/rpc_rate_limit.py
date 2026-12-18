@@ -131,6 +131,8 @@ class ProviderRateState:
     # anyone else is waiting.
     other_grants_since_evidence: int = EVIDENCE_OTHER_GRANTS_BETWEEN
     caller_slot_grants: dict = None
+    caller_wait_seconds_total: dict = None
+    caller_wait_seconds_max: dict = None
     slot_grants: int = 0
     decode_slot_grants: int = 0
     evidence_slot_grants: int = 0
@@ -156,6 +158,10 @@ class ProviderRateState:
             self.hot_decode_grant_history = deque()
         if self.caller_slot_grants is None:
             self.caller_slot_grants = {}
+        if self.caller_wait_seconds_total is None:
+            self.caller_wait_seconds_total = {}
+        if self.caller_wait_seconds_max is None:
+            self.caller_wait_seconds_max = {}
         if self.method_cooldown_until is None:
             self.method_cooldown_until = {}
         if self.method_429_events is None:
@@ -277,6 +283,16 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             "minimum_interval_seconds": interval,
             "rate_limit_429_events": state.rate_limit_429_events,
             "caller_slot_grants": dict(sorted(state.caller_slot_grants.items())),
+            "caller_wait_seconds_total": {
+                k: round(v, 3) for k, v in sorted(
+                    state.caller_wait_seconds_total.items())},
+            "caller_wait_seconds_max": {
+                k: round(v, 3) for k, v in sorted(
+                    state.caller_wait_seconds_max.items())},
+            # Hot decode share cap (12/min/provider) usage, so the
+            # cap binding is observable in rpc_capacity (audit v2).
+            "hot_decode_grants_last_60s": len(state.hot_decode_grant_history),
+            "hot_decode_cap_per_minute": 12,
             "decode_background_ratio": _decode_background_ratio(),
         })
         if reset:
@@ -287,6 +303,8 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             state.slot_wait_seconds_total = 0.0
             state.rate_limit_429_events = 0
             state.caller_slot_grants.clear()
+            state.caller_wait_seconds_total.clear()
+            state.caller_wait_seconds_max.clear()
     return result
 
 
@@ -421,6 +439,13 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             state.caller_slot_grants[waiter.caller] = (
                 state.caller_slot_grants.get(waiter.caller, 0) + 1
             )
+            caller_wait = max(0.0, granted_at - waiter.requested_at)
+            state.caller_wait_seconds_total[waiter.caller] = (
+                state.caller_wait_seconds_total.get(waiter.caller, 0.0)
+                + caller_wait)
+            state.caller_wait_seconds_max[waiter.caller] = max(
+                state.caller_wait_seconds_max.get(waiter.caller, 0.0),
+                caller_wait)
             if waiter.priority == DECODE_PRIORITY:
                 if waiter.caller == "hot_activity_decode":
                     state.hot_decode_grant_history.append(granted_at)

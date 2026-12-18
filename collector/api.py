@@ -29,6 +29,7 @@ from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 from .calibration_status import (
     fetch_calibration_counts, unavailable_calibration,
 )
+from .acceptance import record_acceptance_event
 from .audit_observability import fetch_audit_observability
 from .entry_freeze import directive_freeze_command
 from .learner_snapshot import MAX_LEARNER_SNAPSHOT_BYTES, validate_learner_snapshot
@@ -2821,6 +2822,24 @@ _curve_decision_quote_last_success: dict[str, float] = {}
 _curve_decision_quote_locks: dict[str, asyncio.Lock] = {}
 
 
+def _evict_decision_quote_state(now_mono: float | None = None) -> None:
+    """Bound per-mint lock/throttle state (audit v2: locks never evicted).
+
+    Only unlocked locks whose throttle window has expired are dropped;
+    a held lock or an active throttle is never evicted.
+    """
+    if len(_curve_decision_quote_locks) <= 512:
+        return
+    now_mono = time.monotonic() if now_mono is None else now_mono
+    for mint in list(_curve_decision_quote_locks):
+        last = _curve_decision_quote_last_success.get(mint)
+        if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
+            continue
+        if not _curve_decision_quote_locks[mint].locked():
+            del _curve_decision_quote_locks[mint]
+            _curve_decision_quote_last_success.pop(mint, None)
+
+
 async def _persisted_decision_quote(pool, mint: str):
     """Fresh persisted curve/PumpSwap quote as decision response.
 
@@ -2872,7 +2891,7 @@ async def _persisted_decision_quote(pool, mint: str):
                 "network_fees_complete": True,
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
-                "execution_ready": False, "indicative_only": True}))
+                "execution_ready": False, "indicative_only": True, "reused_persisted_quote": True}))
     if pool_row is not None and pool_row["age_ms"] <= 1_500:
         pool_data = pumpswap_execution_data(
             dict(pool_row), now=datetime.now(timezone.utc),
@@ -2894,10 +2913,48 @@ async def _persisted_decision_quote(pool, mint: str):
                 "network_fees_complete": True,
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
-                "execution_ready": False, "indicative_only": True}))
+                "execution_ready": False, "indicative_only": True, "reused_persisted_quote": True}))
     if not candidates:
         return None
     return max(candidates, key=lambda item: item[0])[1]
+
+
+async def _quote_attempt_duplicate(pool, mint, served_quote_id, fetch_started_at):
+    """True when a poller quote for the mint landed during the fetch.
+
+    A different quote row observed inside [fetch_start-5s, now] means
+    poller and endpoint spent dual-RPC grants on the same mint in the
+    same window (audit v2 duplicate counter). Fail-soft False.
+    """
+    if fetch_started_at is None:
+        return False
+    try:
+        async with pool.acquire() as conn:
+            found = await conn.fetchval(
+                """SELECT EXISTS(
+                     SELECT 1 FROM pumpfun_pumpswap_quotes
+                     WHERE mint=$1 AND quote_id<>$2
+                       AND observed_at >= $3 - interval '5 seconds'
+                     UNION ALL
+                     SELECT 1 FROM pumpfun_curve_quotes
+                     WHERE mint=$1 AND quote_id<>$2
+                       AND observed_at >= $3 - interval '5 seconds')""",
+                mint, int(served_quote_id or -1), fetch_started_at)
+        return bool(found)
+    except Exception:
+        return False
+
+
+async def _record_served_quote(pool, mint, venue, quote_id, age_ms,
+                               fetch_ms, lock_wait_ms, fetch_started_at):
+    duplicate = await _quote_attempt_duplicate(
+        pool, mint, quote_id, fetch_started_at)
+    await record_acceptance_event(
+        pool, kind="quote_attempt", mint=mint, venue=venue,
+        source="decision_endpoint", outcome="served_fresh",
+        quote_id=quote_id, age_ms=age_ms, fetch_ms=fetch_ms,
+        lock_wait_ms=lock_wait_ms, reused=False, duplicate=duplicate)
+    return duplicate
 
 
 async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Response:
@@ -2934,24 +2991,52 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         raise web.HTTPConflict(
             text="curve_quote_size_mismatch_producer_fixed_size")
     pool = request.app[POOL_KEY]
+    _evict_decision_quote_state()
     lock = _curve_decision_quote_locks.setdefault(mint, asyncio.Lock())
+    lock_wait_started = time.monotonic()
+    fetch_ms = None
+    fetch_started_at = None
     async with lock:
+        lock_wait_ms = int((time.monotonic() - lock_wait_started) * 1000)
         persisted = await _persisted_decision_quote(pool, mint)
         if persisted is not None:
+            await record_acceptance_event(
+                pool, kind="quote_attempt", mint=mint,
+                venue=persisted.get("venue"), source="decision_endpoint",
+                outcome="served_reused", quote_id=persisted.get("quote_id"),
+                age_ms=persisted.get("age_ms"), lock_wait_ms=lock_wait_ms,
+                reused=True, duplicate=False)
             return web.json_response(persisted)
         now_mono = time.monotonic()
         last = _curve_decision_quote_last_success.get(mint)
         if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
+            LOG.info(
+                "curve_decision_quote_throttled mint=%s throttle_age_s=%.1f "
+                "lock_wait_ms=%s", mint[:10], now_mono - last, lock_wait_ms)
+            await record_acceptance_event(
+                pool, kind="quote_attempt", mint=mint, venue="curve_or_pumpswap",
+                source="decision_endpoint", outcome="throttled",
+                lock_wait_ms=lock_wait_ms, reused=False, duplicate=False,
+                detail={"throttle_age_s": round(now_mono - last, 1)})
             raise web.HTTPConflict(text="curve_decision_quote_throttled")
         timeout = ClientTimeout(total=30)
+        fetch_started_at = datetime.now(timezone.utc)
+        fetch_started_mono = time.monotonic()
         try:
             async with ClientSession(timeout=timeout) as session:
                 outcome = await observe_curve_mint(pool, session, mint, hot=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            await record_acceptance_event(
+                pool, kind="quote_attempt", mint=mint, venue="curve_or_pumpswap",
+                source="decision_endpoint", outcome="fetch_failed",
+                fetch_ms=int((time.monotonic() - fetch_started_mono) * 1000),
+                lock_wait_ms=lock_wait_ms, reused=False,
+                detail={"error_type": type(exc).__name__})
             raise web.HTTPBadGateway(
                 text=f"fresh_curve_quote_unavailable:{type(exc).__name__}") from exc
+        fetch_ms = int((time.monotonic() - fetch_started_mono) * 1000)
         await record_quote_poll_result(pool, mint, outcome, hot=True)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -2982,17 +3067,33 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         if pool_row is None:
             raise web.HTTPConflict(text="curve_quote_not_bonding_curve_venue")
         if pool_row["age_ms"] > 3_000:
+            await record_acceptance_event(
+                pool, kind="quote_attempt", mint=mint, venue=VENUE_PUMPSWAP,
+                source="decision_endpoint", outcome="stale",
+                quote_id=pool_row["quote_id"], age_ms=pool_row["age_ms"],
+                fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
+                detail={"producer_outcome": str(outcome)[:64]})
             raise web.HTTPConflict(
                 text=f"pumpswap_quote_stale:outcome={outcome}:age_ms={pool_row['age_ms']}")
         pool_data = pumpswap_execution_data(
             dict(pool_row), now=datetime.now(timezone.utc),
             quorum_fields={})
         if pool_data is None:
+            await record_acceptance_event(
+                pool, kind="quote_attempt", mint=mint, venue=VENUE_PUMPSWAP,
+                source="decision_endpoint", outcome="incomplete",
+                quote_id=pool_row["quote_id"], age_ms=pool_row["age_ms"],
+                fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
+                detail={"producer_outcome": str(outcome)[:64]})
             raise web.HTTPConflict(
                 text=f"pumpswap_quote_incomplete:outcome={outcome}")
         payload = _json_object(pool_row["quote_payload"])
         _curve_decision_quote_last_success[mint] = time.monotonic()
+        await _record_served_quote(
+            pool, mint, VENUE_PUMPSWAP, pool_row["quote_id"],
+            pool_row["age_ms"], fetch_ms, lock_wait_ms, fetch_started_at)
         return web.json_response({
+            "reused_persisted_quote": False,
             "venue": VENUE_PUMPSWAP,
             "quote_id": int(pool_row["quote_id"]),
             "mint": mint,
@@ -3014,6 +3115,12 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             "indicative_only": True,
         })
     if row["age_ms"] > 3_000:
+        await record_acceptance_event(
+            pool, kind="quote_attempt", mint=mint,
+            venue=VENUE_PUMP_BONDING_CURVE, source="decision_endpoint",
+            outcome="stale", quote_id=row["quote_id"], age_ms=row["age_ms"],
+            fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
+            detail={"producer_outcome": str(outcome)[:64]})
         raise web.HTTPConflict(
             text=f"curve_quote_stale:outcome={outcome}:age_ms={row['age_ms']}")
     net = _json_object(row["net_quote_payload"])
@@ -3027,7 +3134,11 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         raise web.HTTPConflict(
             text=f"curve_quote_incomplete:outcome={outcome}")
     _curve_decision_quote_last_success[mint] = time.monotonic()
+    await _record_served_quote(
+        pool, mint, VENUE_PUMP_BONDING_CURVE, row["quote_id"],
+        row["age_ms"], fetch_ms, lock_wait_ms, fetch_started_at)
     return web.json_response({
+        "reused_persisted_quote": False,
         "venue": VENUE_PUMP_BONDING_CURVE,
         "quote_id": int(row["quote_id"]),
         "mint": mint,

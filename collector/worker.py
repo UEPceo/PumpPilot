@@ -3480,11 +3480,15 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
 
 async def _hot_activity_cycle(pool, session, resolver, provider_map,
                               registry, mint) -> None:
+    cycle_started = time.monotonic()
+    grant_started = time.monotonic()
     await asyncio.wait_for(
         _wait_for_provider_slot(
             resolver.provider_id, priority="background",
             caller="hot_activity_signatures"),
         timeout=LAUNCH_REPAIR_SLOT_WAIT_SECONDS)
+    grant_wait_ms = int((time.monotonic() - grant_started) * 1000)
+    http_started = time.monotonic()
     headers = (
         {"Authorization": f"Bearer {resolver.bearer_token}"}
         if resolver.bearer_token else None)
@@ -3506,6 +3510,7 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
                         response.status, mint[:8])
             return
         body = await response.json(content_type=None)
+    http_ms = int((time.monotonic() - http_started) * 1000)
     page = body.get("result") if isinstance(body, dict) else None
     if not isinstance(page, list):
         return
@@ -3556,13 +3561,27 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
                 datetime.now(timezone.utc), registry, provider_map,
                 caller="hot_activity_decode")
 
+    decode_started = time.monotonic()
     results = await asyncio.gather(
         *(decode_one(sig, slot) for sig, slot in todo),
         return_exceptions=True)
+    decode_ms = int((time.monotonic() - decode_started) * 1000)
     failed = sum(1 for r in results if isinstance(r, BaseException)
                  and not isinstance(r, asyncio.CancelledError))
-    LOG.info("hot_activity mint=%s discovered=%d decoded_attempts=%d failed=%d",
-             mint[:8], len(candidates), len(todo), failed)
+    cycle_ms = int((time.monotonic() - cycle_started) * 1000)
+    LOG.info(
+        "hot_activity mint=%s discovered=%d decoded_attempts=%d failed=%d "
+        "cycle_ms=%d grant_wait_ms=%d http_ms=%d decode_ms=%d",
+        mint[:8], len(candidates), len(todo), failed,
+        cycle_ms, grant_wait_ms, http_ms, decode_ms)
+    from .acceptance import record_acceptance_event
+    await record_acceptance_event(
+        pool, kind="hot_activity_cycle", mint=mint,
+        source="hot_activity", outcome="ok" if not failed else "partial",
+        detail={"cycle_ms": cycle_ms, "grant_wait_ms": grant_wait_ms,
+                "http_ms": http_ms, "decode_ms": decode_ms,
+                "discovered": len(candidates),
+                "decoded_attempts": len(todo), "failed": failed})
 
 
 async def launch_repair_loop(
@@ -3641,18 +3660,27 @@ async def rpc_capacity_diagnostics_loop() -> None:
             grants = item["slot_grants"]
             avg_wait = item["slot_wait_seconds_total"] / grants if grants else 0.0
             LOG.info(
-                "rpc_capacity provider=%s slots=%s decode_slots=%s background_slots=%s "
+                "rpc_capacity provider=%s slots=%s decode_slots=%s "
+                "evidence_slots=%s background_slots=%s "
                 "avg_slot_wait_seconds=%.3f min_interval_seconds=%.3f "
-                "decode_waiters=%s cooldown_remaining_seconds=%.2f "
+                "decode_waiters=%s evidence_waiters=%s "
+                "cooldown_remaining_seconds=%.2f "
                 "rate_limit_429_events=%s decode_background_ratio=%s "
-                "caller_slot_grants=%s",
+                "hot_decode_grants_last_60s=%s hot_decode_cap_per_minute=%s "
+                "caller_slot_grants=%s caller_wait_seconds_total=%s "
+                "caller_wait_seconds_max=%s",
                 item["provider_id"], grants, item["decode_slot_grants"],
-                item["background_slot_grants"], avg_wait,
-                item["minimum_interval_seconds"], item["decode_waiters"],
+                item["evidence_slot_grants"], item["background_slot_grants"],
+                avg_wait, item["minimum_interval_seconds"],
+                item["decode_waiters"], item["evidence_waiters"],
                 item["cooldown_remaining_seconds"],
                 item["rate_limit_429_events"],
                 item["decode_background_ratio"],
+                item["hot_decode_grants_last_60s"],
+                item["hot_decode_cap_per_minute"],
                 item["caller_slot_grants"],
+                item["caller_wait_seconds_total"],
+                item["caller_wait_seconds_max"],
             )
         for item in decode_queue_metrics_snapshot(reset=True):
             if item["deferred_queue_full"] == 0 and item["stale_head_evictions"] == 0 and item["dequeued"] == 0:

@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from decimal import Decimal, ROUND_CEILING
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -84,7 +85,7 @@ PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_
 # batch size unchanged, so free-tier spend does not grow.
 PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS = max(
     30, min(60, int(os.getenv("PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS", "60"))))
-PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 45
+PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 30
 PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS = 15
 PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS = 60
 # Use the protocol maximum CU limit as a conservative cost ceiling until the
@@ -141,6 +142,10 @@ class PumpSwapSnapshot:
     mint_digest: str
     fee_epoch: int
     source_slots: dict[str, dict[str, int]]
+    # When the coherent pricing batch started sampling (audit v2:
+    # observed_at was stamped at persist time, excluding sampling
+    # latency from quote age). Conservative oldest bound.
+    sampled_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -323,6 +328,7 @@ async def fetch_pumpswap_snapshot(
     # Composing batch1+batch2 slots made pumpswap_snapshot_stale
     # guaranteed whenever batch1 gap plus grant latency exceeded the
     # age bound, although each batch passed quorum (2026-12-18).
+    sampled_at = datetime.now(timezone.utc)
     coherent = await fetch_dual_rpc_account_batch(
         session,
         addresses=[pool_address, global_address, fee_address, mint,
@@ -471,6 +477,7 @@ async def fetch_pumpswap_snapshot(
             "base_vault": {"provider_a": base_a.slot, "provider_b": base_b.slot},
             "quote_vault": {"provider_a": quote_a.slot, "provider_b": quote_b.slot},
         },
+        sampled_at=sampled_at,
     )
 
 
@@ -786,8 +793,8 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
                          sort_keys=True, separators=(",", ":"))
     row = await conn.fetchrow(
         """INSERT INTO pumpfun_pumpswap_quotes
-           (mint,pool_address,slot,quote_input_raw,quote_payload,fee_provenance)
-           VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb) RETURNING quote_id""",
+           (mint,pool_address,slot,quote_input_raw,quote_payload,fee_provenance,observed_at)
+           VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7) RETURNING quote_id""",
         snapshot.mint, snapshot.pool_address, snapshot.slot, quote.quote_input_raw,
         payload, json.dumps({
             "fee_config_digest": snapshot.fee_config_digest,
@@ -809,6 +816,7 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
             "provider_b_slot": snapshot.provider_b_slot,
             "source_slots": snapshot.source_slots,
         }, sort_keys=True, separators=(",", ":")),
+        snapshot.sampled_at or datetime.now(timezone.utc),
     )
     await persist_pool_vault_identity(conn, {
         "mint": snapshot.mint, "authority": snapshot.pool_address,
@@ -989,6 +997,7 @@ async def pumpswap_quote_loop(pool) -> None:
     semaphore = asyncio.Semaphore(1)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
+            cycle_started = time.monotonic()
             try:
                 rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
                 rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
@@ -1004,6 +1013,7 @@ async def pumpswap_quote_loop(pool) -> None:
 
                 async def observe(mint: str, is_hot: bool) -> None:
                     async with semaphore:
+                        observe_started = time.monotonic()
                         outcome = "ok"
                         try:
                             try:
@@ -1070,6 +1080,13 @@ async def pumpswap_quote_loop(pool) -> None:
                                         mint[:10], outcome)
                         await _record_pumpswap_quote_poll_result(
                             pool, mint, outcome, hot=is_hot)
+                        from .acceptance import record_acceptance_event
+                        await record_acceptance_event(
+                            pool, kind="quote_attempt", mint=mint,
+                            venue="pumpswap", source="poller",
+                            outcome="served_fresh" if outcome == "ok" else outcome,
+                            fetch_ms=int((time.monotonic() - observe_started) * 1000),
+                            reused=False, detail={"hot": is_hot})
                         # Shared real-venue poll state (mirror of the
                         # curve producer): a graduated mint quoted
                         # here must not be re-spent by the curve loop
@@ -1092,7 +1109,13 @@ async def pumpswap_quote_loop(pool) -> None:
                 raise
             except Exception as exc:
                 LOG.warning("pumpswap_quote_cycle_failed error=%s", _safe_pumpswap_error(exc))
-            await asyncio.sleep(PUMPSWAP_QUOTE_POLL_SECONDS)
+            # Period-bound (audit v2): sleeping the full poll interval
+            # after a ~20 s fetch made the hot quote period ~50 s and
+            # its age 50-55 s. Same grant budget per cycle; the cycle
+            # period is now the poll interval, not interval+fetch.
+            await asyncio.sleep(max(
+                0.0, PUMPSWAP_QUOTE_POLL_SECONDS
+                - (time.monotonic() - cycle_started)))
 
 
 async def start_pumpswap_quote_task(pool) -> asyncio.Task:
