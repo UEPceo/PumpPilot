@@ -61,7 +61,7 @@ class EvidenceGrantTests(unittest.TestCase):
         return state
 
     def test_evidence_jumps_decode_once_then_share_bounded(self):
-        evidence = _waiter("evidence", "curve_quotes")
+        evidence = _waiter("evidence", "curve_quotes", at=99.0)
         decode = _waiter("decode", "decode_get_transaction")
         state = self._state([decode, evidence])
         # First hot grant is immediate (saturated counter).
@@ -81,19 +81,21 @@ class EvidenceGrantTests(unittest.TestCase):
         self.assertIs(_choose_waiter(state, 100.0), evidence)
 
     def test_background_ratio_turn_survives_evidence(self):
-        evidence = _waiter("evidence", "curve_quotes")
+        evidence = _waiter("evidence", "curve_quotes", at=99.0)
         decode = _waiter("decode", "decode_get_transaction")
         background = _waiter("background", "slot_coverage")
         state = self._state([decode, evidence, background])
         state.decode_grants_since_background = 99
         self.assertIs(_choose_waiter(state, 100.0), background)
 
-    def test_evidence_fair_by_caller(self):
-        first = _waiter("evidence", "curve_quotes", at=1.0)
-        second = _waiter("evidence", "mint_authorities", at=2.0)
-        state = self._state([first, second])
+    def test_evidence_oldest_first_aligns_dual_pair(self):
+        # Caller-fair ordering diverged between providers; oldest
+        # first picks the same waiter on both sides of a dual pair.
+        first = _waiter("evidence", "curve_quotes", at=98.0)
+        second = _waiter("evidence", "mint_authorities", at=99.0)
+        state = self._state([second, first])
         state.evidence_grant_history.append((99.0, "curve_quotes"))
-        self.assertIs(_choose_waiter(state, 100.0), second)
+        self.assertIs(_choose_waiter(state, 100.0), first)
 
 
 class _Provider:
