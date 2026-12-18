@@ -324,6 +324,12 @@ class HotSetRouterTests(unittest.TestCase):
                         sql.index("lease_tier ASC"))
         self.assertLess(sql.index("lease_tier ASC"),
                         sql.index("coverage_tier ASC"))
+        # Coverage needs all three launch slots, and the related
+        # bound needs top20 accounted >75 to be reachable at all.
+        self.assertIn("l.created_slot+2", sql)
+        self.assertIn("accounted_tier ASC", sql)
+        self.assertLess(sql.index("coverage_tier ASC"),
+                        sql.index("accounted_tier ASC"))
         # Coverage-complete ranks before preselection score.
         self.assertLess(
             sql.index("coverage_tier ASC"),

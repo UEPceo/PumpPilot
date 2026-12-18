@@ -163,11 +163,30 @@ KNOWN_NONQUOTABLE_EXISTS_SQL = """EXISTS (
         'pumpswap_special_fee_mode_not_supported',
         'pump_curve_non_sol_quote_not_supported')
   )"""
-COVERAGE_COMPLETE_EXISTS_SQL = """EXISTS (
-    SELECT 1 FROM collector_mint_slot_coverage cov
-    WHERE cov.mint=q.mint AND cov.slot=l.created_slot
+# Launch fields need dual coverage of created_slot AND +1/+2
+# (snipers window); tiering on +0 alone promoted mints whose
+# remaining slots were archival-unavailable on the free pair.
+COVERAGE_COMPLETE_EXISTS_SQL = """(
+    SELECT count(*) FROM collector_mint_slot_coverage cov
+    WHERE cov.mint=q.mint
+      AND cov.slot IN (l.created_slot,l.created_slot+1,l.created_slot+2)
       AND cov.complete=TRUE
-  )"""
+  ) = 3"""
+# Related bound = observed + (100 - top20_accounted); it can only
+# pass <25 when the top-20 accounts for >75% of supply. A dispersed
+# mature mint (accounted 1-19% in production) is mathematically
+# impossible under that bound, so prefer accounted-reachable mints
+# for the lease instead of burning it. Unknown (no sample yet)
+# ranks between reachable and proven-unreachable.
+ACCOUNTED_TIER_SQL = """COALESCE((
+    SELECT CASE WHEN hs.supply_raw > 0 AND (
+             SELECT COALESCE(sum((a->>'amount_raw')::numeric),0)
+             FROM jsonb_array_elements(hs.accounts) a
+           ) * 100 / hs.supply_raw > 75 THEN 0 ELSE 2 END
+    FROM collector_holder_sample_observations hs
+    WHERE hs.mint=q.mint
+    ORDER BY hs.observed_at DESC LIMIT 1
+  ), 1)"""
 
 # Runs in the discovery transaction after the per-cycle upsert, which
 # overwrites candidate_state from assess_candidate every cycle; the lease
@@ -197,7 +216,8 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
            {MATURITY_REACHABLE_SQL} AS is_mature,
            CASE WHEN {COVERAGE_COMPLETE_EXISTS_SQL} THEN 0 ELSE 1 END
-             AS coverage_tier
+             AS coverage_tier,
+           {ACCOUNTED_TIER_SQL} AS accounted_tier
     FROM paper_candidate_queue q
     -- A mint whose launch record is partial (creator/created_slot/
     -- created_at missing) can never complete launch-behaviour
@@ -225,6 +245,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
              ORDER BY reachability_tier ASC,
                       lease_tier ASC,
                       coverage_tier ASC,
+                      accounted_tier ASC,
                       -- 5m window fields cannot close before created+5m;
                       -- prefer mints old enough to validate (lease sticky
                       -- members are unaffected within their tier).

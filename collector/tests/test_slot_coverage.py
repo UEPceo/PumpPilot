@@ -200,6 +200,10 @@ class SlotCoverageSqlShapeTests(unittest.TestCase):
         self.assertLess(order.index("c.candles_1m_count>=35"),
                         order.index("cov.last_seen_at"))
 
+    def test_selection_backs_off_archival_dead_slots(self):
+        self.assertIn("cov.gap_reason='block_unavailable'", SELECTION_SQL)
+        self.assertIn("interval '30 minutes'", SELECTION_SQL)
+
     def test_backfill_only_revives_stale_non_terminal_rows(self):
         self.assertIn("received_at=now()", BACKFILL_SQL)
         self.assertIn("'pending','transaction_unavailable'", BACKFILL_SQL)
