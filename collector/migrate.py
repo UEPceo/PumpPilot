@@ -63,6 +63,7 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("paper_decisions", "calibration_mode"),
     ("paper_positions", "calibration_mode"),
     ("paper_strategy_observations", "calibration_mode"),
+    ("paper_candidate_queue", "unique_buyers_as_of"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"

@@ -156,13 +156,57 @@ QUOTABLE_EXISTS_SQL = (
 # semantics. Promoting such a mint burned the whole 8-minute hot lease
 # on an empty intersection while quotable young mints sat partial
 # outside the hot set (2026-12-17 22:32 UTC).
-KNOWN_NONQUOTABLE_EXISTS_SQL = """EXISTS (
-    SELECT 1 FROM pump_quote_poll_state ps
-    WHERE ps.mint=q.mint
-      AND ps.last_result IN (
-        'pumpswap_special_fee_mode_not_supported',
-        'pump_curve_non_sol_quote_not_supported')
+# Both producers record the real venue's poll state (curve loop and
+# PumpSwap loop cross-record, 2026-12-18), so a special-fee verdict
+# proven by either one counts: reading only the curve table missed
+# PumpSwap-proven non-quotable mints and burned hot leases on them.
+KNOWN_NONQUOTABLE_EXISTS_SQL = """(
+    EXISTS (
+      SELECT 1 FROM pump_quote_poll_state ps
+      WHERE ps.mint=q.mint
+        AND ps.last_result IN (
+          'pumpswap_special_fee_mode_not_supported',
+          'pump_curve_non_sol_quote_not_supported'))
+    OR EXISTS (
+      SELECT 1 FROM pumpswap_quote_poll_state pps
+      WHERE pps.mint=q.mint
+        AND pps.last_result IN (
+          'pumpswap_special_fee_mode_not_supported',
+          'pump_curve_non_sol_quote_not_supported'))
   )"""
+
+
+def activity_buys_m5_sql(queue_alias: str = "q") -> str:
+    """Proven-activity buys_m5: max over liquid pairs, latest window.
+
+    The old latest-snapshot-any-pair read let a dust pair's stale/low
+    buys_m5 (or a dust pair's inflated count) rank the mint
+    (2026-12-18). Only pairs with real liquidity count
+    (liquidity_usd>=50, the PumpSwap producer's own floor), only
+    snapshots within 60 s of the mint's latest snapshot (one poll
+    batch, not a 10-minute-old spike), and the max across those
+    liquid pairs is the mint's proven activity. NULL when no liquid
+    pair snapshot is fresh: unknown never evicts or demotes.
+    """
+    if not queue_alias.isidentifier():
+        raise ValueError("activity_buys_alias_invalid")
+    return f"""(SELECT MAX(ms.buys_m5)
+            FROM collector_market_snapshots ms
+            WHERE ms.token_mint={queue_alias}.mint
+              AND ms.target_is_base=TRUE
+              AND ms.liquidity_usd>=50
+              AND ms.observed_at >= now()-interval '10 minutes'
+              AND ms.observed_at <= now()
+              AND ms.observed_at >= (
+                SELECT MAX(ms2.observed_at)
+                FROM collector_market_snapshots ms2
+                WHERE ms2.token_mint={queue_alias}.mint
+                  AND ms2.target_is_base=TRUE
+                  AND ms2.observed_at <= now())
+                - interval '60 seconds')"""
+
+
+ACTIVITY_BUYS_M5_SQL = activity_buys_m5_sql()
 # Launch fields need dual coverage of created_slot AND +1/+2
 # (snipers window); tiering on +0 alone promoted mints whose
 # remaining slots were archival-unavailable on the free pair.
@@ -209,7 +253,12 @@ KNOWN_IRRECOVERABLE_SQL = """(
     OR EXISTS (
       SELECT 1 FROM collector_mint_slot_coverage cov
       WHERE cov.mint=q.mint AND cov.complete=FALSE
-        AND cov.gap_reason='block_unavailable'
+        AND (cov.gap_reason='block_unavailable'
+             -- A launch pair row that exhausted decode retries can
+             -- never turn terminal, so coverage can never complete:
+             -- named exhausted, same lease consequence as archival.
+             OR cov.gap_reason
+                  LIKE 'watched_notifications_retry_exhausted%')
         AND cov.slot IN (l.created_slot,l.created_slot+1,l.created_slot+2)
     )
     OR COALESCE((
@@ -269,13 +318,8 @@ KNOWN_IRRECOVERABLE_SQL = """(
 HOT_ROUTER_SQL = f"""WITH eligible AS (
     SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
            q.dual_provider_flow_events,q.unique_buyers_5m,
-           (SELECT ms.buys_m5
-            FROM collector_market_snapshots ms
-            WHERE ms.token_mint=q.mint AND ms.target_is_base=TRUE
-              AND ms.observed_at >= now()-interval '10 minutes'
-              AND ms.observed_at <= now()
-            ORDER BY ms.observed_at DESC,ms.snapshot_id DESC
-            LIMIT 1) AS buys_m5,
+           q.unique_buyers_as_of,
+           {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
            {KNOWN_IRRECOVERABLE_SQL} AS is_known_irrecoverable,
@@ -310,7 +354,14 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                      -- lease. buys_m5 NULL (no fresh snapshot)
                      -- never evicts.
                      AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 20
-                              AND COALESCE(unique_buyers_5m,0) = 0)
+                              AND COALESCE(unique_buyers_5m,0) = 0
+                              -- Only a fresh count proves dead: the
+                              -- queue count froze when the mint left
+                              -- the discovery window, and a stale
+                              -- zero evicted live leases (2026-12-18).
+                              AND unique_buyers_as_of IS NOT NULL
+                              AND unique_buyers_as_of
+                                    >= now()-interval '2 minutes')
                 THEN 0 ELSE 1 END AS lease_tier
     FROM eligible
 ), ranked AS (
@@ -600,11 +651,36 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
         await block_stale_quote_asset_candidates(conn)
         rows = await conn.fetch(
             """WITH recent AS MATERIALIZED (
-                 SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
-                        max(slot) AS last_slot
-                 FROM collector_decoded_events
-                 WHERE received_at >= now()-($1::int*interval '1 minute')
-                   AND mint <> ALL($2::text[])
+                 SELECT mint,MAX(last_seen) AS last_seen,
+                        MAX(last_slot) AS last_slot,
+                        MAX(queue_priority) AS queue_priority,
+                        MAX(buyers_as_of) AS buyers_as_of
+                 FROM (
+                   SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
+                          max(slot) AS last_slot,0 AS queue_priority,
+                          NULL::timestamptz AS buyers_as_of
+                   FROM collector_decoded_events
+                   WHERE received_at >= now()-($1::int*interval '1 minute')
+                     AND mint <> ALL($2::text[])
+                   GROUP BY mint
+                   UNION ALL
+                   -- Awaiting queue mints stay in the refresh universe
+                   -- even when generic decode produced no event for
+                   -- them inside the lookback: otherwise their
+                   -- unique_buyers_5m froze at the last decoded value
+                   -- and the router judged leases on a stale count
+                   -- (2026-12-18). Flow is recomputed from dual
+                   -- decoded events either way; a mint with no fresh
+                   -- flow honestly reads zero with a fresh as_of.
+                   SELECT q.mint,q.last_seen_at,q.last_event_slot,
+                          CASE WHEN q.candidate_state='awaiting_engine_input'
+                               THEN 2 ELSE 1 END,
+                          q.unique_buyers_as_of
+                   FROM paper_candidate_queue q
+                   WHERE q.candidate_state IN
+                           ('awaiting_engine_input','awaiting_evidence')
+                     AND q.mint <> ALL($2::text[])
+                 ) sources
                  GROUP BY mint
                ),
                flow AS (
@@ -719,7 +795,15 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  WHERE k0.mint=r.mint
                  ORDER BY k0.captured_at DESC,k0.checkpoint_name DESC LIMIT 1
                ) k ON TRUE
-               ORDER BY r.last_seen DESC LIMIT $3""",
+               -- Awaiting refresh rotates oldest-stamp-first inside
+               -- its priority: last_seen-first re-refreshed the same
+               -- recent mints every cycle while older awaiting rows
+               -- kept a frozen unique_buyers_5m past the limit.
+               ORDER BY r.queue_priority DESC,
+                        (CASE WHEN r.queue_priority>0
+                              THEN r.buyers_as_of END)
+                          ASC NULLS FIRST,
+                        r.last_seen DESC,r.mint ASC LIMIT $3""",
             CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS), limit,
             list(provider_ids),
         )
@@ -732,9 +816,10 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                     """INSERT INTO paper_candidate_queue
                        (mint,last_seen_at,last_event_slot,latest_market_snapshot_id,
                         candidate_state,preselection_score,dual_provider_flow_events,
-                        unique_buyers_5m,unique_sellers_5m,candles_1m_count,market_data_age_ms,
+                        unique_buyers_5m,unique_sellers_5m,unique_buyers_as_of,
+                        candles_1m_count,market_data_age_ms,
                         missing_evidence,readiness_evidence,strategy_input_ready,entry_authorized)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,FALSE,FALSE)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,now(),$10,$11,$12::jsonb,$13::jsonb,FALSE,FALSE)
                        ON CONFLICT(mint) DO UPDATE SET
                          last_seen_at=EXCLUDED.last_seen_at,last_event_slot=EXCLUDED.last_event_slot,
                          latest_market_snapshot_id=EXCLUDED.latest_market_snapshot_id,
@@ -743,6 +828,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                          dual_provider_flow_events=EXCLUDED.dual_provider_flow_events,
                          unique_buyers_5m=EXCLUDED.unique_buyers_5m,
                          unique_sellers_5m=EXCLUDED.unique_sellers_5m,
+                         unique_buyers_as_of=EXCLUDED.unique_buyers_as_of,
                          candles_1m_count=EXCLUDED.candles_1m_count,
                          market_data_age_ms=EXCLUDED.market_data_age_ms,
                          missing_evidence=EXCLUDED.missing_evidence,

@@ -1604,8 +1604,36 @@ def validate_startup_config() -> None:
 # attempt backoff, the shared semaphore and the dual-provider decode
 # gates still bound the work. Bounded batch per cycle.
 COVERAGE_PAIR_CLAIM_BATCH = 12
-COVERAGE_PAIR_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+# Ordered hot, then maturity-reachable, then mint/slot (2026-12-18):
+# provider/received ordering interleaved pair rows from several
+# mints, so the bounded batch finished no mint's three launch slots
+# inside one lease. The LATERAL picks each raw row's best matching
+# pair (a transaction can touch several awaiting mints) exactly
+# once; sibling-terminal still ranks first inside a mint/slot.
+COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
    FROM collector_raw_notifications r
+   CROSS JOIN LATERAL (
+     SELECT pair.mint AS pair_mint, pair.slot AS pair_slot,
+            CASE WHEN q.candidate_state='awaiting_engine_input'
+                 THEN 0 ELSE 1 END AS hot_tier,
+            CASE WHEN {maturity_reachable_sql('q', 'l')}
+                 THEN 0 ELSE 1 END AS maturity_tier
+     FROM collector_mint_slot_pairs pair
+     JOIN collector_mint_slot_coverage cov
+       ON cov.mint=pair.mint AND cov.slot=pair.slot
+      AND cov.complete=FALSE
+     JOIN paper_candidate_queue q
+       ON q.mint=pair.mint
+      AND q.candidate_state IN
+            ('awaiting_engine_input','awaiting_evidence')
+     LEFT JOIN token_launches l ON l.mint=pair.mint
+     WHERE pair.signature=r.signature
+       AND pair.program_id=r.program_id
+       AND pair.slot=r.slot
+     ORDER BY hot_tier ASC, maturity_tier ASC,
+              pair.mint ASC, pair.slot ASC
+     LIMIT 1
+   ) best
    WHERE r.provider_id=ANY($2::text[])
      AND r.decode_status IN ('pending','transaction_unavailable')
      AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
@@ -1617,20 +1645,9 @@ COVERAGE_PAIR_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.rece
             secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
           )
      )
-     AND EXISTS (
-       SELECT 1 FROM collector_mint_slot_pairs pair
-       JOIN collector_mint_slot_coverage cov
-         ON cov.mint=pair.mint AND cov.slot=pair.slot
-        AND cov.complete=FALSE
-       JOIN paper_candidate_queue q
-         ON q.mint=pair.mint
-        AND q.candidate_state IN
-              ('awaiting_engine_input','awaiting_evidence')
-       WHERE pair.signature=r.signature
-         AND pair.program_id=r.program_id
-         AND pair.slot=r.slot
-     )
-   ORDER BY CASE WHEN EXISTS (
+   ORDER BY best.hot_tier ASC, best.maturity_tier ASC,
+            best.pair_mint ASC, best.pair_slot ASC,
+            CASE WHEN EXISTS (
                       SELECT 1 FROM collector_raw_notifications s
                       WHERE s.signature=r.signature
                         AND s.provider_id<>r.provider_id
@@ -1640,12 +1657,12 @@ COVERAGE_PAIR_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.rece
                     )
                THEN 0 ELSE 1 END,
             r.provider_id, r.received_at ASC, r.id
-   LIMIT $1 FOR UPDATE SKIP LOCKED"""
+   LIMIT $1 FOR UPDATE OF r SKIP LOCKED"""
 
 # General pending claim (phase 2): unchanged gates and max-age, but no
 # slot-only coverage EXISTS competing with unrelated rows; coverage
 # pairs have their own pair-exact phase above.
-PENDING_RETRY_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+PENDING_RETRY_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
    FROM collector_raw_notifications r
    WHERE r.provider_id=ANY($2::text[])
      AND (
@@ -1665,20 +1682,50 @@ PENDING_RETRY_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.rece
             secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
           )
      )
-   -- Complete a half-decoded pair first: a pending row whose
-   -- sibling provider already decoded the same signature needs
-   -- one getTransaction to become dual-provider evidence. A
-   -- fresh signature needs two, so claiming the pair first
-   -- recovers the most signal per slot without touching the
-   -- dual-provider requirement itself.
+   -- Hot-targeted activity producer inside the existing decode
+   -- share (2026-12-18): a pending row whose sibling provider
+   -- already decoded a bought/sold event for a hot mint needs one
+   -- getTransaction to become dual-provider flow (unique_buyers),
+   -- but generic pair completion claimed unrelated signatures
+   -- first, so hot activity froze while decode grants went
+   -- elsewhere. Same batch limit, yield and gates -- only the
+   -- order inside the share changes. Then maturity-reachable
+   -- awaiting activity, then generic half-decoded pairs: one
+   -- getTransaction per dual-provider evidence either way.
    ORDER BY CASE WHEN r.decode_status IN ('pending','transaction_unavailable')
+                  AND EXISTS (
+                    SELECT 1 FROM collector_decoded_event_sources src
+                    JOIN paper_candidate_queue q ON q.mint=src.mint
+                    WHERE src.signature=r.signature
+                      AND src.program_id=r.program_id
+                      AND src.provider_id<>r.provider_id
+                      AND src.relation IN ('bought','sold')
+                      AND src.received_at >= now()-interval '10 minutes'
+                      AND q.candidate_state='awaiting_engine_input'
+                  )
+             THEN 0
+             WHEN r.decode_status IN ('pending','transaction_unavailable')
+                  AND EXISTS (
+                    SELECT 1 FROM collector_decoded_event_sources src
+                    JOIN paper_candidate_queue q ON q.mint=src.mint
+                    LEFT JOIN token_launches l ON l.mint=src.mint
+                    WHERE src.signature=r.signature
+                      AND src.program_id=r.program_id
+                      AND src.provider_id<>r.provider_id
+                      AND src.relation IN ('bought','sold')
+                      AND src.received_at >= now()-interval '10 minutes'
+                      AND q.candidate_state='awaiting_evidence'
+                      AND {maturity_reachable_sql('q', 'l')}
+                  )
+             THEN 1
+             WHEN r.decode_status IN ('pending','transaction_unavailable')
                   AND EXISTS (
                     SELECT 1 FROM collector_raw_notifications s
                     WHERE s.signature=r.signature
                       AND s.provider_id<>r.provider_id
                       AND s.decode_status IN ('decoded','no_matching_instruction')
                   )
-             THEN 0 ELSE 1 END,
+             THEN 2 ELSE 3 END,
             r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
             r.received_at DESC, r.id
    LIMIT $1 FOR UPDATE SKIP LOCKED"""
@@ -2608,10 +2655,18 @@ async def _known_mint_supply(pool, mint: str, provider_ids: list[str]):
 
 
 async def observe_token_risk_for_mint(
-    pool, session, providers: list[Provider], mint: str, *, include_holders: bool = True,
+    pool, session, providers: list[Provider], mint: str, *,
+    include_holders: bool = True, hot: bool = False,
 ) -> dict:
-    """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample."""
-    authority = await observe_mint_with_quorum(pool, session, providers, mint)
+    """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample.
+
+    Hot mints read authority in the bounded evidence class so both
+    providers sample inside the 32-slot quorum window; background
+    mints keep the background class and its budget.
+    """
+    authority = await observe_mint_with_quorum(
+        pool, session, providers, mint,
+        priority="evidence" if hot else "background")
     if not include_holders:
         return {"mint": mint, "authority_status": authority.get("status", "partial"),
                 "holder_status": "reserved_for_token_risk_observer",
@@ -2711,7 +2766,7 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
     FROM recent_sources
     GROUP BY mint
 )
-SELECT r.mint
+SELECT r.mint, r.priority
 FROM recent r
 LEFT JOIN authority a ON a.mint=r.mint
 LEFT JOIN holders h ON h.mint=r.mint
@@ -2768,10 +2823,11 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     [provider.provider_id for provider in providers],
                     list(configured_holder_provider_ids()),
                 )
-            async def refresh(mint: str) -> None:
+            async def refresh(mint: str, hot: bool) -> None:
                 async with semaphore:
                     try:
-                        result = await observe_token_risk_for_mint(pool, session, providers, mint)
+                        result = await observe_token_risk_for_mint(
+                            pool, session, providers, mint, hot=hot)
                         LOG.info("token risk refresh mint=%s authority=%s holders=%s authority_failures=%s holder_failures=%s",
                                  mint[:10], result["authority_status"], result["holder_status"],
                                  result.get("authority_failure_reasons", []),
@@ -2781,7 +2837,9 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     except Exception as exc:
                         LOG.warning("token risk refresh incomplete mint=%s error_type=%s",
                                     mint[:10], type(exc).__name__)
-            await asyncio.gather(*(refresh(row["mint"]) for row in rows))
+            await asyncio.gather(*(
+                refresh(row["mint"], int(row["priority"]) == 0)
+                for row in rows))
         except asyncio.CancelledError:
             raise
         except Exception as exc:

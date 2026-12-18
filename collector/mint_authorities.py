@@ -68,11 +68,23 @@ def parse_mint_account(owner_program: str, raw: bytes) -> MintAuthority:
     return MintAuthority(owner_program, mint_authority, freeze_authority, supply, decimals, bool(initialized))
 
 
-async def fetch_mint_account(session, provider, mint: str) -> dict:
+MAX_SLOT_SPREAD = 32
+
+
+async def fetch_mint_account(session, provider, mint: str, *,
+                             priority: str = "background",
+                             min_context_slot: int | None = None) -> dict:
+    config = {"encoding": "base64", "commitment": "confirmed"}
+    if min_context_slot is not None:
+        if (isinstance(min_context_slot, bool)
+                or not isinstance(min_context_slot, int)
+                or min_context_slot <= 0):
+            raise MintAccountError("min_context_slot_invalid")
+        config["minContextSlot"] = min_context_slot
     request = {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
-               "params": [mint, {"encoding": "base64", "commitment": "confirmed"}]}
+               "params": [mint, config]}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
-    await wait_for_provider_slot(provider.provider_id, priority="background", caller="mint_authorities")
+    await wait_for_provider_slot(provider.provider_id, priority=priority, caller="mint_authorities")
     async with session.post(provider.http_url, json=request, headers=headers) as response:
         if response.status == 429:
             record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
@@ -80,11 +92,15 @@ async def fetch_mint_account(session, provider, mint: str) -> dict:
         body = await response.json(content_type=None)
     if body.get("error"):
         raise MintAccountError("rpc_getAccountInfo_error")
+    # minContextSlot is a request, not proof: a provider answering
+    # behind it must not silently re-create the dispersion.
     result = body.get("result")
     value = result.get("value") if isinstance(result, dict) else None
     context = result.get("context") if isinstance(result, dict) else None
     if not isinstance(value, dict) or not isinstance(context, dict) or not isinstance(context.get("slot"), int):
         raise MintAccountError("missing_account_or_slot")
+    if min_context_slot is not None and context["slot"] < min_context_slot:
+        raise MintAccountError("rpc_context_behind_minimum")
     encoded = value.get("data")
     if not isinstance(encoded, list) or len(encoded) < 2 or encoded[1] != "base64":
         raise MintAccountError("unexpected_account_encoding")
@@ -138,29 +154,66 @@ async def persist_mint_observation(pool, observation: dict) -> None:
         )
 
 
-async def observe_mint_with_quorum(pool, session, providers, mint: str) -> dict:
+async def observe_mint_with_quorum(pool, session, providers, mint: str, *,
+                                   priority: str = "background") -> dict:
+    """Dual authority observation with one slot-aligned retry.
+
+    Both sides are requested together, but independent per-provider
+    queues granted them 60-90 s apart in production, so fresh agreeing
+    pairs were rejected on 270-418 slot dispersion alone (2026-12-18).
+    Hot callers pass priority="evidence" so the pair lands inside the
+    window; when dispersion still exceeds the unchanged 32-slot bar
+    and the states agree, the lagging provider is re-read once with
+    minContextSlot=<leading slot> (one extra grant on one provider,
+    inside the same pacing ceiling) and the new pair is judged by the
+    same agreement + spread bar. A state disagreement is never
+    retried into agreement, and tolerance is never widened.
+    """
     import asyncio
+    providers = list(providers)
     results = await asyncio.gather(
-        *(fetch_mint_account(session, provider, mint) for provider in providers),
+        *(fetch_mint_account(session, provider, mint, priority=priority)
+          for provider in providers),
         return_exceptions=True,
     )
-    observations = []
+    observations: list[dict | None] = []
     failures = []
     for provider, result in zip(providers, results):
         if isinstance(result, Exception):
             reason = _safe_failure_reason(result)
             failures.append({"provider_id": provider.provider_id, "reason": reason})
+            observations.append(None)
             continue
         await persist_mint_observation(pool, result)
         observations.append(result)
-    if len(observations) != 2:
-        return {"status": "partial", "provider_count": len(observations), "failure_reasons": failures}
-    a, b = observations
+    present = [item for item in observations if item is not None]
+    if len(present) != 2:
+        return {"status": "partial", "provider_count": len(present), "failure_reasons": failures}
+    a, b = present
     agreement = all(a[key] == b[key] for key in (
         "owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized"
     ))
     slot_spread = abs(a["slot"] - b["slot"])
-    return {"status": "available" if agreement and slot_spread <= 32 else "partial",
+    if agreement and slot_spread > MAX_SLOT_SPREAD and len(providers) == 2:
+        lagging = 0 if a["slot"] <= b["slot"] else 1
+        leading_slot = max(a["slot"], b["slot"])
+        try:
+            retry = await fetch_mint_account(
+                session, providers[lagging], mint, priority=priority,
+                min_context_slot=leading_slot)
+        except Exception as exc:
+            failures.append({
+                "provider_id": providers[lagging].provider_id,
+                "reason": _safe_failure_reason(exc)})
+        else:
+            await persist_mint_observation(pool, retry)
+            observations[lagging] = retry
+            a, b = observations
+            agreement = all(a[key] == b[key] for key in (
+                "owner_program", "mint_authority", "freeze_authority",
+                "supply_raw", "decimals", "initialized"))
+            slot_spread = abs(a["slot"] - b["slot"])
+    return {"status": "available" if agreement and slot_spread <= MAX_SLOT_SPREAD else "partial",
             "provider_count": 2, "agreement": agreement, "slot_spread": slot_spread,
             "mint_authority": a["mint_authority"] if agreement else None,
             "freeze_authority": a["freeze_authority"] if agreement else None,
@@ -203,7 +256,7 @@ async def fresh_authority_from_store(pool, mint: str, provider_ids,
         "owner_program", "mint_authority", "freeze_authority",
         "supply_raw", "decimals", "initialized"))
     slot_spread = abs(int(a["slot"]) - int(b["slot"]))
-    if not agreement or slot_spread > 32:
+    if not agreement or slot_spread > MAX_SLOT_SPREAD:
         return None
     return {"status": "available", "provider_count": 2, "agreement": True,
             "slot_spread": slot_spread,

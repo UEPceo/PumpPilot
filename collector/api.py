@@ -2839,7 +2839,7 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     timeout = ClientTimeout(total=30)
     try:
         async with ClientSession(timeout=timeout) as session:
-            outcome = await observe_curve_mint(pool, session, mint)
+            outcome = await observe_curve_mint(pool, session, mint, hot=True)
     except asyncio.CancelledError:
         raise
     except Exception as exc:

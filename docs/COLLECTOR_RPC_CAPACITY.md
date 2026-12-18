@@ -19,6 +19,50 @@ Each value maps to the provider ID configured in `SOLANA_PROVIDER_A_ID` or `SOLA
 
 The defaults remain unchanged. The feature exposes independent tuning; it does not automatically increase request rates.
 
+## Bounded evidence grants and slot-aligned quorum (2026-12-18)
+
+Hot-set evidence (dual authority, curve/PumpSwap quotes, launch-slot
+coverage for hot/maturity-reachable mints) uses an `evidence` grant
+class inside the same per-provider ceiling: it jumps the decode queue
+so both providers sample inside the unchanged quorum slot window, but
+under contention at most one evidence grant lands per two other
+grants, background keeps its ratio turn, and evidence callers are
+fair among themselves. When a dual pair still disperses past the
+unchanged slot bar while the states agree, the lagging side is
+re-read once with `minContextSlot=<leading slot>` (one extra grant on
+one provider, same ceiling) and re-judged by the same agreement bar;
+a state disagreement is never retried into agreement.
+
+Related producer rules, all inside existing budgets:
+
+- Jupiter route quotes tier hot, then maturity-reachable complete,
+  maturity-reachable partial, complete young, then other awaiting;
+  the hot cycle period is 15 s anchored at cycle start (transient
+  failure included, 429 excepted), matching the hot durable backoff.
+- The terminal coverage-pair claim is ordered hot, maturity-reachable,
+  mint, slot; hot/mature bought-sold pair completion ranks first
+  inside the existing pending-retry decode share. No batch, yield or
+  attempt bound changed.
+- Slot coverage selects RPC rows (no persisted pair set) and DB
+  recheck rows (persisted pairs) in separate bounded queries.
+  `block_unavailable`, `provider_block_disagreement` and
+  `block_shape_incomplete` back off 5 min hot / 30 min otherwise;
+  pair rows that exhausted decode retries are named
+  `watched_notifications_retry_exhausted:<n>`, recheck at most every
+  30 min, and count as known-irrecoverable for the hot lease.
+- Fallback quota charges are atomic (advisory-locked check-and-charge
+  per provider/month). A provider kind without a known cost/cap never
+  falls back uncharged; the census fallback witness is charged to its
+  own named cap before the call.
+- Activity ranking uses the max `buys_m5` over liquid pairs
+  (liquidity >= 50 USD) in the latest snapshot window, and a proven-dead
+  lease eviction requires a fresh `unique_buyers_5m` stamp
+  (`unique_buyers_as_of`, migration 115). Market-snapshot claiming is
+  oldest-polled-first within each priority so no awaiting tier member
+  starves out of the batch. Known-nonquotable is read from both the
+  curve and PumpSwap poll states, and both quote producers cross-record
+  the real venue's poll state so one attempt is never spent twice.
+
 ## Runtime diagnostics
 
 The collector emits periodic `rpc_capacity` log lines with:

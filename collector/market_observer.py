@@ -114,12 +114,14 @@ async def fetch_pairs(session: aiohttp.ClientSession, mints: list[str]) -> list[
     return [item for item in body if isinstance(item, dict)]
 
 
-async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
-            rows = await conn.fetch(
-                """WITH candidate_sources AS (
+# Fairness within a priority (2026-12-18): score-first ordering
+# re-polled the same top-scored awaiting mints every refresh
+# window while lower-scored ones never entered the 30-mint
+# batch, so their buys_m5 activity froze and the router judged
+# them on stale snapshots. Oldest-polled-first inside each
+# priority rotates the whole tier; hot (priority 0, due every
+# 2 s) is unaffected. Batch size and due windows unchanged.
+CLAIM_TOKENS_SQL = """WITH candidate_sources AS (
                      SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score
                      FROM paper_strategy_observations o
                      WHERE o.observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '62 minutes')*1000)::BIGINT
@@ -173,8 +175,17 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                       OR p.last_polled_at < now() - (
                            CASE WHEN c.priority=0 THEN 2 ELSE $1::int END
                            * interval '1 second')
-                   ORDER BY c.priority ASC,c.score DESC,c.last_seen DESC,p.last_polled_at ASC NULLS FIRST
-                   LIMIT $2""",
+                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
+                            c.score DESC,c.last_seen DESC,c.mint ASC
+                   LIMIT $2"""
+
+
+async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
+            rows = await conn.fetch(
+                CLAIM_TOKENS_SQL,
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
             )
             mints = [row["mint"] for row in rows]
