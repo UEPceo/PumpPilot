@@ -2170,11 +2170,11 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
         evidence_bytes = len(json.dumps(
             evidence, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         if contains_sensitive_key(evidence):
-            LOG.info("strategy_observation_rejected mint=%s reason=sensitive bytes=%s",
+            LOG.warning("strategy_observation_rejected mint=%s reason=sensitive bytes=%s",
                      str(mint)[:10], evidence_bytes)
             raise ValueError("sensitive_evidence_field_rejected")
         if evidence_bytes > 48 * 1024:
-            LOG.info("strategy_observation_rejected mint=%s reason=too_large bytes=%s",
+            LOG.warning("strategy_observation_rejected mint=%s reason=too_large bytes=%s",
                      str(mint)[:10], evidence_bytes)
             raise ValueError("strategy_observation_evidence_too_large")
         expected = {"action", "score", "research_mode", "stages_passed", "stages_total", "reasons"}
@@ -2204,9 +2204,11 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                 or any(not isinstance(reason, str) or len(reason) > 128 for reason in reasons)):
             raise ValueError("invalid_strategy_decision")
     except (ValueError, TypeError, KeyError) as exc:
-        LOG.info("strategy_observation_rejected mint=%s reason=%s",
-                 str(body.get("mint"))[:10], exc)
-        raise web.HTTPBadRequest(text="invalid_internal_strategy_observation")
+        reason = str(exc) if isinstance(exc, ValueError) and str(exc).startswith(
+            ("invalid_", "sensitive_", "strategy_observation_")) else "invalid_internal_strategy_observation"
+        LOG.warning("strategy_observation_rejected mint=%s reason=%s",
+                    str(body.get("mint"))[:10], reason)
+        raise web.HTTPBadRequest(text=reason)
 
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:

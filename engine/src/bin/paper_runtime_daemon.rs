@@ -151,6 +151,12 @@ fn safe_heartbeat_error(value: &str) -> String {
         "candidate_observation_http_400_sensitive"
     } else if value.contains("strategy_observation_evidence_too_large") {
         "candidate_observation_http_400_too_large"
+    } else if value.contains("invalid_strategy_observation_types") {
+        "candidate_observation_http_400_types"
+    } else if value.contains("invalid_strategy_decision_shape") {
+        "candidate_observation_http_400_decision_shape"
+    } else if value.contains("invalid_strategy_decision") {
+        "candidate_observation_http_400_decision"
     } else if value.contains("invalid_internal_strategy_observation") {
         "candidate_observation_http_400_invalid"
     } else if value.contains("HTTP 400") {
