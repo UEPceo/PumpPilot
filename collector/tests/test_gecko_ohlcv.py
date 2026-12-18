@@ -185,16 +185,16 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
             importlib.reload(module)
         return module
 
-    def test_min_interval_defaults_to_six_seconds_and_floor_is_six(self):
+    def test_min_interval_defaults_to_thirteen_seconds_and_floor_is_twelve(self):
         import importlib
         module = self._reload_with_env({"GECKO_MIN_REQUEST_INTERVAL_SECONDS": "1"})
         try:
-            self.assertEqual(module.MIN_REQUEST_INTERVAL_SECONDS, 6.0)
+            self.assertEqual(module.MIN_REQUEST_INTERVAL_SECONDS, 12.0)
         finally:
             importlib.reload(module)
         module = self._reload_with_env({})
         try:
-            self.assertEqual(module.MIN_REQUEST_INTERVAL_SECONDS, 6.0)
+            self.assertEqual(module.MIN_REQUEST_INTERVAL_SECONDS, 13.0)
             self.assertEqual(module.POLL_INTERVAL_SECONDS, 60)
             self.assertEqual(module.COLD_POLL_INTERVAL_SECONDS, 600)
         finally:
@@ -213,12 +213,14 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await claim_next_pair(_FakePool(conn)))
         sql, args = conn.statements[-1]
         self.assertIn("CASE WHEN c.priority <= 1", sql)
-        # Ready candidates must be the hot tier: the Rust adapter requires
-        # every candle fetched within 120 s, unreachable on the cold tier.
+        # Ready candidates are the hot tier; awaiting-evidence joins tier 2
+        # only once mature, younger pairs stay cold so they cannot starve
+        # mature refresh under the measured ~5/min provider ceiling.
         self.assertIn(
-            "CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1 ELSE 2 END",
+            "CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1",
             sql,
         )
+        self.assertIn("interval '29 minutes'", sql)
         self.assertIn("DISTINCT ON (s.pair_address)", sql)
         self.assertNotIn("row_number() OVER", sql)
         self.assertIn("ORDER BY s.pair_address,s.observed_at DESC", sql)

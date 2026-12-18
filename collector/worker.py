@@ -3419,6 +3419,139 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                        LIMIT 16"""
 
 
+HOT_ACTIVITY_POLL_SECONDS = max(
+    15, int(os.getenv("COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", "30")))
+HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(
+    1, min(12, int(os.getenv(
+        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", "8"))))
+
+
+async def hot_activity_loop(pool, session, providers, registry) -> None:
+    """Decode recent trades of the hot set, directed by signature.
+
+    Generic decode sampling over ~850 pending signatures/min/provider
+    almost never hits 20 buys of the same hot mint in 5 min, so
+    unique_buyers_5m stayed 0 while buys_m5 was in the hundreds
+    (2026-12-18). This loop alternates focus between hot mints,
+    discovers their newest signatures via provider B
+    (getSignaturesForAddress, background grant), and decodes up to
+    HOT_ACTIVITY_SIGNATURES_PER_CYCLE of them through the normal dual
+    decode_and_persist path. All grants stay inside the existing
+    40/min/provider ceiling; evidence produced is identical (dual
+    sources, direction-consistent deltas), thresholds unchanged.
+    """
+    if len(providers) != 2:
+        raise RuntimeError("hot_activity_requires_provider_pair")
+    provider_map = {p.provider_id: p for p in providers}
+    resolver = providers[1]
+    focus_index = 0
+    LOG.info("hot_activity_started poll_seconds=%s per_cycle=%s",
+             HOT_ACTIVITY_POLL_SECONDS, HOT_ACTIVITY_SIGNATURES_PER_CYCLE)
+    while True:
+        try:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """SELECT mint FROM paper_candidate_queue
+                       WHERE candidate_state='awaiting_engine_input'
+                       ORDER BY hot_since_at NULLS LAST, mint LIMIT 2""")
+            mints = [row["mint"] for row in rows]
+            if mints:
+                mint = mints[focus_index % len(mints)]
+                focus_index += 1
+                await _hot_activity_cycle(
+                    pool, session, resolver, provider_map, registry, mint)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("hot_activity_cycle_failed error_type=%s",
+                        type(exc).__name__)
+        await asyncio.sleep(HOT_ACTIVITY_POLL_SECONDS)
+
+
+async def _hot_activity_cycle(pool, session, resolver, provider_map,
+                              registry, mint) -> None:
+    await asyncio.wait_for(
+        _wait_for_provider_slot(
+            resolver.provider_id, priority="background",
+            caller="hot_activity_signatures"),
+        timeout=LAUNCH_REPAIR_SLOT_WAIT_SECONDS)
+    headers = (
+        {"Authorization": f"Bearer {resolver.bearer_token}"}
+        if resolver.bearer_token else None)
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress",
+        "params": [mint, {"limit": 25, "commitment": COMMITMENT}],
+    }
+    async with session.post(
+            resolver.http_url, json=request, headers=headers,
+            timeout=aiohttp.ClientTimeout(
+                total=LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS)) as response:
+        if response.status == 429:
+            _record_provider_rate_limit(
+                resolver.provider_id, response.headers.get("Retry-After"))
+            LOG.warning("hot_activity_rate_limited mint=%s", mint[:8])
+            return
+        if response.status >= 400:
+            LOG.warning("hot_activity_http_%s mint=%s",
+                        response.status, mint[:8])
+            return
+        body = await response.json(content_type=None)
+    page = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(page, list):
+        return
+    cutoff = time.time() - 240
+    candidates = []
+    for item in page:
+        if not isinstance(item, dict) or item.get("err") is not None:
+            continue
+        signature, slot = item.get("signature"), item.get("slot")
+        block_time = item.get("blockTime")
+        if not isinstance(signature, str) or not isinstance(slot, int):
+            continue
+        if isinstance(block_time, (int, float)) and block_time < cutoff:
+            continue
+        candidates.append((signature, slot))
+    if not candidates:
+        return
+    async with pool.acquire() as conn:
+        decoded = {
+            row["signature"] for row in await conn.fetch(
+                """SELECT DISTINCT signature FROM collector_decoded_events
+                   WHERE signature = ANY($1::text[])""",
+                [sig for sig, _ in candidates])
+        }
+    todo = [(sig, slot) for sig, slot in candidates
+            if sig not in decoded][:HOT_ACTIVITY_SIGNATURES_PER_CYCLE]
+    if not todo:
+        return
+    semaphore = asyncio.Semaphore(4)
+
+    async def decode_one(signature: str, slot: int) -> None:
+        async with semaphore:
+            async with pool.acquire() as conn:
+                raw_id = await conn.fetchval(
+                    """INSERT INTO collector_raw_notifications
+                       (provider_id,signature,slot,program_id,raw_payload,
+                        decode_status,last_decode_attempt_at)
+                       VALUES($1,$2,$3,$4,$5::jsonb,'pending',now())
+                       ON CONFLICT(provider_id,signature,program_id)
+                       DO UPDATE SET slot=EXCLUDED.slot
+                       RETURNING id""",
+                    resolver.provider_id, signature, slot, PUMP_PROGRAM_ID,
+                    json.dumps({"source": "hot_activity", "mint": mint}))
+            await decode_and_persist(
+                pool, session, resolver, int(raw_id), signature, slot,
+                datetime.now(timezone.utc), registry, provider_map)
+
+    results = await asyncio.gather(
+        *(decode_one(sig, slot) for sig, slot in todo),
+        return_exceptions=True)
+    failed = sum(1 for r in results if isinstance(r, BaseException)
+                 and not isinstance(r, asyncio.CancelledError))
+    LOG.info("hot_activity mint=%s discovered=%d decoded_attempts=%d failed=%d",
+             mint[:8], len(candidates), len(todo), failed)
+
+
 async def launch_repair_loop(
     pool, session: aiohttp.ClientSession, providers: list[Provider],
     registry: dict,
@@ -3734,6 +3867,8 @@ async def main() -> None:
                     key=lambda item: item[2] == "alchemy"))),
             ("launch-repair-loop",
              lambda: launch_repair_loop(pool, session, providers, registry)),
+            ("hot-activity-loop",
+             lambda: hot_activity_loop(pool, session, providers, registry)),
             ("market-observer-loop", lambda: market_observer_loop(pool)),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
