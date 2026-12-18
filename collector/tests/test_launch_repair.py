@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 
 from collector.candidate_discovery import HOT_ELIGIBILITY_COUNTS_SQL
 from collector.worker import (
+    LAUNCH_REPAIR_CANDIDATE_SQL,
     LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS,
     Provider,
     _page_mint_signatures,
@@ -212,3 +213,15 @@ class LaunchRepairTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaunchRepairQuotablePriorityTests(unittest.TestCase):
+    def test_partial_with_fresh_curve_quote_repairs_first(self):
+        sql = LAUNCH_REPAIR_CANDIDATE_SQL
+        self.assertIn("pumpfun_curve_quotes", sql)
+        self.assertIn("cq.net_quote_payload IS NOT NULL", sql)
+        # Quotable partials outrank candle count and score.
+        self.assertLess(sql.index("pumpfun_curve_quotes"),
+                        sql.index("q.candles_1m_count>=35"))
+        self.assertLess(sql.index("q.candles_1m_count>=35"),
+                        sql.index("q.preselection_score"))

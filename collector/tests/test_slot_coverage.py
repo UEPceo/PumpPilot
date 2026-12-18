@@ -5,9 +5,12 @@ from unittest.mock import AsyncMock, patch
 from collector import slot_coverage
 from collector.slot_coverage import (
     BACKFILL_SQL,
+    PAIRS_LOAD_SQL,
+    PAIRS_PERSIST_SQL,
     SELECTION_SQL,
     block_evidence,
     cover_slot,
+    load_persisted_pairs,
     prioritize_slots,
     recheck_pairs,
 )
@@ -122,13 +125,28 @@ class SlotCoverageEvidenceTests(unittest.TestCase):
 
 
 class FakeConn:
-    def __init__(self, terminal_count=0):
+    def __init__(self, terminal_count=0, persisted_pairs=None):
         self.executed = []
         self.terminal_count = terminal_count
+        # Simulates collector_mint_slot_pairs across a restart: pairs
+        # persisted by cover_slot/recheck are what load returns.
+        self.persisted_pairs = list(persisted_pairs or [])
 
     async def execute(self, sql, *args):
         self.executed.append((sql, args))
+        if "collector_mint_slot_pairs" in sql and "INSERT" in sql:
+            for signature, program in zip(args[2], args[3]):
+                pair = (signature, program)
+                if pair not in self.persisted_pairs:
+                    self.persisted_pairs.append(pair)
         return "INSERT 0 1"
+
+    async def fetch(self, sql, *args):
+        assert "collector_mint_slot_pairs" in sql
+        return [
+            {"signature": signature, "program_id": program}
+            for signature, program in self.persisted_pairs
+        ]
 
     async def fetchval(self, sql, *args):
         return self.terminal_count
@@ -240,6 +258,36 @@ class CoverSlotTests(unittest.IsolatedAsyncioTestCase):
         persist = [args for sql, args in conn.executed
                    if "collector_mint_slot_coverage" in sql]
         self.assertEqual(persist[0][3], True)
+
+    async def test_pairs_persist_and_survive_restart_via_db_load(self):
+        conn = FakeConn(terminal_count=0)
+        with patch.object(slot_coverage, "_get_block",
+                          new=AsyncMock(return_value=mint_block())):
+            result = await cover_slot(
+                FakePool(conn), None, PROVIDERS, 100, {PROGRAM},
+                mint="MintA")
+        self.assertEqual(result, frozenset({("sig-a", PROGRAM)}))
+        persists = [sql for sql, _ in conn.executed
+                    if "collector_mint_slot_pairs" in sql]
+        self.assertEqual(len(persists), 1)
+        # Simulated restart: a fresh pool/conn whose only state is the
+        # persisted pair rows rechecks DB-only, no getBlock needed.
+        restarted = FakeConn(
+            terminal_count=2,
+            persisted_pairs=[("sig-a", PROGRAM)])
+        loaded = await load_persisted_pairs(
+            FakePool(restarted), "MintA", 100)
+        self.assertEqual(loaded, frozenset({("sig-a", PROGRAM)}))
+        done = await recheck_pairs(
+            FakePool(restarted), "MintA", 100,
+            ["prov-a", "prov-b"], loaded)
+        self.assertTrue(done)
+
+    def test_pairs_sql_is_mint_slot_signature_program_exact(self):
+        self.assertIn(
+            "ON CONFLICT (mint, slot, signature, program_id)",
+            PAIRS_PERSIST_SQL)
+        self.assertIn("WHERE mint=$1 AND slot=$2", PAIRS_LOAD_SQL)
 
 
 if __name__ == "__main__":

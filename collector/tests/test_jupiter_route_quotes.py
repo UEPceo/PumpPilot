@@ -57,7 +57,7 @@ class JupiterOrderQuoteTests(unittest.TestCase):
         payload["errorCode"] = 1
         unbuildable = parse_order_quote(payload, "100000000", require_transaction=True)
         self.assertIsNone(unbuildable["transaction_sha256"])
-        self.assertEqual(unbuildable["transaction_build_error_code"], 1)
+        self.assertEqual(unbuildable["transaction_build_error_code"], "1")
         payload = self.payload()
         with self.assertRaisesRegex(JupiterQuoteError, "quote_input_amount_mismatch"):
             parse_order_quote(payload, "200000000")
@@ -206,6 +206,26 @@ class JupiterFetchIdentityTests(unittest.IsolatedAsyncioTestCase):
                     "100000000",
                 )
 
+    async def test_no_route_error_carries_sanitized_error_code(self):
+        payload = {"error": "no route", "errorCode": "COULD_NOT_FIND_ANY_ROUTE"}
+        with patch("collector.jupiter_route_quotes.asyncio.sleep", new=AsyncMock()):
+            with self.assertRaises(JupiterQuoteError) as caught:
+                await fetch_order_quote(
+                    _FakeSession(payload),
+                    "So11111111111111111111111111111111111111112",
+                    "TokenMint1111111111111111111111111111111111",
+                    "100000000",
+                )
+        self.assertEqual(caught.exception.error_code,
+                         "COULD_NOT_FIND_ANY_ROUTE")
+
+    async def test_unsanitary_error_code_is_dropped(self):
+        from collector.jupiter_route_quotes import sanitize_error_code
+        self.assertIsNone(sanitize_error_code("x; DROP TABLE--"))
+        self.assertIsNone(sanitize_error_code("a" * 65))
+        self.assertIsNone(sanitize_error_code({"code": 1}))
+        self.assertEqual(sanitize_error_code(42), "42")
+
 
 class JupiterPacingTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_turn_has_no_sleep_and_second_waits_only_remaining_interval(self):
@@ -279,6 +299,12 @@ class QuoteCandidateOrderingTests(unittest.TestCase):
         )
         # Pacing guard unchanged: no re-quote inside 30 seconds.
         self.assertIn("q.observed_at > now()-interval '30 seconds'", sql)
+        # Eligible-complete awaiting is the intermediate tier and the
+        # durable poll-state backoff gates re-quoting known failures.
+        self.assertIn("l.completeness='complete'", sql)
+        self.assertIn("THEN 1", sql)
+        self.assertIn("collector_jupiter_quote_poll_state", sql)
+        self.assertIn("ps.next_attempt_at<=now()", sql)
 
 
 if __name__ == "__main__":

@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -86,7 +87,29 @@ def next_quote_poll_delay(batch_count: int, batch_limit: int, poll_seconds: int,
 
 
 class JupiterQuoteError(ValueError):
-    pass
+    """Quote failure with the sanitized upstream errorCode attached.
+
+    The errorCode was discarded, so a week with zero persisted Jupiter
+    rows (since 2026-12-09) had no named cause in logs or DB. Only a
+    bounded character-allowlist code is carried; payloads, messages
+    and URLs never are.
+    """
+
+    def __init__(self, message: str, *, error_code: str | None = None):
+        super().__init__(message)
+        self.error_code = sanitize_error_code(error_code)
+
+
+_ERROR_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+
+
+def sanitize_error_code(value) -> str | None:
+    """Upstream errorCode through a character allowlist, or None."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = str(value)
+    if isinstance(value, str) and _ERROR_CODE_RE.match(value.strip()):
+        return value.strip()
+    return None
 
 
 _BASE58_ALPHABET = frozenset("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz")
@@ -174,7 +197,7 @@ def parse_order_quote(payload: dict, expected_input: str, *, require_transaction
     transaction_sha256 = None
     request_id = payload.get("requestId")
     transaction = payload.get("transaction")
-    transaction_build_error_code = payload.get("errorCode") if require_transaction else None
+    transaction_build_error_code = sanitize_error_code(payload.get("errorCode")) if require_transaction else None
     if require_transaction:
         if transaction not in (None, ""):
             if not isinstance(transaction, str):
@@ -274,7 +297,16 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
             raise JupiterRateLimited(retry_after)
         if response.status >= 500:
             raise JupiterQuoteError("jupiter_upstream_unavailable")
-        response.raise_for_status()
+        if response.status >= 400:
+            error_code = None
+            try:
+                body = await response.json(content_type=None)
+                if isinstance(body, dict):
+                    error_code = sanitize_error_code(body.get("errorCode"))
+            except Exception:
+                error_code = None
+            raise JupiterQuoteError(
+                "jupiter_no_route_or_quote_error", error_code=error_code)
         payload = await response.json(content_type=None)
     if payload.get("error") or (
         payload.get("errorCode") and not (
@@ -283,7 +315,10 @@ async def fetch_order_quote(session: aiohttp.ClientSession, input_mint: str,
             and payload.get("routePlan")
         )
     ):
-        raise JupiterQuoteError("jupiter_no_route_or_quote_error")
+        raise JupiterQuoteError(
+            "jupiter_no_route_or_quote_error",
+            error_code=sanitize_error_code(
+                payload.get("errorCode") if isinstance(payload, dict) else None))
     # Some /order response versions omit inputMint/outputMint. When present,
     # bind them strictly to the request; the exact input amount is always checked
     # by parse_order_quote and the request itself fixes the pair.
@@ -473,14 +508,55 @@ def validate_quote_size_config() -> None:
 
 _QUOTE_FAILURE_BACKOFF: dict[str, float] = {}
 
-# Hot tier first, then oldest-due-first by last quote age: score-first
-# ordering kept re-quoting the top-scored mint while the rest of the hot
-# set aged past the adapter bound, so the set was never fresh at once.
-# Mints with no quote yet are the most overdue. The 30 s NOT EXISTS guard
-# and the request pacing/budgets are unchanged.
+
+async def record_jupiter_quote_poll_result(
+    pool, mint: str, outcome: str, *, error_code: str | None = None,
+    hot: bool = False,
+) -> None:
+    """Persist per-mint Jupiter outcome/backoff (migration 110).
+
+    Durable across restarts, unlike the in-memory backoff dict: a
+    known no-route mint must not re-spend keyless gateway turns after
+    every deploy, and the sanitized upstream errorCode names why no
+    route row persisted. Success clears failures; failure backs off
+    60 s (15 s hot, matching the previous in-memory semantics).
+    """
+    safe_outcome = outcome if re.fullmatch(r"[a-z0-9_]{1,96}", outcome or "") else "unknown_error"
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """INSERT INTO collector_jupiter_quote_poll_state
+                 (mint,last_attempt_at,next_attempt_at,
+                  consecutive_failures,last_outcome,last_error_code)
+               VALUES ($1,now(),
+                 now()+(CASE WHEN $2='ok' THEN 30
+                             WHEN $4 THEN 15 ELSE 60 END)
+                       *interval '1 second',
+                 CASE WHEN $2='ok' THEN 0 ELSE 1 END,$2,$3)
+               ON CONFLICT (mint) DO UPDATE SET
+                 last_attempt_at=now(),
+                 next_attempt_at=now()+(CASE WHEN $2='ok' THEN 30
+                             WHEN $4 THEN 15 ELSE 60 END)
+                       *interval '1 second',
+                 consecutive_failures=CASE WHEN $2='ok' THEN 0
+                   ELSE LEAST(
+                     collector_jupiter_quote_poll_state.consecutive_failures+1,
+                     1000) END,
+                 last_outcome=$2,last_error_code=$3,updated_at=now()""",
+            mint, safe_outcome, sanitize_error_code(error_code), hot,
+        )
+
+
+# Hot tier first, then eligible-complete awaiting (the intersection
+# the router can promote), then other awaiting; oldest-due-first by
+# last quote age within a tier: score-first ordering kept re-quoting
+# the top-scored mint while the rest of the hot set aged past the
+# adapter bound, so the set was never fresh at once. Mints with no
+# quote yet are the most overdue. The 30 s NOT EXISTS guard, the
+# durable failure backoff and request pacing/budgets are unchanged.
 QUOTE_CANDIDATE_SQL = """SELECT COALESCE(l.mint,c.mint) AS mint,
           c.candidate_state AS candidate_state FROM paper_candidate_queue c
    LEFT JOIN token_launches l ON l.mint=c.mint
+   LEFT JOIN collector_jupiter_quote_poll_state ps ON ps.mint=c.mint
    LEFT JOIN LATERAL (
      SELECT MAX(q.observed_at) AS latest_quote_at
      FROM collector_jupiter_route_quotes q
@@ -493,12 +569,20 @@ QUOTE_CANDIDATE_SQL = """SELECT COALESCE(l.mint,c.mint) AS mint,
        WHERE q.mint=c.mint
          AND q.observed_at > now()-interval '30 seconds'
      )
+     AND (ps.mint IS NULL OR ps.next_attempt_at<=now()
+          OR (c.candidate_state='awaiting_engine_input'
+              AND ps.last_attempt_at <= now()-interval '15 seconds'))
    ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
-                 WHEN c.candidate_state='awaiting_evidence' THEN 1
-                 ELSE 2 END,
+                 WHEN c.candidate_state='awaiting_evidence'
+                      AND l.completeness='complete'
+                      AND l.created_slot IS NOT NULL
+                      AND l.created_at IS NOT NULL THEN 1
+                 WHEN c.candidate_state='awaiting_evidence' THEN 2
+                 ELSE 3 END,
             latest_quote.latest_quote_at ASC NULLS FIRST,
             c.preselection_score DESC NULLS LAST,
             c.last_seen_at DESC LIMIT $1"""
+
 
 async def quote_loop(pool: asyncpg.Pool, providers) -> None:
     validate_quote_size_config()
@@ -569,6 +653,13 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         apply_mint_authority_assessment(observation, authority)
                         stage_started = time.monotonic()
                         quote_id = await persist_round_trip_quote(pool, observation)
+                        try:
+                            await record_jupiter_quote_poll_result(
+                                pool, mint, "ok", hot=is_hot)
+                        except Exception:
+                            LOG.warning(
+                                "jupiter_quote_poll_state_persist_failed "
+                                "mint=%s", mint[:10])
                         persist_ms = (time.monotonic() - stage_started) * 1000
                         if not is_hot:
                             background_done += 1
@@ -609,11 +700,24 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                             cycle_rate_limited = True
                         # Failures were debug-only while no route quote
                         # persisted for a week; name the reason.
+                        error_code = sanitize_error_code(
+                            getattr(exc, "error_code", None))
+                        try:
+                            await record_jupiter_quote_poll_result(
+                                pool, mint,
+                                str(exc)[:96] if re.fullmatch(
+                                    r"[a-z0-9_]{1,96}", str(exc))
+                                else type(exc).__name__.lower(),
+                                error_code=error_code, hot=is_hot)
+                        except Exception:
+                            LOG.warning(
+                                "jupiter_quote_poll_state_persist_failed "
+                                "mint=%s", mint[:10])
                         LOG.warning(
                             "jupiter_route_quote_unavailable mint=%s hot=%s "
-                            "error=%s reason=%s",
+                            "error=%s reason=%s error_code=%s",
                             mint[:10], is_hot, type(exc).__name__,
-                            str(exc)[:96])
+                            str(exc)[:96], error_code)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

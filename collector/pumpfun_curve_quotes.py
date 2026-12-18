@@ -650,6 +650,31 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     return outcome
 
 
+# Hot set first, then eligible-complete awaiting candidates (the
+# intersection the hot router can promote next), then other awaiting,
+# then the generic launch universe. Young partial launches were quoted
+# ahead of eligible-complete awaiting mints, so the quotable set and
+# the eligible set never intersected (2026-12-17).
+CURVE_QUOTE_CANDIDATE_SQL = """SELECT l.mint,
+          COALESCE(c.candidate_state='awaiting_engine_input',FALSE) AS is_hot
+   FROM token_launches l
+   LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
+   LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
+   WHERE l.program_id=$1 AND l.completeness<>'invalid'
+     AND (p.mint IS NULL OR p.next_attempt_at<=now())
+   ORDER BY CASE
+              WHEN c.candidate_state='awaiting_engine_input' THEN 0
+              WHEN c.candidate_state='awaiting_evidence'
+                   AND l.completeness='complete'
+                   AND l.created_slot IS NOT NULL
+                   AND l.created_at IS NOT NULL THEN 1
+              WHEN c.candidate_state='awaiting_evidence' THEN 2
+              ELSE 3 END,
+            p.last_attempt_at ASC NULLS FIRST,
+            l.created_record_at DESC
+   LIMIT $2"""
+
+
 async def quote_loop(pool: asyncpg.Pool) -> None:
     validate_quote_size_config()
     timeout = aiohttp.ClientTimeout(total=12)
@@ -663,17 +688,7 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
             try:
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """SELECT l.mint,
-                                  COALESCE(c.candidate_state='awaiting_engine_input',FALSE) AS is_hot
-                           FROM token_launches l
-                           LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
-                           LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
-                           WHERE l.program_id=$1 AND l.completeness<>'invalid'
-                             AND (p.mint IS NULL OR p.next_attempt_at<=now())
-                           ORDER BY is_hot DESC,
-                                    p.last_attempt_at ASC NULLS FIRST,
-                                    l.created_record_at DESC
-                           LIMIT $2""",
+                        CURVE_QUOTE_CANDIDATE_SQL,
                         PUMP_PROGRAM_ID, BATCH_LIMIT,
                     )
 

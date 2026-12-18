@@ -760,10 +760,12 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.query = None
                 self.args = None
+                self.queries = []
             def transaction(self):
                 return FakeTransaction()
             async def fetch(self, query, *args):
                 self.query, self.args = query, args
+                self.queries.append((query, args))
                 return []
             async def execute(self, *args):
                 return None
@@ -799,10 +801,29 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertNotIn("row_number() OVER", pool.connection.query)
         self.assertNotIn("collector_decoded_event_sources", pool.connection.query)
+        # Two-phase claim: phase 1 is the pair-exact coverage claim
+        # (bounded 12, no 900 s max-age), phase 2 the general claim
+        # with no slot-only coverage EXISTS competing with strangers.
+        self.assertEqual(len(pool.connection.queries), 2)
+        coverage_query, coverage_args = pool.connection.queries[0]
+        self.assertEqual(coverage_args[0], 12)
+        self.assertIn("collector_mint_slot_pairs", coverage_query)
+        self.assertIn("pair.signature=r.signature", coverage_query)
+        self.assertIn("pair.program_id=r.program_id", coverage_query)
+        self.assertIn("pair.slot=r.slot", coverage_query)
+        self.assertIn("cov.complete=FALSE", coverage_query)
+        self.assertIn("'awaiting_engine_input','awaiting_evidence'",
+                      coverage_query)
+        self.assertNotIn("received_at >= now()", coverage_query)
+        self.assertIn("r.decode_attempts < 20", coverage_query)
+        # Half-decoded first, then provider, then oldest received.
+        self.assertLess(coverage_query.index("ORDER BY CASE WHEN EXISTS"),
+                        coverage_query.index("r.provider_id, r.received_at ASC"))
+        query = pool.connection.query
+        self.assertNotIn("collector_mint_slot_coverage", query)
+        self.assertNotIn("cov.slot=r.slot", query)
         # Pair completion outranks provider grouping: a pending row whose
         # sibling provider already decoded the signature is claimed first.
-        query = pool.connection.query
-        self.assertIn("ORDER BY CASE WHEN EXISTS (\n                                                SELECT 1 FROM collector_mint_slot_coverage cov", query)
         self.assertIn("CASE WHEN r.decode_status IN ('pending','transaction_unavailable')", query)
         self.assertIn("s.decode_status IN ('decoded','no_matching_instruction')", query)
         self.assertLess(
@@ -818,6 +839,70 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(pool.connection.args[3], 900)
         self.assertEqual(pool.connection.args[4], [42])
         worker._DECODE_QUEUE_ACTIVE_IDS.clear()
+
+
+class CoveragePairClaimSaturationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_coverage_pairs_claimed_under_saturated_live_queue(self):
+        # Live queue 1000/1000: general claim yields (limit 0) but the
+        # bounded coverage-pair phase still claims and processes.
+        class FakeTransaction:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+
+        class FakeConnection:
+            def __init__(self):
+                self.queries = []
+            def transaction(self):
+                return FakeTransaction()
+            async def fetch(self, query, *args):
+                self.queries.append((query, args))
+                if "collector_mint_slot_pairs" in query:
+                    return [{
+                        "id": 7, "provider_id": "alpha",
+                        "signature": "pair-sig", "slot": 100,
+                        "received_at": None,
+                    }]
+                return []
+            async def execute(self, *args):
+                return None
+
+        class FakeAcquire:
+            def __init__(self, connection):
+                self.connection = connection
+            async def __aenter__(self):
+                return self.connection
+            async def __aexit__(self, *args):
+                return False
+
+        class FakePool:
+            def __init__(self):
+                self.connection = FakeConnection()
+            def acquire(self):
+                return FakeAcquire(self.connection)
+
+        providers = {
+            "alpha": Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc"),
+            "beta": Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc"),
+        }
+        queue = asyncio.Queue(maxsize=1)
+        queue.put_nowait(object())
+        pool = FakePool()
+        processed = AsyncMock(return_value=1)
+        with patch("collector.worker.process_pending_retry_batch", new=processed), \
+             patch("collector.worker.asyncio.sleep",
+                   new=AsyncMock(side_effect=asyncio.CancelledError)):
+            with self.assertRaises(asyncio.CancelledError):
+                await reprocess_pending(
+                    pool, providers, object(), {}, asyncio.Semaphore(1),
+                    decode_queue=queue)
+        # Only the coverage phase fetched; general claim yielded.
+        self.assertEqual(len(pool.connection.queries), 1)
+        self.assertIn("collector_mint_slot_pairs",
+                      pool.connection.queries[0][0])
+        claimed = processed.await_args.args[-1]
+        self.assertEqual([row["id"] for row in claimed], [7])
 
 
 class NotificationPreHydrationFilterTests(unittest.TestCase):
