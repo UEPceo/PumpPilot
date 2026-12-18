@@ -63,6 +63,16 @@ PRIORITIES = frozenset({DECODE_PRIORITY, EVIDENCE_PRIORITY, BACKGROUND_PRIORITY}
 # under contention: evidence share <= 1/(1+2) of the same 40/min
 # ceiling, decode keeps >= 2/3 when it is waiting.
 EVIDENCE_OTHER_GRANTS_BETWEEN = 2
+# A dual pair must sample inside the 32-slot (~12.8 s) quorum window.
+# Caller-fair evidence ordering diverged between providers (A granted
+# caller X while B granted Y), and the 1-per-2 share made a re-read
+# wait 13-16 s, so slot_gap dominated while states agreed
+# (2026-12-18). Evidence is therefore oldest-first (both sides of a
+# pair were requested together, so both providers pick the same
+# waiter), and an evidence waiter aged past this bound jumps the
+# share bound. The per-provider interval ceiling is unchanged, so
+# total free-tier rate does not rise; decode only yields ordering.
+EVIDENCE_MAX_WAIT_SECONDS = 6.0
 DEFAULT_PRIORITY = BACKGROUND_PRIORITY
 
 # Alchemy free-tier global gate (operator notice 2026-12-18 13:05 CET:
@@ -320,14 +330,16 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
         return None
     decode = next((w for w in live if w.priority == DECODE_PRIORITY), None)
     evidence_waiters = [w for w in live if w.priority == EVIDENCE_PRIORITY]
-    evidence = (_fairest_background(
-        state, evidence_waiters, now, state.evidence_grant_history)
-        if evidence_waiters else None)
+    evidence = (min(evidence_waiters, key=lambda w: w.requested_at)
+                if evidence_waiters else None)
     background_waiters = [w for w in live if w.priority == BACKGROUND_PRIORITY]
     background = (_fairest_background(state, background_waiters, now)
                   if background_waiters else None)
     # Background's ratio turn is guaranteed even against evidence:
     # evidence must not become a second way to starve it.
+    if evidence is not None and \
+            now - evidence.requested_at >= EVIDENCE_MAX_WAIT_SECONDS:
+        return evidence
     if (background is not None and decode is not None
             and state.decode_grants_since_background
             >= _decode_background_ratio()):

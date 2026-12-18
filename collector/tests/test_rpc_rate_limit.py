@@ -345,6 +345,24 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(ValueError):
                         validate_provider_rate_limit_config()
 
+    async def test_evidence_oldest_first_and_aged_jumps_share_bound(self):
+        loop = asyncio.get_running_loop()
+        state = ProviderRateState(asyncio.Lock())
+        state.other_grants_since_evidence = 0
+        state.decode_grants_since_background = 99
+        now = 1000.0
+        decode = _SlotWaiter("decode", "decode", now - 1, loop.create_future())
+        young = _SlotWaiter("evidence", "quote", now - 1, loop.create_future())
+        older = _SlotWaiter("evidence", "authority", now - 7, loop.create_future())
+        bg = _SlotWaiter("background", "fees", now - 1, loop.create_future())
+        state.waiters.extend([decode, young, older, bg])
+        # Aged evidence jumps share bound and background ratio turn;
+        # oldest evidence first aligns both providers of a dual pair.
+        self.assertIs(_choose_waiter(state, now), older)
+        older.future.cancel()
+        # Young evidence still share-bounded behind decode/background.
+        self.assertIsNot(_choose_waiter(state, now), young)
+
 
 if __name__ == "__main__":
     unittest.main()
