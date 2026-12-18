@@ -248,7 +248,53 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int) -> dic
         return None
 
 
-async def _raw_pairs_terminal(pool, pairs: frozenset[tuple[str, str]], provider_ids: list[str]) -> bool:
+PAIRS_PERSIST_SQL = """INSERT INTO collector_mint_slot_pairs
+     (mint, slot, signature, program_id)
+   SELECT $1, $2, e.signature, e.program_id
+   FROM unnest($3::text[], $4::text[]) AS e(signature, program_id)
+   ON CONFLICT (mint, slot, signature, program_id) DO UPDATE
+     SET last_seen_at=now()"""
+
+PAIRS_LOAD_SQL = """SELECT signature, program_id
+   FROM collector_mint_slot_pairs
+   WHERE mint=$1 AND slot=$2"""
+
+
+async def _persist_pairs(pool, mint: str, slot: int,
+                         pairs: list[tuple[str, str]]) -> None:
+    """Persist the dual-verified pair set (migration 110).
+
+    The pair set was proven by dual getBlock agreement; storing it
+    makes the decode-wait survive restarts and lets pending-retry
+    claim exactly these raw rows instead of competing by slot alone.
+    An empty set stores nothing: completeness of an empty set is
+    decided in the same cover_slot call that proved it.
+    """
+    if not pairs:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            PAIRS_PERSIST_SQL, mint, slot,
+            [pair[0] for pair in pairs], [pair[1] for pair in pairs],
+        )
+
+
+async def load_persisted_pairs(pool, mint: str, slot: int) -> frozenset[tuple[str, str]]:
+    """Dual-verified pairs stored for (mint, slot); empty if none proven."""
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(PAIRS_LOAD_SQL, mint, slot)
+    return frozenset((row["signature"], row["program_id"]) for row in rows)
+
+
+async def _raw_pairs_terminal(pool, pairs: frozenset[tuple[str, str]] | None,
+                              provider_ids: list[str], *,
+                              mint: str | None = None,
+                              slot: int | None = None) -> bool:
+    # Mint-scoped terminal proof reads the persisted pair set from the
+    # DB, not caller memory: after a restart the in-memory cache is
+    # empty but the proven pairs (and the raw rows they name) remain.
+    if mint is not None and slot is not None:
+        pairs = await load_persisted_pairs(pool, mint, slot)
     if not pairs:
         return True
     signatures = [pair[0] for pair in sorted(pairs)]
@@ -352,8 +398,10 @@ async def recheck_pairs(pool, mint: str, slot: int,
     requires every pair terminal from both providers: fail-closed,
     negative proof unchanged. Returns True when coverage completed.
     """
+    await _persist_pairs(pool, mint, slot, sorted(pairs))
     await _backfill_pairs(pool, slot, provider_ids, sorted(pairs))
-    if await _raw_pairs_terminal(pool, pairs, provider_ids):
+    if await _raw_pairs_terminal(pool, pairs, provider_ids,
+                                 mint=mint, slot=slot):
         await _persist_mint_coverage(pool, mint, slot, provider_ids, True, None)
         LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s recheck=db",
                  slot, mint[:8], len(pairs))
@@ -421,8 +469,11 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
         await persist(False, "provider_block_disagreement")
         return None
     pairs = sorted(left["mint_pairs"] if mint is not None else left["watched_pairs"])
+    if mint is not None:
+        await _persist_pairs(pool, mint, slot, pairs)
     await _backfill_pairs(pool, slot, provider_ids, pairs)
-    if not await _raw_pairs_terminal(pool, frozenset(pairs), provider_ids):
+    if not await _raw_pairs_terminal(pool, frozenset(pairs), provider_ids,
+                                     mint=mint, slot=slot):
         await persist(False, "watched_notifications_not_terminal")
         return frozenset(pairs)
     await persist(True, None)
@@ -449,10 +500,10 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
     # per provider per POLL_SECONDS period.
     connector = aiohttp.TCPConnector(limit=2 * BATCH_SIZE, ttl_dns_cache=300)
     provider_ids = [provider.provider_id for provider in providers]
-    # (mint, slot) -> dual-verified pairs waiting only on decode.
-    # In-memory only: a restart re-derives pairs with one getBlock
-    # round, which is fail-closed.
-    pending_pairs: dict[tuple[str, int], frozenset[tuple[str, str]]] = {}
+    # Dual-verified pairs waiting only on decode are persisted
+    # (collector_mint_slot_pairs, migration 110): a restart rechecks
+    # them DB-only instead of re-spending getBlock grants or losing
+    # the pair set while its raw rows sit unclaimed.
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         LOG.info("slot_coverage_started providers=%s batch=%s",
                  ",".join(provider_ids), BATCH_SIZE)
@@ -461,29 +512,24 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
             try:
                 async with pool.acquire() as conn:
                     # Select wider than the RPC batch (DB rows are
-                    # free): cached pair sets recheck DB-only and must
-                    # not consume RPC batch slots, and uncached rows
-                    # behind them can use this period's grants.
+                    # free): persisted pair sets recheck DB-only and
+                    # must not consume RPC batch slots, and unproven
+                    # rows behind them can use this period's grants.
                     rows = await conn.fetch(
                         SELECTION_SQL, LOOKBACK_MINUTES, BATCH_SIZE * 4,
                     )
-                selected = {(row["mint"], int(row["slot"])) for row in rows}
-                for key in list(pending_pairs):
-                    if key not in selected:
-                        del pending_pairs[key]
                 rechecked = completed = 0
                 rpc_rows = []
                 for row in rows:
                     key = (row["mint"], int(row["slot"]))
-                    pairs = pending_pairs.get(key)
-                    if pairs is None:
+                    pairs = await load_persisted_pairs(pool, key[0], key[1])
+                    if not pairs:
                         rpc_rows.append(row)
                         continue
                     rechecked += 1
                     if await recheck_pairs(
                             pool, key[0], key[1], provider_ids, pairs):
                         completed += 1
-                        del pending_pairs[key]
                 rpc_rows = rpc_rows[:BATCH_SIZE]
                 if rpc_rows:
                     results = await asyncio.gather(*(
@@ -500,8 +546,9 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
                                 "slot_coverage_cover_failed slot=%s "
                                 "error_type=%s",
                                 int(row["slot"]), type(result).__name__)
-                        elif result is not None:
-                            pending_pairs[(row["mint"], int(row["slot"]))] = result
+                        # A non-None result is the pair set cover_slot
+                        # already persisted; next cycle rechecks it
+                        # DB-only via load_persisted_pairs.
                 if rows:
                     LOG.info(
                         "slot_coverage_cycle selected=%s rpc=%s "

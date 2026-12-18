@@ -452,9 +452,16 @@ def _related_wallets(evidence: dict, candidates: set[str]) -> set[str]:
     return {wallet for wallet in related if wallet in candidates and wallet != creator}
 
 
-def _funding_cluster(evidence: dict, concentration: dict | None) -> tuple[bool | None, float | None]:
+def _funding_cluster(evidence: dict, concentration: dict | None):
+    """(detected, bound_pct, observed_pct, top20_accounted_pct).
+
+    Observed is the related share actually seen in the top-20 sample;
+    bound adds the whole unaccounted residual (semantics unchanged,
+    operator decision pending). Both are emitted so logs can separate
+    a value gate on observed concentration from one on the residual.
+    """
     if not concentration:
-        return None, None
+        return None, None, None, None
     owners = set(concentration["owners"])
     related = _related_wallets(evidence, owners)
     positive = bool(related)
@@ -469,20 +476,22 @@ def _funding_cluster(evidence: dict, concentration: dict | None) -> tuple[bool |
     held = sum(amount for owner, amount in zip(concentration["owners"], concentration["amounts"]) if owner in related)
     accounted = sum(concentration["amounts"])
     if supply is None or supply <= 0 or accounted > supply:
-        return (True if positive else None), None
+        return (True if positive else None), None, None, None
     # Residual bound: related supply retained outside the observed top
     # holders cannot exceed the unaccounted residual. Emitting
     # observed+residual overstates related supply, so risk thresholds
     # protect at least as much as the exact value would.
     bound = _pct(held + (supply - accounted), supply)
+    observed = _pct(held, supply)
+    accounted_pct = _pct(accounted, supply)
     if positive:
-        return True, bound
+        return True, bound, observed, accounted_pct
     if creator_funding_known or bound is not None:
         # No related wallet observed; the residual bound is the honest
         # worst case. Detected=false is only claimed when the bound
         # itself is the emitted supply figure judged by thresholds.
-        return False, bound
-    return None, None
+        return False, bound, observed, accounted_pct
+    return None, None, observed, accounted_pct
 
 
 def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool | None) -> float | None:
@@ -741,10 +750,36 @@ def compute_strategy_evidence(evidence: dict) -> dict:
     if supply is not None and holder_supply is not None and supply != holder_supply:
         concentration = None
     else:
-        concentration = holder_concentration(
-            evidence.get("holder_accounts"),
-            supply if supply is not None else holder_supply,
-        )
+        effective_supply = supply if supply is not None else holder_supply
+        # Dual-provider samples: top1/5/10 are the maximum across both
+        # providers (conservative), not the first provider's snapshot.
+        # The related/residual computation keeps the sample with the
+        # smaller accounted total, i.e. the larger residual bound.
+        account_sets = evidence.get("holder_accounts_by_provider")
+        concentrations = []
+        if isinstance(account_sets, list) and len(account_sets) >= 2:
+            concentrations = [
+                holder_concentration(accounts, effective_supply)
+                for accounts in account_sets[:2]
+            ]
+            if any(item is None for item in concentrations):
+                concentrations = []
+        if concentrations:
+            base = min(concentrations,
+                       key=lambda item: sum(item["amounts"]))
+            concentration = {
+                **base,
+                "top1_holder_pct": max(
+                    item["top1_holder_pct"] for item in concentrations),
+                "top5_holder_pct": max(
+                    item["top5_holder_pct"] for item in concentrations),
+                "top10_holder_pct": max(
+                    item["top10_holder_pct"] for item in concentrations),
+            }
+        else:
+            concentration = holder_concentration(
+                evidence.get("holder_accounts"), effective_supply,
+            )
         if supply is None and holder_supply is not None and concentration:
             evidence = {**evidence, "supply_raw": holder_supply}
             supply = holder_supply
@@ -752,7 +787,8 @@ def compute_strategy_evidence(evidence: dict) -> dict:
     sold_60, pct_60 = _creator_sold(evidence, WINDOW_60S_MS)
     _sold_5, pct_5 = _creator_sold(evidence, WINDOW_5M_MS)
     launch_counts = _bundle_and_snipers(evidence)
-    detected, related_supply = _funding_cluster(evidence, concentration)
+    (detected, related_supply, related_observed,
+     holder_top20_accounted) = _funding_cluster(evidence, concentration)
     related_wallets = None
     if concentration and detected is True:
         related_wallets = _related_wallets(evidence, set(concentration["owners"]))
@@ -774,6 +810,9 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         "creator_sold_supply_pct_5m": pct_5,
         "creator_funding_cluster_detected": detected,
         "related_wallet_supply_pct": related_supply,
+        "related_wallet_observed_supply_pct": related_observed,
+        "related_wallet_residual_bound_pct": related_supply,
+        "holder_top20_accounted_pct": holder_top20_accounted,
         "related_wallet_sold_supply_pct_5m": related_sold,
         "wash_trade_suspected": _wash_trade(evidence),
         "unique_buyers": unique,
@@ -826,7 +865,10 @@ def apply_strategy_evidence(components: dict, fields: dict) -> None:
         return
     snapshot = _data(components, "token_snapshot")
     if snapshot is not None:
-        snapshot["top10_holder_pct"] = fields.get("top10_holder_pct")
+        # Never overwrite a dual-agreement top10 already on the
+        # snapshot with a missing computed field.
+        if fields.get("top10_holder_pct") is not None:
+            snapshot["top10_holder_pct"] = fields.get("top10_holder_pct")
         snapshot["creator_rug_rate"] = fields.get("creator_rug_rate")
     launch = _data(components, "launch_behaviour")
     if launch is not None:
@@ -1287,10 +1329,11 @@ async def fetch_strategy_evidence_rows(
         slots.extend(prior_slots)
         if slots:
             fetched["slot_rows"] = [dict(row) for row in await _q("slot_rows", "fetch",
-                """SELECT slot, complete, observed_by FROM collector_slot_coverage
+                """SELECT slot, complete, observed_by, gap_reason
+                   FROM collector_slot_coverage
                    WHERE slot = ANY($1::bigint[])
                    UNION ALL
-                   SELECT slot, complete, observed_by
+                   SELECT slot, complete, observed_by, gap_reason
                    FROM collector_mint_slot_coverage
                    WHERE mint = $2 AND slot = ANY($1::bigint[])""",
                 slots, mint,
@@ -1495,17 +1538,23 @@ def build_evidence_input(
             bool(row.get("complete")) and providers.issubset(set(observed))
         )
     holder_accounts = None
+    holder_accounts_by_provider = None
     holder_supply = None
     if isinstance(holder_data, dict):
-        raw_accounts = holder_data.get("accounts")
-        if isinstance(raw_accounts, str):
-            import json
-            try:
-                raw_accounts = json.loads(raw_accounts)
-            except ValueError:
-                raw_accounts = None
-        if isinstance(raw_accounts, list):
-            holder_accounts = raw_accounts
+        def _accounts_list(value):
+            if isinstance(value, str):
+                import json
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    return None
+            return value if isinstance(value, list) else None
+        holder_accounts = _accounts_list(holder_data.get("accounts"))
+        raw_by_provider = holder_data.get("accounts_by_provider")
+        if isinstance(raw_by_provider, list) and len(raw_by_provider) >= 2:
+            parsed = [_accounts_list(item) for item in raw_by_provider[:2]]
+            if all(item is not None for item in parsed):
+                holder_accounts_by_provider = parsed
         holder_supply = holder_data.get("supply_raw")
     supply = None
     controls = None
@@ -1568,6 +1617,7 @@ def build_evidence_input(
         "supply_raw": supply,
         "holder_supply_raw": holder_supply,
         "holder_accounts": holder_accounts,
+        "holder_accounts_by_provider": holder_accounts_by_provider,
         "mint_controls": controls,
         "prior_count": fetched.get("prior_count"),
         "prior_60m_complete": fetched.get("prior_60m_complete"),

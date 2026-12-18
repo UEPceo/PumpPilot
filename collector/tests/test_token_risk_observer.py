@@ -1,4 +1,5 @@
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from collector.worker import (
@@ -56,6 +57,31 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
             result = await observe_token_risk_for_mint(pool, session, providers, "mint")
         holders.assert_awaited_once_with(pool, session, "mint", "token-program", "1000")
         self.assertEqual(result["holder_status"], "available")
+
+    async def test_holders_proceed_when_supply_dual_agreed_despite_quorum_failure(self):
+        # Authority quorum failed (slot spread) but both providers
+        # agreed on owner+supply: holder sampling must not block.
+        conn = AsyncMock()
+        conn.fetchval = AsyncMock(return_value="awaiting_engine_input")
+        pool = unittest.mock.MagicMock()
+        pool.acquire.return_value.__aenter__ = AsyncMock(return_value=conn)
+        pool.acquire.return_value.__aexit__ = AsyncMock(return_value=False)
+        providers = [
+            SimpleNamespace(provider_id="alpha"),
+            SimpleNamespace(provider_id="beta"),
+        ]
+        with patch("collector.worker.observe_mint_with_quorum", new=AsyncMock(return_value={
+            "status": "partial", "provider_count": 2, "agreement": True,
+            "owner_program": "token-program", "supply_raw": "1000",
+        })), patch(
+            "collector.worker.observe_holder_sample_external",
+            new=AsyncMock(return_value={"status": "available"}),
+        ) as holders:
+            result = await observe_token_risk_for_mint(
+                pool, object(), providers, "mint")
+        holders.assert_awaited_once()
+        self.assertEqual(result["holder_status"], "available")
+        self.assertEqual(result["authority_status"], "partial")
 
     async def test_holder_budget_reserved_for_hot_set(self):
         conn = AsyncMock()

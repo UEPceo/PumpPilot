@@ -4304,6 +4304,11 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
                 "supply_raw": first_holder["supply_raw"],
                 "accounts": first_holder["accounts"],
+                # Both providers' samples: concentration top1/5/10
+                # are the maximum across the agreement, not the
+                # first provider's snapshot.
+                "accounts_by_provider": [
+                    first_holder["accounts"], second_holder["accounts"]],
             }
     if authority_data is not None:
         authority_data["top10_account_balance_pct"] = holder_data["top10_account_balance_pct"] if holder_data else None
@@ -4339,7 +4344,12 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 "sells_m5": market["sells_m5"],
                 "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
                 "freeze_authority_active": authority_data["freeze_authority_active"] if authority_data else None,
-                "top10_holder_pct": None,
+                # Dual-agreement maximum; apply_strategy_evidence
+                # only replaces it with a computed value, never None.
+                "top10_holder_pct": (
+                    float(holder_data["top10_account_balance_pct"])
+                    if holder_data and holder_data.get("top10_account_balance_pct") is not None
+                    else None),
                 "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
                 "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
                 "holder_gap_reason": authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason,
@@ -4860,16 +4870,53 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 ages[name] = max(0, generated_at_ms - observed)
             if value.get("missing_reason"):
                 reasons[name] = value["missing_reason"]
+        holder_age_ms = (
+            max(0, int((now - min(
+                row["observed_at"] for row in holder_rows
+            )).total_seconds() * 1000))
+            if holder_rows and all(
+                row["observed_at"] is not None for row in holder_rows)
+            else None
+        )
+        coverage_gap_reason = "-"
+        created_slot = launch["created_slot"] if launch else None
+        if created_slot is not None:
+            by_slot = {}
+            for row in (evidence_rows.get("slot_rows") or []):
+                slot = int(row["slot"])
+                # Mint-scoped row wins over the global row for the
+                # same slot when it is complete or names a reason.
+                if slot not in by_slot or row.get("complete") or row.get("gap_reason"):
+                    by_slot[slot] = row
+            parts = []
+            for offset in (0, 1, 2):
+                slot = int(created_slot) + offset
+                row = by_slot.get(slot)
+                if row is None:
+                    parts.append(f"+{offset}:no_coverage_row")
+                elif not row.get("complete"):
+                    parts.append(f"+{offset}:{row.get('gap_reason') or 'incomplete'}")
+            coverage_gap_reason = ",".join(parts) or "complete"
         LOG.warning(
             "hot_evidence_gaps mint=%s missing_components=%s "
             "component_statuses=%s "
-            "missing_fields=%s component_age_ms=%s missing_reasons=%s",
+            "missing_fields=%s component_age_ms=%s missing_reasons=%s "
+            "holder_gap_reason=%s holder_age_ms=%s "
+            "holder_top20_accounted_pct=%s "
+            "related_observed_pct=%s related_bound_pct=%s "
+            "coverage_gap_reason=%s",
             mint[:8],
             ",".join(missing_components) or "-",
             ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
             ",".join(rust_completeness_gaps) or "-",
             ",".join(f"{k}={v}" for k, v in sorted(ages.items())) or "-",
             ",".join(f"{k}:{v}" for k, v in sorted(reasons.items())) or "-",
+            holder_gap_reason or "-",
+            holder_age_ms if holder_age_ms is not None else "-",
+            evidence_fields.get("holder_top20_accounted_pct"),
+            evidence_fields.get("related_wallet_observed_supply_pct"),
+            evidence_fields.get("related_wallet_residual_bound_pct"),
+            coverage_gap_reason,
         )
 
     return web.json_response({

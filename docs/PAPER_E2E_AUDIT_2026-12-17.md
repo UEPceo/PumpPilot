@@ -104,3 +104,44 @@ proofs, not strategy gates:
   in the research override), deploys recreate the research pair when
   its account is configured, and PumpSwap quote age aligns to the
   API's 120 s.
+
+## Reachability layer (2026-12-17 22:32–22:38 UTC diagnosis)
+
+Verified on the VPS: `hot=2`, `evidence_validated=0`. The blockers were
+reachability incoherences, not thresholds; nothing below lowers a
+threshold or weakens fail-closed, and LIVE is untouched.
+
+| # | Layer | Incoherence | Fix |
+|---|-------|-------------|-----|
+| 1 | Slot coverage | Dual-verified mint/slot pairs lived only in memory; raw pair rows (`pending`, `decode_attempts=0`) were never claimed: live queue 1000/1000, fair-share 1 row/~70 s, claim `TimeoutError`, ordering `EXISTS(cov.slot=r.slot)` competed with unrelated rows sharing the slot, 900 s pending max-age expired launch-window rows. Launch/token-control window fields were `None` solely because created_slot+1/+2 coverage never completed (control mint with slot 0 covered populated them) | Migration 110 persists `collector_mint_slot_pairs`; terminal proof reads pairs from DB (restart-safe); `reprocess_pending` claims in two phases — phase 1 pair-exact (signature+program+slot) coverage rows of awaiting candidates, bounded 12/cycle, exempt from the live-queue yield and the 900 s max-age, ordered half-decoded → provider → received_at, same scheduler/semaphore/attempts<20 gates; phase 2 general claim without the slot-only EXISTS |
+| 2 | Hot router | `eligible_complete ∩ quotable = ∅`: router promoted graduated PumpSwap boost mints (`pumpswap_boost_pool_not_supported`, Jupiter no route, 0 quote rows) for the full 8-minute lease while the curve producer quoted young partial launches the router excludes | Router tiers quotable (fresh envelope-valid curve/route quote, same predicates as the envelope) > unknown > known-non-quotable (poll-proven boost/special-fee/non-SOL), known-non-quotable loses lease stickiness; created-slot coverage-complete tier before score; per-tier counts in `hot_eligibility`. Launch repair prioritises partial launches with a fresh valid curve quote (creates the intersection); curve/Jupiter producers give eligible-complete awaiting mints intermediate priority |
+| 3 | Jupiter | No route-quote row since 2026-12-09 and the upstream `errorCode` was discarded; failure backoff was in-memory only | Sanitized (character-allowlist) `errorCode` on the exception, in logs and persisted; migration 110 `collector_jupiter_quote_poll_state` stores outcome/error_code/durable backoff used by candidate selection |
+| 4 | Holders | Top1/5/10 came from the first provider's sample, not the agreement maximum; `apply_strategy_evidence` overwrote snapshot top10 with `None`; `hot_evidence_gaps` had no holder/coverage attribution; holder sampling blocked on full authority quorum even with dual-agreed supply | Top1/5/10 = maximum across both providers (related/residual keeps the smaller-accounted sample, i.e. larger bound); snapshot top10 never overwritten with `None`; gaps log carries `holder_gap_reason`, holder age, top-20 accounted %, related observed vs bound %, and per-offset coverage `gap_reason`; holders proceed when both providers agree on owner+supply |
+
+### Real value gates that remain (not incoherences)
+
+These block by measured value and are **not** changed here:
+
+- **Related-wallet residual bound** 35–99% and **top10** 49–62% > 45%
+  with fresh dual holders: related/top10 are produced and block on
+  value. Excluding the bonding-curve/pool vault from holder
+  concentration (only with dual-RPC-proven vault identity) and/or
+  changing the residual-bound semantics is a **pending operator
+  decision**; neither was touched.
+- **Boost venue**: graduated boost/special-fee pools have no quotable
+  producer (PumpSwap producer rejects them, Jupiter does not route);
+  they are now deprioritised, not made quotable.
+- **`first_block_external_buyers < 2`** and the other strategy/evidence
+  value gates remain exactly as calibrated.
+
+### Verification expected after deploy
+
+- `slot_coverage_cycle rechecked_db>0` after a collector restart;
+  `pending retry batch coverage_claimed>0` under a saturated queue;
+  created_slot+1/+2 coverage completes and window fields populate.
+- `hot_eligibility quotable>0` with hot members drawn from the
+  quotable tier; known-non-quotable mints no longer hold the lease.
+- `jupiter_route_quote_unavailable ... error_code=<code>` names the
+  upstream cause; poll-state rows persist across restarts.
+- `hot_evidence_gaps` attributes holder/coverage/related blockers by
+  name and value.

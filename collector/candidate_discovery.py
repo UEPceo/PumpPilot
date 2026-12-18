@@ -50,22 +50,86 @@ EXCLUDED_QUOTE_MINTS = tuple(QUOTE_MINTS)
 HOT_SET_MAX = 2
 HOT_LEASE_MINUTES = 8
 
+# Quotable predicates mirror the envelope producers exactly
+# (collector/api.py quote_is_fresh + _sec_curve_quote, execution_venue
+# validation): a fresh (<=120 s) size-specific quote the envelope
+# would accept. Curve rows must additionally carry the fee-complete
+# net payload with complete chain costs; Jupiter rows must carry
+# complete network+transfer fees and positive in/out amounts. These
+# fragments are shared by the hot router, its funnel counts and
+# launch repair so "quotable" means one thing everywhere. Alias q is
+# the paper_candidate_queue row.
+CURVE_QUOTABLE_EXISTS_SQL = """EXISTS (
+    SELECT 1 FROM pumpfun_curve_quotes cq
+    WHERE cq.mint=q.mint
+      AND cq.provider_quorum=TRUE AND cq.fee_schedule_complete=TRUE
+      AND cq.curve_complete=FALSE AND cq.quote_mint IS NULL
+      AND cq.net_quote_payload IS NOT NULL
+      AND cq.net_quote_payload->>'venue'='pump_bonding_curve'
+      AND cq.net_quote_payload->'execution_ready'='false'::jsonb
+      AND cq.net_quote_payload->'chain_costs'->>'execution_costs_complete'='true'
+      AND cq.net_quote_payload->'chain_costs'->>'cash_requirements_complete'='true'
+      AND cq.observed_at >= now()-interval '120 seconds'
+      AND cq.observed_at <= now()
+  )"""
+ROUTE_QUOTABLE_EXISTS_SQL = """EXISTS (
+    SELECT 1 FROM collector_jupiter_route_quotes jq
+    WHERE jq.mint=q.mint
+      AND jq.observed_at >= now()-interval '120 seconds'
+      AND jq.observed_at <= now()
+      AND jq.network_fees_complete=TRUE
+      AND jq.transfer_fee_complete=TRUE
+      AND jq.buy_out_amount_raw > 0 AND jq.sell_out_amount_raw > 0
+  )"""
+QUOTABLE_EXISTS_SQL = f"({CURVE_QUOTABLE_EXISTS_SQL} OR {ROUTE_QUOTABLE_EXISTS_SQL})"
+# Venue traits no producer can quote today, proven by the curve/PumpSwap
+# poll state: graduated boost pools and special-fee pools are rejected
+# by the PumpSwap producer and Jupiter does not route them, and a
+# non-SOL quote mint is rejected by the curve producer. Promoting such
+# a mint burned the whole 8-minute hot lease on an empty intersection
+# (eligible_complete \u2229 quotable = \u2205, 2026-12-17 22:32 UTC) while
+# quotable young mints sat partial outside the hot set.
+KNOWN_NONQUOTABLE_EXISTS_SQL = """EXISTS (
+    SELECT 1 FROM pump_quote_poll_state ps
+    WHERE ps.mint=q.mint
+      AND ps.last_result IN (
+        'pumpswap_boost_pool_not_supported',
+        'pumpswap_special_fee_mode_not_supported',
+        'pump_curve_non_sol_quote_not_supported')
+  )"""
+COVERAGE_COMPLETE_EXISTS_SQL = """EXISTS (
+    SELECT 1 FROM collector_mint_slot_coverage cov
+    WHERE cov.mint=q.mint AND cov.slot=l.created_slot
+      AND cov.complete=TRUE
+  )"""
+
 # Runs in the discovery transaction after the per-cycle upsert, which
 # overwrites candidate_state from assess_candidate every cycle; the lease
-# survives because the upsert never touches hot_since_at. Sticky members
-# (lease still valid, either awaiting state) rank first by hot_since_at
-# ASC, remaining slots fill by preselection_score DESC from the awaiting
-# pool, and every other awaiting row is demoted to awaiting_evidence with
-# its lease cleared. Blocked/expired rows are never promoted or demoted
-# here. Promotion stamps hot_since_at=now() only when it was NULL or the
-# lease had expired, so a sticky member's lease is not renewed by merely
-# surviving a cycle. This queue cannot authorize an entry; Rust gates
-# still judge the real evidence.
-HOT_ROUTER_SQL = """WITH eligible AS (
+# survives because the upsert never touches hot_since_at. Ranking is by
+# reachability tier first: quotable (a fresh envelope-valid quote exists
+# right now) > unknown > known-non-quotable (poll-proven boost /
+# special-fee / non-SOL venue). A known-non-quotable member loses lease
+# stickiness (evicted as soon as any quotable/unknown candidate exists;
+# it only fills the set when nothing else is eligible). Within a tier,
+# lease-sticky members rank first, then created-slot coverage complete
+# (launch fields can populate), then old enough for the 5m window, then
+# preselection score. Every other awaiting row is demoted to
+# awaiting_evidence with its lease cleared. Blocked/expired rows are
+# never promoted or demoted here. Promotion stamps hot_since_at=now()
+# only when it was NULL or the lease had expired, so a sticky member's
+# lease is not renewed by merely surviving a cycle. This queue cannot
+# authorize an entry; Rust gates still judge the real evidence.
+HOT_ROUTER_SQL = f"""WITH eligible AS (
     SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
+           CASE WHEN {QUOTABLE_EXISTS_SQL} THEN 0
+                WHEN {KNOWN_NONQUOTABLE_EXISTS_SQL} THEN 2
+                ELSE 1 END AS quotable_tier,
+           CASE WHEN {COVERAGE_COMPLETE_EXISTS_SQL} THEN 0 ELSE 1 END
+             AS coverage_tier,
            CASE WHEN q.hot_since_at IS NOT NULL
                      AND q.hot_since_at >= now()-($2::int*interval '1 minute')
-                THEN 0 ELSE 1 END AS tier
+                     AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
+                THEN 0 ELSE 1 END AS lease_tier
     FROM paper_candidate_queue q
     -- A mint whose launch record is partial (creator/created_slot/
     -- created_at missing) can never complete launch-behaviour
@@ -78,13 +142,15 @@ HOT_ROUTER_SQL = """WITH eligible AS (
     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (
-             ORDER BY tier ASC,
+             ORDER BY quotable_tier ASC,
+                      lease_tier ASC,
+                      coverage_tier ASC,
                       -- 5m window fields cannot close before created+5m;
                       -- prefer mints old enough to validate (lease sticky
-                      -- members in tier 0 are unaffected).
-                      (CASE WHEN tier=1 AND created_at <= now()-interval '5 minutes' THEN 0 ELSE 1 END) ASC,
-                      (CASE WHEN tier=0 THEN hot_since_at END) ASC NULLS LAST,
-                      (CASE WHEN tier=1 THEN preselection_score END) DESC NULLS LAST,
+                      -- members are unaffected within their tier).
+                      (CASE WHEN lease_tier=1 AND created_at <= now()-interval '5 minutes' THEN 0 ELSE 1 END) ASC,
+                      (CASE WHEN lease_tier=0 THEN hot_since_at END) ASC NULLS LAST,
+                      (CASE WHEN lease_tier=1 THEN preselection_score END) DESC NULLS LAST,
                       last_seen_at DESC,mint ASC
            ) AS rn
     FROM eligible
@@ -110,11 +176,32 @@ WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
   AND (q.candidate_state<>'awaiting_evidence' OR q.hot_since_at IS NOT NULL)"""
 
 
-HOT_ELIGIBILITY_COUNTS_SQL = """SELECT
+HOT_ELIGIBILITY_COUNTS_SQL = f"""SELECT
     count(*) AS awaiting,
     count(*) FILTER (WHERE l.completeness='complete'
                        AND l.created_slot IS NOT NULL
                        AND l.created_at IS NOT NULL) AS eligible_complete,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND {QUOTABLE_EXISTS_SQL}) AS quotable,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND NOT {QUOTABLE_EXISTS_SQL}
+                       AND {KNOWN_NONQUOTABLE_EXISTS_SQL})
+        AS known_nonquotable,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND NOT {QUOTABLE_EXISTS_SQL}
+                       AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL})
+        AS unknown_quotable,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND {COVERAGE_COMPLETE_EXISTS_SQL})
+        AS coverage_complete,
     count(*) FILTER (WHERE l.mint IS NOT NULL
                        AND l.completeness<>'complete') AS partial,
     count(*) FILTER (WHERE l.completeness<>'complete'
@@ -149,11 +236,15 @@ async def route_hot_candidates(conn) -> None:
         "WHERE candidate_state='awaiting_engine_input'"
     )
     LOG.info(
-        "hot_eligibility awaiting=%s eligible_complete=%s partial=%s "
+        "hot_eligibility awaiting=%s eligible_complete=%s quotable=%s "
+        "unknown_quotable=%s known_nonquotable=%s coverage_complete=%s "
+        "partial=%s "
         "partial_creator_slot_no_created_at=%s partial_missing_creator=%s "
         "partial_missing_slot=%s no_launch_row=%s candles_ge_35=%s "
         "candles_ge_35_complete=%s hot_after=%s",
-        counts["awaiting"], counts["eligible_complete"], counts["partial"],
+        counts["awaiting"], counts["eligible_complete"], counts["quotable"],
+        counts["unknown_quotable"], counts["known_nonquotable"],
+        counts["coverage_complete"], counts["partial"],
         counts["partial_creator_slot_no_created_at"],
         counts["partial_missing_creator"], counts["partial_missing_slot"],
         counts["no_launch_row"], counts["candles_ge_35"],

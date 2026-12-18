@@ -257,14 +257,29 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertNotIn("'expired'", sql)
         # Sticky tier: lease still valid, oldest lease first.
         self.assertIn("q.hot_since_at >= now()-($2::int*interval '1 minute')", sql)
-        self.assertIn("(CASE WHEN tier=0 THEN hot_since_at END) ASC NULLS LAST", sql)
-        # Fill tier by preselection score, sticky tier ranked ahead of it.
-        self.assertIn(
-            "(CASE WHEN tier=1 THEN preselection_score END) DESC NULLS LAST", sql)
+        self.assertIn("(CASE WHEN lease_tier=0 THEN hot_since_at END) ASC NULLS LAST", sql)
+        # Reachability tiers rank before lease/coverage/score:
+        # quotable > unknown > known-non-quotable, and a
+        # known-non-quotable member loses lease stickiness.
+        self.assertIn("AS quotable_tier", sql)
+        self.assertIn("pumpswap_boost_pool_not_supported", sql)
+        self.assertIn("pumpswap_special_fee_mode_not_supported", sql)
+        self.assertIn("pump_curve_non_sol_quote_not_supported", sql)
+        self.assertIn("AND NOT EXISTS (", sql)
+        self.assertLess(sql.index("quotable_tier ASC"),
+                        sql.index("lease_tier ASC"))
+        self.assertLess(sql.index("lease_tier ASC"),
+                        sql.index("coverage_tier ASC"))
+        # Coverage-complete ranks before preselection score.
         self.assertLess(
-            sql.index("tier ASC"),
-            sql.index("(CASE WHEN tier=1 THEN preselection_score END)"),
+            sql.index("coverage_tier ASC"),
+            sql.index("(CASE WHEN lease_tier=1 THEN preselection_score END)"),
         )
+        # Quotable mirrors the envelope predicates.
+        self.assertIn("cq.provider_quorum=TRUE", sql)
+        self.assertIn("cq.net_quote_payload IS NOT NULL", sql)
+        self.assertIn("jq.network_fees_complete=TRUE", sql)
+        self.assertIn("jq.transfer_fee_complete=TRUE", sql)
         # Total cap across both tiers.
         self.assertIn("rn <= $1::int", sql)
         # Promotion stamps the lease only when NULL or expired, so a
@@ -286,7 +301,10 @@ class HotSetRouterTests(unittest.TestCase):
             async def fetchrow(self, sql, *args):
                 self.calls.append(("fetchrow", sql, args))
                 return {
-                    "awaiting": 64, "eligible_complete": 0, "partial": 64,
+                    "awaiting": 64, "eligible_complete": 0,
+                    "quotable": 0, "unknown_quotable": 0,
+                    "known_nonquotable": 0, "coverage_complete": 0,
+                    "partial": 64,
                     "partial_creator_slot_no_created_at": 0,
                     "partial_missing_creator": 64,
                     "partial_missing_slot": 64, "no_launch_row": 0,
@@ -313,6 +331,8 @@ class HotSetRouterTests(unittest.TestCase):
         # Eligibility funnel is logged even when eligible_complete=0.
         self.assertTrue(any(
             "hot_eligibility awaiting=64 eligible_complete=0" in line
+            and "quotable=0" in line
+            and "known_nonquotable=0" in line
             and "hot_after=0" in line
             for line in logs.output
         ))

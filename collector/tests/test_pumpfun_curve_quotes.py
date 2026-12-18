@@ -7,6 +7,7 @@ from solders.pubkey import Pubkey
 from collector.pumpfun_curve_quotes import (
     BONDING_CURVE_DISCRIMINATOR, PUMP_PROGRAM_ID,
     CurveState, curve_authorization_failure, decode_curve_account, derive_bonding_curve,
+    CURVE_QUOTE_CANDIDATE_SQL,
     quote_curve_round_trip, _record_quote_poll_result, _rpc_curve,
 )
 
@@ -157,3 +158,12 @@ class CurveAuthorizationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CurveQuoteCandidatePriorityTests(unittest.TestCase):
+    def test_eligible_complete_awaiting_is_intermediate_tier(self):
+        sql = CURVE_QUOTE_CANDIDATE_SQL
+        self.assertIn("c.candidate_state='awaiting_engine_input' THEN 0", sql)
+        self.assertIn("l.completeness='complete'", sql)
+        self.assertIn("THEN 1", sql)
+        self.assertIn("c.candidate_state='awaiting_evidence' THEN 2", sql)

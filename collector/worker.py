@@ -39,7 +39,9 @@ from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
-from .candidate_discovery import discovery_loop, emit_trade_event_wakeup
+from .candidate_discovery import (
+    CURVE_QUOTABLE_EXISTS_SQL, discovery_loop, emit_trade_event_wakeup,
+)
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
 from .slot_coverage import run_with_pool as slot_coverage_loop
@@ -1587,12 +1589,131 @@ def validate_startup_config() -> None:
     LOG.info("collector startup configuration validated")
 
 
+# Coverage-pair claim (phase 1): raw rows that are dual-verified
+# launch-window pairs (collector_mint_slot_pairs, migration 110) of an
+# awaiting candidate whose mint/slot coverage is still incomplete.
+# Pair-exact on (signature, program_id, slot): the previous ordering
+# EXISTS(cov.slot=r.slot) matched every unrelated raw row sharing the
+# slot, so under a saturated live queue (1000/1000) the fair-share
+# 1-row/~70 s claim almost never landed on a pair row and the claim
+# query itself timed out (2026-12-17 22:32 UTC). Pair rows are exempt
+# from the live-queue yield and from the 900 s pending max-age (their
+# launch slot is old by construction); decode_attempts<20, the
+# attempt backoff, the shared semaphore and the dual-provider decode
+# gates still bound the work. Bounded batch per cycle.
+COVERAGE_PAIR_CLAIM_BATCH = 12
+COVERAGE_PAIR_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+   FROM collector_raw_notifications r
+   WHERE r.provider_id=ANY($2::text[])
+     AND r.decode_status IN ('pending','transaction_unavailable')
+     AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+     AND NOT (r.id = ANY($3::bigint[]))
+     AND NOT (r.signature = ANY($4::text[]))
+     AND (
+       r.last_decode_attempt_at IS NULL
+       OR r.last_decode_attempt_at < now() - make_interval(
+            secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+          )
+     )
+     AND EXISTS (
+       SELECT 1 FROM collector_mint_slot_pairs pair
+       JOIN collector_mint_slot_coverage cov
+         ON cov.mint=pair.mint AND cov.slot=pair.slot
+        AND cov.complete=FALSE
+       JOIN paper_candidate_queue q
+         ON q.mint=pair.mint
+        AND q.candidate_state IN
+              ('awaiting_engine_input','awaiting_evidence')
+       WHERE pair.signature=r.signature
+         AND pair.program_id=r.program_id
+         AND pair.slot=r.slot
+     )
+   ORDER BY CASE WHEN EXISTS (
+                      SELECT 1 FROM collector_raw_notifications s
+                      WHERE s.signature=r.signature
+                        AND s.provider_id<>r.provider_id
+                        AND s.decode_status IN
+                              ('decoded','no_matching_instruction',
+                               'failed_transaction')
+                    )
+               THEN 0 ELSE 1 END,
+            r.provider_id, r.received_at ASC, r.id
+   LIMIT $1 FOR UPDATE SKIP LOCKED"""
+
+# General pending claim (phase 2): unchanged gates and max-age, but no
+# slot-only coverage EXISTS competing with unrelated rows; coverage
+# pairs have their own pair-exact phase above.
+PENDING_RETRY_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+   FROM collector_raw_notifications r
+   WHERE r.provider_id=ANY($2::text[])
+     AND (
+       r.decode_status IN ('pending','transaction_unavailable')
+       OR (
+         r.decode_status IN ('decoded','no_matching_instruction')
+         AND r.decoder_version IS DISTINCT FROM $3
+       )
+     )
+     AND r.received_at >= now() - ($4::int * interval '1 second')
+     AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+     AND NOT (r.id = ANY($5::bigint[]))
+     AND NOT (r.signature = ANY($6::text[]))
+     AND (
+       r.last_decode_attempt_at IS NULL
+       OR r.last_decode_attempt_at < now() - make_interval(
+            secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+          )
+     )
+   -- Complete a half-decoded pair first: a pending row whose
+   -- sibling provider already decoded the same signature needs
+   -- one getTransaction to become dual-provider evidence. A
+   -- fresh signature needs two, so claiming the pair first
+   -- recovers the most signal per slot without touching the
+   -- dual-provider requirement itself.
+   ORDER BY CASE WHEN r.decode_status IN ('pending','transaction_unavailable')
+                  AND EXISTS (
+                    SELECT 1 FROM collector_raw_notifications s
+                    WHERE s.signature=r.signature
+                      AND s.provider_id<>r.provider_id
+                      AND s.decode_status IN ('decoded','no_matching_instruction')
+                  )
+             THEN 0 ELSE 1 END,
+            r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
+            r.received_at DESC, r.id
+   LIMIT $1 FOR UPDATE SKIP LOCKED"""
+
+
+async def _claim_pending_rows(conn, rows, claimed: list) -> None:
+    for row in rows:
+        raw_id = int(row["id"])
+        # A notification can enter the in-memory queue while the
+        # SELECT is in flight. Re-check before claiming it here.
+        signature = str(row["signature"])
+        if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
+            continue
+        _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
+        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
+        claimed.append(dict(row))
+        await conn.execute(
+            "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
+            raw_id,
+        )
+
+
 async def reprocess_pending(
     pool: asyncpg.Pool, providers: dict[str, Provider],
     session: aiohttp.ClientSession, registry: dict,
     semaphore: asyncio.Semaphore, decode_queue: asyncio.Queue | None = None,
 ) -> None:
-    """Retry raw-first notifications in bounded batches without starving live intake."""
+    """Retry raw-first notifications in bounded batches without starving live intake.
+
+    Two claim phases per cycle: (1) coverage-pair rows, bounded at
+    COVERAGE_PAIR_CLAIM_BATCH and exempt from the live-queue yield --
+    a handful of terminal decodes completes the negative proof every
+    launch field waits on, and yielding them behind a saturated queue
+    made coverage unreachable; (2) the general pending claim under
+    the existing yield/fair-share policy. Both phases run through the
+    same semaphore and dual-provider decode gates.
+    """
     validate_pending_retry_config()
     retry_paused = False
     consecutive_yields = 0
@@ -1620,15 +1741,16 @@ async def reprocess_pending(
                         consecutive_yields,
                     )
                     last_backpressure_log = now
-                await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
-                continue
-            # Reserve one retry slot after bounded live-priority yields. It uses
-            # the same semaphore and dual-provider gates as live work.
-            consecutive_yields = 0
-            LOG.info(
-                "pending_retry_fair_share queue_depth=%s queue_capacity=%s batch_limit=1",
-                decode_queue.qsize(), decode_queue.maxsize,
-            )
+                # General claim yields; coverage-pair phase below
+                # still runs (bounded, pair-exact).
+            else:
+                # Reserve one retry slot after bounded live-priority yields. It uses
+                # the same semaphore and dual-provider gates as live work.
+                consecutive_yields = 0
+                LOG.info(
+                    "pending_retry_fair_share queue_depth=%s queue_capacity=%s batch_limit=1",
+                    decode_queue.qsize(), decode_queue.maxsize,
+                )
         else:
             consecutive_yields = 0
             retry_batch_limit = pending_retry_batch_limit(
@@ -1636,80 +1758,35 @@ async def reprocess_pending(
                 PENDING_RETRY_BATCH_SIZE,
             )
         claimed = []
+        coverage_claimed = 0
         try:
             async with pool.acquire() as conn:
                 async with conn.transaction():
-                    rows = await conn.fetch(
-                        """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-                           FROM collector_raw_notifications r
-                           WHERE r.provider_id=ANY($2::text[])
-                             AND (
-                               r.decode_status IN ('pending','transaction_unavailable')
-                               OR (
-                                 r.decode_status IN ('decoded','no_matching_instruction')
-                                 AND r.decoder_version IS DISTINCT FROM $3
-                               )
-                             )
-                             AND r.received_at >= now() - ($4::int * interval '1 second')
-                             AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
-                             AND NOT (r.id = ANY($5::bigint[]))
-                             AND NOT (r.signature = ANY($6::text[]))
-                             AND (
-                               r.last_decode_attempt_at IS NULL
-                               OR r.last_decode_attempt_at < now() - make_interval(
-                                    secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
-                                  )
-                             )
-                           -- Complete a half-decoded pair first: a pending row whose
-                           -- sibling provider already decoded the same signature needs
-                           -- one getTransaction to become dual-provider evidence. A
-                           -- fresh signature needs two, so claiming the pair first
-                           -- recovers the most signal per slot without touching the
-                           -- dual-provider requirement itself.
-                           -- Mint launch-slot coverage pairs first: a handful
-                           -- of terminal decodes completes the negative proof
-                           -- every launch field waits on.
-                           ORDER BY CASE WHEN EXISTS (
-                                                SELECT 1 FROM collector_mint_slot_coverage cov
-                                                WHERE cov.slot=r.slot
-                                                  AND cov.complete=FALSE
-                                              )
-                                         THEN 0 ELSE 1 END,
-                                    CASE WHEN r.decode_status IN ('pending','transaction_unavailable')
-                                              AND EXISTS (
-                                                SELECT 1 FROM collector_raw_notifications s
-                                                WHERE s.signature=r.signature
-                                                  AND s.provider_id<>r.provider_id
-                                                  AND s.decode_status IN ('decoded','no_matching_instruction')
-                                              )
-                                         THEN 0 ELSE 1 END,
-                                    r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
-                                    r.received_at DESC, r.id
-                           LIMIT $1 FOR UPDATE SKIP LOCKED""",
-                        retry_batch_limit, list(providers.keys()), DECODER_VERSION,
-                        PENDING_MAX_AGE_SECONDS, list(_DECODE_QUEUE_ACTIVE_IDS),
+                    coverage_rows = await conn.fetch(
+                        COVERAGE_PAIR_CLAIM_SQL,
+                        COVERAGE_PAIR_CLAIM_BATCH, list(providers.keys()),
+                        list(_DECODE_QUEUE_ACTIVE_IDS),
                         list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
                     )
-                    for row in rows:
-                        raw_id = int(row["id"])
-                        # A notification can enter the in-memory queue while the
-                        # SELECT is in flight. Re-check before claiming it here.
-                        signature = str(row["signature"])
-                        if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
-                            continue
-                        _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
-                        _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
-                        claimed.append(dict(row))
-                        await conn.execute(
-                            "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
-                            raw_id,
+                    await _claim_pending_rows(conn, coverage_rows, claimed)
+                    coverage_claimed = len(claimed)
+                    if retry_batch_limit > 0:
+                        rows = await conn.fetch(
+                            PENDING_RETRY_CLAIM_SQL,
+                            retry_batch_limit, list(providers.keys()),
+                            DECODER_VERSION, PENDING_MAX_AGE_SECONDS,
+                            list(_DECODE_QUEUE_ACTIVE_IDS),
+                            list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
                         )
+                        await _claim_pending_rows(conn, rows, claimed)
             if claimed:
                 completed = await process_pending_retry_batch(
                     pool, providers, session, registry, semaphore, claimed,
                 )
-                LOG.info("pending retry batch claimed=%s completed=%s",
-                         len(claimed), completed)
+                LOG.info(
+                    "pending retry batch claimed=%s coverage_claimed=%s "
+                    "completed=%s",
+                    len(claimed), coverage_claimed, completed)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2495,19 +2572,65 @@ async def deferred_token_risk_loop(pool, session, providers: list[Provider]) -> 
             _DEFERRED_TOKEN_RISK_QUEUE.task_done()
 
 
+async def _known_mint_supply(pool, mint: str, provider_ids: list[str]):
+    """(owner_program, supply_raw) both providers agree on, or None.
+
+    Holder percentages need a trustworthy supply denominator, not the
+    full authority quorum: a slot-spread or authority-field
+    disagreement must not block holder sampling when both configured
+    providers' latest observations agree on owner program and supply
+    (2026-12-17: holders blocked_by_authority_quorum while supply was
+    known). Single-provider or disagreeing supply stays blocked,
+    fail-closed. Observations older than an hour are not "known".
+    """
+    if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
+        return None
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT provider_id,owner_program,supply_raw::text AS supply_raw
+               FROM collector_mint_authority_observations
+               WHERE mint=$1 AND provider_id=ANY($2::text[])
+                 AND observed_at >= now()-interval '1 hour'""",
+            mint, provider_ids,
+        )
+    by_provider = {row["provider_id"]: row for row in rows}
+    if set(by_provider) != set(provider_ids):
+        return None
+    first, second = (by_provider[pid] for pid in provider_ids)
+    if (first["owner_program"] != second["owner_program"]
+            or str(first["supply_raw"]) != str(second["supply_raw"])
+            or not first["owner_program"] or not str(first["supply_raw"]).isdigit()
+            or int(first["supply_raw"]) <= 0):
+        return None
+    return first["owner_program"], str(first["supply_raw"])
+
+
 async def observe_token_risk_for_mint(
     pool, session, providers: list[Provider], mint: str, *, include_holders: bool = True,
 ) -> dict:
     """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample."""
     authority = await observe_mint_with_quorum(pool, session, providers, mint)
-    if authority.get("status") != "available":
+    if not include_holders:
+        return {"mint": mint, "authority_status": authority.get("status", "partial"),
+                "holder_status": "reserved_for_token_risk_observer",
+                "holder_failure_reasons": [],
+                "authority_failure_reasons": authority.get("failure_reasons", [])}
+    # Supply denominator: full quorum, or dual agreement on
+    # owner+supply from this observation / the store. Anything else
+    # blocks holders (percentages would be invented).
+    owner_program = authority.get("owner_program")
+    supply_raw = authority.get("supply_raw")
+    if not owner_program or not supply_raw:
+        known = await _known_mint_supply(
+            pool, mint,
+            [getattr(provider, "provider_id", None) for provider in providers],
+        )
+        if known is not None:
+            owner_program, supply_raw = known
+    if not owner_program or not supply_raw:
         return {"mint": mint, "authority_status": authority.get("status", "partial"),
                 "holder_status": "blocked_by_authority_quorum",
                 "authority_failure_reasons": authority.get("failure_reasons", [])}
-    if not include_holders:
-        return {"mint": mint, "authority_status": authority.get("status"),
-                "holder_status": "reserved_for_token_risk_observer",
-                "holder_failure_reasons": []}
     # Holder samples spend the external Alchemy+Helius free-tier budgets
     # (operator decision 2026-12-17) and are reserved for the hot set:
     # only awaiting_engine_input mints may consume them, at the token-risk
@@ -2522,8 +2645,7 @@ async def observe_token_risk_for_mint(
                 "holder_status": "reserved_for_hot_set",
                 "holder_failure_reasons": []}
     holders = await observe_holder_sample_external(
-        pool, session, mint,
-        authority["owner_program"], authority["supply_raw"],
+        pool, session, mint, owner_program, supply_raw,
     )
     return {"mint": mint, "authority_status": authority.get("status"),
             "holder_status": holders.get("status", "partial"),
@@ -3178,6 +3300,37 @@ async def _launch_repair_attempt(
     )
 
 
+# Partial launches with a fresh envelope-valid curve quote first:
+# repairing one creates the eligible_complete \u2229 quotable
+# intersection the hot router promotes, instead of completing a
+# launch nothing can quote (2026-12-17). Then candle-ready, then score.
+LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
+                              p.cursor_signature, p.oldest_signature,
+                              p.oldest_slot, p.pages_scanned,
+                              p.signatures_scanned, p.status AS progress_status,
+                              anchor.signature AS anchor_signature,
+                              anchor.slot AS anchor_slot
+                       FROM paper_candidate_queue q
+                       LEFT JOIN token_launches l ON l.mint=q.mint
+                       LEFT JOIN launch_repair_progress p ON p.mint=q.mint
+                       LEFT JOIN LATERAL (
+                           SELECT e.signature, e.slot
+                           FROM collector_decoded_events e
+                           WHERE e.mint=q.mint
+                           ORDER BY e.slot ASC, e.event_index ASC
+                           LIMIT 1
+                       ) anchor ON TRUE
+                       WHERE q.candidate_state IN
+                             ('awaiting_engine_input','awaiting_evidence')
+                         AND (l.mint IS NULL OR l.completeness<>'complete')
+                         AND COALESCE(p.status,'paging')<>'exhausted'
+                       ORDER BY ({CURVE_QUOTABLE_EXISTS_SQL}) DESC,
+                                (q.candles_1m_count>=35) DESC,
+                                q.preselection_score DESC NULLS LAST,
+                                q.last_seen_at DESC, q.mint ASC
+                       LIMIT 16"""
+
+
 async def launch_repair_loop(
     pool, session: aiohttp.ClientSession, providers: list[Provider],
     registry: dict,
@@ -3203,32 +3356,7 @@ async def launch_repair_loop(
         try:
             now = time.monotonic()
             async with pool.acquire() as conn:
-                rows = await conn.fetch(
-                    """SELECT q.mint, q.candles_1m_count,
-                              p.cursor_signature, p.oldest_signature,
-                              p.oldest_slot, p.pages_scanned,
-                              p.signatures_scanned, p.status AS progress_status,
-                              anchor.signature AS anchor_signature,
-                              anchor.slot AS anchor_slot
-                       FROM paper_candidate_queue q
-                       LEFT JOIN token_launches l ON l.mint=q.mint
-                       LEFT JOIN launch_repair_progress p ON p.mint=q.mint
-                       LEFT JOIN LATERAL (
-                           SELECT e.signature, e.slot
-                           FROM collector_decoded_events e
-                           WHERE e.mint=q.mint
-                           ORDER BY e.slot ASC, e.event_index ASC
-                           LIMIT 1
-                       ) anchor ON TRUE
-                       WHERE q.candidate_state IN
-                             ('awaiting_engine_input','awaiting_evidence')
-                         AND (l.mint IS NULL OR l.completeness<>'complete')
-                         AND COALESCE(p.status,'paging')<>'exhausted'
-                       ORDER BY (q.candles_1m_count>=35) DESC,
-                                q.preselection_score DESC NULLS LAST,
-                                q.last_seen_at DESC, q.mint ASC
-                       LIMIT 16""",
-                )
+                rows = await conn.fetch(LAUNCH_REPAIR_CANDIDATE_SQL)
             attempted = 0
             for row in rows:
                 if attempted >= LAUNCH_REPAIR_BATCH:

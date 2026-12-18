@@ -206,6 +206,34 @@ def test_top10_holder_pct_from_mocked_largest_accounts_rpc():
     assert holder_concentration_from_rpc({"result": {}}, 100) is None
 
 
+def test_holder_top_n_is_max_across_dual_providers():
+    provider_a = [
+        {"owner": f"a{i}", "amount_raw": "10000"} for i in range(20)]
+    provider_b = [{"owner": "vault", "amount_raw": "300000"}] + [
+        {"owner": f"b{i}", "amount_raw": "10000"} for i in range(19)]
+    fields = compute_strategy_evidence({
+        "supply_raw": "1000000",
+        "holder_supply_raw": "1000000",
+        "holder_accounts": provider_a,
+        "holder_accounts_by_provider": [provider_a, provider_b],
+    })
+    # Maximum across the agreement, not the first provider (10/5/1%).
+    assert fields["top1_holder_pct"] == 30.0
+    assert fields["top5_holder_pct"] == 34.0
+    assert fields["top10_holder_pct"] == 39.0
+    # Related diagnostics: observed 0, residual bound from the
+    # smaller-accounted sample (20% accounted -> 80% bound).
+    assert fields["related_wallet_observed_supply_pct"] == 0.0
+    assert fields["related_wallet_residual_bound_pct"] == 80.0
+    assert fields["holder_top20_accounted_pct"] == 20.0
+
+
+def test_apply_does_not_overwrite_snapshot_top10_with_none(empty_components):
+    empty_components["token_snapshot"]["data"]["top10_holder_pct"] = 55.0
+    apply_strategy_evidence(empty_components, compute_strategy_evidence({}))
+    assert empty_components["token_snapshot"]["data"]["top10_holder_pct"] == 55.0
+
+
 def test_creator_rug_rate_zero_only_for_complete_launch_with_no_priors(complete_evidence):
     assert compute_strategy_evidence(complete_evidence)["creator_rug_rate"] == 0.0
     partial = {**complete_evidence, "launch_completeness": "partial"}
