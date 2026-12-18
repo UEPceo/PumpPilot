@@ -398,3 +398,37 @@ class CensusAgreementTests(unittest.TestCase):
         self.assertIn("accounted_tolerance", verdict["reason"])
         verdict = census_agreement(self.census(900000), self.census(900000, slot=200))
         self.assertIn("slot_spread", verdict["reason"])
+
+
+class CensusSubstitutionPersistTests(unittest.IsolatedAsyncioTestCase):
+    async def test_substituted_census_persists_onto_sample_row(self):
+        # Regression 2026-12-18: Alchemy census substituted by
+        # solana-public persisted WHERE provider_id='solana-public',
+        # a row that does not exist; census lost, bound arithmetic.
+        from datetime import datetime, timezone
+        import collector.holder_samples as hs
+
+        persisted = []
+
+        async def fake_persist(pool, census, status, reason):
+            persisted.append((census.get("row_provider_id"),
+                              census["provider_id"], status))
+
+        async def fake_fetch(session, provider, mint, program, supply):
+            return {"mint": mint, "provider_id": provider.provider_id,
+                    "accounted_raw": "990000", "account_count": 500,
+                    "slot": 100, "supply_raw": supply,
+                    "observed_at": datetime.now(timezone.utc)}
+
+        providers = [hs.HolderProvider("alchemy", "https://a.example", "alchemy"),
+                     hs.HolderProvider("orbitflare", "https://o.example", "orbitflare")]
+        with patch.object(hs, "_charge_holder_budget",
+                          AsyncMock(return_value=True)), \
+             patch.object(hs, "fetch_holder_census", side_effect=fake_fetch), \
+             patch.object(hs, "_persist_holder_census", side_effect=fake_persist):
+            result = await hs._observe_holder_census(
+                object(), object(), providers, "mint", TOKEN_PROGRAM,
+                "1000000", [{"amount_raw": "100000"}])
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(persisted, [("alchemy", "solana-public", "available"),
+                                     ("orbitflare", "orbitflare", "available")])

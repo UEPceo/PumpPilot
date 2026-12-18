@@ -316,14 +316,59 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
     fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
 
-    vault_pairs = await fetch_dual_rpc_account_batch(
-        session, addresses=[pool.base_vault, pool.quote_vault],
+    # One coherent pricing batch: batch1 only discovers the pool and
+    # rejects special modes early. Pricing state (pool, global, fee,
+    # mint, both vaults) is re-read in a single dual batch so the
+    # snapshot span is that batch's own <=max_slot_age quorum span.
+    # Composing batch1+batch2 slots made pumpswap_snapshot_stale
+    # guaranteed whenever batch1 gap plus grant latency exceeded the
+    # age bound, although each batch passed quorum (2026-12-18).
+    coherent = await fetch_dual_rpc_account_batch(
+        session,
+        addresses=[pool_address, global_address, fee_address, mint,
+                   pool.base_vault, pool.quote_vault],
         rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
-        min_context_slot=max(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
-        priority=priority,
+        min_context_slot=max(pool_a.slot, pool_b.slot),
+        max_slot_gap=max_slot_age, priority=priority,
     )
-    base_a, base_b = vault_pairs[pool.base_vault]
-    quote_a, quote_b = vault_pairs[pool.quote_vault]
+    pool_a, pool_b = coherent[pool_address]
+    global_a, global_b = coherent[global_address]
+    fee_a, fee_b = coherent[fee_address]
+    mint_a, mint_b = coherent[mint]
+    base_a, base_b = coherent[pool.base_vault]
+    quote_a, quote_b = coherent[pool.quote_vault]
+    if pool_a.owner != PUMPSWAP_PROGRAM_ID:
+        raise PumpSwapQuoteError("pumpswap_pool_owner_mismatch")
+    coherent_pool = decode_pumpswap_pool(
+        pool_a.data, actual_owner=pool_a.owner, address=pool_address,
+        expected_base_mint=mint, expected_quote_mint=WSOL_MINT,
+    )
+    if (coherent_pool.index != pool_index
+            or coherent_pool.creator != pool_authority
+            or coherent_pool.base_vault != pool.base_vault
+            or coherent_pool.quote_vault != pool.quote_vault):
+        raise PumpSwapQuoteError("pumpswap_pool_identity_changed")
+    pool = coherent_pool
+    vault_identity = {
+        **vault_identity,
+        "slot": min(pool_a.slot, pool_b.slot),
+        "provider_a_slot": pool_a.slot,
+        "provider_b_slot": pool_b.slot,
+    }
+    if pool.virtual_quote_reserves + pool.protocol_fees + pool.creator_fees < 0:
+        raise PumpSwapVaultIdentityError(
+            "pumpswap_boost_sigma_negative_unproven", vault_identity)
+    if pool.is_mayhem_mode or pool.is_cashback_coin:
+        raise PumpSwapVaultIdentityError(
+            "pumpswap_special_fee_mode_not_supported", vault_identity)
+    if global_a.owner != PUMPSWAP_PROGRAM_ID:
+        raise PumpSwapQuoteError("pumpswap_global_config_owner_mismatch")
+    global_cfg = decode_pumpswap_global_config(
+        global_a.data, actual_owner=global_a.owner)
+    protocol_fee_bps = _protocol_fee_bps_for_quote(global_cfg)
+    if fee_a.owner != PUMP_FEES_PROGRAM_ID:
+        raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
+    fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
     base_vault = decode_pumpswap_vault(
         base_a.data, actual_owner=base_a.owner, expected_mint=mint,
         expected_authority=pool_address,

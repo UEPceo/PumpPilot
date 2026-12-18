@@ -447,7 +447,7 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
 
 async def wait_for_provider_slot(
     provider_id: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
-    cu_cost: int = 0, method: str | None = None,
+    cu_cost: int = 0, method: str | None = None, aged: bool = False,
 ) -> None:
     if not provider_id:
         raise ValueError("rpc_provider_id_required")
@@ -462,7 +462,12 @@ async def wait_for_provider_slot(
     _decode_background_ratio()
     state = _provider_rate_state(provider_id)
     loop = asyncio.get_running_loop()
-    waiter = _SlotWaiter(priority, caller, loop.time(), loop.create_future(),
+    # An aligned re-read is the same logical operation that already
+    # waited in this queue; born aged past the evidence bound it is
+    # granted next instead of overshooting the slot it must match by
+    # a whole queue wait (2026-12-18). Pacing ceiling unchanged.
+    requested_at = loop.time() - (EVIDENCE_MAX_WAIT_SECONDS if aged else 0.0)
+    waiter = _SlotWaiter(priority, caller, requested_at, loop.create_future(),
                          cu_cost=max(0, int(cu_cost or 0)), method=method)
     state.waiters.append(waiter)
     state.decode_waiters = sum(
@@ -544,12 +549,12 @@ def provider_method_cooldown_remaining(
 
 async def wait_for_rpc_url(
     url: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
-    cu_cost: int = 0, method: str | None = None,
+    cu_cost: int = 0, method: str | None = None, aged: bool = False,
 ) -> str:
     provider_id = provider_id_for_url(url)
     await wait_for_provider_slot(
         provider_id, priority=priority, caller=caller,
-        cu_cost=cu_cost, method=method)
+        cu_cost=cu_cost, method=method, aged=aged)
     return provider_id
 
 
