@@ -754,10 +754,16 @@ async def observe_holder_sample_external(pool, session, mint: str,
         pool, session, providers, mint, owner_program, supply_raw,
     )
     if result.get("status") == "available":
-        result["census"] = await _observe_holder_census(
-            pool, session, providers, mint, owner_program, supply_raw,
-            result.get("accounts") or [],
-        )
+        try:
+            result["census"] = await _observe_holder_census(
+                pool, session, providers, mint, owner_program, supply_raw,
+                result.get("accounts") or [],
+            )
+        except Exception as exc:  # census must never kill token-risk
+            LOG.warning("holders_census_failed mint=%s error_type=%s",
+                        mint[:10], type(exc).__name__)
+            result["census"] = {"status": "failed",
+                                "reason": f"census_error:{type(exc).__name__}"}
     if result.get("status") == "available":
         _HOLDER_MINT_BACKOFF_UNTIL.pop(mint, None)
         _HOLDER_MINT_BACKOFF_FAILURES.pop(mint, None)
