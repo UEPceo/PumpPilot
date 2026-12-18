@@ -7,7 +7,7 @@ from collector.holder_samples import (
     HolderSampleError, _HOLDER_PROVIDER_FORBIDDEN_FAILURES,
     _HOLDER_PROVIDER_FORBIDDEN_UNTIL, _b58decode, _b58encode, _rpc,
     _safe_failure_reason as holder_failure_reason,
-    observe_holder_sample_with_quorum, parse_token_account,
+    census_agreement, observe_holder_sample_with_quorum, parse_token_account,
 )
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM, _safe_failure_reason as mint_failure_reason
 
@@ -331,3 +331,22 @@ class HolderDriftAndBackoffTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["failure_reasons"], [
             {"provider_id": "helius",
              "reason": "holder_provider_method_cooldown:http_429"}])
+
+
+class CensusAgreementTests(unittest.TestCase):
+    def census(self, accounted, slot=100, supply="1000000"):
+        return {"accounted_raw": str(accounted), "slot": slot,
+                "supply_raw": supply, "account_count": 500}
+
+    def test_agreement_reports_smaller_accounted(self):
+        verdict = census_agreement(self.census(900000), self.census(902000, slot=120))
+        self.assertTrue(verdict["agreement"])
+        self.assertEqual(verdict["accounted_raw"], "900000")
+        self.assertEqual(verdict["accounted_pct"], "90.0000")
+
+    def test_disagreement_names_reason(self):
+        verdict = census_agreement(self.census(900000), self.census(800000))
+        self.assertFalse(verdict["agreement"])
+        self.assertIn("accounted_tolerance", verdict["reason"])
+        verdict = census_agreement(self.census(900000), self.census(900000, slot=200))
+        self.assertIn("slot_spread", verdict["reason"])
