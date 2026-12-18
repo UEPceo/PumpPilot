@@ -188,6 +188,55 @@ ACCOUNTED_TIER_SQL = """COALESCE((
     ORDER BY hs.observed_at DESC LIMIT 1
   ), 1)"""
 
+# Known-irrecoverable traits (2026-12-18): a mint whose blocking
+# value is already proven cannot validate inside the lease, so it
+# must not burn it ahead of recoverable candidates. Only proven
+# values count -- unknown (no observation/sample/coverage row) never
+# deprioritizes:
+# - permanent_delegate=TRUE observed by two distinct providers
+#   (critical block until the delegate identity is proven; the
+#   extension's presence does not expire),
+# - top1 holder >=20% (the preselection concentration limit) in the
+#   latest holder sample, excluding the proven venue vault account
+#   (authority-owned; identity from collector_venue_vault_observations),
+# - a launch slot (created+0/+1/+2) proven block_unavailable
+#   (archival-dead on the free pair): launch fields can never
+#   complete without that coverage.
+KNOWN_IRRECOVERABLE_SQL = """(
+    (SELECT count(DISTINCT mao.provider_id)
+     FROM collector_mint_authority_observations mao
+     WHERE mao.mint=q.mint AND mao.permanent_delegate=TRUE) >= 2
+    OR EXISTS (
+      SELECT 1 FROM collector_mint_slot_coverage cov
+      WHERE cov.mint=q.mint AND cov.complete=FALSE
+        AND cov.gap_reason='block_unavailable'
+        AND cov.slot IN (l.created_slot,l.created_slot+1,l.created_slot+2)
+    )
+    OR COALESCE((
+      -- Only judged when a vault identity exists to exclude: without
+      -- it the largest account may be the venue vault itself, i.e.
+      -- concentration ex-vault is unknown and must not deprioritize.
+      SELECT MAX((a->>'amount_raw')::numeric) * 100 / MAX(hs.supply_raw) >= 20
+      FROM collector_holder_sample_observations hs
+      CROSS JOIN LATERAL jsonb_array_elements(hs.accounts) a
+      WHERE hs.mint=q.mint AND hs.supply_raw > 0
+        AND hs.observed_at = (
+          SELECT MAX(hs2.observed_at)
+          FROM collector_holder_sample_observations hs2
+          WHERE hs2.mint=q.mint)
+        AND NOT EXISTS (
+          SELECT 1 FROM collector_venue_vault_observations v
+          WHERE v.mint=q.mint
+            AND a->>'owner' = v.authority
+            AND (v.vault_token_account IS NULL
+                 OR a->>'token_account' = v.vault_token_account)
+        )
+        AND EXISTS (
+          SELECT 1 FROM collector_venue_vault_observations v2
+          WHERE v2.mint=q.mint)
+    ), FALSE)
+  )"""
+
 # Runs in the discovery transaction after the per-cycle upsert, which
 # overwrites candidate_state from assess_candidate every cycle; the lease
 # survives because the upsert never touches hot_since_at. Ranking is by
@@ -214,6 +263,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
+           {KNOWN_IRRECOVERABLE_SQL} AS is_known_irrecoverable,
            {MATURITY_REACHABLE_SQL} AS is_mature,
            CASE WHEN {COVERAGE_COMPLETE_EXISTS_SQL} THEN 0 ELSE 1 END
              AS coverage_tier,
@@ -230,14 +280,15 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
 ), tiered AS (
     SELECT *,
-           CASE WHEN is_quotable AND is_mature THEN 0
-                WHEN is_known_nonquotable THEN 4
+           CASE WHEN is_known_nonquotable OR is_known_irrecoverable THEN 4
+                WHEN is_quotable AND is_mature THEN 0
                 WHEN is_mature THEN 1
                 WHEN is_quotable THEN 2
                 ELSE 3 END AS reachability_tier,
            CASE WHEN hot_since_at IS NOT NULL
                      AND hot_since_at >= now()-($2::int*interval '1 minute')
-                     AND is_mature
+                     AND is_mature AND NOT is_known_irrecoverable
+                     AND NOT is_known_nonquotable
                 THEN 0 ELSE 1 END AS lease_tier
     FROM eligible
 ), ranked AS (
@@ -317,6 +368,11 @@ HOT_ELIGIBILITY_COUNTS_SQL = f"""SELECT
                        AND l.created_at IS NOT NULL
                        AND {COVERAGE_COMPLETE_EXISTS_SQL})
         AS coverage_complete,
+    count(*) FILTER (WHERE l.completeness='complete'
+                       AND l.created_slot IS NOT NULL
+                       AND l.created_at IS NOT NULL
+                       AND {KNOWN_IRRECOVERABLE_SQL})
+        AS known_irrecoverable,
     count(*) FILTER (WHERE l.mint IS NOT NULL
                        AND l.completeness<>'complete') AS partial,
     count(*) FILTER (WHERE l.completeness<>'complete'
@@ -354,6 +410,7 @@ async def route_hot_candidates(conn) -> None:
         "hot_eligibility awaiting=%s eligible_complete=%s quotable=%s "
         "mature_complete=%s quotable_mature=%s quotable_young=%s "
         "unknown_quotable=%s known_nonquotable=%s coverage_complete=%s "
+        "known_irrecoverable=%s "
         "partial=%s "
         "partial_creator_slot_no_created_at=%s partial_missing_creator=%s "
         "partial_missing_slot=%s no_launch_row=%s candles_ge_35=%s "
@@ -362,7 +419,8 @@ async def route_hot_candidates(conn) -> None:
         counts["mature_complete"], counts["quotable_mature"],
         counts["quotable_young"],
         counts["unknown_quotable"], counts["known_nonquotable"],
-        counts["coverage_complete"], counts["partial"],
+        counts["coverage_complete"], counts["known_irrecoverable"],
+        counts["partial"],
         counts["partial_creator_slot_no_created_at"],
         counts["partial_missing_creator"], counts["partial_missing_slot"],
         counts["no_launch_row"], counts["candles_ge_35"],
@@ -522,24 +580,39 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  GROUP BY mint
                ),
                flow AS (
-                 SELECT e.token_mint,count(*) AS event_count,
-                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.direction='inflow_to_token') AS buyers,
-                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.direction='outflow_from_token') AS sellers
+                 -- Buyer/seller counts from dual-provider decoded
+                 -- events with direction-consistent token deltas
+                 -- (2026-12-18): requiring quote-notional
+                 -- reconciliation made unique_buyers_5m structurally
+                 -- 0 for native-SOL PumpSwap pools, whose quote leg
+                 -- never appears in pre/post token balances
+                 -- (quote_delta_missing 322/349 events in production;
+                 -- hot mint 19 buys/25 sells in 2 h, flow=0). A
+                 -- count needs actor+direction proof, not notional;
+                 -- capital-flow notional gates elsewhere unchanged.
+                 SELECT e.mint AS token_mint,
+                        count(DISTINCT (e.signature,e.event_index,e.program_id)) AS event_count,
+                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='bought') AS buyers,
+                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='sold') AS sellers
                  FROM recent r
-                 JOIN collector_capital_flow_events e ON e.token_mint=r.mint
-                 WHERE e.attribution_status IN (
-                         'single_swap_quote_reconciled',
-                         'single_swap_instruction_quote_exact'
-                       )
-                   AND e.observed_at >= now()-interval '5 minutes'
+                 JOIN collector_decoded_events e ON e.mint=r.mint
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
+                 WHERE e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at) >= now()-interval '5 minutes'
                    AND (SELECT count(DISTINCT s.provider_id)
                         FROM collector_decoded_event_sources s
                         WHERE s.signature=e.signature AND s.event_index=e.event_index
                           AND s.program_id=e.program_id
                           AND s.provider_id=ANY($4::text[]) AND s.slot=e.slot
-                          AND s.mint=e.token_mint AND s.actor_wallet=e.actor_wallet
-                          AND s.relation=CASE WHEN e.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END) = 2
-                 GROUP BY e.token_mint
+                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation) = 2
+                 GROUP BY e.mint
                ),
                candles AS (
                  SELECT c.token_mint,count(*) AS candle_count

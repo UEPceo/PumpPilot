@@ -905,6 +905,12 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         "top5_holder_pct": None if concentration is None else concentration["top5_holder_pct"],
         "top10_holder_pct": None if concentration is None else concentration["top10_holder_pct"],
         "creator_rug_rate": _rug_rate(evidence),
+        "creator_prior_count": (
+            evidence.get("prior_count")
+            if isinstance(evidence.get("prior_count"), int) else None),
+        "creator_prior_detail_examined": (
+            len(evidence["priors"])
+            if isinstance(evidence.get("priors"), list) else None),
         "creator_prior_launches_60m": _creator_prior_launches_60m(evidence),
         "creator_sold_within_60s": sold_60,
         "creator_sold_supply_pct_60s": pct_60,
@@ -1408,11 +1414,19 @@ async def fetch_strategy_evidence_rows(
         "liquidity_then": None,
     }
     async def _priors_group():
-        if isinstance(creator, str) and creator:
+        if isinstance(creator, str) and creator and isinstance(created_at, datetime):
+            # Priors are launches BEFORE this mint (2026-12-18): the
+            # unbounded count included the creator's later launches,
+            # so a prolific creator permanently pushed every older
+            # mint's rug rate to the unexamined bound. No created_at =
+            # prior_count stays None and the rate stays missing
+            # (fail-closed), never a guessed zero.
             prior = await _q("prior_count", "fetchrow",
                 """SELECT COUNT(*) AS prior_count
-                   FROM token_launches WHERE creator=$1 AND mint<>$2""",
-                creator, mint,
+                   FROM token_launches
+                   WHERE creator=$1 AND mint<>$2
+                     AND created_at IS NOT NULL AND created_at < $3""",
+                creator, mint, created_at,
             )
             fetched["prior_count"] = int(prior["prior_count"]) if prior and prior["prior_count"] is not None else None
             if isinstance(created_at, datetime):
@@ -1428,11 +1442,21 @@ async def fetch_strategy_evidence_rows(
                 if counts:
                     fetched["prior_60m_complete"] = int(counts["complete_count"])
                     fetched["prior_60m_other"] = int(counts["other_count"])
-            if fetched["prior_count"] is not None and 0 < fetched["prior_count"] <= PRIOR_DETAIL_LIMIT:
+            if fetched["prior_count"]:
+                # Detail for the newest PRIOR_DETAIL_LIMIT priors even
+                # when the count exceeds it (2026-12-18): skipping
+                # detail entirely made rug_rate a permanent 1.0 bound
+                # for any creator with >40 priors. Unexamined priors
+                # still count as rugged in _rug_rate (conservative
+                # upper bound), so the rate only drops below 1 by
+                # examined-clean evidence, never by assumption.
                 fetched["priors"] = [dict(row) for row in await _q("priors", "fetch",
                     """SELECT mint, created_at, created_slot, completeness
-                       FROM token_launches WHERE creator=$1 AND mint<>$2""",
-                    creator, mint,
+                       FROM token_launches
+                       WHERE creator=$1 AND mint<>$2
+                         AND created_at IS NOT NULL AND created_at < $3
+                       ORDER BY created_at DESC LIMIT $4""",
+                    creator, mint, created_at, PRIOR_DETAIL_LIMIT,
                 )]
         prior_mints = [row["mint"] for row in fetched["priors"]]
         prior_slots = [int(row["created_slot"]) for row in fetched["priors"] if row.get("created_slot") is not None]

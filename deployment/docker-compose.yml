@@ -111,10 +111,19 @@ services:
       JUPITER_API_KEY: ${JUPITER_API_KEY:-}
       JUPITER_REQUEST_INTERVAL_SECONDS: ${JUPITER_REQUEST_INTERVAL_SECONDS:-1.1}
       JUPITER_429_COOLDOWN_SECONDS: ${JUPITER_429_COOLDOWN_SECONDS:-60}
-      # IDs only. The API evaluates quorum and calibration against this pair.
-      # RPC URLs and bearer tokens stay on the collector.
+      # The API evaluates quorum and calibration against this pair and
+      # serves the decision-boundary fresh curve/PumpSwap quote, which
+      # reads venue state from the same dual free RPC pair as the
+      # collector (2026-12-18: without A/B HTTP here that endpoint
+      # always failed two_https_solana_rpc_providers_required, so no
+      # fresh quote could ever validate). Same env vars as collector;
+      # holder provider C/D URLs and keys stay on the collector.
       SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:?Set stable SOLANA_PROVIDER_A_ID}
+      SOLANA_PROVIDER_A_HTTP: ${SOLANA_PROVIDER_A_HTTP:?Set independent provider A HTTPS}
+      SOLANA_PROVIDER_A_BEARER_TOKEN: ${SOLANA_PROVIDER_A_BEARER_TOKEN:-}
       SOLANA_PROVIDER_B_ID: ${SOLANA_PROVIDER_B_ID:?Set stable SOLANA_PROVIDER_B_ID}
+      SOLANA_PROVIDER_B_HTTP: ${SOLANA_PROVIDER_B_HTTP:?Set independent provider B HTTPS}
+      SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
       # Holder-sample provider ids only (Alchemy C + Helius D); the API
       # reads their persisted dual sample, URLs/keys stay on collector.
       SOLANA_PROVIDER_C_ID: ${SOLANA_PROVIDER_C_ID:-}

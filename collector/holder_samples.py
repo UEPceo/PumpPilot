@@ -464,7 +464,8 @@ async def persist_holder_sample(pool, sample: dict) -> None:
 
 
 async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
-                                            owner_program: str, supply_raw: str) -> dict:
+                                            owner_program: str, supply_raw: str,
+                                            charge_retry=None) -> dict:
     results = await asyncio.gather(
         *(fetch_holder_sample(session, provider, mint, owner_program, supply_raw)
           for provider in providers), return_exceptions=True)
@@ -482,6 +483,34 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
         return {"status": "partial", "provider_count": len(samples), "failure_reasons": failures}
     a, b = samples
     verdict = holder_agreement(a, b)
+    if (charge_retry is not None
+            and verdict["reason"] == "holders_dual_disagreement:slot_spread"):
+        # Slot spread alone (2026-12-18 production: spread 35-128 from
+        # one provider answering an older confirmed slot) is a timing
+        # artifact, not a disagreement about holders: re-read the
+        # older-slot provider once, charged against the same monthly
+        # caps, and judge the new pair by the unchanged agreement bar.
+        older = 0 if int(a["slot"]) <= int(b["slot"]) else 1
+        if await charge_retry(providers[older]):
+            try:
+                retry = await fetch_holder_sample(
+                    session, providers[older], mint, owner_program, supply_raw)
+            except Exception as exc:
+                failures.append({
+                    "provider_id": providers[older].provider_id,
+                    "reason": _safe_failure_reason(exc),
+                })
+            else:
+                await persist_holder_sample(pool, retry)
+                samples[older] = retry
+                a, b = samples
+                verdict = holder_agreement(a, b)
+                LOG.info(
+                    "holders_slot_spread_retry mint=%s provider=%s "
+                    "slot_spread=%s agreement=%s",
+                    mint[:10], providers[older].provider_id,
+                    verdict["slot_spread"], verdict["agreement"],
+                )
     agreement = verdict["agreement"]
     slot_spread = verdict["slot_spread"]
     fresh = all(0 <= (datetime.now(timezone.utc) - x["observed_at"]).total_seconds() <= 120 for x in samples)
@@ -683,6 +712,7 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
         else:
             censuses.append(result)
     census_providers = list(providers)
+    actual_providers = list(providers)
     if len(censuses) == 1:
         # Alchemy free tier 429s getProgramAccounts (2026-12-18
         # production); solana-public (provider B) serves it inside
@@ -705,6 +735,7 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
                      if p.provider_id == censuses[0]["provider_id"]),
                 failed_provider,
             ]
+            actual_providers = [census_providers[0], fallback]
             failures = []
         except Exception as exc:
             failures.append({"provider_id": "solana-public",
@@ -714,6 +745,33 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
         LOG.warning("holders_census_failed mint=%s failures=%s", mint[:10], failures)
         return {"status": "failed", "reason": reason, "failure_reasons": failures}
     verdict = census_agreement(censuses[0], censuses[1])
+    if verdict["reason"] == "census_dual_disagreement:slot_spread":
+        # Same timing artifact as the holder sample (spread 35 > 32 in
+        # production left the related bound at 42-80% with observed
+        # 0): one charged re-read of the older-slot census, judged by
+        # the unchanged dual-agreement bar. Cap-exhausted = no retry,
+        # top-20 bound stays, fail-closed.
+        older = 0 if int(censuses[0]["slot"]) <= int(censuses[1]["slot"]) else 1
+        retry_provider = actual_providers[older]
+        charged = True
+        if retry_provider.kind in HOLDER_CENSUS_COSTS:
+            charged = await _charge_holder_budget(
+                pool, retry_provider, HOLDER_CENSUS_COSTS[retry_provider.kind])
+        if charged:
+            try:
+                censuses[older] = await fetch_holder_census(
+                    session, retry_provider, mint, owner_program, supply_raw)
+                verdict = census_agreement(censuses[0], censuses[1])
+                LOG.info(
+                    "holders_census_slot_spread_retry mint=%s provider=%s "
+                    "slot_spread=%s agreement=%s",
+                    mint[:10], retry_provider.provider_id,
+                    verdict["slot_spread"], verdict["agreement"],
+                )
+            except Exception as exc:
+                LOG.warning(
+                    "holders_census_slot_spread_retry_failed mint=%s reason=%s",
+                    mint[:10], _safe_failure_reason(exc))
     fresh = all(0 <= (datetime.now(timezone.utc) - c["observed_at"]).total_seconds() <= 120
                 for c in censuses)
     status = "available" if verdict["agreement"] and fresh else "failed"
@@ -781,6 +839,7 @@ async def observe_holder_sample_external(pool, session, mint: str,
         return {"status": "partial", "provider_count": 0, "failure_reasons": failures}
     result = await observe_holder_sample_with_quorum(
         pool, session, providers, mint, owner_program, supply_raw,
+        charge_retry=lambda provider: _charge_holder_budget(pool, provider),
     )
     if result.get("status") == "available":
         try:
@@ -800,7 +859,10 @@ async def observe_holder_sample_external(pool, session, mint: str,
     else:
         failure_count = min(_HOLDER_MINT_BACKOFF_FAILURES.get(mint, 0) + 1, 4)
         _HOLDER_MINT_BACKOFF_FAILURES[mint] = failure_count
-        delay = min(120, 60 * (2 ** (failure_count - 1)))
+        # 30/60 s: the sample freshness bound is 120 s, so a 60-120 s
+        # mint backoff guaranteed a stale window after any transient
+        # disagreement (2026-12-18). Monthly caps still bound spend.
+        delay = min(60, 30 * (2 ** (failure_count - 1)))
         _HOLDER_MINT_BACKOFF_UNTIL[mint] = time.monotonic() + delay
         reasons = result.get("failure_reasons") or []
         _HOLDER_MINT_BACKOFF_REASON[mint] = (

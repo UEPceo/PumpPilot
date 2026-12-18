@@ -411,7 +411,7 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
             async def read(self):
                 return b""
 
-        api._curve_decision_quote_last_attempt.clear()
+        api._curve_decision_quote_last_success.clear()
         with patch.object(api, "authenticate_internal_paper",
                           new=AsyncMock(return_value=None)), \
              patch.object(curve_module, "observe_curve_mint",
@@ -433,7 +433,58 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
                 asyncio.run(
                     api.internal_paper_curve_round_trip_quote(_Request()))
             observe.assert_awaited_once()
-        api._curve_decision_quote_last_attempt.clear()
+        api._curve_decision_quote_last_success.clear()
+
+    def test_endpoint_failure_does_not_start_throttle(self):
+        # A failed fetch (e.g. two_https config/quorum) must not park
+        # the mint for 90 s: the next ask retries immediately.
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from aiohttp import web
+        from collector import api
+        from collector import pumpfun_curve_quotes as curve_module
+        mint = "So11111111111111111111111111111111111111112"
+        row = {
+            "quote_id": 11, "curve_address": "curve", "slot": 100,
+            "curve_complete": False, "quote_mint": None,
+            "quote_size_lamports": QUOTE_LAMPORTS,
+            "sell_impact_pct_gross": "0.4",
+            "provider_quorum": True, "fee_schedule_complete": True,
+            "execution_ready": False, "net_quote_payload": _net_quote(),
+            "observed_at": NOW, "age_ms": 99999,
+        }
+        class _Conn:
+            async def fetchrow(self, *args):
+                return row
+        class _Acquire:
+            async def __aenter__(self):
+                return _Conn()
+            async def __aexit__(self, *exc):
+                return False
+        class _Pool:
+            def acquire(self):
+                return _Acquire()
+        class _Request:
+            match_info = {"mint": mint}
+            query = {"size_lamports": str(QUOTE_LAMPORTS)}
+            app = {api.POOL_KEY: _Pool()}
+            async def read(self):
+                return b""
+        api._curve_decision_quote_last_success.clear()
+        with patch.object(api, "authenticate_internal_paper",
+                          new=AsyncMock(return_value=None)), \
+             patch.object(curve_module, "observe_curve_mint",
+                          new=AsyncMock(
+                              return_value="two_https_solana_rpc_providers_required")) as observe, \
+             patch.object(curve_module, "record_quote_poll_result",
+                          new=AsyncMock(return_value=None)):
+            for _ in range(2):
+                with self.assertRaises(web.HTTPConflict) as ctx:
+                    asyncio.run(
+                        api.internal_paper_curve_round_trip_quote(_Request()))
+                self.assertIn("curve_quote_stale", ctx.exception.text)
+            self.assertEqual(observe.await_count, 2)
+        api._curve_decision_quote_last_success.clear()
 
     def test_envelope_wiring_is_venue_aware(self):
         from pathlib import Path

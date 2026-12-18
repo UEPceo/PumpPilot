@@ -268,6 +268,14 @@ def test_creator_rug_rate_from_classified_priors_and_unknown_prior():
         **base, "prior_count": 1, "priors": [{**clean, "created_slot_covered": False}],
     })
     assert unknown["creator_rug_rate"] == 1.0  # conservative upper bound
+    # >40 priors: newest-40 detail examined clean, unexamined still
+    # count as rugged, but the bound is no longer a permanent 1.0.
+    prolific = compute_strategy_evidence({
+        **base, "prior_count": 50, "priors": [clean] * 40,
+    })
+    assert prolific["creator_rug_rate"] == 0.2
+    assert prolific["creator_prior_count"] == 50
+    assert prolific["creator_prior_detail_examined"] == 40
 
 
 def test_creator_prior_launches_60m_counts_only_complete_rows(complete_evidence):
@@ -646,6 +654,8 @@ def test_fetch_uses_collector_tables_and_keeps_zero_priors():
     assert fetched["first_block_truncated"] is False
     joined = "\n".join(conn.queries)
     assert "token_launches" in joined
+    # Priors are bounded to launches before this mint.
+    assert "created_at < $3" in joined
     assert "collector_slot_coverage" in joined
     assert "collector_wallet_funding_links" in joined
     assert "getTokenLargestAccounts" not in joined
