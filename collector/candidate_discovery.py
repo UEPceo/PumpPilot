@@ -250,10 +250,17 @@ KNOWN_IRRECOVERABLE_SQL = """(
 # stickiness requires maturity (tiers 0-1 are mature by construction),
 # so a young member never blocks a mature arrival and a
 # known-non-quotable member is evicted as soon as any better tier
-# exists. Within a tier, lease-sticky members rank first, then
+# exists. Within a tier, lease-sticky members rank first, then proven
+# activity (latest market snapshot buys_m5, <=10 min), then
 # created-slot coverage complete (launch fields can populate), then
-# old enough for the 5m window, then preselection score. Every other
-# awaiting row is demoted to awaiting_evidence with its lease cleared.
+# old enough for the 5m window, then preselection score. The router
+# was blind to activity (2026-12-18): hot mints sat dead at
+# buys_m5 5-36 while >=100-buy mints waited outside, and no producer
+# can manufacture buyers inside a lease. A sticky lease whose mint
+# is proven dead (known buys_m5<20 and zero unique buyers in the
+# queue's 5m count) loses stickiness; a missing snapshot never
+# evicts. Activity only ranks: every evidence gate is unchanged.
+# Every other awaiting row is demoted to awaiting_evidence with its lease cleared.
 # Blocked/expired rows are never promoted or demoted here. Promotion
 # stamps hot_since_at=now() only when it was NULL or the lease had
 # expired, so a sticky member's lease is not renewed by merely
@@ -261,6 +268,14 @@ KNOWN_IRRECOVERABLE_SQL = """(
 # still judge the real evidence.
 HOT_ROUTER_SQL = f"""WITH eligible AS (
     SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
+           q.dual_provider_flow_events,q.unique_buyers_5m,
+           (SELECT ms.buys_m5
+            FROM collector_market_snapshots ms
+            WHERE ms.token_mint=q.mint AND ms.target_is_base=TRUE
+              AND ms.observed_at >= now()-interval '10 minutes'
+              AND ms.observed_at <= now()
+            ORDER BY ms.observed_at DESC,ms.snapshot_id DESC
+            LIMIT 1) AS buys_m5,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
            {KNOWN_IRRECOVERABLE_SQL} AS is_known_irrecoverable,
@@ -289,12 +304,25 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                      AND hot_since_at >= now()-($2::int*interval '1 minute')
                      AND is_mature AND NOT is_known_irrecoverable
                      AND NOT is_known_nonquotable
+                     -- Proven-dead lease loses stickiness: known
+                     -- buys_m5<20 with zero unique buyers in 5m
+                     -- cannot reach the activity gates inside the
+                     -- lease. buys_m5 NULL (no fresh snapshot)
+                     -- never evicts.
+                     AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 20
+                              AND COALESCE(unique_buyers_5m,0) = 0)
                 THEN 0 ELSE 1 END AS lease_tier
     FROM eligible
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (
              ORDER BY reachability_tier ASC,
                       lease_tier ASC,
+                      -- Proven activity before coverage/score for
+                      -- non-lease rows (sticky members unaffected):
+                      -- coverage can be produced inside the lease,
+                      -- buyers cannot.
+                      (CASE WHEN lease_tier=1 THEN buys_m5 END)
+                        DESC NULLS LAST,
                       coverage_tier ASC,
                       accounted_tier ASC,
                       -- 5m window fields cannot close before created+5m;
@@ -605,6 +633,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                        OR (e.relation='sold' AND d.token_delta_raw<0))
                  WHERE e.relation IN ('bought','sold')
                    AND COALESCE(e.observed_at,e.received_at) >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
                    AND (SELECT count(DISTINCT s.provider_id)
                         FROM collector_decoded_event_sources s
                         WHERE s.signature=e.signature AND s.event_index=e.event_index

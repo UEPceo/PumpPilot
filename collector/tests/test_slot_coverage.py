@@ -11,6 +11,7 @@ from collector.slot_coverage import (
     block_evidence,
     cover_slot,
     load_persisted_pairs,
+    normalize_fallback_providers,
     prioritize_slots,
     recheck_pairs,
 )
@@ -198,11 +199,22 @@ class SlotCoverageSqlShapeTests(unittest.TestCase):
         self.assertIn("c.candles_1m_count>=35", SELECTION_SQL)
         order = SELECTION_SQL[SELECTION_SQL.index("ORDER BY priority,"):]
         self.assertLess(order.index("c.candles_1m_count>=35"),
-                        order.index("cov.last_seen_at"))
+                        order.index("c.preselection_score"))
+        # Grouped by mint after priority/maturity: score picks the
+        # mint, mint+slot keep its three launch slots in one batch.
+        self.assertLess(order.index("c.preselection_score DESC NULLS LAST"),
+                        order.index("c.mint ASC"))
+        self.assertLess(order.index("c.mint ASC"), order.index("slot ASC"))
+        self.assertIn("AS maturity_reachable", SELECTION_SQL)
 
     def test_selection_backs_off_archival_dead_slots(self):
-        self.assertIn("cov.gap_reason='block_unavailable'", SELECTION_SQL)
         self.assertIn("interval '30 minutes'", SELECTION_SQL)
+        # NULL-safe backoff (2026-12-18): NOT(cov.gap_reason=... AND
+        # ...) over the LEFT JOIN excluded every mint without a
+        # coverage row (hot 6/6, selection 0).
+        self.assertIn("COALESCE(cov.gap_reason, '')='block_unavailable'",
+                      SELECTION_SQL)
+        self.assertIn("COALESCE(cov.last_seen_at,", SELECTION_SQL)
 
     def test_backfill_only_revives_stale_non_terminal_rows(self):
         self.assertIn("received_at=now()", BACKFILL_SQL)
@@ -301,5 +313,260 @@ class CoverSlotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("WHERE mint=$1 AND slot=$2", PAIRS_LOAD_SQL)
 
 
+FALLBACK_D = ("orbitflare", "https://orbit.example/rpc", "orbitflare")
+FALLBACK_C = ("alchemy", "https://alchemy.example/rpc", "alchemy")
+
+
+def _persist_args(conn):
+    return [args for sql, args in conn.executed
+            if "collector_mint_slot_coverage" in sql]
+
+
+class FallbackWitnessTests(unittest.IsolatedAsyncioTestCase):
+    def test_normalize_fallback_providers_fail_closed(self):
+        items = [
+            FALLBACK_D,
+            ("prov-a", "https://a.example", "orbitflare"),  # A/B collision
+            ("orbitflare", "https://dup.example", "orbitflare"),  # dup
+            ("insecure", "http://x.example", "orbitflare"),
+            SimpleNamespace(provider_id="alchemy",
+                            http_url="https://alchemy.example",
+                            kind="alchemy", bearer_token=None),
+            (None, "https://x.example", "orbitflare"),
+        ]
+        normalized = normalize_fallback_providers(items, ["prov-a", "prov-b"])
+        self.assertEqual([item.provider_id for item in normalized],
+                         ["orbitflare", "alchemy"])
+        self.assertEqual(normalized[0].kind, "orbitflare")
+
+    async def test_fallback_witness_completes_with_real_observed_by(self):
+        # A archival-dead, B serves, D witnesses alongside B. Terminal
+        # proof still needs 1 pair x A/B = 2 rows.
+        conn = FakeConn(terminal_count=2)
+        calls = []
+
+        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+            calls.append((provider.provider_id, caller))
+            if provider.provider_id == "prov-a":
+                return None, "rpc_-32004"
+            return mint_block(), None
+
+        with patch.object(slot_coverage, "_get_block", new=fake_get_block):
+            result = await cover_slot(
+                FakePool(conn), None, PROVIDERS, 100, {PROGRAM},
+                mint="MintA", fallback_providers=[FALLBACK_D, FALLBACK_C])
+        self.assertIsNone(result)
+        # D tried once, C never (D returned a block).
+        self.assertEqual([c for c in calls if c[0] == "orbitflare"],
+                         [("orbitflare", "slot_coverage_fallback")])
+        self.assertNotIn("alchemy", [c[0] for c in calls])
+        persist = _persist_args(conn)
+        self.assertEqual(persist[0][2], ["prov-b", "orbitflare"])
+        self.assertEqual(persist[0][3], True)
+        # Charged once against the shared holders usage counter.
+        usage = [args for sql, args in conn.executed
+                 if "collector_holder_provider_usage" in sql and "INSERT" in sql]
+        self.assertEqual(len(usage), 1)
+        self.assertEqual(usage[0][1], "getBlock")
+        # Backfill stays on the A/B decode pair.
+        backfill = [args for sql, args in conn.executed
+                    if "collector_raw_notifications" in sql]
+        self.assertEqual(backfill[0][3], ["prov-a", "prov-b"])
+
+    async def test_fallback_disagreement_never_shops_for_agreement(self):
+        conn = FakeConn(terminal_count=2)
+        other = mint_block()
+        other["blockhash"] = "hash-other"
+        calls = []
+
+        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+            calls.append(provider.provider_id)
+            if provider.provider_id == "prov-a":
+                return None, "http_403"
+            if provider.provider_id == "orbitflare":
+                return other, None
+            return mint_block(), None
+
+        with patch.object(slot_coverage, "_get_block", new=fake_get_block):
+            result = await cover_slot(
+                FakePool(conn), None, PROVIDERS, 100, {PROGRAM},
+                mint="MintA", fallback_providers=[FALLBACK_D, FALLBACK_C])
+        self.assertIsNone(result)
+        self.assertNotIn("alchemy", calls)
+        persist = _persist_args(conn)
+        self.assertEqual(persist[0][3], False)
+        self.assertEqual(persist[0][4], "provider_block_disagreement")
+        self.assertEqual(persist[0][2], ["prov-b", "orbitflare"])
+
+    async def test_c_tried_only_when_d_fails_to_return_block(self):
+        conn = FakeConn(terminal_count=2)
+        calls = []
+
+        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+            calls.append(provider.provider_id)
+            if provider.provider_id in ("prov-a", "orbitflare"):
+                return None, "transport"
+            return mint_block(), None
+
+        with patch.object(slot_coverage, "_get_block", new=fake_get_block):
+            await cover_slot(
+                FakePool(conn), None, PROVIDERS, 100, {PROGRAM},
+                mint="MintA", fallback_providers=[FALLBACK_D, FALLBACK_C])
+        self.assertEqual(calls.count("orbitflare"), 1)
+        self.assertEqual(calls.count("alchemy"), 1)
+        self.assertEqual(_persist_args(conn)[0][2], ["prov-b", "alchemy"])
+
+    async def test_no_fallback_when_both_ab_fail_or_not_allowed(self):
+        for fallback_allowed, side in (
+                (True, (None, "transport")),
+                (False, None)):
+            conn = FakeConn()
+            calls = []
+
+            async def fake_get_block(session, provider, slot,
+                                     caller="slot_coverage"):
+                calls.append(provider.provider_id)
+                if provider.provider_id == "prov-b" and side is None:
+                    return mint_block(), None
+                return None, "http_429"
+
+            with patch.object(slot_coverage, "_get_block", new=fake_get_block):
+                result = await cover_slot(
+                    FakePool(conn), None, PROVIDERS, 100, {PROGRAM},
+                    mint="MintA", fallback_providers=[FALLBACK_D],
+                    fallback_allowed=fallback_allowed)
+            self.assertIsNone(result)
+            self.assertNotIn("orbitflare", calls)
+            persist = _persist_args(conn)
+            self.assertEqual(persist[0][4], "block_unavailable")
+
+    async def test_fallback_budget_exhausted_makes_no_call(self):
+        conn = FakeConn()
+        calls = []
+
+        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+            calls.append(provider.provider_id)
+            if provider.provider_id == "prov-a":
+                return None, "rpc_-32004"
+            return mint_block(), None
+
+        with patch.object(slot_coverage, "_get_block", new=fake_get_block), \
+                patch("collector.holder_samples._charge_holder_budget",
+                      new=AsyncMock(return_value=False)):
+            result = await cover_slot(
+                FakePool(conn), None, PROVIDERS, 100, {PROGRAM},
+                mint="MintA", fallback_providers=[FALLBACK_D])
+        self.assertIsNone(result)
+        self.assertNotIn("orbitflare", calls)
+        persist = _persist_args(conn)
+        self.assertEqual(persist[0][4], "block_unavailable")
+        # Only the survivor witnessed anything.
+        self.assertEqual(persist[0][2], ["prov-b"])
+
+    async def test_recheck_preserves_fallback_witnesses(self):
+        pairs = frozenset({("sig-a", PROGRAM)})
+        conn = FakeConn(terminal_count=2,
+                        persisted_pairs=[("sig-a", PROGRAM)])
+        conn.fetchval = AsyncMock(side_effect=[["prov-b", "orbitflare"], 2])
+        done = await recheck_pairs(
+            FakePool(conn), "MintA", 100, ["prov-a", "prov-b"], pairs)
+        self.assertTrue(done)
+        persist = _persist_args(conn)
+        self.assertEqual(persist[0][2], ["prov-b", "orbitflare"])
+        self.assertEqual(persist[0][3], True)
+
+
+class _FakeContent:
+    def __init__(self, body):
+        self._body = body
+
+    async def iter_chunked(self, _size):
+        yield self._body
+
+
+class _FakeResponse:
+    def __init__(self, status=200, body=b"{}", headers=None,
+                 content_length=None):
+        self.status = status
+        self.headers = headers or {}
+        self.content_length = content_length
+        self.content = _FakeContent(body)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class _FakeSession:
+    def __init__(self, response=None, exc=None):
+        self._response = response
+        self._exc = exc
+
+    def post(self, url, json=None, headers=None):
+        if self._exc is not None:
+            raise self._exc
+        return self._response
+
+
+class GetBlockReasonTests(unittest.IsolatedAsyncioTestCase):
+    async def _reason(self, session):
+        provider = SimpleNamespace(
+            provider_id="prov-a", http_url="https://a.example",
+            bearer_token=None)
+        with patch.object(slot_coverage, "wait_for_provider_slot",
+                          new=AsyncMock()):
+            return await slot_coverage._get_block(session, provider, 100)
+
+    async def test_classified_failure_reasons(self):
+        import asyncio as _asyncio
+        import json as _json
+
+        block, reason = await self._reason(_FakeSession(
+            _FakeResponse(status=429, headers={"Retry-After": "30"})))
+        self.assertEqual((block, reason), (None, "http_429"))
+
+        block, reason = await self._reason(_FakeSession(
+            _FakeResponse(status=403)))
+        self.assertEqual(reason, "http_403")
+
+        body = _json.dumps(
+            {"error": {"code": -32004, "message": "x"}}).encode()
+        block, reason = await self._reason(_FakeSession(
+            _FakeResponse(body=body)))
+        self.assertEqual(reason, "rpc_-32004")
+
+        body = _json.dumps({"result": None}).encode()
+        block, reason = await self._reason(_FakeSession(
+            _FakeResponse(body=body)))
+        self.assertEqual(reason, "rpc_null_result")
+
+        block, reason = await self._reason(_FakeSession(
+            _FakeResponse(body=b"not json")))
+        self.assertEqual(reason, "shape")
+
+        block, reason = await self._reason(_FakeSession(
+            _FakeResponse(content_length=slot_coverage.MAX_RESPONSE_BYTES + 1)))
+        self.assertEqual(reason, "response_cap")
+
+        block, reason = await self._reason(_FakeSession(
+            exc=_asyncio.TimeoutError()))
+        self.assertEqual(reason, "timeout")
+
+        import aiohttp
+        block, reason = await self._reason(_FakeSession(
+            exc=aiohttp.ClientConnectionError("down")))
+        self.assertEqual(reason, "transport")
+
+        body = _json.dumps({"result": mint_block()}).encode()
+        block, reason = await self._reason(_FakeSession(
+            _FakeResponse(body=body)))
+        self.assertIsNone(reason)
+        self.assertEqual(block["blockhash"], "hash-a")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+# CI retrigger: Android job flaky, no Android changes in this PR.

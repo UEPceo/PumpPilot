@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
@@ -40,6 +41,78 @@ TERMINAL_STATUSES = ("decoded", "no_matching_instruction", "failed_transaction")
 # selection still bounds total work.
 STALE_PENDING_REFRESH_SECONDS = 900
 
+# Fallback block witnesses (2026-12-18): publicnode (A) fails getBlock
+# on old launch slots (12/12 archival) while solana-public (B) serves
+# them, so dual A/B block agreement was unreachable for exactly the
+# mature hot mints that need launch coverage. When exactly one of A/B
+# fails to return a block, one configured external provider (D first,
+# OrbitFlare; then C, Alchemy) may witness the block alongside the
+# survivor. The bar is unchanged: two independent providers must agree
+# on block identity and the full signature set, and backfill/terminal
+# decode proof still requires both A and B raw rows -- the fallback
+# only witnesses the block, it never joins the decode quorum.
+# Consumption bound: fallback is offered only to hot /
+# maturity-reachable rows inside the BATCH_SIZE-per-minute RPC batch,
+# so worst case is BATCH_SIZE getBlock/min on D (~173k/month at batch
+# 4 if every hot slot failed A every cycle), and each attempt is
+# charged against the shared holders monthly cap for that provider
+# kind (collector_holder_provider_usage) before the call, so the
+# free-tier cap -- not this loop -- is the hard ceiling.
+FALLBACK_GETBLOCK_COSTS = {
+    "orbitflare": 1,
+    "alchemy": 40,  # Alchemy getBlock CU
+    "helius": 1,
+    "solanatracker": 1,
+    "ankr": 500,
+}
+
+
+@dataclass(frozen=True)
+class FallbackProvider:
+    provider_id: str
+    http_url: str
+    kind: str | None = None
+    bearer_token: str | None = None
+
+
+def normalize_fallback_providers(items, exclude_ids=()) -> list[FallbackProvider]:
+    """Coerce configured fallback providers, fail-closed per entry.
+
+    Accepts objects with provider_id/http_url (and optional kind /
+    bearer_token) or (provider_id, http_url[, kind[, bearer_token]])
+    tuples as configured_holder_providers returns. Entries colliding
+    with the A/B pair, duplicated, or without an HTTPS URL are
+    dropped: a fallback that is not provably independent of A/B must
+    never witness a block.
+    """
+    excluded = set(exclude_ids)
+    normalized: list[FallbackProvider] = []
+    seen: set[str] = set()
+    for item in items or ():
+        if isinstance(item, (tuple, list)):
+            provider_id = item[0] if len(item) > 0 else None
+            http_url = item[1] if len(item) > 1 else None
+            kind = item[2] if len(item) > 2 else None
+            bearer = item[3] if len(item) > 3 else None
+        else:
+            provider_id = getattr(item, "provider_id", None)
+            http_url = getattr(item, "http_url", None)
+            kind = getattr(item, "kind", None)
+            bearer = getattr(item, "bearer_token", None)
+        if not isinstance(provider_id, str) or not provider_id:
+            continue
+        if not isinstance(http_url, str) or not http_url.startswith("https://"):
+            continue
+        if provider_id in excluded or provider_id in seen:
+            continue
+        seen.add(provider_id)
+        normalized.append(FallbackProvider(
+            provider_id, http_url,
+            kind if isinstance(kind, str) and kind else None,
+            bearer if isinstance(bearer, str) and bearer else None,
+        ))
+    return normalized
+
 # NOTE: the VALUES alias column must not be named "offset" -- OFFSET is
 # a reserved word in PostgreSQL and every selection cycle died with
 # PostgresSyntaxError after migration 108 deployed (2026-12-17: 7/7
@@ -52,6 +125,8 @@ STALE_PENDING_REFRESH_SECONDS = 900
 SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
           CASE WHEN c.candidate_state='awaiting_engine_input'
                THEN 0 ELSE 1 END AS priority,
+          CASE WHEN {maturity_reachable_sql('c', 'l')}
+               THEN TRUE ELSE FALSE END AS maturity_reachable,
           cov.complete, cov.last_seen_at
    FROM paper_candidate_queue c
    JOIN token_launches l ON l.mint=c.mint
@@ -77,16 +152,29 @@ SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
      -- provider) returned block_unavailable every minute and ate
      -- 3 of 4 batch slots. Back off: hot retries at most every
      -- 5 min, the rest every 30 min; completeness proof unchanged.
-     AND NOT (cov.gap_reason='block_unavailable'
-              AND cov.last_seen_at > now() - CASE
+     -- NULL-safe (2026-12-18): NOT(cov.gap_reason=... AND ...) over
+     -- the LEFT JOIN is NULL -- not TRUE -- for every mint without a
+     -- coverage row, so the whole hot set (6/6 slots, no rows) was
+     -- excluded and selection returned 0. COALESCE both sides so a
+     -- missing row means "never attempted", never "backed off".
+     AND NOT (COALESCE(cov.gap_reason, '')='block_unavailable'
+              AND COALESCE(cov.last_seen_at,
+                           now() - interval '100 years')
+                  > now() - CASE
                     WHEN c.candidate_state='awaiting_engine_input'
                     THEN interval '5 minutes'
                     ELSE interval '30 minutes' END)
+   -- Grouped by mint after priority/maturity (2026-12-18): ordering
+   -- by cov.last_seen_at interleaved one slot from each of several
+   -- mints, so no mint ever got all three launch slots inside one
+   -- lease. Score picks the mint, mint+slot keep its three slots
+   -- together in one batch.
    ORDER BY priority,
             (CASE WHEN {maturity_reachable_sql('c', 'l')}
                   THEN 0 ELSE 1 END) ASC,
-            cov.last_seen_at ASC NULLS FIRST,
-            c.preselection_score DESC NULLS LAST
+            c.preselection_score DESC NULLS LAST,
+            c.mint ASC,
+            slot ASC
    LIMIT $2"""
 
 BACKFILL_SQL = """INSERT INTO collector_raw_notifications
@@ -220,7 +308,17 @@ def block_evidence(block: Any, program_ids: set[str],
     }
 
 
-async def _get_block(session: aiohttp.ClientSession, provider, slot: int) -> dict | None:
+async def _get_block(session: aiohttp.ClientSession, provider, slot: int,
+                     caller: str = "slot_coverage") -> tuple[dict | None, str | None]:
+    """Fetch one confirmed block; return (block, failure_reason).
+
+    Exactly one element is non-None. The reason is classified --
+    http_429 / http_<status> / rpc_<code> / timeout / response_cap /
+    transport / shape -- because "block_unavailable" alone could not
+    distinguish archival retention (permanent on that provider) from
+    rate limiting (transient), and the fallback decision and the
+    backoff both depend on which it was.
+    """
     request = {
         "jsonrpc": "2.0",
         "id": 1,
@@ -233,10 +331,17 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int) -> dic
             "rewards": False,
         }],
     }
-    headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
+    bearer = getattr(provider, "bearer_token", None)
+    headers = {"Authorization": f"Bearer {bearer}"} if bearer else None
+
+    def fail(reason: str) -> tuple[None, str]:
+        LOG.info("slot_coverage_rpc_failed provider=%s slot=%s reason=%s",
+                 provider.provider_id, slot, reason)
+        return None, reason
+
     try:
         await wait_for_provider_slot(
-            provider.provider_id, priority="background", caller="slot_coverage",
+            provider.provider_id, priority="background", caller=caller,
         )
         async with session.post(provider.http_url, json=request, headers=headers) as response:
             if response.status != 200:
@@ -244,31 +349,77 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int) -> dic
                     record_provider_rate_limit(
                         provider.provider_id, response.headers.get("Retry-After"),
                     )
-                LOG.info("slot_coverage_rpc_http provider=%s status=%s slot=%s",
-                         provider.provider_id, response.status, slot)
-                return None
+                    return fail("http_429")
+                return fail(f"http_{response.status}")
             if response.content_length is not None and response.content_length > MAX_RESPONSE_BYTES:
-                LOG.info("slot_coverage_response_cap provider=%s slot=%s", provider.provider_id, slot)
-                return None
+                return fail("response_cap")
             chunks: list[bytes] = []
             size = 0
             async for chunk in response.content.iter_chunked(64 * 1024):
                 size += len(chunk)
                 if size > MAX_RESPONSE_BYTES:
-                    LOG.info("slot_coverage_response_cap provider=%s slot=%s", provider.provider_id, slot)
-                    return None
+                    return fail("response_cap")
                 chunks.append(chunk)
+    except asyncio.TimeoutError:
+        return fail("timeout")
+    except aiohttp.ClientError:
+        return fail("transport")
+    try:
         payload = json.loads(b"".join(chunks))
-        if not isinstance(payload, dict) or payload.get("error"):
-            error = payload.get("error") if isinstance(payload, dict) else None
-            if isinstance(error, dict) and error.get("code") == -32005:
-                record_provider_rate_limit(provider.provider_id)
-            return None
-        result = payload.get("result")
-        return result if isinstance(result, dict) else None
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, TypeError):
-        return None
+    except (ValueError, TypeError):
+        return fail("shape")
+    if not isinstance(payload, dict):
+        return fail("shape")
+    error = payload.get("error")
+    if error:
+        code = error.get("code") if isinstance(error, dict) else None
+        if code == -32005:
+            record_provider_rate_limit(provider.provider_id)
+        return fail(f"rpc_{code}" if isinstance(code, int) else "rpc_error")
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        # A null result is the archival answer for a pruned slot on
+        # some providers; it is not a block and not a shape we can
+        # verify, so it stays unavailable with its own reason.
+        return fail("shape" if result is not None else "rpc_null_result")
+    return result, None
 
+
+def _unpack_block_result(value) -> tuple[dict | None, str | None]:
+    """Accept _get_block's (block, reason) tuple (and bare blocks)."""
+    if isinstance(value, tuple) and len(value) == 2:
+        block, reason = value
+        return (block if isinstance(block, dict) else None,
+                reason if isinstance(reason, str) else None)
+    return (value if isinstance(value, dict) else None,
+            None if isinstance(value, dict) else "transport")
+
+
+async def _charge_fallback_budget(pool, provider: FallbackProvider) -> bool:
+    """Charge one fallback getBlock against the holders monthly cap.
+
+    Reuses the holders usage counter (collector_holder_provider_usage)
+    so fallback spend can never hide from the free-tier meter. A kind
+    without a known cost is not charged here; it remains bounded by
+    the per-batch fallback cap and provider pacing. Cap exhausted or
+    a charging error fails closed: no fallback call is made.
+    """
+    cost = FALLBACK_GETBLOCK_COSTS.get(provider.kind or "")
+    if cost is None:
+        return True
+    from .holder_samples import HolderProvider, _charge_holder_budget
+    try:
+        return bool(await _charge_holder_budget(
+            pool,
+            HolderProvider(provider.provider_id, provider.http_url,
+                           provider.kind),
+            {"getBlock": cost},
+        ))
+    except Exception as exc:
+        LOG.warning("slot_coverage_fallback_charge_failed provider=%s "
+                    "error_type=%s", provider.provider_id,
+                    type(exc).__name__)
+        return False
 
 PAIRS_PERSIST_SQL = """INSERT INTO collector_mint_slot_pairs
      (mint, slot, signature, program_id)
@@ -422,21 +573,35 @@ async def recheck_pairs(pool, mint: str, slot: int,
     """
     await _persist_pairs(pool, mint, slot, sorted(pairs))
     await _backfill_pairs(pool, slot, provider_ids, sorted(pairs))
+    # observed_by records who actually witnessed the block (A/B, or
+    # survivor+fallback); a DB-only recheck must not rewrite it to
+    # the A/B decode pair. Preserve the recorded witnesses when the
+    # coverage row carries them.
+    witnesses = list(provider_ids)
+    async with pool.acquire() as conn:
+        recorded = await conn.fetchval(
+            "SELECT observed_by FROM collector_mint_slot_coverage "
+            "WHERE mint=$1 AND slot=$2", mint, slot)
+    if (isinstance(recorded, (list, tuple))
+            and len({str(item) for item in recorded if item}) >= 2):
+        witnesses = [str(item) for item in recorded if item]
     if await _raw_pairs_terminal(pool, pairs, provider_ids,
                                  mint=mint, slot=slot):
-        await _persist_mint_coverage(pool, mint, slot, provider_ids, True, None)
+        await _persist_mint_coverage(pool, mint, slot, witnesses, True, None)
         LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s recheck=db",
                  slot, mint[:8], len(pairs))
         return True
     await _persist_mint_coverage(
-        pool, mint, slot, provider_ids, False,
+        pool, mint, slot, witnesses, False,
         "watched_notifications_not_terminal")
     return False
 
 
 async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
                      slot: int, program_ids: set[str],
-                     mint: str | None = None) -> frozenset[tuple[str, str]] | None:
+                     mint: str | None = None,
+                     fallback_providers=(),
+                     fallback_allowed: bool = True) -> frozenset[tuple[str, str]] | None:
     """Verify one launch slot, optionally scoped to one mint.
 
     Mint-scoped coverage is the reachable proof launch fields need:
@@ -450,23 +615,44 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
     enumerable from the dual-verified block itself, so no mint-touching
     transaction can hide: the negative proof is unchanged.
 
+    Block witnesses vs decode quorum (2026-12-18): the two block
+    witnesses are normally A and B. If exactly one of A/B fails to
+    return a block and fallback is allowed, configured fallback
+    providers (D first, then C) are tried once each, in order, until
+    one returns a block; that block must still agree with the
+    survivor on identity and the full signature set. A returned block
+    that disagrees (or is malformed) ends the attempt -- witnesses
+    are never shopped until one agrees. Backfill and terminal decode
+    proof always require both A and B raw rows, and observed_by
+    records the real witnesses.
+
     Returns the dual-verified pair set when coverage is only waiting
     on decode, so the caller can recheck terminal status DB-only
     (recheck_pairs) instead of re-spending background getBlock grants.
     Returns None when complete or when no pair set was proven.
     """
     provider_ids = [provider.provider_id for provider in providers]
+    fallbacks = normalize_fallback_providers(fallback_providers, provider_ids)
     if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
         raise RuntimeError("slot_coverage_requires_two_independent_providers")
+    fallbacks = normalize_fallback_providers(fallback_providers, provider_ids)
 
-    persist = (
-        (lambda complete, reason: _persist_mint_coverage(
-            pool, mint, slot, provider_ids, complete, reason))
-        if mint is not None else
-        (lambda complete, reason: _persist_coverage(
-            pool, slot, provider_ids, complete, reason))
-    )
-    blocks = await asyncio.gather(*(_get_block(session, provider, slot) for provider in providers))
+    def persist(complete: bool, reason: str | None, witnesses: list[str]):
+        if mint is not None:
+            return _persist_mint_coverage(
+                pool, mint, slot, witnesses, complete, reason)
+        return _persist_coverage(pool, slot, witnesses, complete, reason)
+
+    results = await asyncio.gather(*(
+        _get_block(session, provider, slot) for provider in providers))
+    blocks: list[dict | None] = []
+    reasons: list[str | None] = []
+    for value in results:
+        block, reason = _unpack_block_result(value)
+        blocks.append(block)
+        reasons.append(reason)
+    witnesses = [provider_ids[i] for i, block in enumerate(blocks)
+                 if block is not None]
     # A transport/provider failure is not evidence of a gap in the chain
     # and must not erase a previously verified coverage record (the
     # persist guard never downgrades a complete row). It must still be
@@ -474,38 +660,89 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
     # unavailable slot sorted first (NULLS FIRST) and consumed the
     # batch every cycle while other hot slots starved.
     if any(block is None for block in blocks):
-        LOG.info("slot_coverage_block_unavailable slot=%s mint=%s missing=%s",
-                 slot, (mint or "-")[:8],
-                 ",".join(provider_ids[i] for i, b in enumerate(blocks)
-                          if b is None))
-        await persist(False, "block_unavailable")
-        return None
+        missing = [i for i, block in enumerate(blocks) if block is None]
+        fallback_block = None
+        fallback_id = None
+        fallback_reason = None
+        if len(missing) == 1 and fallback_allowed and fallbacks:
+            for fallback in fallbacks:
+                if not await _charge_fallback_budget(pool, fallback):
+                    fallback_reason = "fallback_budget_exhausted"
+                    LOG.info(
+                        "slot_coverage_fallback_skipped slot=%s mint=%s "
+                        "provider=%s reason=%s", slot, (mint or "-")[:8],
+                        fallback.provider_id, fallback_reason)
+                    continue
+                value = await _get_block(
+                    session, fallback, slot,
+                    caller="slot_coverage_fallback")
+                fallback_block, fallback_reason = _unpack_block_result(value)
+                if fallback_block is not None:
+                    fallback_id = fallback.provider_id
+                    break
+                LOG.info(
+                    "slot_coverage_fallback_failed slot=%s mint=%s "
+                    "provider=%s reason=%s", slot, (mint or "-")[:8],
+                    fallback.provider_id, fallback_reason)
+        if fallback_block is None or fallback_id is None:
+            LOG.info(
+                "slot_coverage_block_unavailable slot=%s mint=%s "
+                "missing=%s reasons=%s fallback_reason=%s",
+                slot, (mint or "-")[:8],
+                ",".join(provider_ids[i] for i in missing),
+                ",".join(f"{provider_ids[i]}:{reasons[i]}" for i in missing),
+                fallback_reason)
+            await persist(False, "block_unavailable", witnesses)
+            return None
+        survivor = 1 - missing[0]
+        blocks[missing[0]] = fallback_block
+        witnesses = [provider_ids[survivor], fallback_id]
+        LOG.info(
+            "slot_coverage_fallback_witness slot=%s mint=%s witnesses=%s "
+            "failed=%s reason=%s", slot, (mint or "-")[:8],
+            ",".join(witnesses), provider_ids[missing[0]],
+            reasons[missing[0]])
     evidence = [block_evidence(block, program_ids, mint) for block in blocks]
     if any(item is None for item in evidence):
-        await persist(False, "block_shape_incomplete")
+        await persist(False, "block_shape_incomplete", witnesses)
         return None
     left, right = evidence
+    # Watched/mint pair sets must agree too: the pair set is the
+    # negative proof, and a witness that omits a mint-touching
+    # watched transaction while matching the signature set would
+    # otherwise hide it from terminal-decode proof.
     if (left["blockhash"] != right["blockhash"]
             or left["parent_slot"] != right["parent_slot"]
-            or left["signatures"] != right["signatures"]):
-        await persist(False, "provider_block_disagreement")
+            or left["signatures"] != right["signatures"]
+            or left["watched_pairs"] != right["watched_pairs"]
+            or left["mint_pairs"] != right["mint_pairs"]):
+        await persist(False, "provider_block_disagreement", witnesses)
         return None
     pairs = sorted(left["mint_pairs"] if mint is not None else left["watched_pairs"])
     if mint is not None:
         await _persist_pairs(pool, mint, slot, pairs)
+    # Backfill/terminal stay on the A/B decode pair even when a
+    # fallback witnessed the block.
     await _backfill_pairs(pool, slot, provider_ids, pairs)
     if not await _raw_pairs_terminal(pool, frozenset(pairs), provider_ids,
                                      mint=mint, slot=slot):
-        await persist(False, "watched_notifications_not_terminal")
+        await persist(False, "watched_notifications_not_terminal", witnesses)
         return frozenset(pairs)
-    await persist(True, None)
-    LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s",
-             slot, (mint or "-")[:8], len(pairs))
+    await persist(True, None, witnesses)
+    LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s witnesses=%s",
+             slot, (mint or "-")[:8], len(pairs), ",".join(witnesses))
     return None
 
+async def run_with_pool(pool, providers: list, registry: dict,
+                        fallback_providers=None) -> None:
+    """Continuously verify a small, recent set of launch slots and their next two slots.
 
-async def run_with_pool(pool, providers: list, registry: dict) -> None:
-    """Continuously verify a small, recent set of launch slots and their next two slots."""
+    fallback_providers: optional external block witnesses (D first,
+    then C; objects or id/url/kind tuples). Offered only to hot or
+    maturity-reachable rows, at most one attempt per provider per
+    slot inside the BATCH_SIZE/min batch, charged to the shared
+    holders cap. Young awaiting rows never spend fallback budget.
+    """
     program_ids = {
         entry["program_id"] for entry in registry.values()
         if isinstance(entry, dict) and isinstance(entry.get("program_id"), str)
@@ -520,15 +757,17 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
     # unchanged: the scheduler still bounds grants (decode:background
     # 4:1, 1.5 s/provider) and the batch is still BATCH_SIZE getBlock
     # per provider per POLL_SECONDS period.
-    connector = aiohttp.TCPConnector(limit=2 * BATCH_SIZE, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=3 * BATCH_SIZE, ttl_dns_cache=300)
     provider_ids = [provider.provider_id for provider in providers]
+    fallbacks = normalize_fallback_providers(fallback_providers, provider_ids)
     # Dual-verified pairs waiting only on decode are persisted
     # (collector_mint_slot_pairs, migration 110): a restart rechecks
     # them DB-only instead of re-spending getBlock grants or losing
     # the pair set while its raw rows sit unclaimed.
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        LOG.info("slot_coverage_started providers=%s batch=%s",
-                 ",".join(provider_ids), BATCH_SIZE)
+        LOG.info("slot_coverage_started providers=%s batch=%s fallbacks=%s",
+                 ",".join(provider_ids), BATCH_SIZE,
+                 ",".join(item.provider_id for item in fallbacks) or "-")
         while True:
             cycle_started = time.monotonic()
             try:
@@ -558,6 +797,10 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
                         cover_slot(
                             pool, session, providers, int(row["slot"]),
                             program_ids, mint=row["mint"],
+                            fallback_providers=fallbacks,
+                            fallback_allowed=(
+                                int(row["priority"]) == 0
+                                or bool(row["maturity_reachable"])),
                         ) for row in rpc_rows
                     ), return_exceptions=True)
                     for row, result in zip(rpc_rows, results):
@@ -571,12 +814,14 @@ async def run_with_pool(pool, providers: list, registry: dict) -> None:
                         # A non-None result is the pair set cover_slot
                         # already persisted; next cycle rechecks it
                         # DB-only via load_persisted_pairs.
-                if rows:
-                    LOG.info(
-                        "slot_coverage_cycle selected=%s rpc=%s "
-                        "rechecked_db=%s completed_db=%s hot=%s",
-                        len(rows), len(rpc_rows), rechecked, completed,
-                        sum(1 for r in rows if int(r["priority"]) == 0))
+                # Logged every cycle, selected=0 included: a silent
+                # empty selection hid the NULL-backoff exclusion of
+                # the whole hot set (2026-12-18).
+                LOG.info(
+                    "slot_coverage_cycle selected=%s rpc=%s "
+                    "rechecked_db=%s completed_db=%s hot=%s",
+                    len(rows), len(rpc_rows), rechecked, completed,
+                    sum(1 for r in rows if int(r["priority"]) == 0))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
