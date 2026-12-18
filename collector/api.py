@@ -2199,7 +2199,9 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                 or not isinstance(reasons, list) or len(reasons) > 32
                 or any(not isinstance(reason, str) or len(reason) > 128 for reason in reasons)):
             raise ValueError("invalid_strategy_decision")
-    except (ValueError, TypeError, KeyError):
+    except (ValueError, TypeError, KeyError) as exc:
+        LOG.info("strategy_observation_rejected mint=%s reason=%s",
+                 str(body.get("mint"))[:10], exc)
         raise web.HTTPBadRequest(text="invalid_internal_strategy_observation")
 
     pool = request.app[POOL_KEY]
