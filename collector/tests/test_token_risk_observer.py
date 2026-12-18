@@ -22,8 +22,9 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         # Freshness is the oldest configured-provider row: MAX hid a
         # stale second provider, and unfiltered legacy-provider rows
         # (helius/chainstack) counted toward the quorum.
-        self.assertIn("MIN(observed_at) AS authority_oldest_at", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("MIN(observed_at) AS oldest_at", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("MAX(observed_at) AS latest_at", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("MIN(latest_at) AS authority_oldest_at", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("MIN(latest_at) AS oldest_at", TOKEN_RISK_CANDIDATE_SQL)
         self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($3::text[])"), 1)
         self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($4::text[])"), 1)
         self.assertIn("r.priority=0 AND", TOKEN_RISK_CANDIDATE_SQL)
