@@ -65,6 +65,38 @@ PRIORITIES = frozenset({DECODE_PRIORITY, EVIDENCE_PRIORITY, BACKGROUND_PRIORITY}
 EVIDENCE_OTHER_GRANTS_BETWEEN = 2
 DEFAULT_PRIORITY = BACKGROUND_PRIORITY
 
+# Alchemy free-tier global gate (operator notice 2026-12-18 13:05 CET:
+# first throughput rate-limit email, ~62k/3M monthly CU, so the limit
+# hit was CU/second, not the monthly cap; no upgrade). Every Alchemy
+# caller in this process -- holders, census, tiebreak getTransaction,
+# witness getSlot, slot-coverage getBlock -- shares ONE canonical
+# state regardless of the id/host spelling it arrived with, paced at
+# most one request per ALCHEMY_MIN_INTERVAL_SECONDS and at most
+# ALCHEMY_MAX_CU_PER_SECOND of declared CU cost: with the dearest
+# known method at 40 CU that is <=8 CU/s sustained, far below the
+# 300 CU/s free ceiling, and no two Alchemy requests can leave in a
+# simultaneous burst. Env pacing may only slow Alchemy further.
+ALCHEMY_PROVIDER_ID = "alchemy"
+ALCHEMY_MIN_INTERVAL_SECONDS = 5.0
+ALCHEMY_MAX_CU_PER_SECOND = 50.0
+ALCHEMY_DEFAULT_CU_COST = 40
+# 429 backoff: exponential per consecutive event, capped; a method
+# that 429s (e.g. census getProgramAccounts) additionally gets its
+# own longer circuit so it is not retried every hot cycle.
+RATE_LIMIT_BACKOFF_CAP_SECONDS = 900.0
+METHOD_COOLDOWN_BASE_SECONDS = 300.0
+METHOD_COOLDOWN_CAP_SECONDS = 3600.0
+RATE_LIMIT_STREAK_RESET_SECONDS = 3600.0
+
+
+def canonical_provider_id(provider_id: str) -> str:
+    """Collapse every Alchemy spelling to the one global gate state."""
+    lowered = provider_id.strip().lower()
+    if lowered == ALCHEMY_PROVIDER_ID or lowered.endswith(".alchemy.com") \
+            or lowered == "alchemy.com":
+        return ALCHEMY_PROVIDER_ID
+    return provider_id
+
 
 @dataclass
 class ProviderRateState:
@@ -97,6 +129,10 @@ class ProviderRateState:
     # the evidence required before anyone lowers pacing. Reset with the
     # other slot counters by the diagnostics snapshot.
     rate_limit_429_events: int = 0
+    consecutive_429_events: int = 0
+    last_429_at: float = 0.0
+    method_cooldown_until: dict = None
+    method_429_events: dict = None
 
     def __post_init__(self):
         if self.waiters is None:
@@ -107,12 +143,17 @@ class ProviderRateState:
             self.evidence_grant_history = deque()
         if self.caller_slot_grants is None:
             self.caller_slot_grants = {}
+        if self.method_cooldown_until is None:
+            self.method_cooldown_until = {}
+        if self.method_429_events is None:
+            self.method_429_events = {}
 
 
 _PROVIDER_RATE_STATES: dict[str, ProviderRateState] = {}
 
 
 def _provider_rate_state(provider_id: str) -> ProviderRateState:
+    provider_id = canonical_provider_id(provider_id)
     state = _PROVIDER_RATE_STATES.get(provider_id)
     if state is None:
         state = ProviderRateState(asyncio.Lock())
@@ -122,11 +163,19 @@ def _provider_rate_state(provider_id: str) -> ProviderRateState:
 
 def provider_id_for_url(url: str) -> str:
     """Resolve configured provider identity; use hostname only for unknown endpoints."""
+    host = (urlparse(url).hostname or "").lower()
+    if host == "alchemy.com" or host.endswith(".alchemy.com"):
+        # Canonical even when the configured URL spelling differs
+        # (trailing slash, rotated key): a hostname-keyed second
+        # state would double the Alchemy rate.
+        return ALCHEMY_PROVIDER_ID
     for suffix in ("A", "B", "C", "D"):
         configured = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
         if configured and configured == url:
-            return os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip() or suffix.lower()
-    return urlparse(url).hostname or "unknown-provider"
+            return canonical_provider_id(
+                os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip()
+                or suffix.lower())
+    return host or "unknown-provider"
 
 
 def _minimum_interval_seconds(provider_id: str) -> float:
@@ -143,6 +192,8 @@ def _minimum_interval_seconds(provider_id: str) -> float:
         raise ValueError("rpc_min_interval_invalid") from exc
     if not 0.05 <= interval <= 60.0:
         raise ValueError("rpc_min_interval_out_of_range")
+    if canonical_provider_id(provider_id) == ALCHEMY_PROVIDER_ID:
+        interval = max(interval, ALCHEMY_MIN_INTERVAL_SECONDS)
     return interval
 
 
@@ -233,6 +284,8 @@ class _SlotWaiter:
     caller: str
     requested_at: float
     future: asyncio.Future
+    cu_cost: int = 0
+    method: str | None = None
 
 
 def _fairest_background(state: ProviderRateState,
@@ -330,6 +383,9 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
                 continue
             state.waiters.remove(waiter)
             interval = _minimum_interval_seconds(provider_id)
+            if canonical_provider_id(provider_id) == ALCHEMY_PROVIDER_ID:
+                cu_cost = waiter.cu_cost or ALCHEMY_DEFAULT_CU_COST
+                interval = max(interval, cu_cost / ALCHEMY_MAX_CU_PER_SECOND)
             granted_at = loop.time()
             state.next_request_at = granted_at + interval
             state.slot_grants += 1
@@ -379,6 +435,7 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
 
 async def wait_for_provider_slot(
     provider_id: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
+    cu_cost: int = 0, method: str | None = None,
 ) -> None:
     if not provider_id:
         raise ValueError("rpc_provider_id_required")
@@ -393,7 +450,8 @@ async def wait_for_provider_slot(
     _decode_background_ratio()
     state = _provider_rate_state(provider_id)
     loop = asyncio.get_running_loop()
-    waiter = _SlotWaiter(priority, caller, loop.time(), loop.create_future())
+    waiter = _SlotWaiter(priority, caller, loop.time(), loop.create_future(),
+                         cu_cost=max(0, int(cu_cost or 0)), method=method)
     state.waiters.append(waiter)
     state.decode_waiters = sum(
         item.priority == DECODE_PRIORITY for item in state.waiters
@@ -413,33 +471,81 @@ async def wait_for_provider_slot(
         raise
 
 
-def record_provider_rate_limit(provider_id: str, retry_after: str | None = None) -> float:
+def record_provider_rate_limit(
+    provider_id: str, retry_after: str | None = None,
+    method: str | None = None,
+) -> float:
+    """Record a 429: shared exponential cooldown plus a method circuit.
+
+    Consecutive 429s double the shared cooldown (60 s base by
+    default, capped at 900 s); the streak resets after an hour
+    without one. When the method is named it also gets its own
+    circuit (300 s doubling to 3600 s) so a method the free tier
+    rejects is not retried every cycle while other methods recover
+    sooner. Retry-After is honoured as a floor, never a reduction.
+    """
     if not provider_id:
         raise ValueError("rpc_provider_id_required")
-    delay = _429_cooldown_seconds()
+    base = _429_cooldown_seconds()
+    state = _provider_rate_state(provider_id)
+    now = asyncio.get_running_loop().time()
+    if now - state.last_429_at > RATE_LIMIT_STREAK_RESET_SECONDS:
+        state.consecutive_429_events = 0
+    state.consecutive_429_events += 1
+    state.last_429_at = now
+    delay = min(
+        RATE_LIMIT_BACKOFF_CAP_SECONDS,
+        base * (2 ** (state.consecutive_429_events - 1)),
+    )
     if retry_after:
         try:
-            delay = max(delay, min(300.0, float(retry_after)))
+            delay = max(delay, min(3600.0, float(retry_after)))
         except (TypeError, ValueError):
             pass
-    state = _provider_rate_state(provider_id)
     state.rate_limit_429_events += 1
-    state.cooldown_until = max(
-        state.cooldown_until, asyncio.get_running_loop().time() + delay,
-    )
+    state.cooldown_until = max(state.cooldown_until, now + delay)
+    if method:
+        events = state.method_429_events.get(method, 0) + 1
+        state.method_429_events[method] = events
+        method_delay = min(
+            METHOD_COOLDOWN_CAP_SECONDS,
+            METHOD_COOLDOWN_BASE_SECONDS * (2 ** (events - 1)),
+        )
+        state.method_cooldown_until[method] = max(
+            state.method_cooldown_until.get(method, 0.0), now + method_delay)
     return delay
+
+
+def provider_method_cooldown_remaining(
+    provider_id: str, method: str,
+) -> float:
+    """Seconds left on a method's 429 circuit (0 when it may be called)."""
+    state = _PROVIDER_RATE_STATES.get(canonical_provider_id(provider_id))
+    if state is None:
+        return 0.0
+    return max(
+        0.0,
+        state.method_cooldown_until.get(method, 0.0)
+        - asyncio.get_running_loop().time(),
+    )
 
 
 async def wait_for_rpc_url(
     url: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
+    cu_cost: int = 0, method: str | None = None,
 ) -> str:
     provider_id = provider_id_for_url(url)
-    await wait_for_provider_slot(provider_id, priority=priority, caller=caller)
+    await wait_for_provider_slot(
+        provider_id, priority=priority, caller=caller,
+        cu_cost=cu_cost, method=method)
     return provider_id
 
 
-def record_rpc_rate_limit(url: str, retry_after: str | None = None) -> float:
-    return record_provider_rate_limit(provider_id_for_url(url), retry_after)
+def record_rpc_rate_limit(
+    url: str, retry_after: str | None = None, method: str | None = None,
+) -> float:
+    return record_provider_rate_limit(
+        provider_id_for_url(url), retry_after, method=method)
 
 
 def reset_provider_rate_limits_for_tests() -> None:

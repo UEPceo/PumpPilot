@@ -12,6 +12,21 @@ from collector.holder_samples import (
 from collector.mint_authorities import TOKEN_PROGRAM, TOKEN_2022_PROGRAM, _safe_failure_reason as mint_failure_reason
 
 
+# The production Alchemy gate floors pacing at 5 s; tests patch the
+# constant (never env, which cannot lower it) to stay fast.
+_ALCHEMY_PACING_PATCH = None
+
+
+def setUpModule():
+    global _ALCHEMY_PACING_PATCH
+    _ALCHEMY_PACING_PATCH = patch(
+        "collector.rpc_rate_limit.ALCHEMY_MIN_INTERVAL_SECONDS", 0.05)
+    _ALCHEMY_PACING_PATCH.start()
+
+
+def tearDownModule():
+    _ALCHEMY_PACING_PATCH.stop()
+
 class HolderSampleParserTests(unittest.TestCase):
     def setUp(self):
         self.mint_raw = bytes([7]) + bytes(31)
@@ -147,7 +162,7 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(HolderSampleError, "holder_provider_http_429"):
                 await _rpc(session=Session(), provider=provider, method="getMultipleAccounts",
                            params=[["acct"], {"encoding": "base64"}])
-        global_limit.assert_called_once_with("solana-public", "7")
+        global_limit.assert_called_once_with("solana-public", "7", method="getMultipleAccounts")
         self.assertNotIn("solana-public", _HOLDER_PROVIDER_FORBIDDEN_UNTIL)
 
     async def test_holder_provider_cooldown_expires_and_success_resets_failure_count(self):
