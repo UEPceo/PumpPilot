@@ -2163,9 +2163,15 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                 or observed_at_ms <= 0 or not isinstance(decision, dict)
                 or not isinstance(evidence, dict)):
             raise ValueError("invalid_strategy_observation_types")
+        evidence_bytes = len(json.dumps(
+            evidence, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
         if contains_sensitive_key(evidence):
+            LOG.info("strategy_observation_rejected mint=%s reason=sensitive bytes=%s",
+                     str(mint)[:10], evidence_bytes)
             raise ValueError("sensitive_evidence_field_rejected")
-        if len(json.dumps(evidence, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) > 48 * 1024:
+        if evidence_bytes > 48 * 1024:
+            LOG.info("strategy_observation_rejected mint=%s reason=too_large bytes=%s",
+                     str(mint)[:10], evidence_bytes)
             raise ValueError("strategy_observation_evidence_too_large")
         expected = {"action", "score", "research_mode", "stages_passed", "stages_total", "reasons"}
         # "calibration_mode" is optional: older daemons do not send it, and
