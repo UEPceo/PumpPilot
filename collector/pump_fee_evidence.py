@@ -59,7 +59,8 @@ def _validate_rpc_pair(rpc_a: str, rpc_b: str) -> None:
         raise PumpFeeEvidenceError("independent_rpc_hosts_required")
 
 
-async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_prefix: str):
+async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_prefix: str,
+                         *, priority: str = "background", caller: str = "pump_fee_evidence"):
     """Bounded retry for transient 5xx; 429 defers to shared cooldown.
 
     Retrying a 429 inline would spend another scarce background slot and
@@ -70,7 +71,7 @@ async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_pre
     last_status = None
     for attempt in range(3):
         try:
-            await wait_for_rpc_url(url, priority="background", caller="pump_fee_evidence")
+            await wait_for_rpc_url(url, priority=priority, caller=caller)
             async with session.post(url, headers=headers, json=body) as response:
                 if response.status == 200:
                     return await response.json(content_type=None)
@@ -97,15 +98,19 @@ async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_pre
 
 
 async def _rpc_account(
-    session: aiohttp.ClientSession, url: str, bearer: str, address: str
+    session: aiohttp.ClientSession, url: str, bearer: str, address: str,
+    *, priority: str = "background", min_context_slot: int | None = None,
 ) -> RpcAccountEvidence:
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+    config = {"encoding": "base64", "commitment": "confirmed"}
+    if min_context_slot is not None:
+        config["minContextSlot"] = min_context_slot
     try:
         payload = await _post_rpc_json(
             session, url, headers,
             {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
-             "params": [address, {"encoding": "base64", "commitment": "confirmed"}]},
-            "rpc",
+             "params": [address, config]},
+            "rpc", priority=priority,
         )
     except PumpFeeEvidenceError:
         raise
@@ -119,6 +124,8 @@ async def _rpc_account(
     slot = context.get("slot") if isinstance(context, dict) else None
     if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
         raise PumpFeeEvidenceError("rpc_account_slot_invalid")
+    if min_context_slot is not None and slot < min_context_slot:
+        raise PumpFeeEvidenceError("rpc_account_context_behind_minimum")
     if not isinstance(value, dict):
         raise PumpFeeEvidenceError("rpc_account_missing")
     owner, data = value.get("owner"), value.get("data")
@@ -136,6 +143,7 @@ async def _rpc_account(
 async def _rpc_multiple_accounts(
     session: aiohttp.ClientSession, url: str, bearer: str,
     addresses: list[str], min_context_slot: int | None = None,
+    *, priority: str = "background",
 ) -> list[RpcAccountEvidence]:
     """Fetch a bounded account set at one provider context slot."""
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
@@ -147,7 +155,7 @@ async def _rpc_multiple_accounts(
             session, url, headers,
             {"jsonrpc": "2.0", "id": 1, "method": "getMultipleAccounts",
              "params": [addresses, config]},
-            "rpc_multiple_accounts",
+            "rpc_multiple_accounts", priority=priority,
         )
     except PumpFeeEvidenceError:
         raise
@@ -182,12 +190,34 @@ async def _rpc_multiple_accounts(
     return rows
 
 
+async def _aligned_reread(awaitable, gap_reason: str):
+    """One slot-aligned re-read; a provider still answering behind
+    minContextSlot is the canonical slot gap, not a new failure class
+    callers would have to learn. Transport/429 reasons pass through."""
+    try:
+        return await awaitable
+    except PumpFeeEvidenceError as exc:
+        if "context_behind_minimum" in str(exc):
+            raise PumpFeeEvidenceError(gap_reason) from None
+        raise
+
+
 async def fetch_dual_rpc_account_batch(
     session: aiohttp.ClientSession, *, addresses: list[str], rpc_a: str, rpc_b: str,
     bearer_a: str = "", bearer_b: str = "", min_context_slot: int | None = None,
-    max_slot_gap: int = 2,
+    max_slot_gap: int = 2, priority: str = "background",
 ) -> dict[str, tuple[RpcAccountEvidence, RpcAccountEvidence]]:
-    """Fetch one account batch from each independent RPC and require byte-identical quorum."""
+    """Fetch one account batch from each independent RPC and require byte-identical quorum.
+
+    Slot-gap alignment (2026-12-18): independent per-provider queues
+    granted the two sides minutes apart, so PumpSwap batches failed
+    slot_gap 100% while states agreed. Hot callers pass
+    priority="evidence"; if the gap still exceeds the unchanged
+    max_slot_gap, the lagging side is re-read once with
+    minContextSlot=<leading slot> (one extra grant on one provider,
+    same pacing ceiling) and byte identity + gap are re-judged. A
+    state conflict is never retried into agreement.
+    """
     _validate_rpc_pair(rpc_a, rpc_b)
     if (not isinstance(addresses, list) or not addresses or len(addresses) > 100
             or any(not isinstance(address, str) or not address for address in addresses)
@@ -199,9 +229,32 @@ async def fetch_dual_rpc_account_batch(
             ))):
         raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
     rows_a, rows_b = await asyncio.gather(
-        _rpc_multiple_accounts(session, rpc_a, bearer_a, addresses, min_context_slot),
-        _rpc_multiple_accounts(session, rpc_b, bearer_b, addresses, min_context_slot),
+        _rpc_multiple_accounts(session, rpc_a, bearer_a, addresses,
+                               min_context_slot, priority=priority),
+        _rpc_multiple_accounts(session, rpc_b, bearer_b, addresses,
+                               min_context_slot, priority=priority),
     )
+    if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
+        # Only a pure timing gap with identical state earns the
+        # aligned re-read; disagreement fails closed immediately.
+        identical = all(
+            account_a.owner == account_b.owner
+            and account_a.data == account_b.data
+            for account_a, account_b in zip(rows_a, rows_b))
+        if not identical:
+            raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
+        if rows_a[0].slot <= rows_b[0].slot:
+            rows_a = await _aligned_reread(
+                _rpc_multiple_accounts(
+                    session, rpc_a, bearer_a, addresses, rows_b[0].slot,
+                    priority=priority),
+                "rpc_account_batch_provider_slot_gap")
+        else:
+            rows_b = await _aligned_reread(
+                _rpc_multiple_accounts(
+                    session, rpc_b, bearer_b, addresses, rows_a[0].slot,
+                    priority=priority),
+                "rpc_account_batch_provider_slot_gap")
     if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
         raise PumpFeeEvidenceError("rpc_account_batch_provider_slot_gap")
     result = {}
@@ -221,18 +274,31 @@ async def fetch_dual_rpc_fee_evidence(
     rpc_b: str,
     bearer_a: str = "",
     bearer_b: str = "",
-    max_slot_gap: int = 2,
+    max_slot_gap: int = 2, priority: str = "background",
 ) -> DualRpcFeeEvidence:
     """Fetch one account independently twice, require byte-identical data and owners."""
     _validate_rpc_pair(rpc_a, rpc_b)
     if not isinstance(address, str) or not address or max_slot_gap < 0:
         raise PumpFeeEvidenceError("fee_account_request_invalid")
     a, b = await asyncio.gather(
-        _rpc_account(session, rpc_a, bearer_a, address),
-        _rpc_account(session, rpc_b, bearer_b, address),
+        _rpc_account(session, rpc_a, bearer_a, address, priority=priority),
+        _rpc_account(session, rpc_b, bearer_b, address, priority=priority),
     )
     if a.owner != b.owner or a.data != b.data:
         raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
+    if abs(a.slot - b.slot) > max_slot_gap:
+        if a.slot <= b.slot:
+            a = await _aligned_reread(
+                _rpc_account(session, rpc_a, bearer_a, address,
+                             priority=priority, min_context_slot=b.slot),
+                "fee_account_provider_slot_gap")
+        else:
+            b = await _aligned_reread(
+                _rpc_account(session, rpc_b, bearer_b, address,
+                             priority=priority, min_context_slot=a.slot),
+                "fee_account_provider_slot_gap")
+        if a.owner != b.owner or a.data != b.data:
+            raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
     if abs(a.slot - b.slot) > max_slot_gap:
         raise PumpFeeEvidenceError("fee_account_provider_slot_gap")
     expected = {
@@ -284,7 +350,7 @@ def derive_pump_fee_account_addresses(mint: str) -> dict[str, str]:
 
 async def fetch_dual_rpc_epoch(
     session: aiohttp.ClientSession, *, rpc_a: str, rpc_b: str,
-    bearer_a: str = "", bearer_b: str = "",
+    bearer_a: str = "", bearer_b: str = "", priority: str = "background",
 ) -> int:
     """Require both providers to report the same current Solana epoch."""
     _validate_rpc_pair(rpc_a, rpc_b)
@@ -295,7 +361,7 @@ async def fetch_dual_rpc_epoch(
             payload = await _post_rpc_json(
                 session, url, headers,
                 {"jsonrpc": "2.0", "id": 1, "method": "getEpochInfo", "params": []},
-                "rpc_epoch",
+                "rpc_epoch", priority=priority,
             )
         except PumpFeeEvidenceError:
             raise
@@ -316,15 +382,29 @@ async def fetch_dual_rpc_epoch(
 async def fetch_dual_rpc_mint_fee_evidence(
     session: aiohttp.ClientSession, *, mint: str, rpc_a: str, rpc_b: str,
     bearer_a: str = "", bearer_b: str = "", max_slot_gap: int = 2,
+    priority: str = "background",
 ) -> tuple[str, DualRpcFeeEvidence | None]:
     """Verify mint owner/data on both RPCs; decode Token-2022 transfer fees when present."""
     _validate_rpc_pair(rpc_a, rpc_b)
     a, b = await asyncio.gather(
-        _rpc_account(session, rpc_a, bearer_a, mint),
-        _rpc_account(session, rpc_b, bearer_b, mint),
+        _rpc_account(session, rpc_a, bearer_a, mint, priority=priority),
+        _rpc_account(session, rpc_b, bearer_b, mint, priority=priority),
     )
     if a.owner != b.owner or a.data != b.data:
         raise PumpFeeEvidenceError("mint_provider_state_conflict")
+    if abs(a.slot - b.slot) > max_slot_gap:
+        if a.slot <= b.slot:
+            a = await _aligned_reread(
+                _rpc_account(session, rpc_a, bearer_a, mint,
+                             priority=priority, min_context_slot=b.slot),
+                "mint_provider_slot_gap")
+        else:
+            b = await _aligned_reread(
+                _rpc_account(session, rpc_b, bearer_b, mint,
+                             priority=priority, min_context_slot=a.slot),
+                "mint_provider_slot_gap")
+        if a.owner != b.owner or a.data != b.data:
+            raise PumpFeeEvidenceError("mint_provider_state_conflict")
     if abs(a.slot - b.slot) > max_slot_gap:
         raise PumpFeeEvidenceError("mint_provider_slot_gap")
     if a.owner == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA":

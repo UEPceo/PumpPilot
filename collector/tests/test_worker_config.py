@@ -800,7 +800,9 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.decoder_version IS DISTINCT FROM $3", pool.connection.query)
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
         self.assertNotIn("row_number() OVER", pool.connection.query)
-        self.assertNotIn("collector_decoded_event_sources", pool.connection.query)
+        # Hot-activity pair completion reads decoded sources by
+        # signature (bounded, inside the decode share).
+        self.assertIn("collector_decoded_event_sources", pool.connection.query)
         # Two-phase claim: phase 1 is the pair-exact coverage claim
         # (bounded 12, no 900 s max-age), phase 2 the general claim
         # with no slot-only coverage EXISTS competing with strangers.
@@ -816,8 +818,11 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
                       coverage_query)
         self.assertNotIn("received_at >= now()", coverage_query)
         self.assertIn("r.decode_attempts < 20", coverage_query)
-        # Half-decoded first, then provider, then oldest received.
-        self.assertLess(coverage_query.index("ORDER BY CASE WHEN EXISTS"),
+        # Hot/mature/mint/slot first, then sibling-terminal, then
+        # provider/received inside the mint/slot.
+        self.assertLess(coverage_query.index("ORDER BY best.hot_tier"),
+                        coverage_query.index("best.pair_slot"))
+        self.assertLess(coverage_query.index("best.pair_slot"),
                         coverage_query.index("r.provider_id, r.received_at ASC"))
         query = pool.connection.query
         self.assertNotIn("collector_mint_slot_coverage", query)

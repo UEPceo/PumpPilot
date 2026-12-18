@@ -26,6 +26,7 @@ from .jupiter_gateway import (
     PRIORITY_BACKGROUND, PRIORITY_ENTRY, PRIORITY_ROUTE,
     JupiterGateway, JupiterGatewayError, JupiterRateLimited,
 )
+from .candidate_discovery import activity_buys_m5_sql, maturity_reachable_sql
 from .mint_authorities import (
     TOKEN_PROGRAM, fresh_authority_from_store, observe_mint_with_quorum,
 )
@@ -84,6 +85,41 @@ def next_quote_poll_delay(batch_count: int, batch_limit: int, poll_seconds: int,
     if rate_limited or cycle_failed or batch_count < batch_limit:
         return poll_seconds
     return min(poll_seconds, 15)
+
+
+def next_quote_cycle_period(batch_count: int, batch_limit: int,
+                            poll_seconds: int, *, hot_seen: bool = False,
+                            hot_failed: bool = False,
+                            cycle_failed: bool = False,
+                            rate_limited: bool = False) -> int:
+    """Period (cycle start to cycle start) for the next quote cycle.
+
+    Hot mints retry on their 15 s durable backoff even after a
+    failure: the old rule slept the full poll interval after any hot
+    failure, so one transient error excluded the hot set for 60 s+
+    of its lease although its backoff had already expired. A 429
+    still keeps the configured cooldown for everyone, and without
+    hot rows the previous pacing is unchanged. Gateway pacing and
+    per-mint backoffs bound the actual request rate either way.
+    """
+    if rate_limited:
+        return poll_seconds
+    if hot_seen:
+        return min(poll_seconds, 15)
+    return next_quote_poll_delay(
+        batch_count, batch_limit, poll_seconds,
+        cycle_failed=cycle_failed or hot_failed)
+
+
+def quote_cycle_sleep_seconds(period_seconds: float,
+                              elapsed_seconds: float) -> float:
+    """Anchor the period at cycle start, like slot coverage.
+
+    Sleeping the full period after processing made the effective
+    hot refresh period processing+15 s, ageing route quotes past
+    the adapter bound while the loop believed it polled at 15 s.
+    """
+    return max(0.0, period_seconds - max(0.0, elapsed_seconds))
 
 
 class JupiterQuoteError(ValueError):
@@ -546,14 +582,18 @@ async def record_jupiter_quote_poll_result(
         )
 
 
-# Hot tier first, then eligible-complete awaiting (the intersection
-# the router can promote), then other awaiting; oldest-due-first by
-# last quote age within a tier: score-first ordering kept re-quoting
-# the top-scored mint while the rest of the hot set aged past the
-# adapter bound, so the set was never fresh at once. Mints with no
-# quote yet are the most overdue. The 30 s NOT EXISTS guard, the
-# durable failure backoff and request pacing/budgets are unchanged.
-QUOTE_CANDIDATE_SQL = """SELECT COALESCE(l.mint,c.mint) AS mint,
+# Hot tier first, then maturity-reachable complete awaiting (the
+# intersection the router can promote and validate inside a lease),
+# maturity-reachable partial awaiting, complete young awaiting, then
+# other awaiting: tiering on completeness alone spent keyless turns
+# on young complete mints that cannot reach 35 candles while mature
+# partials waited (2026-12-18). Oldest-due-first by last quote age
+# within a tier, proven activity as tiebreak: score-first ordering
+# kept re-quoting the top-scored mint while the rest of the hot set
+# aged past the adapter bound, so the set was never fresh at once.
+# Mints with no quote yet are the most overdue. The 30 s NOT EXISTS
+# guard, the durable failure backoff and pacing/budgets unchanged.
+QUOTE_CANDIDATE_SQL = f"""SELECT COALESCE(l.mint,c.mint) AS mint,
           c.candidate_state AS candidate_state FROM paper_candidate_queue c
    LEFT JOIN token_launches l ON l.mint=c.mint
    LEFT JOIN collector_jupiter_quote_poll_state ps ON ps.mint=c.mint
@@ -576,12 +616,20 @@ QUOTE_CANDIDATE_SQL = """SELECT COALESCE(l.mint,c.mint) AS mint,
                  WHEN c.candidate_state='awaiting_evidence'
                       AND l.completeness='complete'
                       AND l.created_slot IS NOT NULL
-                      AND l.created_at IS NOT NULL THEN 1
-                 WHEN c.candidate_state='awaiting_evidence' THEN 2
-                 ELSE 3 END,
+                      AND l.created_at IS NOT NULL
+                      AND {maturity_reachable_sql('c', 'l')} THEN 1
+                 WHEN c.candidate_state='awaiting_evidence'
+                      AND {maturity_reachable_sql('c', 'l')} THEN 2
+                 WHEN c.candidate_state='awaiting_evidence'
+                      AND l.completeness='complete'
+                      AND l.created_slot IS NOT NULL
+                      AND l.created_at IS NOT NULL THEN 3
+                 WHEN c.candidate_state='awaiting_evidence' THEN 4
+                 ELSE 5 END,
             latest_quote.latest_quote_at ASC NULLS FIRST,
+            {activity_buys_m5_sql('c')} DESC NULLS LAST,
             c.preselection_score DESC NULLS LAST,
-            c.last_seen_at DESC LIMIT $1"""
+            c.last_seen_at DESC,c.mint ASC LIMIT $1"""
 
 
 async def quote_loop(pool: asyncpg.Pool, providers) -> None:
@@ -634,7 +682,9 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                         authority = await fresh_authority_from_store(
                             pool, mint, [p.provider_id for p in providers])
                         if authority is None and is_hot:
-                            authority = await observe_mint_with_quorum(pool, session, providers, mint)
+                            authority = await observe_mint_with_quorum(
+                                pool, session, providers, mint,
+                                priority="evidence")
                         elif authority is None:
                             # Background mints never spend RPC quorum
                             # here; partial authority still yields a
@@ -724,20 +774,20 @@ async def quote_loop(pool: asyncpg.Pool, providers) -> None:
                 cycle_failed = True
                 LOG.warning("jupiter_route_quote_cycle_failed error=%s", type(exc).__name__)
             cycle_ms = (time.monotonic() - cycle_started) * 1000
-            # The next hot refresh must not wait out a background
-            # failure: delay is decided by hot success (15 s) unless
-            # rate-limited. Without hot rows keep the old pacing.
-            if hot_seen and not hot_failed and not cycle_rate_limited:
-                next_delay = min(POLL_SECONDS, 15)
-            else:
-                next_delay = next_quote_poll_delay(
-                    len(rows), BATCH_LIMIT, POLL_SECONDS,
-                    rate_limited=cycle_rate_limited,
-                    cycle_failed=cycle_failed or hot_failed,
-                )
+            # Hot period is 15 s from cycle start, success or
+            # transient failure (durable per-mint backoff is also
+            # 15 s hot); only a 429 keeps the full cooldown.
+            # Without hot rows keep the old pacing.
+            next_period = next_quote_cycle_period(
+                len(rows), BATCH_LIMIT, POLL_SECONDS,
+                hot_seen=bool(hot_seen), hot_failed=hot_failed,
+                cycle_failed=cycle_failed,
+                rate_limited=cycle_rate_limited)
+            next_delay = quote_cycle_sleep_seconds(
+                next_period, time.monotonic() - cycle_started)
             LOG.info(
                 "jupiter_route_quote_cycle batch=%s batch_limit=%s rate_limited=%s "
-                "duration_ms=%.1f next_poll_seconds=%s",
+                "duration_ms=%.1f next_poll_seconds=%.1f",
                 len(rows), BATCH_LIMIT, cycle_rate_limited, cycle_ms, next_delay,
             )
             await asyncio.sleep(next_delay)

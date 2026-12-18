@@ -24,7 +24,7 @@ from solders.pubkey import Pubkey
 from .pump_fee_quote_integration import (
     fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
 )
-from .candidate_discovery import maturity_reachable_sql
+from .candidate_discovery import activity_buys_m5_sql, maturity_reachable_sql
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 from .pumpswap_quotes import BASE_FEE_LAMPORTS_PER_SIGNATURE
 
@@ -329,14 +329,19 @@ def curve_authorization_failure(status: int) -> str | None:
     return None
 
 
-async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str, bearer: str, mint: str) -> CurveState:
+async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str, bearer: str, mint: str,
+                     *, priority: str = "background",
+                     min_context_slot: int | None = None) -> CurveState:
     address = derive_bonding_curve(mint)
+    config = {"encoding": "base64", "commitment": "confirmed"}
+    if min_context_slot is not None:
+        config["minContextSlot"] = min_context_slot
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
-        "params": [address, {"encoding": "base64", "commitment": "confirmed"}],
+        "params": [address, config],
     }
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
-    await wait_for_provider_slot(provider_id, priority="background", caller="curve_quotes")
+    await wait_for_provider_slot(provider_id, priority=priority, caller="curve_quotes")
     async with session.post(url, json=request, headers=headers) as response:
         forbidden = curve_authorization_failure(response.status)
         if forbidden is not None:
@@ -362,28 +367,16 @@ async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str,
     value = result.get("value")
     if not isinstance(context.get("slot"), int) or not isinstance(value, dict):
         raise ValueError("pump_curve_rpc_account_missing")
+    if min_context_slot is not None and context["slot"] < min_context_slot:
+        raise ValueError("pump_curve_rpc_context_behind_minimum")
     data = value.get("data")
     if not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
         raise ValueError("pump_curve_rpc_encoding_invalid")
     return decode_curve_account(mint, address, context["slot"], value.get("owner", ""), data[0])
 
 
-async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> CurveState:
-    configs = []
-    for suffix in ("A", "B"):
-        url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
-        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
-        if not url.startswith("https://"):
-            raise RuntimeError("two_https_solana_rpc_providers_required")
-        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip() or suffix.lower()
-        configs.append((provider_id, url, bearer))
-    if configs[0][1] == configs[1][1]:
-        raise RuntimeError("independent_solana_rpc_providers_required")
-    a, b = await asyncio.gather(
-        _rpc_curve(session, *configs[0], mint),
-        _rpc_curve(session, *configs[1], mint),
-    )
-    same_state = (
+def _same_curve_state(a: CurveState, b: CurveState) -> bool:
+    return (
         a.mint == b.mint and a.address == b.address
         and a.virtual_token_reserves == b.virtual_token_reserves
         and a.virtual_quote_reserves == b.virtual_quote_reserves
@@ -395,7 +388,44 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str) -> Curve
         and a.created_at_slot == b.created_at_slot
         and a.tax_exempt_creator == b.tax_exempt_creator
     )
-    if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP or not same_state:
+
+
+async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str,
+                             *, priority: str = "background") -> CurveState:
+    """Dual curve state; one slot-aligned retry on pure timing gaps.
+
+    Independent background queues granted the two sides minutes apart
+    (quorum_conflict 100% on hot mints, 2026-12-18). Hot callers pass
+    priority="evidence"; if states agree but slots still disperse past
+    the unchanged 32-slot bar, the lagging side is re-read once with
+    minContextSlot=<leading slot>. State disagreement never retries.
+    """
+    configs = []
+    for suffix in ("A", "B"):
+        url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+        if not url.startswith("https://"):
+            raise RuntimeError("two_https_solana_rpc_providers_required")
+        provider_id = os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip() or suffix.lower()
+        configs.append((provider_id, url, bearer))
+    if configs[0][1] == configs[1][1]:
+        raise RuntimeError("independent_solana_rpc_providers_required")
+    a, b = await asyncio.gather(
+        _rpc_curve(session, *configs[0], mint, priority=priority),
+        _rpc_curve(session, *configs[1], mint, priority=priority),
+    )
+    if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP \
+            and _same_curve_state(a, b):
+        if a.slot <= b.slot:
+            a = await _rpc_curve(session, *configs[0], mint,
+                                 priority=priority,
+                                 min_context_slot=b.slot)
+        else:
+            b = await _rpc_curve(session, *configs[1], mint,
+                                 priority=priority,
+                                 min_context_slot=a.slot)
+    if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP \
+            or not _same_curve_state(a, b):
         raise RuntimeError("pump_curve_provider_quorum_conflict")
     # Keep the older of the two context slots as the conservative observation slot.
     older = a if a.slot <= b.slot else b
@@ -549,7 +579,8 @@ def validate_quote_size_config() -> None:
         raise RuntimeError("PUMPFUN_CURVE_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
 
 
-async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str) -> str:
+async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
+                             *, hot: bool = False) -> str:
     """Fetch and persist one quorum curve/PumpSwap quote; return outcome code.
 
     Shared by the background quote loop and the decision-boundary
@@ -560,9 +591,15 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     persist nothing new (fail-closed); CancelledError propagates.
     """
     outcome = "ok"
+    # Hot evidence jumps the decode queue (share-bounded in the
+    # limiter) so the dual pair samples inside the quorum window;
+    # background mints keep the background class and its budget.
+    priority = "evidence" if hot else "background"
+    graduated = False
     try:
-        state = await fetch_quorum_curve(session, mint)
+        state = await fetch_quorum_curve(session, mint, priority=priority)
         if state.complete:
+            graduated = True
             from .pumpswap_quotes import (
                 ATA_RENT_EXEMPT_LAMPORTS, PumpSwapVaultIdentityError,
                 fetch_pumpswap_snapshot, quote_pumpswap_round_trip,
@@ -576,7 +613,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             try:
                 snapshot = await fetch_pumpswap_snapshot(
                     session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
-                    bearer_a=bearer_a, bearer_b=bearer_b,
+                    bearer_a=bearer_a, bearer_b=bearer_b, priority=priority,
                 )
             except PumpSwapVaultIdentityError as identity_exc:
                 # Special-fee/unproven pool: still non-quotable
@@ -604,6 +641,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                         snapshot.pool.quote_vault,
                     ],
                     reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
+                    priority=priority,
                 )
             except Exception as priority_exc:
                 priority_error = _safe_fee_error_code(priority_exc)
@@ -643,7 +681,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             fee_error = None
             try:
                 fee_evidence = await fetch_bonding_curve_fee_schedule(
-                    session, curve_state=state,
+                    session, curve_state=state, priority=priority,
                 )
             except Exception as fee_exc:
                 fee_error = _safe_fee_error_code(fee_exc)
@@ -673,7 +711,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                     session, rpc_a=rpc_a, rpc_b=rpc_b,
                     bearer_a=bearer_a, bearer_b=bearer_b,
                     writable_accounts=[state.address],
-                    reference_slot=state.slot,
+                    reference_slot=state.slot, priority=priority,
                 )
             except Exception as priority_exc:
                 if fee_evidence is not None:
@@ -696,6 +734,20 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             "pump_curve_quote_unavailable mint=%s reason=%s",
             mint[:10], outcome,
         )
+    if graduated:
+        # Shared real-venue poll state: this producer just spent the
+        # PumpSwap attempt, so the PumpSwap loop must see the same
+        # due/backoff instead of re-spending grants on the same mint
+        # in the same window (double producer, 2026-12-18). The
+        # caller still records the curve state as before.
+        try:
+            from .pumpswap_quotes import record_pumpswap_quote_poll_result
+            await record_pumpswap_quote_poll_result(
+                pool, mint, outcome, hot=hot)
+        except Exception:
+            LOG.warning(
+                "pumpswap_poll_state_cross_record_failed mint=%s",
+                mint[:10])
     return outcome
 
 
@@ -733,6 +785,11 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
                    AND l.created_at IS NOT NULL THEN 3
               WHEN c.candidate_state='awaiting_evidence' THEN 4
               ELSE 5 END,
+            -- Proven activity inside the tier (shared liquid-pair
+            -- buys_m5): quoting a dead mature mint ahead of a live
+            -- one wastes the batch; unknown activity ranks last in
+            -- tier but is never excluded.
+            {activity_buys_m5_sql('c')} DESC NULLS LAST,
             p.last_attempt_at ASC NULLS FIRST,
             l.created_record_at DESC
    LIMIT $2"""
@@ -757,7 +814,8 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
 
                 async def observe(mint: str, is_hot: bool) -> None:
                     async with semaphore:
-                        outcome = await observe_curve_mint(pool, session, mint)
+                        outcome = await observe_curve_mint(
+                            pool, session, mint, hot=is_hot)
                         await record_quote_poll_result(
                             pool, mint, outcome, hot=is_hot)
 

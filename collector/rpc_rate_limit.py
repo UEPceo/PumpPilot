@@ -15,6 +15,15 @@ access to that slot:
   per provider, and background loops (curves, fees, mint/holder evidence,
   Jupiter mint checks) can otherwise saturate the shared budget (~39 of 40
   calls/min/provider at full tilt) and starve it.
+- ``"evidence"`` — hot-set evidence only (dual authority/quote/coverage/
+  activity reads for awaiting_engine_input mints). It jumps the decode
+  queue so both providers sample inside the unchanged 32-slot quorum
+  window instead of 60-90 s apart in independent background queues
+  (2026-12-18: authority dispersion 270-418 slots, quote slot_gap
+  100%), but it is share-bounded: at most one evidence grant per two
+  other grants under contention, so decode keeps the majority and the
+  total ceiling is unchanged. Within evidence, grants are fair by
+  caller like background.
 - ``"background"`` — everything else. Under contention decode receives a
   bounded weighted share (default four decode grants per background
   grant). The ratio itself guarantees background one grant in every
@@ -47,8 +56,13 @@ BACKGROUND_FAIRNESS_WINDOW_SECONDS = 60.0
 _CALLER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 DECODE_PRIORITY = "decode"
+EVIDENCE_PRIORITY = "evidence"
 BACKGROUND_PRIORITY = "background"
-PRIORITIES = frozenset({DECODE_PRIORITY, BACKGROUND_PRIORITY})
+PRIORITIES = frozenset({DECODE_PRIORITY, EVIDENCE_PRIORITY, BACKGROUND_PRIORITY})
+# Other (decode/background) grants required between evidence grants
+# under contention: evidence share <= 1/(1+2) of the same 40/min
+# ceiling, decode keeps >= 2/3 when it is waiting.
+EVIDENCE_OTHER_GRANTS_BETWEEN = 2
 DEFAULT_PRIORITY = BACKGROUND_PRIORITY
 
 
@@ -61,15 +75,22 @@ class ProviderRateState:
     # callers check this counter without holding the lock so a decode caller
     # that is queued behind background work still jumps the queue.
     decode_waiters: int = 0
+    evidence_waiters: int = 0
     waiters: deque = None
     scheduler_task: asyncio.Task | None = None
     decode_grants_since_background: int = 0
     # (granted_at, caller) for recent background grants; the fairness
     # window that decides which background caller goes next.
     background_grant_history: deque = None
+    evidence_grant_history: deque = None
+    # Starts saturated so the first hot evidence grant is immediate;
+    # afterwards two other grants must land before the next one while
+    # anyone else is waiting.
+    other_grants_since_evidence: int = EVIDENCE_OTHER_GRANTS_BETWEEN
     caller_slot_grants: dict = None
     slot_grants: int = 0
     decode_slot_grants: int = 0
+    evidence_slot_grants: int = 0
     background_slot_grants: int = 0
     slot_wait_seconds_total: float = 0.0
     # Observational count of HTTP 429 responses recorded for this provider;
@@ -82,6 +103,8 @@ class ProviderRateState:
             self.waiters = deque()
         if self.background_grant_history is None:
             self.background_grant_history = deque()
+        if self.evidence_grant_history is None:
+            self.evidence_grant_history = deque()
         if self.caller_slot_grants is None:
             self.caller_slot_grants = {}
 
@@ -181,9 +204,11 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             "provider_id": provider_id,
             "slot_grants": state.slot_grants,
             "decode_slot_grants": state.decode_slot_grants,
+            "evidence_slot_grants": state.evidence_slot_grants,
             "background_slot_grants": state.background_slot_grants,
             "slot_wait_seconds_total": round(state.slot_wait_seconds_total, 3),
             "decode_waiters": state.decode_waiters,
+            "evidence_waiters": state.evidence_waiters,
             "cooldown_remaining_seconds": round(max(0.0, state.cooldown_until - now), 2),
             "minimum_interval_seconds": interval,
             "rate_limit_429_events": state.rate_limit_429_events,
@@ -193,6 +218,7 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
         if reset:
             state.slot_grants = 0
             state.decode_slot_grants = 0
+            state.evidence_slot_grants = 0
             state.background_slot_grants = 0
             state.slot_wait_seconds_total = 0.0
             state.rate_limit_429_events = 0
@@ -210,7 +236,8 @@ class _SlotWaiter:
 
 
 def _fairest_background(state: ProviderRateState,
-                        background: list, now: float) -> _SlotWaiter:
+                        background: list, now: float,
+                        history: deque | None = None) -> _SlotWaiter:
     """Background waiter whose caller got fewest recent grants.
 
     FIFO within a caller and as tiebreak. Without this, background
@@ -219,12 +246,13 @@ def _fairest_background(state: ProviderRateState,
     slot_coverage's single waiter aged behind the whole queue, so
     its effective batch was 1-1.5 slots/min instead of 4.
     """
+    if history is None:
+        history = state.background_grant_history
     cutoff = now - BACKGROUND_FAIRNESS_WINDOW_SECONDS
-    while (state.background_grant_history
-           and state.background_grant_history[0][0] < cutoff):
-        state.background_grant_history.popleft()
+    while history and history[0][0] < cutoff:
+        history.popleft()
     recent: dict[str, int] = {}
-    for _granted_at, caller in state.background_grant_history:
+    for _granted_at, caller in history:
         recent[caller] = recent.get(caller, 0) + 1
     return min(
         background,
@@ -238,20 +266,33 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
     if not live:
         return None
     decode = next((w for w in live if w.priority == DECODE_PRIORITY), None)
+    evidence_waiters = [w for w in live if w.priority == EVIDENCE_PRIORITY]
+    evidence = (_fairest_background(
+        state, evidence_waiters, now, state.evidence_grant_history)
+        if evidence_waiters else None)
     background_waiters = [w for w in live if w.priority == BACKGROUND_PRIORITY]
-    if not background_waiters:
+    background = (_fairest_background(state, background_waiters, now)
+                  if background_waiters else None)
+    # Background's ratio turn is guaranteed even against evidence:
+    # evidence must not become a second way to starve it.
+    if (background is not None and decode is not None
+            and state.decode_grants_since_background
+            >= _decode_background_ratio()):
+        return background
+    # Hot evidence jumps decode/background so a dual-provider pair
+    # samples inside the quorum slot window, share-bounded to one
+    # grant per EVIDENCE_OTHER_GRANTS_BETWEEN other grants while
+    # anyone else waits. Uncontended evidence is never delayed.
+    if evidence is not None and (
+            (decode is None and background is None)
+            or state.other_grants_since_evidence
+            >= EVIDENCE_OTHER_GRANTS_BETWEEN):
+        return evidence
+    if decode is not None:
         return decode
-    background = _fairest_background(state, background_waiters, now)
-    if decode is None:
+    if background is not None:
         return background
-    # Weighted fair share under contention. The ratio already bounds
-    # background deferral to `ratio` decode grants, so age must not
-    # override it: at 1.5 s pacing the old 5 s defer cap fired before
-    # 4 decode grants elapsed and background took >50% of slots under
-    # a decode backlog, starving the decode the ratio exists to feed.
-    if state.decode_grants_since_background >= _decode_background_ratio():
-        return background
-    return decode
+    return evidence
 
 
 async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> None:
@@ -268,6 +309,9 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             state.decode_waiters = sum(
                 waiter.priority == DECODE_PRIORITY for waiter in state.waiters
             )
+            state.evidence_waiters = sum(
+                waiter.priority == EVIDENCE_PRIORITY
+                for waiter in state.waiters)
             waiter = _choose_waiter(state, loop.time())
             if waiter is None:
                 return
@@ -296,15 +340,25 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             if waiter.priority == DECODE_PRIORITY:
                 state.decode_slot_grants += 1
                 state.decode_grants_since_background += 1
+                state.other_grants_since_evidence += 1
+            elif waiter.priority == EVIDENCE_PRIORITY:
+                state.evidence_slot_grants += 1
+                state.other_grants_since_evidence = 0
+                state.evidence_grant_history.append(
+                    (granted_at, waiter.caller))
             else:
                 state.background_slot_grants += 1
                 state.decode_grants_since_background = 0
+                state.other_grants_since_evidence += 1
                 state.background_grant_history.append(
                     (granted_at, waiter.caller))
             state.decode_waiters = sum(
                 item.priority == DECODE_PRIORITY for item in state.waiters
                 if not item.future.done()
             )
+            state.evidence_waiters = sum(
+                item.priority == EVIDENCE_PRIORITY for item in state.waiters
+                if not item.future.done())
             if not waiter.future.done():
                 waiter.future.set_result(None)
     finally:
@@ -313,6 +367,9 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             item.priority == DECODE_PRIORITY for item in state.waiters
             if not item.future.done()
         )
+        state.evidence_waiters = sum(
+            item.priority == EVIDENCE_PRIORITY for item in state.waiters
+            if not item.future.done())
         # A waiter may have arrived just as the scheduler decided to exit.
         if any(not item.future.done() for item in state.waiters):
             state.scheduler_task = asyncio.create_task(
@@ -342,6 +399,9 @@ async def wait_for_provider_slot(
         item.priority == DECODE_PRIORITY for item in state.waiters
         if not item.future.done()
     )
+    state.evidence_waiters = sum(
+        item.priority == EVIDENCE_PRIORITY for item in state.waiters
+        if not item.future.done())
     if state.scheduler_task is None or state.scheduler_task.done():
         state.scheduler_task = asyncio.create_task(
             _run_slot_scheduler(provider_id, state)

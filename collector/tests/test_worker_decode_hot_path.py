@@ -324,10 +324,10 @@ class DeferredTokenRiskTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_token_risk_observer_loop_still_covers_the_mint(self):
         conn = FakeConnection()
-        conn.fetch_result = [{"mint": MINT}]
+        conn.fetch_result = [{"mint": MINT, "priority": 0}]
         refreshed = asyncio.Event()
 
-        async def observe_and_signal(*args):
+        async def observe_and_signal(*args, **kwargs):
             refreshed.set()
             return {"authority_status": "available", "holder_status": "available"}
 

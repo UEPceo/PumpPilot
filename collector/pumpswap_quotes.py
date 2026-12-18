@@ -53,6 +53,7 @@ from .pump_fee_evidence import (
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
 )
+from .candidate_discovery import activity_buys_m5_sql, maturity_reachable_sql
 
 LOG = logging.getLogger("pumppilot.pumpswap_quotes")
 PUMPSWAP_QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPSWAP_QUOTE_SIZE_SOL", "0.03"))
@@ -250,6 +251,7 @@ async def fetch_pumpswap_snapshot(
     session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
     pool_index: int = 0, max_slot_age: int = PUMPSWAP_PROVIDER_MAX_SLOT_GAP,
+    priority: str = "background",
 ) -> PumpSwapSnapshot:
     """Read pool, vaults, mint and fee accounts twice; require byte-identical state."""
     _validate_rpc_pair(rpc_a, rpc_b)
@@ -267,6 +269,7 @@ async def fetch_pumpswap_snapshot(
     account_pairs = await fetch_dual_rpc_account_batch(
         session, addresses=list(addresses), rpc_a=rpc_a, rpc_b=rpc_b,
         bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
+        priority=priority,
     )
     pool_a, pool_b = account_pairs[pool_address]
     global_a, global_b = account_pairs[global_address]
@@ -317,6 +320,7 @@ async def fetch_pumpswap_snapshot(
         session, addresses=[pool.base_vault, pool.quote_vault],
         rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
         min_context_slot=max(pool_a.slot, pool_b.slot), max_slot_gap=max_slot_age,
+        priority=priority,
     )
     base_a, base_b = vault_pairs[pool.base_vault]
     quote_a, quote_b = vault_pairs[pool.quote_vault]
@@ -368,7 +372,7 @@ async def fetch_pumpswap_snapshot(
         try:
             fee_epoch = await fetch_dual_rpc_epoch(
                 session, rpc_a=rpc_a, rpc_b=rpc_b,
-                bearer_a=bearer_a, bearer_b=bearer_b,
+                bearer_a=bearer_a, bearer_b=bearer_b, priority=priority,
             )
         except PumpFeeEvidenceError as exc:
             raise PumpSwapQuoteError(str(exc)) from None
@@ -493,7 +497,7 @@ async def fetch_dual_rpc_priority_fee_quote(
     session: aiohttp.ClientSession, *, rpc_a: str, rpc_b: str,
     bearer_a: str = "", bearer_b: str = "", writable_accounts: list[str],
     compute_unit_limit: int = PUMPSWAP_PRIORITY_FEE_CU_LIMIT,
-    reference_slot: int,
+    reference_slot: int, priority: str = "background",
 ) -> dict[str, int]:
     """Fetch account-scoped priority samples from both RPCs and require quorum."""
     _validate_rpc_pair(rpc_a, rpc_b)
@@ -510,8 +514,10 @@ async def fetch_dual_rpc_priority_fee_quote(
     }
     try:
         payload_a, payload_b = await asyncio.gather(
-            _post_rpc_json(session, rpc_a, headers_a, request, "priority_fee_rpc_a"),
-            _post_rpc_json(session, rpc_b, headers_b, request, "priority_fee_rpc_b"),
+            _post_rpc_json(session, rpc_a, headers_a, request, "priority_fee_rpc_a",
+                           priority=priority, caller="priority_fee"),
+            _post_rpc_json(session, rpc_b, headers_b, request, "priority_fee_rpc_b",
+                           priority=priority, caller="priority_fee"),
         )
     except PumpFeeEvidenceError as exc:
         raise PumpSwapQuoteError(str(exc)) from None
@@ -825,7 +831,7 @@ def _safe_pumpswap_error(exc: Exception) -> str:
     return type(exc).__name__.lower()
 
 
-async def _record_pumpswap_quote_poll_result(pool, mint: str, result: str,
+async def record_pumpswap_quote_poll_result(pool, mint: str, result: str,
                                              hot: bool = False) -> None:
     async with pool.acquire() as conn:
         async with conn.transaction():
@@ -848,6 +854,9 @@ async def _record_pumpswap_quote_poll_result(pool, mint: str, result: str,
             )
 
 
+_record_pumpswap_quote_poll_result = record_pumpswap_quote_poll_result
+
+
 def validate_quote_size_config() -> None:
     """Fail fast unless PUMPSWAP_QUOTE_SIZE_SOL is a finite 0.001-5 SOL size.
 
@@ -862,11 +871,16 @@ def validate_quote_size_config() -> None:
         raise RuntimeError("PUMPSWAP_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
 
 
-# Hot mints first (batch unchanged at 2, so they cannot be starved by
-# background pools), due again 45 s after the last attempt even when a
-# pre-promotion schedule stored a later next_attempt_at, and eligible
-# from the queue itself when their market snapshot aged out of the
-# 180 s window while hot. Non-hot selection is unchanged.
+# Shared producer priority (2026-12-18): hot first, then
+# maturity-reachable complete awaiting, maturity-reachable partial
+# awaiting, then the snapshot universe. The old universe was
+# fresh-snapshot (<=180 s) pumpswap pairs plus hot mints only, so a
+# mature awaiting mint whose snapshot aged past 180 s was excluded
+# from this producer entirely and could never become quotable for
+# the router. Awaiting mints now enter from the queue itself
+# (snapshot freshness is not a quote input; the quote re-reads pool
+# state dual-RPC). Proven activity (liquid-pair buys_m5) ranks
+# inside each tier. Batch size and pacing unchanged.
 PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
      SELECT token_mint,MAX(observed_at) AS latest
      FROM collector_market_snapshots
@@ -880,23 +894,38 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
      UNION ALL
      SELECT mint,NULL::timestamptz AS latest
      FROM paper_candidate_queue
-     WHERE candidate_state='awaiting_engine_input'
+     WHERE candidate_state IN ('awaiting_engine_input','awaiting_evidence')
    ), candidates AS (
      SELECT u.mint,MAX(u.latest) AS latest,
             COALESCE(MAX(CASE WHEN c.candidate_state='awaiting_engine_input'
-                              THEN 1 ELSE 0 END),0)=1 AS is_hot
+                              THEN 1 ELSE 0 END),0)=1 AS is_hot,
+            MAX(c.candidate_state) AS candidate_state
      FROM universe u
      LEFT JOIN paper_candidate_queue c ON c.mint=u.mint
      GROUP BY u.mint
    )
    SELECT cand.mint,cand.is_hot
    FROM candidates cand
+   LEFT JOIN paper_candidate_queue c ON c.mint=cand.mint
+   LEFT JOIN token_launches l ON l.mint=cand.mint
    LEFT JOIN pumpswap_quote_poll_state p ON p.mint=cand.mint
    WHERE p.mint IS NULL OR p.next_attempt_at<=now()
       OR (cand.is_hot AND p.last_attempt_at
             <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds')
-   ORDER BY cand.is_hot DESC,
-            p.last_attempt_at ASC NULLS FIRST,cand.latest DESC NULLS LAST
+   ORDER BY CASE
+              WHEN cand.is_hot THEN 0
+              WHEN cand.candidate_state='awaiting_evidence'
+                   AND l.completeness='complete'
+                   AND l.created_slot IS NOT NULL
+                   AND l.created_at IS NOT NULL
+                   AND {maturity_reachable_sql('c', 'l')} THEN 1
+              WHEN cand.candidate_state='awaiting_evidence'
+                   AND {maturity_reachable_sql('c', 'l')} THEN 2
+              WHEN cand.candidate_state='awaiting_evidence' THEN 3
+              ELSE 4 END,
+            {activity_buys_m5_sql('c')} DESC NULLS LAST,
+            p.last_attempt_at ASC NULLS FIRST,cand.latest DESC NULLS LAST,
+            cand.mint ASC
    LIMIT $2"""
 
 
@@ -937,6 +966,8 @@ async def pumpswap_quote_loop(pool) -> None:
                                     session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
                                     bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
                                     bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
+                                    priority=("evidence" if is_hot
+                                              else "background"),
                                 )
                             except PumpSwapVaultIdentityError as identity_exc:
                                 async with pool.acquire() as conn:
@@ -962,6 +993,8 @@ async def pumpswap_quote_loop(pool) -> None:
                                     snapshot.pool.quote_vault,
                                 ],
                                 reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
+                                priority=("evidence" if is_hot
+                                          else "background"),
                             )
                             # PAPER does not route Jito bundles. Explicit zero tips
                             # are therefore policy-grounded, not missing estimates.
@@ -992,6 +1025,21 @@ async def pumpswap_quote_loop(pool) -> None:
                                         mint[:10], outcome)
                         await _record_pumpswap_quote_poll_result(
                             pool, mint, outcome, hot=is_hot)
+                        # Shared real-venue poll state (mirror of the
+                        # curve producer): a graduated mint quoted
+                        # here must not be re-spent by the curve loop
+                        # in the same window, and a special-fee
+                        # verdict must be visible to
+                        # KNOWN_NONQUOTABLE from either table.
+                        try:
+                            from .pumpfun_curve_quotes import (
+                                record_quote_poll_result)
+                            await record_quote_poll_result(
+                                pool, mint, outcome, hot=is_hot)
+                        except Exception:
+                            LOG.warning(
+                                "curve_poll_state_cross_record_failed "
+                                "mint=%s", mint[:10])
 
                 await asyncio.gather(*(
                     observe(row["mint"], bool(row["is_hot"])) for row in rows))

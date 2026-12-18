@@ -39,7 +39,8 @@ class HotEvidenceClosureTests(unittest.TestCase):
     def test_route_loop_background_cap_and_hot_delay(self):
         source = (ROOT / "collector/jupiter_route_quotes.py").read_text()
         self.assertIn("background_done >= 1", source)
-        self.assertIn("hot_seen and not hot_failed", source)
+        self.assertIn("next_quote_cycle_period", source)
+        self.assertIn("hot_seen=bool(hot_seen)", source)
         self.assertIn("except JupiterGatewayError", source)
 
     def test_slot_coverage_backfills_missing_raw_rows(self):

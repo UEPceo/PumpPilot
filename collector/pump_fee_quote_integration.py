@@ -100,7 +100,8 @@ def _mint_evidence_from_batch(address: str, pair):
     return owner, evidence
 
 
-async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
+async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any,
+                                           priority: str = "background"):
     """Fetch Pump fee and mint evidence in one coherent dual-RPC account batch."""
     import os
     rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
@@ -115,6 +116,7 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
         session, addresses=[addresses["global"], addresses["fee_config"], addresses["mint"]],
         rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
         min_context_slot=curve_state.slot, max_slot_gap=PUMP_PROVIDER_MAX_SLOT_GAP,
+        priority=priority,
     )
     global_ev = _dual_rpc_evidence_from_batch(
         "pump_global", addresses["global"], account_pairs[addresses["global"]],
@@ -131,7 +133,7 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any):
     if mint_owner == TOKEN_2022_PROGRAM_ID:
         epoch = await fetch_dual_rpc_epoch(
             session, rpc_a=rpc_a, rpc_b=rpc_b,
-            bearer_a=bearer_a, bearer_b=bearer_b,
+            bearer_a=bearer_a, bearer_b=bearer_b, priority=priority,
         )
     return build_bonding_curve_fee_schedule_for_state(
         curve_state=curve_state, global_evidence=global_ev,

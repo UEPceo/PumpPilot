@@ -122,12 +122,55 @@ def normalize_fallback_providers(items, exclude_ids=()) -> list[FallbackProvider
 # (2026-12-18): getBlock coverage spent on a young mint cannot make
 # it validate inside the hot lease, while a mature mint's launch
 # fields wait on exactly these slots.
-SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
+#
+# RPC and DB-recheck selection are separate queries (2026-12-18):
+# one wide selection let persisted-pair rows (DB-only recheck, no
+# grants) consume the whole window ahead of unproven rows, so the
+# RPC batch starved behind work that needed no RPC. RPC selection
+# excludes slots with a persisted pair set; recheck selection is
+# exactly those slots. Each is bounded on its own.
+def _selection_sql(*, recheck: bool) -> str:
+    pair_predicate = (
+        "EXISTS (SELECT 1 FROM collector_mint_slot_pairs pair"
+        " WHERE pair.mint=c.mint"
+        " AND pair.slot=l.created_slot + o.slot_offset)"
+        if recheck else
+        "NOT EXISTS (SELECT 1 FROM collector_mint_slot_pairs pair"
+        " WHERE pair.mint=c.mint"
+        " AND pair.slot=l.created_slot + o.slot_offset)")
+    # Backoff by gap_reason (2026-12-18): only block_unavailable
+    # backed off, so disagreement/shape slots re-spent two getBlock
+    # grants every minute. Every proven-failure reason backs off
+    # (hot 5 min, rest 30 min); watched_notifications_not_terminal
+    # needs no RPC at all once pairs persist (recheck selection),
+    # and an exhausted pair set only rechecks every 30 min -- it
+    # cannot turn terminal without operator action. NULL-safe:
+    # COALESCE both sides so a missing coverage row means "never
+    # attempted", never "backed off" (the LEFT JOIN NULL trap).
+    if recheck:
+        backoff = """AND NOT (
+              COALESCE(cov.gap_reason, '')
+                LIKE 'watched_notifications_retry_exhausted%'
+              AND COALESCE(cov.last_seen_at,
+                           now() - interval '100 years')
+                  > now() - interval '30 minutes')"""
+    else:
+        backoff = """AND NOT (
+              COALESCE(cov.gap_reason, '') IN
+                ('block_unavailable','provider_block_disagreement',
+                 'block_shape_incomplete')
+              AND COALESCE(cov.last_seen_at,
+                           now() - interval '100 years')
+                  > now() - CASE
+                    WHEN c.candidate_state='awaiting_engine_input'
+                    THEN interval '5 minutes'
+                    ELSE interval '30 minutes' END)"""
+    return f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
           CASE WHEN c.candidate_state='awaiting_engine_input'
                THEN 0 ELSE 1 END AS priority,
           CASE WHEN {maturity_reachable_sql('c', 'l')}
                THEN TRUE ELSE FALSE END AS maturity_reachable,
-          cov.complete, cov.last_seen_at
+          cov.complete, cov.last_seen_at, cov.gap_reason
    FROM paper_candidate_queue c
    JOIN token_launches l ON l.mint=c.mint
    CROSS JOIN (VALUES (0),(1),(2)) AS o(slot_offset)
@@ -139,36 +182,12 @@ SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
      AND l.completeness='complete'
      AND l.created_slot > 0
      AND (c.candidate_state='awaiting_engine_input'
-          -- Maturity-reachable awaiting mints stay eligible past the
-          -- lookback (2026-12-18: hot maduros 7-24 h could only get
-          -- launch-slot coverage after promotion, while the router
-          -- prefers coverage-complete mints -- chicken and egg).
-          -- Batch size and pacing unchanged.
           OR {maturity_reachable_sql('c', 'l')}
           OR l.created_at >= now()
                - ($1::int * interval '1 minute'))
      AND COALESCE(cov.complete, FALSE) = FALSE
-     -- Archival-dead slots (free-tier retention exceeded on one
-     -- provider) returned block_unavailable every minute and ate
-     -- 3 of 4 batch slots. Back off: hot retries at most every
-     -- 5 min, the rest every 30 min; completeness proof unchanged.
-     -- NULL-safe (2026-12-18): NOT(cov.gap_reason=... AND ...) over
-     -- the LEFT JOIN is NULL -- not TRUE -- for every mint without a
-     -- coverage row, so the whole hot set (6/6 slots, no rows) was
-     -- excluded and selection returned 0. COALESCE both sides so a
-     -- missing row means "never attempted", never "backed off".
-     AND NOT (COALESCE(cov.gap_reason, '')='block_unavailable'
-              AND COALESCE(cov.last_seen_at,
-                           now() - interval '100 years')
-                  > now() - CASE
-                    WHEN c.candidate_state='awaiting_engine_input'
-                    THEN interval '5 minutes'
-                    ELSE interval '30 minutes' END)
-   -- Grouped by mint after priority/maturity (2026-12-18): ordering
-   -- by cov.last_seen_at interleaved one slot from each of several
-   -- mints, so no mint ever got all three launch slots inside one
-   -- lease. Score picks the mint, mint+slot keep its three slots
-   -- together in one batch.
+     AND {pair_predicate}
+     {backoff}
    ORDER BY priority,
             (CASE WHEN {maturity_reachable_sql('c', 'l')}
                   THEN 0 ELSE 1 END) ASC,
@@ -176,6 +195,12 @@ SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
             c.mint ASC,
             slot ASC
    LIMIT $2"""
+
+
+RPC_SELECTION_SQL = _selection_sql(recheck=False)
+RECHECK_SELECTION_SQL = _selection_sql(recheck=True)
+# Back-compat name: the RPC selection is the grant-spending one.
+SELECTION_SQL = RPC_SELECTION_SQL
 
 BACKFILL_SQL = """INSERT INTO collector_raw_notifications
      (provider_id, signature, slot, program_id, raw_payload)
@@ -309,7 +334,8 @@ def block_evidence(block: Any, program_ids: set[str],
 
 
 async def _get_block(session: aiohttp.ClientSession, provider, slot: int,
-                     caller: str = "slot_coverage") -> tuple[dict | None, str | None]:
+                     caller: str = "slot_coverage",
+                     priority: str = "background") -> tuple[dict | None, str | None]:
     """Fetch one confirmed block; return (block, failure_reason).
 
     Exactly one element is non-None. The reason is classified --
@@ -341,7 +367,7 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int,
 
     try:
         await wait_for_provider_slot(
-            provider.provider_id, priority="background", caller=caller,
+            provider.provider_id, priority=priority, caller=caller,
         )
         async with session.post(provider.http_url, json=request, headers=headers) as response:
             if response.status != 200:
@@ -400,13 +426,18 @@ async def _charge_fallback_budget(pool, provider: FallbackProvider) -> bool:
 
     Reuses the holders usage counter (collector_holder_provider_usage)
     so fallback spend can never hide from the free-tier meter. A kind
-    without a known cost is not charged here; it remains bounded by
-    the per-batch fallback cap and provider pacing. Cap exhausted or
-    a charging error fails closed: no fallback call is made.
+    without a known cost/cap never falls back (2026-12-18): an
+    uncharged fallback is exactly how a free tier gets burned.
+    Cap exhausted or a charging error fails closed: no fallback
+    call is made. The charge itself is atomic (advisory-locked
+    check-and-charge in _charge_holder_budget).
     """
     cost = FALLBACK_GETBLOCK_COSTS.get(provider.kind or "")
     if cost is None:
-        return True
+        LOG.warning(
+            "slot_coverage_fallback_unknown_kind provider=%s kind=%s",
+            provider.provider_id, provider.kind)
+        return False
     from .holder_samples import HolderProvider, _charge_holder_budget
     try:
         return bool(await _charge_holder_budget(
@@ -494,6 +525,47 @@ async def _raw_pairs_terminal(pool, pairs: frozenset[tuple[str, str]] | None,
             signatures, programs, provider_ids, list(TERMINAL_STATUSES),
         )
     return int(found or 0) == expected
+
+
+async def _exhausted_pair_count(pool, pairs, provider_ids: list[str]) -> int:
+    """Required pair rows that can never turn terminal.
+
+    A raw row with retry_exhausted or decode_attempts>=20 is never
+    claimed again, so coverage waiting on it is not "not terminal
+    yet" -- it is permanently incomplete and must be named as such
+    (watched_notifications_retry_exhausted:<n>) instead of rechecking
+    forever under the transient reason (2026-12-18).
+    """
+    if not pairs:
+        return 0
+    signatures = [pair[0] for pair in sorted(pairs)]
+    programs = [pair[1] for pair in sorted(pairs)]
+    async with pool.acquire() as conn:
+        found = await conn.fetchval(
+            """WITH expected(signature, program_id) AS (
+                   SELECT * FROM unnest($1::text[], $2::text[])
+               ), required AS (
+                   SELECT p.provider_id, e.signature, e.program_id
+                   FROM unnest($3::text[]) AS p(provider_id)
+                   CROSS JOIN expected e
+               )
+               SELECT COUNT(*)::integer
+               FROM required r
+               JOIN collector_raw_notifications n
+                 ON n.provider_id=r.provider_id
+                AND n.signature=r.signature
+                AND n.program_id=r.program_id
+               WHERE n.decode_status<>ALL($4::text[])
+                 AND (n.retry_exhausted=TRUE OR n.decode_attempts>=20)""",
+            signatures, programs, provider_ids, list(TERMINAL_STATUSES),
+        )
+    return int(found or 0)
+
+
+def _not_terminal_gap_reason(exhausted: int) -> str:
+    if exhausted > 0:
+        return f"watched_notifications_retry_exhausted:{exhausted}"
+    return "watched_notifications_not_terminal"
 
 
 async def _persist_coverage(pool, slot: int, provider_ids: list[str],
@@ -591,9 +663,10 @@ async def recheck_pairs(pool, mint: str, slot: int,
         LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s recheck=db",
                  slot, mint[:8], len(pairs))
         return True
+    exhausted = await _exhausted_pair_count(pool, pairs, provider_ids)
     await _persist_mint_coverage(
         pool, mint, slot, witnesses, False,
-        "watched_notifications_not_terminal")
+        _not_terminal_gap_reason(exhausted))
     return False
 
 
@@ -601,7 +674,8 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
                      slot: int, program_ids: set[str],
                      mint: str | None = None,
                      fallback_providers=(),
-                     fallback_allowed: bool = True) -> frozenset[tuple[str, str]] | None:
+                     fallback_allowed: bool = True,
+                     priority: str = "background") -> frozenset[tuple[str, str]] | None:
     """Verify one launch slot, optionally scoped to one mint.
 
     Mint-scoped coverage is the reachable proof launch fields need:
@@ -644,7 +718,8 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
         return _persist_coverage(pool, slot, witnesses, complete, reason)
 
     results = await asyncio.gather(*(
-        _get_block(session, provider, slot) for provider in providers))
+        _get_block(session, provider, slot, priority=priority)
+        for provider in providers))
     blocks: list[dict | None] = []
     reasons: list[str | None] = []
     for value in results:
@@ -675,7 +750,7 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
                     continue
                 value = await _get_block(
                     session, fallback, slot,
-                    caller="slot_coverage_fallback")
+                    caller="slot_coverage_fallback", priority=priority)
                 fallback_block, fallback_reason = _unpack_block_result(value)
                 if fallback_block is not None:
                     fallback_id = fallback.provider_id
@@ -726,7 +801,9 @@ async def cover_slot(pool, session: aiohttp.ClientSession, providers: list,
     await _backfill_pairs(pool, slot, provider_ids, pairs)
     if not await _raw_pairs_terminal(pool, frozenset(pairs), provider_ids,
                                      mint=mint, slot=slot):
-        await persist(False, "watched_notifications_not_terminal", witnesses)
+        exhausted = await _exhausted_pair_count(
+            pool, frozenset(pairs), provider_ids)
+        await persist(False, _not_terminal_gap_reason(exhausted), witnesses)
         return frozenset(pairs)
     await persist(True, None, witnesses)
     LOG.info("slot_coverage_complete slot=%s mint=%s pairs=%s witnesses=%s",
@@ -772,26 +849,29 @@ async def run_with_pool(pool, providers: list, registry: dict,
             cycle_started = time.monotonic()
             try:
                 async with pool.acquire() as conn:
-                    # Select wider than the RPC batch (DB rows are
-                    # free): persisted pair sets recheck DB-only and
-                    # must not consume RPC batch slots, and unproven
-                    # rows behind them can use this period's grants.
-                    rows = await conn.fetch(
-                        SELECTION_SQL, LOOKBACK_MINUTES, BATCH_SIZE * 4,
+                    # Separate bounded selections (2026-12-18):
+                    # persisted-pair rows recheck DB-only and must
+                    # not consume the RPC window; unproven rows get
+                    # this period's grants regardless of how many
+                    # rechecks are pending.
+                    recheck_rows = await conn.fetch(
+                        RECHECK_SELECTION_SQL, LOOKBACK_MINUTES,
+                        BATCH_SIZE * 4,
                     )
+                    rpc_rows = await conn.fetch(
+                        RPC_SELECTION_SQL, LOOKBACK_MINUTES, BATCH_SIZE,
+                    )
+                rows = list(recheck_rows) + list(rpc_rows)
                 rechecked = completed = 0
-                rpc_rows = []
-                for row in rows:
+                for row in recheck_rows:
                     key = (row["mint"], int(row["slot"]))
                     pairs = await load_persisted_pairs(pool, key[0], key[1])
                     if not pairs:
-                        rpc_rows.append(row)
                         continue
                     rechecked += 1
                     if await recheck_pairs(
                             pool, key[0], key[1], provider_ids, pairs):
                         completed += 1
-                rpc_rows = rpc_rows[:BATCH_SIZE]
                 if rpc_rows:
                     results = await asyncio.gather(*(
                         cover_slot(
@@ -801,6 +881,15 @@ async def run_with_pool(pool, providers: list, registry: dict,
                             fallback_allowed=(
                                 int(row["priority"]) == 0
                                 or bool(row["maturity_reachable"])),
+                            # Hot/mature getBlock joins the bounded
+                            # evidence class so both providers answer
+                            # inside the lease; young rows stay
+                            # background. Same batch, same ceiling.
+                            priority=(
+                                "evidence"
+                                if int(row["priority"]) == 0
+                                or bool(row["maturity_reachable"])
+                                else "background"),
                         ) for row in rpc_rows
                     ), return_exceptions=True)
                     for row, result in zip(rpc_rows, results):

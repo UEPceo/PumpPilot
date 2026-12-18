@@ -56,6 +56,10 @@ HOLDER_CENSUS_COSTS = {
     "ankr": {"getProgramAccounts": 500},
     "solanatracker": {"getProgramAccounts": 1},
     "orbitflare": {"getProgramAccounts": 1},
+    # Census fallback witness (provider B): a named kind with its
+    # own cap, charged before the call like every other fallback.
+    # An unknown kind never falls back uncharged (2026-12-18).
+    "solana-public": {"getProgramAccounts": 1},
 }
 HOLDER_CENSUS_ACCOUNT_CAP = 20000
 HOLDER_CAP_ENV = {
@@ -64,6 +68,9 @@ HOLDER_CAP_ENV = {
     "ankr": ("HOLDERS_ANKR_MONTHLY_CREDIT_CAP", 100_000_000),
     "solanatracker": ("HOLDERS_SOLANATRACKER_MONTHLY_CREDIT_CAP", 400_000),
     "orbitflare": ("HOLDERS_ORBITFLARE_MONTHLY_UNIT_CAP", 400_000),
+    # ~1 census fallback per hot cycle worst case is ~65k/month;
+    # 100k bounds it without touching the decode pair's own budget.
+    "solana-public": ("HOLDERS_SOLANA_PUBLIC_MONTHLY_UNIT_CAP", 100_000),
 }
 # Agreement tolerance: the two samples are taken seconds apart and the
 # bonding-curve vault (usually the largest account) changes balance on
@@ -539,46 +546,77 @@ async def _charge_holder_budget(pool, provider: HolderProvider,
     additionally charge the shared tiebreaker CU budget and its
     persistent recorder, so holder spend can never hide from the
     provider-C meter. Returns False (named gap) when a cap would break.
+
+    Atomic (2026-12-18): check-and-charge runs in one transaction
+    under a per-provider/month advisory lock, so concurrent charges
+    (holder sample + census + slot-coverage fallback on the same
+    provider) cannot both pass the cap check on the same stale
+    total. An unknown kind has no known cost or cap and never
+    charges -- callers must not fall back uncharged.
     """
+    if provider.kind not in HOLDER_CAP_ENV:
+        LOG.warning(
+            "holders_budget_unknown_kind provider=%s kind=%s",
+            provider.provider_id, provider.kind)
+        return False
     cap = holder_monthly_cap(provider.kind)
-    methods = methods or HOLDER_METHOD_COSTS[provider.kind]
+    methods = methods or HOLDER_METHOD_COSTS.get(provider.kind)
+    if (not methods or any(
+            not isinstance(method, str) or not method
+            or isinstance(method_cost, bool)
+            or not isinstance(method_cost, int) or method_cost <= 0
+            for method, method_cost in methods.items())):
+        LOG.warning(
+            "holders_budget_unknown_kind provider=%s kind=%s",
+            provider.provider_id, provider.kind)
+        return False
     cost = sum(methods.values())
     month = datetime.now(timezone.utc).strftime("%Y-%m")
+    used = 0
     async with pool.acquire() as conn:
-        used = await conn.fetchval(
-            """SELECT COALESCE(SUM(units_spent), 0)
-               FROM collector_holder_provider_usage
-               WHERE provider_id=$1 AND to_char(usage_day, 'YYYY-MM')=$2""",
-            provider.provider_id, month,
-        )
-        used = int(used or 0)
-        if used + cost > cap:
-            LOG.warning(
-                "holders_budget_exhausted provider=%s kind=%s used=%s cap=%s",
-                provider.provider_id, provider.kind, used, cap,
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended($1, 731984213))",
+                f"holder_budget:{provider.provider_id}:{month}")
+            used = await conn.fetchval(
+                """SELECT COALESCE(SUM(units_spent), 0)
+                   FROM collector_holder_provider_usage
+                   WHERE provider_id=$1 AND to_char(usage_day, 'YYYY-MM')=$2""",
+                provider.provider_id, month,
             )
-            return False
-        if provider.kind == "alchemy":
-            from .alchemy_tiebreak import record_tiebreaker_cu, try_account_cus
-            if not try_account_cus(cost):
+            used = int(used or 0)
+            if used + cost > cap:
                 LOG.warning(
-                    "holders_budget_exhausted provider=%s kind=alchemy_shared_cu used=%s cap=%s",
-                    provider.provider_id, used, cap,
+                    "holders_budget_exhausted provider=%s kind=%s used=%s cap=%s",
+                    provider.provider_id, provider.kind, used, cap,
                 )
                 return False
+            if provider.kind == "alchemy":
+                from .alchemy_tiebreak import try_account_cus
+                if not try_account_cus(cost):
+                    LOG.warning(
+                        "holders_budget_exhausted provider=%s kind=alchemy_shared_cu used=%s cap=%s",
+                        provider.provider_id, used, cap,
+                    )
+                    return False
             for method, method_cost in methods.items():
-                await record_tiebreaker_cu(method, method_cost)
+                await conn.execute(
+                    """INSERT INTO collector_holder_provider_usage
+                         (usage_day, provider_id, method, units_spent, call_count, updated_at)
+                       VALUES (CURRENT_DATE, $1, $2, $3, 1, now())
+                       ON CONFLICT (usage_day, provider_id, method) DO UPDATE SET
+                         units_spent = collector_holder_provider_usage.units_spent + EXCLUDED.units_spent,
+                         call_count = collector_holder_provider_usage.call_count + 1,
+                         updated_at = now()""",
+                    provider.provider_id, method, method_cost,
+                )
+    if provider.kind == "alchemy":
+        # Persistent shared-CU record after the atomic charge commits;
+        # a recorder failure only over-counts in memory (conservative).
+        from .alchemy_tiebreak import record_tiebreaker_cu
         for method, method_cost in methods.items():
-            await conn.execute(
-                """INSERT INTO collector_holder_provider_usage
-                     (usage_day, provider_id, method, units_spent, call_count, updated_at)
-                   VALUES (CURRENT_DATE, $1, $2, $3, 1, now())
-                   ON CONFLICT (usage_day, provider_id, method) DO UPDATE SET
-                     units_spent = collector_holder_provider_usage.units_spent + EXCLUDED.units_spent,
-                     call_count = collector_holder_provider_usage.call_count + 1,
-                     updated_at = now()""",
-                provider.provider_id, method, method_cost,
-            )
+            await record_tiebreaker_cu(method, method_cost)
     total = used + cost
     if cap > 0 and total >= cap * 0.5 and _holder_budget_warning_month.get(provider.kind) != month:
         _holder_budget_warning_month[provider.kind] = month
@@ -724,6 +762,18 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
                       "https://api.mainnet-beta.solana.com"),
             "solana-public",
         )
+        # Charged against its own named cap before the call; an
+        # exhausted/unknown quota means no fallback, never an
+        # uncharged getProgramAccounts on the decode pair.
+        if not await _charge_holder_budget(
+                pool, fallback, HOLDER_CENSUS_COSTS[fallback.kind]):
+            failures.append({
+                "provider_id": "solana-public",
+                "reason": "census_monthly_cap_exhausted:solana-public"})
+            censuses = censuses[:1]
+            return {"status": "failed",
+                    "reason": "census_monthly_cap_exhausted:solana-public",
+                    "failure_reasons": failures}
         try:
             censuses.append(await fetch_holder_census(
                 session, fallback, mint, owner_program, supply_raw))
@@ -753,10 +803,12 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
         # top-20 bound stays, fail-closed.
         older = 0 if int(censuses[0]["slot"]) <= int(censuses[1]["slot"]) else 1
         retry_provider = actual_providers[older]
-        charged = True
-        if retry_provider.kind in HOLDER_CENSUS_COSTS:
-            charged = await _charge_holder_budget(
-                pool, retry_provider, HOLDER_CENSUS_COSTS[retry_provider.kind])
+        # Unknown kind = no known cost/cap = no retry (never an
+        # uncharged fallback re-read).
+        charged = (
+            retry_provider.kind in HOLDER_CENSUS_COSTS
+            and await _charge_holder_budget(
+                pool, retry_provider, HOLDER_CENSUS_COSTS[retry_provider.kind]))
         if charged:
             try:
                 censuses[older] = await fetch_holder_census(

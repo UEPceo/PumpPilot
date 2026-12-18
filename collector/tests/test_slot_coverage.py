@@ -133,6 +133,17 @@ class FakeConn:
         # persisted by cover_slot/recheck are what load returns.
         self.persisted_pairs = list(persisted_pairs or [])
 
+    def transaction(self):
+        conn = self
+
+        class _Tx:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *exc):
+                return False
+        return _Tx()
+
     async def execute(self, sql, *args):
         self.executed.append((sql, args))
         if "collector_mint_slot_pairs" in sql and "INSERT" in sql:
@@ -150,6 +161,10 @@ class FakeConn:
         ]
 
     async def fetchval(self, sql, *args):
+        if "collector_holder_provider_usage" in sql:
+            return 0
+        if "retry_exhausted" in sql:
+            return getattr(self, "exhausted_count", 0)
         return self.terminal_count
 
 
@@ -212,8 +227,9 @@ class SlotCoverageSqlShapeTests(unittest.TestCase):
         # NULL-safe backoff (2026-12-18): NOT(cov.gap_reason=... AND
         # ...) over the LEFT JOIN excluded every mint without a
         # coverage row (hot 6/6, selection 0).
-        self.assertIn("COALESCE(cov.gap_reason, '')='block_unavailable'",
+        self.assertIn("COALESCE(cov.gap_reason, '') IN",
                       SELECTION_SQL)
+        self.assertIn("'block_unavailable'", SELECTION_SQL)
         self.assertIn("COALESCE(cov.last_seen_at,", SELECTION_SQL)
 
     def test_backfill_only_revives_stale_non_terminal_rows(self):
@@ -345,7 +361,7 @@ class FallbackWitnessTests(unittest.IsolatedAsyncioTestCase):
         conn = FakeConn(terminal_count=2)
         calls = []
 
-        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+        async def fake_get_block(session, provider, slot, caller="slot_coverage", priority="background"):
             calls.append((provider.provider_id, caller))
             if provider.provider_id == "prov-a":
                 return None, "rpc_-32004"
@@ -379,7 +395,7 @@ class FallbackWitnessTests(unittest.IsolatedAsyncioTestCase):
         other["blockhash"] = "hash-other"
         calls = []
 
-        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+        async def fake_get_block(session, provider, slot, caller="slot_coverage", priority="background"):
             calls.append(provider.provider_id)
             if provider.provider_id == "prov-a":
                 return None, "http_403"
@@ -402,7 +418,7 @@ class FallbackWitnessTests(unittest.IsolatedAsyncioTestCase):
         conn = FakeConn(terminal_count=2)
         calls = []
 
-        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+        async def fake_get_block(session, provider, slot, caller="slot_coverage", priority="background"):
             calls.append(provider.provider_id)
             if provider.provider_id in ("prov-a", "orbitflare"):
                 return None, "transport"
@@ -424,7 +440,8 @@ class FallbackWitnessTests(unittest.IsolatedAsyncioTestCase):
             calls = []
 
             async def fake_get_block(session, provider, slot,
-                                     caller="slot_coverage"):
+                                     caller="slot_coverage",
+                                     priority="background"):
                 calls.append(provider.provider_id)
                 if provider.provider_id == "prov-b" and side is None:
                     return mint_block(), None
@@ -444,7 +461,7 @@ class FallbackWitnessTests(unittest.IsolatedAsyncioTestCase):
         conn = FakeConn()
         calls = []
 
-        async def fake_get_block(session, provider, slot, caller="slot_coverage"):
+        async def fake_get_block(session, provider, slot, caller="slot_coverage", priority="background"):
             calls.append(provider.provider_id)
             if provider.provider_id == "prov-a":
                 return None, "rpc_-32004"
