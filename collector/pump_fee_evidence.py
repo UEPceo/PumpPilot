@@ -241,7 +241,7 @@ async def fetch_dual_rpc_account_batch(
     # Re-read the lagging side aligned (max 2, alternating on
     # overshoot); final byte-identity + gap bar unchanged, same-slot
     # disagreement fails closed without retry.
-    for _ in range(2):
+    for _ in range(4):
         identical = all(
             account_a.owner == account_b.owner
             and account_a.data == account_b.data

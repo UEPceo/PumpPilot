@@ -240,9 +240,11 @@ class ActivityAndRouterSqlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             activity_buys_m5_sql("q; DROP")
 
-    def test_dead_lease_eviction_requires_fresh_unique_buyers(self):
-        self.assertIn("unique_buyers_as_of IS NOT NULL", HOT_ROUTER_SQL)
-        self.assertIn("interval '2 minutes'", HOT_ROUTER_SQL)
+    def test_dead_lease_eviction_by_buys_m5(self):
+        # buys_m5<40 cannot reach ub>=20 with partial sampling,
+        # regardless of a nonzero unique-buyer count.
+        self.assertIn("buys_m5 < 40", HOT_ROUTER_SQL)
+        self.assertIn("buys_m5 >= 80", HOT_ROUTER_SQL)
 
     def test_exhausted_coverage_is_known_irrecoverable(self):
         self.assertIn("watched_notifications_retry_exhausted%",

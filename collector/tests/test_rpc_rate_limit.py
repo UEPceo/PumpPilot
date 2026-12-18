@@ -234,6 +234,20 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             pump.future.cancel()
             coverage.future.cancel()
 
+            # Hot activity decode jumps generic FIFO, bounded to
+            # 12 grants/min/provider.
+            state = ProviderRateState(asyncio.Lock())
+            generic = _SlotWaiter("decode", "decode_get_transaction",
+                                  now - 10, loop.create_future())
+            hot = _SlotWaiter("decode", "hot_activity_decode",
+                              now, loop.create_future())
+            state.waiters.extend([generic, hot])
+            self.assertIs(_choose_waiter(state, now), hot)
+            state.hot_decode_grant_history.extend([now - 1] * 12)
+            self.assertIs(_choose_waiter(state, now), generic)
+            generic.future.cancel()
+            hot.future.cancel()
+
     async def test_background_caller_fairness_integration(self):
         env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"}
         with patch.dict("os.environ", env, clear=True):

@@ -134,7 +134,7 @@ def decode_curve_account(mint: str, address: str, slot: int, owner: str, encoded
 
 def _safe_fee_error_code(exc: Exception) -> str:
     import re
-    value = str(exc).strip().lower()
+    value = str(exc).strip().lower().split(":", 1)[0]
     if 1 <= len(value) <= 96 and re.fullmatch(r"[a-z0-9_]+", value):
         return value
     return type(exc).__name__.lower()

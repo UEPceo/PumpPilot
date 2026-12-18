@@ -387,7 +387,7 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
             "sell_impact_pct_gross": "0.4",
             "provider_quorum": True, "fee_schedule_complete": True,
             "execution_ready": False, "net_quote_payload": net,
-            "observed_at": NOW, "age_ms": 250,
+            "observed_at": NOW, "age_ms": 9999,
         }
 
         class _Conn:
@@ -415,7 +415,7 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
         with patch.object(api, "authenticate_internal_paper",
                           new=AsyncMock(return_value=None)), \
              patch.object(curve_module, "observe_curve_mint",
-                          new=AsyncMock(return_value="ok")) as observe, \
+                          new=AsyncMock(side_effect=lambda *a, **k: row.__setitem__("age_ms", 250) or "ok")) as observe, \
              patch.object(curve_module, "record_quote_poll_result",
                           new=AsyncMock(return_value=None)) as record:
             response = asyncio.run(
@@ -428,10 +428,13 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
             observe.assert_awaited_once()
             record.assert_awaited_once()
             self.assertTrue(record.await_args.kwargs["hot"])
-            # Second ask inside 90 s: throttled, no extra RPC fetch.
-            with self.assertRaises(web.HTTPConflict):
-                asyncio.run(
-                    api.internal_paper_curve_round_trip_quote(_Request()))
+            # Second ask inside 90 s serves the fresh persisted
+            # quote (age 250 ms) with no extra RPC fetch, so the
+            # other runtime can consume it inside the 1.5 s gate.
+            response = asyncio.run(
+                api.internal_paper_curve_round_trip_quote(_Request()))
+            self.assertEqual(
+                json_module.loads(response.body)["age_ms"], 250)
             observe.assert_awaited_once()
         api._curve_decision_quote_last_success.clear()
 

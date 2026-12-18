@@ -1420,6 +1420,21 @@ fn pick_fresh_quote(
     }
 }
 
+fn decision_quote_worth_spending(
+    missing_evidence: &[&str], rugpull_could_unblock: bool,
+) -> bool {
+    // Spend the single throttled fetch only when the bundle is
+    // otherwise ready; fetching while launch/token/etc. block
+    // burns the 90 s window (2026-12-18).
+    missing_evidence.iter().all(|entry|
+        *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"
+        || *entry == "closed_trade_strategy_cohort"
+        || (rugpull_could_unblock
+            && *entry == "complete_token_control_ownership_and_exit_risk"))
+        && (rugpull_could_unblock || missing_evidence.iter().any(|entry|
+            *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"))
+}
+
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
@@ -1578,9 +1593,10 @@ fn process_candidate_preselection(
                     // remaining rugpull blocker; the refreshed screen is judged on the
                     // real quote, and every other missing-evidence entry still forces
                     // WATCH. A failed fetch keeps the stored-quote screen, fail-closed.
-                    if pumppilot_engine::rugpull::fresh_sell_quote_could_unblock(&build.input.rugpull)
-                        || build.missing_evidence.iter().any(|entry|
-                            *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs")
+                    if decision_quote_worth_spending(
+                        &build.missing_evidence,
+                        pumppilot_engine::rugpull::fresh_sell_quote_could_unblock(
+                            &build.input.rugpull))
                     {
                         // Venue semantics: Jupiter cannot route a
                         // pre-graduation bonding-curve mint
@@ -1612,7 +1628,10 @@ fn process_candidate_preselection(
                                 quote.sell_price_impact_pct,
                             ));
                         let fresh_quote = if venue_quote_first {
-                            pick_fresh_quote(curve_quote(client), || jupiter_quote(client))
+                            // Known curve/PumpSwap venue: Jupiter
+                            // cannot route it; a throttled/failed
+                            // curve fetch must not burn gateway turns.
+                            curve_quote(client)
                         } else {
                             pick_fresh_quote(jupiter_quote(client), || curve_quote(client))
                         };
@@ -3146,6 +3165,19 @@ mod tests {
         assert!(line.contains("\"observability_only\":true"));
         assert!(line.contains("\"reconcile\""));
         assert!(line.contains("\"cycle\""));
+    }
+
+    #[test]
+    fn decision_quote_only_spent_when_bundle_ready() {
+        assert!(decision_quote_worth_spending(
+            &["fresh_size_specific_exit_quote_depth_and_all_in_costs"], false));
+        assert!(decision_quote_worth_spending(
+            &["closed_trade_strategy_cohort",
+              "complete_token_control_ownership_and_exit_risk"], true));
+        assert!(!decision_quote_worth_spending(
+            &["complete_launch_behaviour_evidence",
+              "fresh_size_specific_exit_quote_depth_and_all_in_costs"], true));
+        assert!(!decision_quote_worth_spending(&[], false));
     }
 
     #[test]
