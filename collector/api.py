@@ -2785,12 +2785,17 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
 
 # Decision-boundary curve quote throttle: one full dual-RPC fetch
 # (curve + fee batch + epoch + priority ~= 4 background grants/provider)
-# per mint per 90 s. The daemon asks every cycle while the fresh-quote
-# gate is the blocker; without this, hot=2 would offer ~32 background
-# grants/min/provider against a ~8/min background share. A throttled
-# ask is fail-closed (409), never a stale quote dressed as fresh.
+# per mint per 90 s AFTER a fresh success. The daemon asks every cycle
+# while the fresh-quote gate is the blocker; without this, hot=2 would
+# offer ~32 background grants/min/provider against a ~8/min background
+# share. A throttled ask is fail-closed (409), never a stale quote
+# dressed as fresh. Failures do NOT start the throttle (2026-12-18):
+# a config/quorum/fee failure throttled for 90 s made the fresh-quote
+# gate unreachable for whole leases even after the cause cleared;
+# retry cadence stays bounded by the daemon cycle and the shared
+# provider pacing grants every RPC call already waits on.
 _CURVE_DECISION_QUOTE_THROTTLE_SECONDS = 90.0
-_curve_decision_quote_last_attempt: dict[str, float] = {}
+_curve_decision_quote_last_success: dict[str, float] = {}
 
 
 async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Response:
@@ -2827,7 +2832,7 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         raise web.HTTPConflict(
             text="curve_quote_size_mismatch_producer_fixed_size")
     now_mono = time.monotonic()
-    last = _curve_decision_quote_last_attempt.get(mint)
+    last = _curve_decision_quote_last_success.get(mint)
     if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
         raise web.HTTPConflict(text="curve_decision_quote_throttled")
     pool = request.app[POOL_KEY]
@@ -2835,7 +2840,6 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     try:
         async with ClientSession(timeout=timeout) as session:
             outcome = await observe_curve_mint(pool, session, mint)
-            _curve_decision_quote_last_attempt[mint] = time.monotonic()
     except asyncio.CancelledError:
         raise
     except Exception as exc:
@@ -2880,6 +2884,7 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             raise web.HTTPConflict(
                 text=f"pumpswap_quote_incomplete:outcome={outcome}")
         payload = _json_object(pool_row["quote_payload"])
+        _curve_decision_quote_last_success[mint] = time.monotonic()
         return web.json_response({
             "venue": VENUE_PUMPSWAP,
             "quote_id": int(pool_row["quote_id"]),
@@ -2914,6 +2919,7 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             or chain.get("execution_costs_complete") is not True):
         raise web.HTTPConflict(
             text=f"curve_quote_incomplete:outcome={outcome}")
+    _curve_decision_quote_last_success[mint] = time.monotonic()
     return web.json_response({
         "venue": VENUE_PUMP_BONDING_CURVE,
         "quote_id": int(row["quote_id"]),
@@ -4244,40 +4250,60 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             list(provider_ids),
         )
     async def _sec_launch_flow(conn):
+        # Counts from dual-provider decoded events with
+        # direction-consistent token deltas, not quote-notional
+        # reconciliation: native-SOL PumpSwap quote legs never appear
+        # in token balances, so reconciled-only counting made
+        # unique_buyers_5m/organic_buyers_30s structurally 0 for
+        # graduated pools with real activity (2026-12-18 production:
+        # quote_delta_missing 322/349). Thresholds unchanged;
+        # capital-flow notional semantics elsewhere unchanged.
         return await conn.fetchrow(
             """SELECT
-                 COUNT(*) AS reconciled_events_5m,
-                 COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE direction='inflow_to_token'
-                     AND observed_at >= now()-interval '30 seconds'
+                 COUNT(DISTINCT (e.signature,e.event_index,e.program_id))
+                   AS reconciled_events_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought'
+                     AND COALESCE(e.observed_at,e.received_at)
+                           >= now()-interval '30 seconds'
                  ) AS organic_buyers_30s,
-                 COUNT(DISTINCT actor_wallet) FILTER (
-                   WHERE direction='inflow_to_token'
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought'
                  ) AS unique_buyers_5m,
                  BOOL_OR(
-                   direction='outflow_from_token' AND actor_wallet=$2
-                   AND observed_at >= now()-interval '60 seconds'
+                   e.relation='sold' AND e.actor_wallet=$2
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '60 seconds'
                  ) AS creator_sold_60s,
-                 MAX(observed_at) AS latest_observed_at
-               FROM collector_capital_flow_events f
-               WHERE token_mint=$1
-                 AND attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
-                 AND observed_at >= now()-interval '5 minutes'
-                 AND observed_at <= now()
+                 MAX(COALESCE(e.observed_at,e.received_at))
+                   AS latest_observed_at
+               FROM collector_decoded_events e
+               JOIN collector_event_balance_deltas d
+                 ON d.signature=e.signature AND d.event_index=e.event_index
+                AND d.program_id=e.program_id AND d.mint=e.mint
+                AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+                AND d.direction_consistent=TRUE
+                AND ((e.relation='bought' AND d.token_delta_raw>0)
+                     OR (e.relation='sold' AND d.token_delta_raw<0))
+               WHERE e.mint=$1
+                 AND e.relation IN ('bought','sold')
+                 AND COALESCE(e.observed_at,e.received_at)
+                       >= now()-interval '5 minutes'
+                 AND COALESCE(e.observed_at,e.received_at) <= now()
                  AND EXISTS (SELECT 1
                       FROM collector_decoded_event_sources s
-                      WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id
-                        AND s.provider_id=($3::text[])[1] AND s.slot=f.slot
-                        AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
-                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)
+                      WHERE s.signature=e.signature AND s.event_index=e.event_index
+                        AND s.program_id=e.program_id
+                        AND s.provider_id=($3::text[])[1] AND s.slot=e.slot
+                        AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                        AND s.relation=e.relation)
                  AND EXISTS (SELECT 1
                       FROM collector_decoded_event_sources s
-                      WHERE s.signature=f.signature AND s.event_index=f.event_index
-                        AND s.program_id=f.program_id
-                        AND s.provider_id=($3::text[])[2] AND s.slot=f.slot
-                        AND s.mint=f.token_mint AND s.actor_wallet=f.actor_wallet
-                        AND s.relation=CASE WHEN f.direction='inflow_to_token' THEN 'bought' ELSE 'sold' END)""",
+                      WHERE s.signature=e.signature AND s.event_index=e.event_index
+                        AND s.program_id=e.program_id
+                        AND s.provider_id=($3::text[])[2] AND s.slot=e.slot
+                        AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                        AND s.relation=e.relation)""",
             mint, launch["creator"] if launch else None, list(provider_ids),
         )
 
@@ -5106,7 +5132,12 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
             "holder_top20_accounted_pct=%s "
             "related_observed_pct=%s related_bound_pct=%s "
             "top1_pct=%s top5_pct=%s top10_pct=%s "
-            "vault_exclusion=%s coverage_gap_reason=%s",
+            "vault_exclusion=%s coverage_gap_reason=%s "
+            "creator_rug_rate=%s creator_prior_count=%s "
+            "creator_prior_detail_examined=%s permanent_delegate=%s "
+            "unique_buyers_5m=%s organic_buyers_30s=%s "
+            "dual_flow_events_5m=%s execution_venue=%s "
+            "execution_quote_age_ms=%s",
             mint[:8],
             ",".join(missing_components) or "-",
             ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
@@ -5130,6 +5161,17 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                 )
             )(evidence_fields.get("holder_vault_exclusion") or {}),
             coverage_gap_reason,
+            evidence_fields.get("creator_rug_rate"),
+            evidence_fields.get("creator_prior_count"),
+            evidence_fields.get("creator_prior_detail_examined"),
+            evidence_fields.get("permanent_delegate"),
+            evidence_fields.get("unique_buyers"),
+            evidence_fields.get("organic_buyers_30s"),
+            (int(launch_flow["reconciled_events_5m"] or 0)
+             if launch_flow else None),
+            execution_venue,
+            (max(0, int((now - execution_observed_at).total_seconds() * 1000))
+             if execution_observed_at is not None else None),
         )
 
     return web.json_response({

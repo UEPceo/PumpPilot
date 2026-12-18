@@ -302,7 +302,13 @@ class HotSetRouterTests(unittest.TestCase):
         # known-non-quotable is last at any maturity (tier 4).
         self.assertIn("AS reachability_tier", sql)
         self.assertIn("WHEN is_quotable AND is_mature THEN 0", sql)
-        self.assertIn("WHEN is_known_nonquotable THEN 4", sql)
+        self.assertIn(
+            "WHEN is_known_nonquotable OR is_known_irrecoverable THEN 4", sql)
+        # Known-irrecoverable traits only: dual-proven permanent
+        # delegate, archival-dead launch slot, top1>=20 ex-vault.
+        self.assertIn("mao.permanent_delegate=TRUE", sql)
+        self.assertIn("cov.gap_reason='block_unavailable'", sql)
+        self.assertIn("collector_venue_vault_observations", sql)
         self.assertIn("WHEN is_mature THEN 1", sql)
         self.assertIn("WHEN is_quotable THEN 2", sql)
         self.assertIn("ELSE 3 END AS reachability_tier", sql)
@@ -313,7 +319,7 @@ class HotSetRouterTests(unittest.TestCase):
                         sql.index("WHEN is_quotable THEN 2"))
         # Lease stickiness requires maturity: a young sticky member
         # cannot block a mature arrival.
-        self.assertIn("AND is_mature\n                THEN 0 ELSE 1 END AS lease_tier", sql)
+        self.assertIn("AND is_mature AND NOT is_known_irrecoverable", sql)
         # Boost pools are quotable since 2026-12-18, never known-nonquotable.
         self.assertNotIn("pumpswap_boost_pool_not_supported", sql)
         self.assertIn("pumpfun_pumpswap_quotes", sql)
@@ -366,6 +372,7 @@ class HotSetRouterTests(unittest.TestCase):
                     "quotable_mature": 0, "quotable_young": 0,
                     "unknown_quotable": 0,
                     "known_nonquotable": 0, "coverage_complete": 0,
+                    "known_irrecoverable": 0,
                     "partial": 64,
                     "partial_creator_slot_no_created_at": 0,
                     "partial_missing_creator": 64,

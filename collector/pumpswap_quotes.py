@@ -72,6 +72,20 @@ PUMPSWAP_QUOTE_BATCH = max(1, min(4, int(os.getenv("PUMPSWAP_QUOTE_BATCH", "2"))
 PUMPSWAP_QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPSWAP_QUOTE_REFRESH_SECONDS", "180")))
 PUMPSWAP_QUOTE_RETRY_BASE_SECONDS = max(15, int(os.getenv("PUMPSWAP_QUOTE_RETRY_BASE_SECONDS", "120")))
 PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_MAX_SECONDS", "900")))
+# Hot set (awaiting_engine_input, capped at 2): the envelope accepts a
+# PumpSwap component up to 120 s old, so the generic 180 s refresh
+# made a fresh hot component a coin flip, and the generic 120-900 s
+# failure backoff (e.g. transient fee_account_provider_state_conflict
+# slot disagreement) parked a hot mint for whole leases (2026-12-18).
+# Hot mints sort first in the batch, refresh at <=60 s, become due
+# 45 s after their last attempt regardless of a pre-promotion
+# schedule, and retry failures at 15/30/60 s. Same RPC pacing grants;
+# batch size unchanged, so free-tier spend does not grow.
+PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS = max(
+    30, min(60, int(os.getenv("PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS", "60"))))
+PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 45
+PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS = 15
+PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS = 60
 # Use the protocol maximum CU limit as a conservative cost ceiling until the
 # exact transaction builder supplies a simulation-derived limit.
 PUMPSWAP_PRIORITY_FEE_CU_LIMIT = 1_400_000
@@ -783,10 +797,21 @@ async def persist_pumpswap_quote(conn, snapshot: PumpSwapSnapshot, quote: PumpSw
     return int(row["quote_id"])
 
 
-def _pumpswap_quote_retry_delay(result: str, failures: int) -> int:
-    """Bound retries; 429s start sooner but still back off exponentially."""
+def _pumpswap_quote_retry_delay(result: str, failures: int,
+                                hot: bool = False) -> int:
+    """Bound retries; 429s start sooner but still back off exponentially.
+
+    Hot mints refresh inside the 120 s envelope component bound and
+    retry transient conflicts within the lease instead of the generic
+    120-900 s backoff.
+    """
     if result == "ok":
-        return PUMPSWAP_QUOTE_REFRESH_SECONDS
+        return (PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS if hot
+                else PUMPSWAP_QUOTE_REFRESH_SECONDS)
+    if hot:
+        exponent = min(max(failures - 1, 0), 2)
+        return min(PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS,
+                   PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS * (2 ** exponent))
     base = 30 if "429" in result or "rate_limit" in result else PUMPSWAP_QUOTE_RETRY_BASE_SECONDS
     exponent = min(max(failures - 1, 0), 3)
     return min(PUMPSWAP_QUOTE_RETRY_MAX_SECONDS, base * (2 ** exponent))
@@ -800,7 +825,8 @@ def _safe_pumpswap_error(exc: Exception) -> str:
     return type(exc).__name__.lower()
 
 
-async def _record_pumpswap_quote_poll_result(pool, mint: str, result: str) -> None:
+async def _record_pumpswap_quote_poll_result(pool, mint: str, result: str,
+                                             hot: bool = False) -> None:
     async with pool.acquire() as conn:
         async with conn.transaction():
             previous = await conn.fetchval(
@@ -808,7 +834,7 @@ async def _record_pumpswap_quote_poll_result(pool, mint: str, result: str) -> No
                 mint,
             )
             failures = 0 if result == "ok" else min(int(previous or 0) + 1, 8)
-            delay = _pumpswap_quote_retry_delay(result, failures)
+            delay = _pumpswap_quote_retry_delay(result, failures, hot=hot)
             await conn.execute(
                 """INSERT INTO pumpswap_quote_poll_state
                    (mint,last_attempt_at,next_attempt_at,consecutive_failures,last_result)
@@ -836,6 +862,44 @@ def validate_quote_size_config() -> None:
         raise RuntimeError("PUMPSWAP_QUOTE_SIZE_SOL_must_be_between_0.001_and_5")
 
 
+# Hot mints first (batch unchanged at 2, so they cannot be starved by
+# background pools), due again 45 s after the last attempt even when a
+# pre-promotion schedule stored a later next_attempt_at, and eligible
+# from the queue itself when their market snapshot aged out of the
+# 180 s window while hot. Non-hot selection is unchanged.
+PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
+     SELECT token_mint,MAX(observed_at) AS latest
+     FROM collector_market_snapshots
+     WHERE dex_id='pumpswap' AND target_is_base=TRUE
+       AND quote_token_address=$1
+       AND liquidity_quote>=0.05 AND liquidity_usd>=50
+       AND observed_at>=now()-interval '180 seconds'
+     GROUP BY token_mint
+   ), universe AS (
+     SELECT token_mint AS mint,latest FROM eligible
+     UNION ALL
+     SELECT mint,NULL::timestamptz AS latest
+     FROM paper_candidate_queue
+     WHERE candidate_state='awaiting_engine_input'
+   ), candidates AS (
+     SELECT u.mint,MAX(u.latest) AS latest,
+            COALESCE(MAX(CASE WHEN c.candidate_state='awaiting_engine_input'
+                              THEN 1 ELSE 0 END),0)=1 AS is_hot
+     FROM universe u
+     LEFT JOIN paper_candidate_queue c ON c.mint=u.mint
+     GROUP BY u.mint
+   )
+   SELECT cand.mint,cand.is_hot
+   FROM candidates cand
+   LEFT JOIN pumpswap_quote_poll_state p ON p.mint=cand.mint
+   WHERE p.mint IS NULL OR p.next_attempt_at<=now()
+      OR (cand.is_hot AND p.last_attempt_at
+            <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds')
+   ORDER BY cand.is_hot DESC,
+            p.last_attempt_at ASC NULLS FIRST,cand.latest DESC NULLS LAST
+   LIMIT $2"""
+
+
 async def pumpswap_quote_loop(pool) -> None:
     """Quote graduated PumpSwap SOL pools discovered from live market snapshots.
 
@@ -860,25 +924,11 @@ async def pumpswap_quote_loop(pool) -> None:
                     continue
                 async with pool.acquire() as conn:
                     rows = await conn.fetch(
-                        """WITH eligible AS (
-                             SELECT token_mint,MAX(observed_at) AS latest
-                             FROM collector_market_snapshots
-                             WHERE dex_id='pumpswap' AND target_is_base=TRUE
-                               AND quote_token_address=$1
-                               AND liquidity_quote>=0.05 AND liquidity_usd>=50
-                               AND observed_at>=now()-interval '180 seconds'
-                             GROUP BY token_mint
-                           )
-                           SELECT e.token_mint AS mint
-                           FROM eligible e
-                           LEFT JOIN pumpswap_quote_poll_state p ON p.mint=e.token_mint
-                           WHERE p.mint IS NULL OR p.next_attempt_at<=now()
-                           ORDER BY p.last_attempt_at ASC NULLS FIRST,e.latest DESC
-                           LIMIT $2""",
+                        PUMPSWAP_QUOTE_CANDIDATE_SQL,
                         WSOL_MINT, PUMPSWAP_QUOTE_BATCH,
                     )
 
-                async def observe(mint: str) -> None:
+                async def observe(mint: str, is_hot: bool) -> None:
                     async with semaphore:
                         outcome = "ok"
                         try:
@@ -940,9 +990,11 @@ async def pumpswap_quote_loop(pool) -> None:
                             outcome = _safe_pumpswap_error(exc)
                             LOG.warning("pumpswap_quote_unavailable mint=%s reason=%s",
                                         mint[:10], outcome)
-                        await _record_pumpswap_quote_poll_result(pool, mint, outcome)
+                        await _record_pumpswap_quote_poll_result(
+                            pool, mint, outcome, hot=is_hot)
 
-                await asyncio.gather(*(observe(row["mint"]) for row in rows))
+                await asyncio.gather(*(
+                    observe(row["mint"], bool(row["is_hot"])) for row in rows))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

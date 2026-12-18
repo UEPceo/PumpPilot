@@ -190,6 +190,39 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             {"provider_id": "publicnode", "reason": "TimeoutError"},
         ])
 
+    async def test_slot_spread_only_retries_older_provider_once_charged(self):
+        from datetime import datetime, timezone
+        def sample(provider_id, slot):
+            return {
+                "provider_id": provider_id, "slot": slot,
+                "observed_at": datetime.now(timezone.utc),
+                "owner_program": TOKEN_PROGRAM, "supply_raw": "1000000",
+                "account_count": 20, "mapped_owner_count": 20,
+                "mapped_account_count": 20,
+                "owner_mapping_coverage_pct": "100.0000",
+                "top10_account_balance_pct": "79.0000",
+                "accounts": [
+                    {"token_account": f"acct-{i}", "owner": "o",
+                     "amount_raw": "1000"} for i in range(20)],
+            }
+        providers = [SimpleNamespace(provider_id="alchemy"),
+                     SimpleNamespace(provider_id="orbitflare")]
+        fetch = AsyncMock(side_effect=[
+            sample("alchemy", 100), sample("orbitflare", 140),
+            sample("alchemy", 138),
+        ])
+        charge = AsyncMock(return_value=True)
+        with patch("collector.holder_samples.fetch_holder_sample", new=fetch), \
+             patch("collector.holder_samples.persist_holder_sample",
+                   new=AsyncMock()):
+            result = await observe_holder_sample_with_quorum(
+                object(), object(), providers, "mint", TOKEN_PROGRAM,
+                "1000000", charge_retry=charge)
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["slot_spread"], 2)
+        charge.assert_awaited_once_with(providers[0])
+        self.assertEqual(fetch.await_count, 3)
+
 
 if __name__ == "__main__":
     unittest.main()

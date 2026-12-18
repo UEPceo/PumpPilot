@@ -1394,6 +1394,32 @@ where
     results
 }
 
+/// A decision-boundary quote only refreshes the rugpull screen when
+/// it is inside that screen's 1,500 ms freshness gate with a real
+/// sell output and a finite impact. The api endpoints accept up to
+/// 3,000 ms, so an Ok quote can still be unusable here; the other
+/// venue must then be tried instead of keeping the stale screen
+/// (2026-12-18). Gates unchanged.
+fn fresh_quote_usable(quote: &(u64, u64, f64)) -> bool {
+    quote.0 > 0 && quote.1 <= 1_500 && quote.2.is_finite() && quote.2 >= 0.0
+}
+
+fn pick_fresh_quote(
+    first: Option<(u64, u64, f64)>,
+    second: impl FnOnce() -> Option<(u64, u64, f64)>,
+) -> Option<(u64, u64, f64)> {
+    match first {
+        Some(quote) if fresh_quote_usable(&quote) => Some(quote),
+        first => match second() {
+            Some(quote) if fresh_quote_usable(&quote) => Some(quote),
+            // Neither venue produced a usable quote: keep the first
+            // venue's answer (execution refresh may still use it);
+            // the rugpull gate judges its real age, fail-closed.
+            _ => first,
+        },
+    }
+}
+
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
@@ -1543,6 +1569,7 @@ fn process_candidate_preselection(
                     // Use the same restored, outcome-trained learner as the position supervisor.
                     // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
                     let indicators = analyze_indicators(&build.input.candles);
+                    let mut decision_quote_usable = false;
                     let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
                     let setup = adaptive_setup_bucket(&build.input.candles);
                     // The rugpull screen's sell-quote gate measures the stored Jupiter
@@ -1585,14 +1612,16 @@ fn process_candidate_preselection(
                                 quote.sell_price_impact_pct,
                             ));
                         let fresh_quote = if venue_quote_first {
-                            curve_quote(client).or_else(|| jupiter_quote(client))
+                            pick_fresh_quote(curve_quote(client), || jupiter_quote(client))
                         } else {
-                            jupiter_quote(client).or_else(|| curve_quote(client))
+                            pick_fresh_quote(jupiter_quote(client), || curve_quote(client))
                         };
                         match fresh_quote {
                             Some((sell_output_lamports, quote_age_ms, sell_price_impact_pct)) => {
                                 let received_at = Instant::now();
                                 let age_ms = quote_age_with_elapsed_ms(quote_age_ms, received_at);
+                                decision_quote_usable = fresh_quote_usable(&(
+                                    sell_output_lamports, age_ms, sell_price_impact_pct));
                                 build.refresh_rugpull_sell_quote(
                                     sell_output_lamports,
                                     age_ms,
@@ -1743,9 +1772,17 @@ fn process_candidate_preselection(
                     // This path creates no PAPER fill or position.
                     // A localnet intent is eligible only after PumpSwap economics
                     // are assessed on the exact route the runner will use.
-                    if quote_assessment_json.contains("\"quote_model_eligible\":true") {
-                        decision_funnel.record_stage(FunnelStage::QuoteValidated);
-                    }
+                    // quote_validated is venue-aware (2026-12-18): a
+                    // PumpSwap/curve entry whose exact venue quote
+                    // validates counts even when Jupiter cannot route
+                    // the mint; recorded once per candidate below.
+                    let mut quote_validated = quote_assessment_json
+                        .contains("\"quote_model_eligible\":true")
+                        || (decision_quote_usable && matches!(
+                            decision.action,
+                            pumppilot_engine::strategy::EntryAction::EnterPaper
+                                | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                        ));
                     let mut pumpswap_assessment_json =
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                     let mut pumpswap_cost_fraction = None;
@@ -1785,6 +1822,7 @@ fn process_candidate_preselection(
                                         route_binding.reason,
                                     );
                                 } else {
+                                    quote_validated = true;
                                     pumpswap_cost_fraction = assessment.round_trip_cost_fraction;
                                     let cost = assessment.round_trip_cost_fraction
                                         .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
@@ -1809,6 +1847,9 @@ fn process_candidate_preselection(
                                     "{\"status\":\"round_trip_quote_model_gate_closed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                             }
                         }
+                    }
+                    if quote_validated {
+                        decision_funnel.record_stage(FunnelStage::QuoteValidated);
                     }
                     if matches!(
                         decision.action,
@@ -3105,6 +3146,29 @@ mod tests {
         assert!(line.contains("\"observability_only\":true"));
         assert!(line.contains("\"reconcile\""));
         assert!(line.contains("\"cycle\""));
+    }
+
+    #[test]
+    fn fresh_quote_fallback_when_first_venue_stale_or_invalid() {
+        // Usable first quote: second venue never asked.
+        assert_eq!(
+            pick_fresh_quote(Some((100, 900, 0.1)), || panic!("must not ask")),
+            Some((100, 900, 0.1)));
+        // Age >1,500 ms (api allows 3,000) falls back to other venue.
+        assert_eq!(
+            pick_fresh_quote(Some((100, 2_000, 0.1)), || Some((90, 300, 0.2))),
+            Some((90, 300, 0.2)));
+        // Invalid first quote falls back too.
+        assert_eq!(
+            pick_fresh_quote(Some((0, 100, 0.1)), || Some((90, 300, 0.2))),
+            Some((90, 300, 0.2)));
+        assert_eq!(
+            pick_fresh_quote(None, || Some((90, 300, f64::NAN))),
+            None);
+        // Neither usable: first answer kept, gates judge real age.
+        assert_eq!(
+            pick_fresh_quote(Some((100, 2_000, 0.1)), || None),
+            Some((100, 2_000, 0.1)));
     }
 
     #[test]

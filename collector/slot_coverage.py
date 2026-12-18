@@ -64,6 +64,12 @@ SELECTION_SQL = f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
      AND l.completeness='complete'
      AND l.created_slot > 0
      AND (c.candidate_state='awaiting_engine_input'
+          -- Maturity-reachable awaiting mints stay eligible past the
+          -- lookback (2026-12-18: hot maduros 7-24 h could only get
+          -- launch-slot coverage after promotion, while the router
+          -- prefers coverage-complete mints -- chicken and egg).
+          -- Batch size and pacing unchanged.
+          OR {maturity_reachable_sql('c', 'l')}
           OR l.created_at >= now()
                - ($1::int * interval '1 minute'))
      AND COALESCE(cov.complete, FALSE) = FALSE

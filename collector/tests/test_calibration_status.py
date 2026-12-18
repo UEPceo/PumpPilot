@@ -173,15 +173,21 @@ class CalibrationStatusTests(unittest.TestCase):
         # Feed health stays a live check after the skip.
         self.assertIn("dual_feeds_healthy", handler)
 
-    def test_api_service_receives_provider_ids_without_rpc_secrets(self):
+    def test_api_service_receives_dual_rpc_pair_for_decision_quote(self):
+        # The decision-boundary curve/PumpSwap quote endpoint runs in
+        # the api service and reads venue state dual-RPC; without A/B
+        # HTTP it always failed two_https_solana_rpc_providers_required
+        # (2026-12-18). Holder provider C/D URLs/keys stay collector-only.
         compose = Path(__file__).resolve().parents[2].joinpath(
             "deployment", "docker-compose.yml",
         ).read_text(encoding="utf-8")
         api = compose.split("  api:\n", 1)[1].split("\n  collector:\n", 1)[0]
         self.assertIn("SOLANA_PROVIDER_A_ID:", api)
         self.assertIn("SOLANA_PROVIDER_B_ID:", api)
-        self.assertNotIn("SOLANA_PROVIDER_A_HTTP", api)
-        self.assertNotIn("BEARER_TOKEN", api)
+        self.assertIn("SOLANA_PROVIDER_A_HTTP:", api)
+        self.assertIn("SOLANA_PROVIDER_B_HTTP:", api)
+        self.assertNotIn("SOLANA_PROVIDER_C_HTTP", api)
+        self.assertNotIn("SOLANA_PROVIDER_D_HTTP", api)
 
 
 if __name__ == "__main__":
