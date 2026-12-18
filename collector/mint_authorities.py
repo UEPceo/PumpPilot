@@ -194,7 +194,7 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str, *,
         "owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized"
     ))
     slot_spread = abs(a["slot"] - b["slot"])
-    if agreement and slot_spread > MAX_SLOT_SPREAD and len(providers) == 2:
+    if slot_spread > 0 and (not agreement or slot_spread > MAX_SLOT_SPREAD) and len(providers) == 2:
         lagging = 0 if a["slot"] <= b["slot"] else 1
         leading_slot = max(a["slot"], b["slot"])
         try:

@@ -234,16 +234,21 @@ async def fetch_dual_rpc_account_batch(
         _rpc_multiple_accounts(session, rpc_b, bearer_b, addresses,
                                min_context_slot, priority=priority),
     )
-    if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
-        # Only a pure timing gap with identical state earns the
-        # aligned re-read; disagreement fails closed immediately.
+    # Volatile accounts (pool/vault/supply) change between reads:
+    # differing bytes at differing slots is timing, not disagreement.
+    # Re-read the lagging side aligned (max 2, alternating on
+    # overshoot); final byte-identity + gap bar unchanged, same-slot
+    # disagreement fails closed without retry.
+    for _ in range(2):
         identical = all(
             account_a.owner == account_b.owner
             and account_a.data == account_b.data
             for account_a, account_b in zip(rows_a, rows_b))
-        if not identical:
-            raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
-        if rows_a[0].slot <= rows_b[0].slot:
+        if rows_a[0].slot == rows_b[0].slot:
+            break
+        if identical and abs(rows_a[0].slot - rows_b[0].slot) <= max_slot_gap:
+            break
+        if rows_a[0].slot < rows_b[0].slot:
             rows_a = await _aligned_reread(
                 _rpc_multiple_accounts(
                     session, rpc_a, bearer_a, addresses, rows_b[0].slot,
@@ -284,10 +289,13 @@ async def fetch_dual_rpc_fee_evidence(
         _rpc_account(session, rpc_a, bearer_a, address, priority=priority),
         _rpc_account(session, rpc_b, bearer_b, address, priority=priority),
     )
-    if a.owner != b.owner or a.data != b.data:
-        raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
-    if abs(a.slot - b.slot) > max_slot_gap:
-        if a.slot <= b.slot:
+    for _ in range(2):
+        if a.slot == b.slot:
+            break
+        if a.owner == b.owner and a.data == b.data \
+                and abs(a.slot - b.slot) <= max_slot_gap:
+            break
+        if a.slot < b.slot:
             a = await _aligned_reread(
                 _rpc_account(session, rpc_a, bearer_a, address,
                              priority=priority, min_context_slot=b.slot),
@@ -297,8 +305,8 @@ async def fetch_dual_rpc_fee_evidence(
                 _rpc_account(session, rpc_b, bearer_b, address,
                              priority=priority, min_context_slot=a.slot),
                 "fee_account_provider_slot_gap")
-        if a.owner != b.owner or a.data != b.data:
-            raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
+    if a.owner != b.owner or a.data != b.data:
+        raise PumpFeeEvidenceError("fee_account_provider_state_conflict")
     if abs(a.slot - b.slot) > max_slot_gap:
         raise PumpFeeEvidenceError("fee_account_provider_slot_gap")
     expected = {

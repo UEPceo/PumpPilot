@@ -21,8 +21,9 @@ class PumpFeeEvidenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_rejects_provider_state_conflict(self):
         a = RpcAccountEvidence("addr", "owner", b"one", 100)
         b = RpcAccountEvidence("addr", "owner", b"two", 101)
+        aligned_a = RpcAccountEvidence("addr", "owner", b"one", 101)
         with patch("collector.pump_fee_evidence._rpc_account",
-                   new=AsyncMock(side_effect=[a, b])):
+                   new=AsyncMock(side_effect=[a, b, aligned_a])):
             with self.assertRaisesRegex(PumpFeeEvidenceError, "state_conflict"):
                 await fetch_dual_rpc_fee_evidence(
                     object(), kind="pump_global", address="addr",
@@ -51,7 +52,7 @@ class PumpFeeEvidenceTests(unittest.IsolatedAsyncioTestCase):
         # Third value is the one slot-aligned re-read of the lagging
         # side; it still lands behind, so the gap verdict stands.
         with patch("collector.pump_fee_evidence._rpc_account",
-                   new=AsyncMock(side_effect=[a, b, a])):
+                   new=AsyncMock(side_effect=[a, b, a, a])):
             with self.assertRaisesRegex(PumpFeeEvidenceError, "slot_gap"):
                 await fetch_dual_rpc_fee_evidence(
                     object(), kind="pump_global", address="addr",
