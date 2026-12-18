@@ -774,6 +774,15 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     top20 = sum(int(a["amount_raw"]) for a in sample_accounts)
     if supply <= 0 or top20 * 4 > supply * 3:
         return {"status": "not_needed_top20_accounted_above_75"}
+    # Alchemy free 429s getProgramAccounts: substitute solana-public
+    # upfront instead of burning a charged 429 every hot cycle.
+    providers = [
+        HolderProvider("solana-public",
+                       os.getenv("SOLANA_PROVIDER_B_HTTP",
+                                 "https://api.mainnet-beta.solana.com"),
+                       "solana-public")
+        if provider.kind == "alchemy" else provider
+        for provider in providers]
     for provider in providers:
         if not await _charge_holder_budget(
                 pool, provider, HOLDER_CENSUS_COSTS[provider.kind]):

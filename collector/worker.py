@@ -1611,9 +1611,9 @@ COVERAGE_PAIR_CLAIM_BATCH = 12
 # pair (a transaction can touch several awaiting mints) exactly
 # once; sibling-terminal still ranks first inside a mint/slot.
 COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-   FROM collector_raw_notifications r
-   CROSS JOIN LATERAL (
-     SELECT pair.mint AS pair_mint, pair.slot AS pair_slot,
+   FROM (
+     SELECT DISTINCT ON (raw.id) raw.id AS raw_id,
+            pair.mint AS pair_mint, pair.slot AS pair_slot,
             CASE WHEN q.candidate_state='awaiting_engine_input'
                  THEN 0 ELSE 1 END AS hot_tier,
             CASE WHEN {maturity_reachable_sql('q', 'l')}
@@ -1627,24 +1627,25 @@ COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
       AND q.candidate_state IN
             ('awaiting_engine_input','awaiting_evidence')
      LEFT JOIN token_launches l ON l.mint=pair.mint
-     WHERE pair.signature=r.signature
-       AND pair.program_id=r.program_id
-       AND pair.slot=r.slot
-     ORDER BY hot_tier ASC, maturity_tier ASC,
+     JOIN collector_raw_notifications raw
+       ON raw.signature=pair.signature
+      AND raw.program_id=pair.program_id
+      AND raw.slot=pair.slot
+     WHERE raw.provider_id=ANY($2::text[])
+       AND raw.decode_status IN ('pending','transaction_unavailable')
+       AND raw.retry_exhausted=FALSE AND raw.decode_attempts < 20
+       AND NOT (raw.id = ANY($3::bigint[]))
+       AND NOT (raw.signature = ANY($4::text[]))
+       AND (
+         raw.last_decode_attempt_at IS NULL
+         OR raw.last_decode_attempt_at < now() - make_interval(
+              secs => LEAST(300.0, 30.0 * power(2.0, LEAST(raw.decode_attempts, 4)))
+            )
+       )
+     ORDER BY raw.id, hot_tier ASC, maturity_tier ASC,
               pair.mint ASC, pair.slot ASC
-     LIMIT 1
    ) best
-   WHERE r.provider_id=ANY($2::text[])
-     AND r.decode_status IN ('pending','transaction_unavailable')
-     AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
-     AND NOT (r.id = ANY($3::bigint[]))
-     AND NOT (r.signature = ANY($4::text[]))
-     AND (
-       r.last_decode_attempt_at IS NULL
-       OR r.last_decode_attempt_at < now() - make_interval(
-            secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
-          )
-     )
+   JOIN collector_raw_notifications r ON r.id=best.raw_id
    ORDER BY best.hot_tier ASC, best.maturity_tier ASC,
             best.pair_mint ASC, best.pair_slot ASC,
             CASE WHEN EXISTS (

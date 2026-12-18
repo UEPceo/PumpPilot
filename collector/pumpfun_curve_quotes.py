@@ -414,16 +414,22 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str,
         _rpc_curve(session, *configs[0], mint, priority=priority),
         _rpc_curve(session, *configs[1], mint, priority=priority),
     )
-    if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP \
-            and _same_curve_state(a, b):
-        if a.slot <= b.slot:
+    # Volatile reserves: a trade between the two reads is a timing
+    # artifact, not provider disagreement. Re-read the lagging side
+    # aligned to the leading slot (max 2, alternating on overshoot)
+    # and judge by the unchanged identity + gap bar. Same-slot
+    # disagreement is real and never retried.
+    for _ in range(2):
+        if a.slot == b.slot:
+            break
+        if _same_curve_state(a, b) and abs(a.slot - b.slot) <= PUMP_PROVIDER_MAX_SLOT_GAP:
+            break
+        if a.slot < b.slot:
             a = await _rpc_curve(session, *configs[0], mint,
-                                 priority=priority,
-                                 min_context_slot=b.slot)
+                                 priority=priority, min_context_slot=b.slot)
         else:
             b = await _rpc_curve(session, *configs[1], mint,
-                                 priority=priority,
-                                 min_context_slot=a.slot)
+                                 priority=priority, min_context_slot=a.slot)
     if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP \
             or not _same_curve_state(a, b):
         raise RuntimeError("pump_curve_provider_quorum_conflict")
@@ -594,10 +600,10 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     # Hot evidence jumps the decode queue (share-bounded in the
     # limiter) so the dual pair samples inside the quorum window;
     # background mints keep the background class and its budget.
-    priority = "evidence" if hot else "background"
+    rpc_priority = "evidence" if hot else "background"
     graduated = False
     try:
-        state = await fetch_quorum_curve(session, mint, priority=priority)
+        state = await fetch_quorum_curve(session, mint, priority=rpc_priority)
         if state.complete:
             graduated = True
             from .pumpswap_quotes import (
@@ -613,7 +619,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             try:
                 snapshot = await fetch_pumpswap_snapshot(
                     session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
-                    bearer_a=bearer_a, bearer_b=bearer_b, priority=priority,
+                    bearer_a=bearer_a, bearer_b=bearer_b, priority=rpc_priority,
                 )
             except PumpSwapVaultIdentityError as identity_exc:
                 # Special-fee/unproven pool: still non-quotable
@@ -629,10 +635,10 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                     rounding=ROUND_CEILING
                 )
             )
-            priority = None
+            priority_fee = None
             priority_error = None
             try:
-                priority = await fetch_dual_rpc_priority_fee_quote(
+                priority_fee = await fetch_dual_rpc_priority_fee_quote(
                     session, rpc_a=rpc_a, rpc_b=rpc_b,
                     bearer_a=bearer_a, bearer_b=bearer_b,
                     writable_accounts=[
@@ -641,7 +647,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                         snapshot.pool.quote_vault,
                     ],
                     reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
-                    priority=priority,
+                    priority=rpc_priority,
                 )
             except Exception as priority_exc:
                 priority_error = _safe_fee_error_code(priority_exc)
@@ -649,8 +655,8 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             quote = quote_pumpswap_round_trip(
                 snapshot, quote_lamports,
                 buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE, sell_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
-                buy_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
-                sell_priority_fee_raw=priority["priority_fee_lamports"] if priority else None,
+                buy_priority_fee_raw=priority_fee["priority_fee_lamports"] if priority_fee else None,
+                sell_priority_fee_raw=priority_fee["priority_fee_lamports"] if priority_fee else None,
                 buy_jito_tip_raw=0, sell_jito_tip_raw=0,
                 # Same ATA rent cash requirement as pumpswap_quote_loop;
                 # without it cash_requirements_complete was permanently
@@ -660,16 +666,16 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             quote = replace(
                 quote,
                 priority_fee_cu_price_micro_lamports=(
-                    priority["price_micro_lamports_per_cu"] if priority else None
+                    priority_fee["price_micro_lamports_per_cu"] if priority_fee else None
                 ),
                 priority_fee_compute_unit_limit=(
-                    priority["compute_unit_limit"] if priority else 1_400_000
+                    priority_fee["compute_unit_limit"] if priority_fee else 1_400_000
                 ),
                 priority_fee_common_samples=(
-                    priority["common_samples"] if priority else 0
+                    priority_fee["common_samples"] if priority_fee else 0
                 ),
                 priority_fee_latest_common_slot=(
-                    priority["latest_common_slot"] if priority else None
+                    priority_fee["latest_common_slot"] if priority_fee else None
                 ),
                 priority_fee_error=priority_error,
             )
@@ -681,7 +687,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             fee_error = None
             try:
                 fee_evidence = await fetch_bonding_curve_fee_schedule(
-                    session, curve_state=state, priority=priority,
+                    session, curve_state=state, priority=rpc_priority,
                 )
             except Exception as fee_exc:
                 fee_error = _safe_fee_error_code(fee_exc)
@@ -690,7 +696,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                     "pump_fee_schedule_unavailable mint=%s reason=%s",
                     mint[:10], fee_error,
                 )
-            priority = None
+            priority_fee = None
             priority_error = None
             if fee_evidence is None:
                 # Net quote is withheld without fee evidence,
@@ -707,11 +713,11 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                 rpc_b = os.getenv("SOLANA_PROVIDER_B_HTTP", "").strip()
                 bearer_a = os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip()
                 bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
-                priority = await fetch_dual_rpc_priority_fee_quote(
+                priority_fee = await fetch_dual_rpc_priority_fee_quote(
                     session, rpc_a=rpc_a, rpc_b=rpc_b,
                     bearer_a=bearer_a, bearer_b=bearer_b,
                     writable_accounts=[state.address],
-                    reference_slot=state.slot, priority=priority,
+                    reference_slot=state.slot, priority=rpc_priority,
                 )
             except Exception as priority_exc:
                 if fee_evidence is not None:
@@ -721,9 +727,9 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                 pool, state, QUOTE_SIZE_SOL, fee_evidence,
                 fee_evidence_error=fee_error,
                 priority_fee_lamports=(
-                    priority["priority_fee_lamports"] if priority else None
+                    priority_fee["priority_fee_lamports"] if priority_fee else None
                 ),
-                priority_fee_provenance=priority,
+                priority_fee_provenance=priority_fee,
                 priority_fee_error=priority_error,
             )
     except asyncio.CancelledError:

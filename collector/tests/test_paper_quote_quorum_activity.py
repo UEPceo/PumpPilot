@@ -134,12 +134,14 @@ class AlignedRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[-1], ("a", "evidence", 400))
 
-    async def test_authority_disagreement_never_retried(self):
+    async def test_authority_temporal_disagreement_aligned_retry(self):
         calls = []
 
         async def fake_fetch(session, provider, mint, *, priority="background",
                              min_context_slot=None):
             calls.append(provider.provider_id)
+            if min_context_slot is not None:
+                return _authority_obs(provider.provider_id, min_context_slot + 1, "200")
             slot = 100 if provider.provider_id == "a" else 400
             supply = "100" if provider.provider_id == "a" else "200"
             return _authority_obs(provider.provider_id, slot, supply)
@@ -149,8 +151,8 @@ class AlignedRetryTests(unittest.IsolatedAsyncioTestCase):
                       new=AsyncMock()):
             result = await observe_mint_with_quorum(
                 object(), object(), [_Provider("a"), _Provider("b")], "mint")
-        self.assertEqual(result["status"], "partial")
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(len(calls), 3)
 
     async def test_batch_aligned_retry_and_conflict_no_retry(self):
         a = [RpcAccountEvidence("m", "owner", b"same", 100)]
@@ -169,8 +171,17 @@ class AlignedRetryTests(unittest.IsolatedAsyncioTestCase):
             mock.call_args_list[-1].kwargs["priority"], "evidence")
 
         conflict_b = [RpcAccountEvidence("m", "owner", b"other", 300)]
+        converged = [RpcAccountEvidence("m", "owner", b"other", 301)]
         with patch("collector.pump_fee_evidence._rpc_multiple_accounts",
-                   new=AsyncMock(side_effect=[a, conflict_b])) as mock:
+                   new=AsyncMock(side_effect=[a, conflict_b, converged])) as mock:
+            result = await fetch_dual_rpc_account_batch(
+                object(), addresses=["m"], rpc_a="https://a.example",
+                rpc_b="https://b.example", max_slot_gap=32)
+        self.assertEqual(result["m"][0].data, b"other")
+        self.assertEqual(mock.call_count, 3)
+        same_a = [RpcAccountEvidence("m", "owner", b"same", 300)]
+        with patch("collector.pump_fee_evidence._rpc_multiple_accounts",
+                   new=AsyncMock(side_effect=[same_a, conflict_b])) as mock:
             with self.assertRaisesRegex(
                     PumpFeeEvidenceError, "state_conflict"):
                 await fetch_dual_rpc_account_batch(
