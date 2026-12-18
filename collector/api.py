@@ -4153,7 +4153,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                       latest.owner_mapping_coverage_pct,latest.accounts,
                       latest.census_accounted_raw,latest.census_account_count,
                       latest.census_slot,latest.census_observed_at,
-                      latest.census_status,latest.census_reason
+                      latest.census_status,latest.census_reason,latest.census_provider_id
                FROM unnest($2::text[]) AS wanted(provider_id)
                JOIN LATERAL (
                  SELECT provider_id,slot,observed_at,owner_program,supply_raw::text AS supply_raw,
@@ -4162,7 +4162,7 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                         owner_mapping_coverage_pct::text AS owner_mapping_coverage_pct,accounts,
                         census_accounted_raw::text AS census_accounted_raw,
                         census_account_count,census_slot,census_observed_at,
-                        census_status,census_reason
+                        census_status,census_reason,census_provider_id
                  FROM collector_holder_sample_observations
                  WHERE mint=$1 AND provider_id=wanted.provider_id
                  ORDER BY observed_at DESC LIMIT 1
@@ -4449,6 +4449,8 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
                     "accounted_raw": census_accounted,
                     "account_counts": [row.get("census_account_count")
                                        for row in census_rows],
+                    "provider_ids": [row.get("census_provider_id")
+                                     for row in census_rows],
                     "slot_spread": abs(int(first_holder["census_slot"])
                                        - int(second_holder["census_slot"])),
                 }
