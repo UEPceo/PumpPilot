@@ -570,9 +570,13 @@ async def record_jupiter_quote_poll_result(
                  CASE WHEN $2='ok' THEN 0 ELSE 1 END,$2,$3)
                ON CONFLICT (mint) DO UPDATE SET
                  last_attempt_at=now(),
-                 next_attempt_at=now()+(CASE WHEN $2='ok' THEN 30
-                             WHEN $4 THEN 15 ELSE 60 END)
-                       *interval '1 second',
+                 next_attempt_at=now()+(
+                   CASE WHEN $2='ok' THEN 30
+                        ELSE (CASE WHEN $4 THEN 15 ELSE 60 END)
+                             * (1 << LEAST(
+                                  collector_jupiter_quote_poll_state.consecutive_failures,
+                                  4))
+                   END) * interval '1 second',
                  consecutive_failures=CASE WHEN $2='ok' THEN 0
                    ELSE LEAST(
                      collector_jupiter_quote_poll_state.consecutive_failures+1,
@@ -611,6 +615,7 @@ QUOTE_CANDIDATE_SQL = f"""SELECT COALESCE(l.mint,c.mint) AS mint,
      )
      AND (ps.mint IS NULL OR ps.next_attempt_at<=now()
           OR (c.candidate_state='awaiting_engine_input'
+              AND ps.consecutive_failures<=1
               AND ps.last_attempt_at <= now()-interval '15 seconds'))
    ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
                  WHEN c.candidate_state='awaiting_evidence'
