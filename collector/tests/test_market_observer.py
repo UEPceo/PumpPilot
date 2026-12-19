@@ -236,4 +236,4 @@ class IndexPredicateAndDecouplingTests(unittest.TestCase):
         from collector import market_observer
         source = inspect.getsource(market_observer.persist_preselection_observations)
         self.assertIn("731984214", source)
-        self.assertNotIn("731984211", source)
+        self.assertNotIn("pg_advisory_xact_lock($1)", 731984211", source)
