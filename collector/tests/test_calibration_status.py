@@ -75,12 +75,17 @@ class CalibrationStatusTests(unittest.TestCase):
         # scan past the bound.
         for sql in (DECODED_PROBE_SQL, GRAPH_PROBE_SQL):
             self.assertIn("AS MATERIALIZED", sql)
-            self.assertIn("ORDER BY observed_at DESC\n  LIMIT $4", sql)
+            self.assertTrue(
+                "ORDER BY observed_at DESC\n  LIMIT $4" in sql
+                or "ORDER BY MAX(observed_at) DESC\n  LIMIT $4" in sql)
             self.assertIn("LIMIT $3", sql)
             self.assertIn("observed_at >= $1", sql)
             self.assertNotIn("COUNT(DISTINCT", sql)
             self.assertEqual(sql.count("s.provider_id = ($2::text[])[1]"), 1)
             self.assertEqual(sql.count("s.provider_id = ($2::text[])[2]"), 1)
+        # Graph probe groups by evidence key (migration 122).
+        self.assertIn(
+            "GROUP BY signature, event_index, program_id", GRAPH_PROBE_SQL)
         self.assertIn("provider_quorum IS TRUE", SIMPLE_COUNT_SQL)
         self.assertEqual(SIMPLE_COUNT_SQL.count("ORDER BY observed_at DESC"), 2)
 

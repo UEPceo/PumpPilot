@@ -33,11 +33,12 @@ class TiebreakerRegistrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(
                     """INSERT INTO collector_feeds
                          (provider_id,endpoint_label,enabled,connected,
-                          integrity_blocked,last_heartbeat_at)
-                       VALUES($1,'tiebreaker-test',TRUE,TRUE,FALSE,$2)
+                          integrity_blocked,last_heartbeat_at,last_slot)
+                       VALUES($1,'tiebreaker-test',TRUE,TRUE,FALSE,$2,1000)
                        ON CONFLICT(provider_id) DO UPDATE SET
                          enabled=TRUE,connected=TRUE,integrity_blocked=FALSE,
-                         last_heartbeat_at=EXCLUDED.last_heartbeat_at""",
+                         last_heartbeat_at=EXCLUDED.last_heartbeat_at,
+                         last_slot=EXCLUDED.last_slot""",
                     provider_id, now,
                 )
 
@@ -70,7 +71,7 @@ class TiebreakerRegistrationIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(checkpoint, 0)
             feeds = await conn.fetch(
-                """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+                """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
                    FROM collector_feeds
                    WHERE enabled=TRUE AND provider_id=ANY($1::text[])
                    ORDER BY provider_id""",

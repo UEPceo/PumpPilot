@@ -485,33 +485,70 @@ async def _fetch_holder_sample_locked(session, provider, mint: str, owner_progra
     }
 
 
+_HOLDER_PAIR_LOCK_SEED = 731984214
+
+
+async def _upsert_holder_sample(conn, sample: dict) -> None:
+    # Census columns are deliberately NOT touched (2026-12-19): the
+    # census is independent evidence with its own <=120 s freshness
+    # and supply proof judged in the API. Nulling it on every sample
+    # refresh annulled a still-fresh dual census whenever the sample
+    # cycle landed first, so the accounted bound oscillated between
+    # census-proven and arithmetic with no new information.
+    await conn.execute(
+        """INSERT INTO collector_holder_sample_observations
+           (mint,provider_id,slot,observed_at,owner_program,supply_raw,
+            account_count,top10_account_balance_pct,mapped_owner_count,
+            mapped_account_count,owner_mapping_coverage_pct,accounts)
+           VALUES($1,$2,$3,$4,$5,$6::numeric,$7,$8::numeric,$9,$10,$11::numeric,$12::jsonb)
+           ON CONFLICT(mint,provider_id) DO UPDATE SET
+             slot=EXCLUDED.slot,observed_at=EXCLUDED.observed_at,
+             owner_program=EXCLUDED.owner_program,supply_raw=EXCLUDED.supply_raw,
+             account_count=EXCLUDED.account_count,
+             top10_account_balance_pct=EXCLUDED.top10_account_balance_pct,
+             mapped_owner_count=EXCLUDED.mapped_owner_count,
+             mapped_account_count=EXCLUDED.mapped_account_count,
+             owner_mapping_coverage_pct=EXCLUDED.owner_mapping_coverage_pct,
+             accounts=EXCLUDED.accounts""",
+        sample["mint"], sample["provider_id"], sample["slot"], sample["observed_at"],
+        sample["owner_program"], sample["supply_raw"], sample["account_count"],
+        sample["top10_account_balance_pct"], sample["mapped_owner_count"],
+        sample["mapped_account_count"], sample["owner_mapping_coverage_pct"],
+        json.dumps(sample["accounts"]),
+    )
+
+
 async def persist_holder_sample(pool, sample: dict) -> None:
     async with pool.acquire() as conn:
-        await conn.execute(
-            """INSERT INTO collector_holder_sample_observations
-               (mint,provider_id,slot,observed_at,owner_program,supply_raw,
-                account_count,top10_account_balance_pct,mapped_owner_count,
-                mapped_account_count,owner_mapping_coverage_pct,accounts)
-               VALUES($1,$2,$3,$4,$5,$6::numeric,$7,$8::numeric,$9,$10,$11::numeric,$12::jsonb)
-               ON CONFLICT(mint,provider_id) DO UPDATE SET
-                 slot=EXCLUDED.slot,observed_at=EXCLUDED.observed_at,
-                 owner_program=EXCLUDED.owner_program,supply_raw=EXCLUDED.supply_raw,
-                 account_count=EXCLUDED.account_count,
-                 top10_account_balance_pct=EXCLUDED.top10_account_balance_pct,
-                 mapped_owner_count=EXCLUDED.mapped_owner_count,
-                 mapped_account_count=EXCLUDED.mapped_account_count,
-                 owner_mapping_coverage_pct=EXCLUDED.owner_mapping_coverage_pct,
-                 accounts=EXCLUDED.accounts,
-                 census_accounted_raw=NULL,census_account_count=NULL,
-                 census_slot=NULL,census_observed_at=NULL,
-                 census_status=NULL,census_reason=NULL,
-                 census_provider_id=NULL""",
-            sample["mint"], sample["provider_id"], sample["slot"], sample["observed_at"],
-            sample["owner_program"], sample["supply_raw"], sample["account_count"],
-            sample["top10_account_balance_pct"], sample["mapped_owner_count"],
-            sample["mapped_account_count"], sample["owner_mapping_coverage_pct"],
-            json.dumps(sample["accounts"]),
-        )
+        await _upsert_holder_sample(conn, sample)
+
+
+async def persist_holder_sample_pair(pool, samples) -> None:
+    """Persist both witnesses atomically (2026-12-19).
+
+    One transaction under a per-mint advisory xact lock (shared with
+    the census pair persist, so sample and census pairs for a mint
+    can never interleave half-written). A partial fetch never reaches
+    here: the caller persists neither side, so a lone fresh sample
+    cannot overwrite one half of the previous coherent pair and
+    manufacture a disagreement (or a false agreement) in the API.
+    A fetched pair that disagrees IS persisted: the API revalidates
+    agreement and fails closed on the named reason.
+    """
+    samples = list(samples)
+    if len(samples) != 2:
+        raise ValueError("holder_sample_pair_requires_two")
+    if samples[0]["provider_id"] == samples[1]["provider_id"]:
+        raise ValueError("holder_sample_pair_requires_distinct_providers")
+    mint = samples[0]["mint"]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended($1, $2))",
+                f"holder_pair:{mint}", _HOLDER_PAIR_LOCK_SEED)
+            for sample in samples:
+                await _upsert_holder_sample(conn, sample)
 
 
 async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
@@ -528,9 +565,11 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
             reason = _safe_failure_reason(result)
             failures.append({"provider_id": provider.provider_id, "reason": reason})
             continue
-        await persist_holder_sample(pool, result)
         samples.append(result)
     if len(samples) != 2:
+        # Partial failure persists NEITHER side (2026-12-19): the
+        # previous coherent pair stays intact for the API instead of
+        # one half being overwritten by an uncorroborated sample.
         return {"status": "partial", "provider_count": len(samples), "failure_reasons": failures}
     a, b = samples
     verdict = holder_agreement(a, b)
@@ -552,7 +591,6 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
                     "reason": _safe_failure_reason(exc),
                 })
             else:
-                await persist_holder_sample(pool, retry)
                 samples[older] = retry
                 a, b = samples
                 verdict = holder_agreement(a, b)
@@ -562,6 +600,9 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
                     mint[:10], providers[older].provider_id,
                     verdict["slot_spread"], verdict["agreement"],
                 )
+    # Atomic pair persist, disagreement included: both witnesses land
+    # together or not at all; the API revalidates the verdict.
+    await persist_holder_sample_pair(pool, samples)
     agreement = verdict["agreement"]
     slot_spread = verdict["slot_spread"]
     fresh = all(0 <= (datetime.now(timezone.utc) - x["observed_at"]).total_seconds() <= 120 for x in samples)
@@ -751,20 +792,20 @@ def census_agreement(first: dict, second: dict) -> dict:
     }
 
 
-async def _persist_holder_census(pool, census: dict, status: str,
-                                 reason: str | None) -> None:
-    async with pool.acquire() as conn:
-        result = await conn.execute(
-            """UPDATE collector_holder_sample_observations
-               SET census_accounted_raw=$3::numeric,census_account_count=$4,
-                   census_slot=$5,census_observed_at=$6,census_status=$7,
-                   census_reason=$8,census_provider_id=$9
-               WHERE mint=$1 AND provider_id=$2""",
-            census["mint"], census.get("row_provider_id", census["provider_id"]),
-            census.get("accounted_raw"), census.get("account_count"),
-            census.get("slot"), census.get("observed_at"), status, reason,
-            census["provider_id"],
-        )
+async def _update_holder_census(conn, census: dict, status: str,
+                                reason: str | None) -> None:
+    result = await conn.execute(
+        """UPDATE collector_holder_sample_observations
+           SET census_accounted_raw=$3::numeric,census_account_count=$4,
+               census_slot=$5,census_observed_at=$6,census_status=$7,
+               census_reason=$8,census_provider_id=$9,
+               census_supply_raw=$10::numeric
+           WHERE mint=$1 AND provider_id=$2""",
+        census["mint"], census.get("row_provider_id", census["provider_id"]),
+        census.get("accounted_raw"), census.get("account_count"),
+        census.get("slot"), census.get("observed_at"), status, reason,
+        census["provider_id"], census.get("supply_raw"),
+    )
     # A census persisted onto a row that does not exist is silently
     # lost evidence (2026-12-18: substituted solana-public census
     # updated 0 rows, bound stayed arithmetic forever). Fail named.
@@ -772,6 +813,39 @@ async def _persist_holder_census(pool, census: dict, status: str,
         raise RuntimeError(
             "census_persist_row_missing:"
             f"{census.get('row_provider_id', census['provider_id'])}")
+
+
+async def _persist_holder_census(pool, census: dict, status: str,
+                                 reason: str | None) -> None:
+    async with pool.acquire() as conn:
+        await _update_holder_census(conn, census, status, reason)
+
+
+async def _persist_holder_census_pair(pool, censuses, status: str,
+                                      reason: str | None) -> None:
+    """Persist both census witnesses atomically (2026-12-19).
+
+    One transaction under the same per-mint advisory xact lock as
+    the sample pair: a missing row or any failure rolls BOTH sides
+    back, so the API can never read a half-updated census pair (one
+    fresh witness beside one stale witness judged as dual). A
+    disagreement persists as status='failed' on both rows; a partial
+    fetch persists neither side (caller returns before here).
+    """
+    censuses = list(censuses)
+    if len(censuses) != 2:
+        raise ValueError("holder_census_pair_requires_two")
+    if censuses[0]["provider_id"] == censuses[1]["provider_id"]:
+        raise ValueError("holder_census_pair_requires_distinct_providers")
+    mint = censuses[0]["mint"]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended($1, $2))",
+                f"holder_pair:{mint}", _HOLDER_PAIR_LOCK_SEED)
+            for census in censuses:
+                await _update_holder_census(conn, census, status, reason)
 
 
 async def _observe_holder_census(pool, session, providers, mint, owner_program,
@@ -792,29 +866,41 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     # who actually enumerated; substituting the row identity too made
     # the UPDATE hit 0 rows and silently lost every census
     # (2026-12-18 production: bound stayed arithmetic at 80%).
-    row_providers = list(providers)
-    actual_providers = [
-        HolderProvider("solana-public",
-                       os.getenv("SOLANA_PROVIDER_B_HTTP",
-                                 "https://api.mainnet-beta.solana.com"),
-                       "solana-public")
-        if provider.kind == "alchemy" else provider
+    # Sequential census order (2026-12-19): solana-public first,
+    # then the other witness (OrbitFlare in production). Firing both
+    # getProgramAccounts at once burst the free providers and made
+    # slot spread a race; sequential keeps each call inside its
+    # pacing gate and the pair still judged by spread <=32. Both
+    # attempts always run (a first failure never skips the second
+    # witness) and both charges are taken upfront, exactly as
+    # before, so quota spend is unchanged.
+    pairs = [
+        (provider,
+         HolderProvider("solana-public",
+                        os.getenv("SOLANA_PROVIDER_B_HTTP",
+                                  "https://api.mainnet-beta.solana.com"),
+                        "solana-public")
+         if provider.kind == "alchemy" else provider)
         for provider in providers]
+    pairs.sort(key=lambda pair: 0 if pair[1].kind == "solana-public" else 1)
+    row_providers = [row for row, _actual in pairs]
+    actual_providers = [actual for _row, actual in pairs]
     for provider in actual_providers:
         if not await _charge_holder_budget(
                 pool, provider, HOLDER_CENSUS_COSTS[provider.kind]):
             return {"status": "failed",
                     "reason": f"census_monthly_cap_exhausted:{provider.kind}"}
-    results = await asyncio.gather(
-        *(fetch_holder_census(session, p, mint, owner_program, supply_raw)
-          for p in actual_providers), return_exceptions=True)
     censuses, failures = [], []
     census_providers, census_actual = [], []
-    for row_provider, provider, result in zip(
-            row_providers, actual_providers, results):
-        if isinstance(result, Exception):
+    attempted_ids = set()
+    for row_provider, provider in zip(row_providers, actual_providers):
+        attempted_ids.add(provider.provider_id)
+        try:
+            result = await fetch_holder_census(
+                session, provider, mint, owner_program, supply_raw)
+        except Exception as exc:
             failures.append({"provider_id": provider.provider_id,
-                             "reason": _safe_failure_reason(result)})
+                             "reason": _safe_failure_reason(exc)})
         else:
             censuses.append(result)
             census_providers.append(row_provider)
@@ -833,9 +919,10 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
         )
         # Charged against its own named cap before the call; an
         # exhausted/unknown quota means no fallback, never an
-        # uncharged getProgramAccounts on the decode pair.
-        if (not any(p.provider_id == fallback.provider_id
-                    for p in actual_providers)
+        # uncharged getProgramAccounts on the decode pair. A
+        # solana-public census that was already attempted (and
+        # failed) is never re-spent as its own fallback.
+        if (fallback.provider_id not in attempted_ids
                 and not await _charge_holder_budget(
                 pool, fallback, HOLDER_CENSUS_COSTS[fallback.kind])):
             failures.append({
@@ -845,10 +932,10 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
             return {"status": "failed",
                     "reason": "census_monthly_cap_exhausted:solana-public",
                     "failure_reasons": failures}
-        if any(p.provider_id == fallback.provider_id
-               for p in actual_providers):
-            # The surviving witness already is solana-public; a second
-            # solana-public census would not be dual agreement.
+        if fallback.provider_id in attempted_ids:
+            # solana-public already attempted (survivor or failure);
+            # a second solana-public census would not be dual
+            # agreement and would burn quota for no new witness.
             pass
         else:
             try:
@@ -901,9 +988,11 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
                 for c in censuses)
     status = "available" if verdict["agreement"] and fresh else "failed"
     reason = verdict["reason"] or (None if fresh else "census_stale")
-    for census, provider in zip(censuses, census_providers):
-        census = {**census, "row_provider_id": provider.provider_id}
-        await _persist_holder_census(pool, census, status, reason)
+    await _persist_holder_census_pair(
+        pool,
+        [{**census, "row_provider_id": provider.provider_id}
+         for census, provider in zip(censuses, census_providers)],
+        status, reason)
     LOG.info(
         "holders_census mint=%s status=%s accounted_pct=%s accounts=%s slot_spread=%s reason=%s",
         mint[:10], status, verdict["accounted_pct"],

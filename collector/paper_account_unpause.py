@@ -71,7 +71,7 @@ async def _provider_quorum_healthy(conn: asyncpg.Connection) -> bool:
     if len(provider_ids) != 2:
         return False
     feeds = await conn.fetch(
-        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
            FROM collector_feeds
            WHERE enabled=TRUE AND provider_id=ANY($1::text[])
            ORDER BY provider_id""",

@@ -187,9 +187,12 @@ class CurveQuoteCandidatePriorityTests(unittest.TestCase):
         sql = CURVE_QUOTE_CANDIDATE_SQL
         self.assertIn("p.next_attempt_at<=now()", sql)
         self.assertIn(
-            "OR (c.candidate_state='awaiting_engine_input'\n"
+            "AND p.last_attempt_source IS DISTINCT FROM 'decision_endpoint'\n"
             "              AND p.last_attempt_at\n"
             "                    <= now()-interval '75 seconds')", sql)
+        # Source-aware: a decision-endpoint attempt is not re-spent
+        # by the poller override, and a live claim excludes the mint.
+        self.assertIn("p.claim_expires_at IS NULL", sql)
 
 
 class HotQuoteRetryTests(unittest.IsolatedAsyncioTestCase):

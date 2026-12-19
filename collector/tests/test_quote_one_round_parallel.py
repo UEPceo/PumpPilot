@@ -167,6 +167,10 @@ class KnownVenueFastPathTest(unittest.TestCase):
              patch.object(curve, "_fetch_merged_curve_batch",
                           new=AsyncMock(side_effect=RuntimeError(
                               "curve_batch_must_not_run"))) as batch, \
+             patch.object(curve, "claim_quote_fetch",
+                          new=AsyncMock(return_value="claim-token")), \
+             patch.object(curve, "release_quote_claim",
+                          new=AsyncMock(return_value=True)), \
              patch.object(pumpswap_quotes,
                           "record_pumpswap_quote_poll_result",
                           new=AsyncMock(return_value=None)):

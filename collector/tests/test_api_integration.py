@@ -169,10 +169,12 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for provider in providers:
                 await conn.execute(
                     """INSERT INTO collector_feeds
-                       (provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at)
-                       VALUES($1,'integration-rpc',TRUE,TRUE,FALSE,$2)
+                       (provider_id,endpoint_label,enabled,connected,integrity_blocked,
+                        last_heartbeat_at,last_slot)
+                       VALUES($1,'integration-rpc',TRUE,TRUE,FALSE,$2,1234)
                        ON CONFLICT(provider_id) DO UPDATE SET enabled=TRUE,connected=TRUE,
-                         integrity_blocked=FALSE,last_heartbeat_at=EXCLUDED.last_heartbeat_at""",
+                         integrity_blocked=FALSE,last_heartbeat_at=EXCLUDED.last_heartbeat_at,
+                         last_slot=EXCLUDED.last_slot""",
                     provider, now,
                 )
                 await conn.execute(
@@ -465,10 +467,12 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             await conn.execute(
                 """INSERT INTO wallet_graph_evidence
-                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
-                   VALUES($1,'integration-provider',$2,100,0,$3,1.0,'integration test')
-                   ON CONFLICT(signature,event_index) DO NOTHING""",
-                edge["id"], SIGNATURE, now,
+                   (edge_id,provider_id,signature,slot,event_index,program_id,
+                    observed_at,confidence,note)
+                   VALUES($1,'integration-provider',$2,100,0,$4,$3,1.0,'integration test')
+                   ON CONFLICT(signature,event_index,program_id,provider_id)
+                     WHERE program_id IS NOT NULL DO NOTHING""",
+                edge["id"], SIGNATURE, now, PROGRAM,
             )
             await conn.execute(
                 """INSERT INTO collector_decoded_events
@@ -697,14 +701,15 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await conn.execute(
                 """UPDATE collector_feeds SET connected=TRUE,integrity_blocked=FALSE,
-                   last_heartbeat_at=$1 WHERE provider_id='integration-provider'""",
+                   last_heartbeat_at=$1,last_slot=100
+                   WHERE provider_id='integration-provider'""",
                 now,
             )
             await conn.execute(
                 """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled,connected,
-                   integrity_blocked,last_heartbeat_at)
-                   VALUES('integration-provider-b','integration-test-b',TRUE,FALSE,FALSE,$1)
-                   ON CONFLICT(provider_id) DO NOTHING""",
+                   integrity_blocked,last_heartbeat_at,last_slot)
+                   VALUES('integration-provider-b','integration-test-b',TRUE,FALSE,FALSE,$1,100)
+                   ON CONFLICT(provider_id) DO UPDATE SET last_slot=EXCLUDED.last_slot""",
                 now,
             )
             for signature, event_index, relation, quote_delta, status in (

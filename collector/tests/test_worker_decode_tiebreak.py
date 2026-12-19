@@ -162,7 +162,7 @@ class DecodeTiebreakTests(unittest.IsolatedAsyncioTestCase):
             )
         return resolve_mock
 
-    async def test_disputed_signature_resolves_to_decoded(self):
+    async def test_tiebreaker_without_ab_complete_stays_pending(self):
         conn = FakeConnection()
         provider_a, provider_b = make_providers()
         providers = {p.provider_id: p for p in (provider_a, provider_b)}
@@ -173,8 +173,11 @@ class DecodeTiebreakTests(unittest.IsolatedAsyncioTestCase):
         )
         resolve_mock.assert_awaited_once()
         status_updates = self._status_updates(conn)
+        # Identity completeness (2026-12-19): A + tiebreaker is not
+        # A/B; B stays retryable and the row stays pending, with the
+        # fetched sources persisted as evidence.
         self.assertEqual(len(status_updates), 1)
-        self.assertEqual(status_updates[0][1], "decoded")
+        self.assertEqual(status_updates[0][1], "pending")
         statements = [sql for sql, _args in conn.executes]
         self.assertTrue(any(
             "INSERT INTO collector_decoded_event_sources" in sql

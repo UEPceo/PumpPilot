@@ -1483,15 +1483,14 @@ fn pick_fresh_quote(
 fn decision_quote_worth_spending(
     missing_evidence: &[&str], rugpull_could_unblock: bool, is_hot: bool,
 ) -> bool {
-    // Reserve the spend for cycles where it can coincide
-    // (2026-12-19): diagnostic spends while WeakOrganicDemand
-    // blocked burned the 30/90 s throttle and dual-RPC grants, so
-    // the aligned cycle found the quote throttled (57 throttled vs
-    // 32 served in 15 min). Spend only when the fresh quote can
-    // actually unblock the rugpull screen, or when token control
-    // already passes and only the fresh quote/cohort are missing.
-    // Entry gates are unchanged; this is spend policy only.
-    let _ = is_hot;
+    // Spend policy only; entry gates unchanged (2026-12-19).
+    // Relaxed: subset of {fresh quote, cohort, token control} with
+    // a relevant gap (fresh or token missing), OR a hot candidate
+    // whose rugpull screen a fresh quote could unblock while fresh
+    // or token evidence is missing. Duplicate spend is prevented
+    // downstream, not here: one spender runtime
+    // (PAPER_DECISION_QUOTE_SPENDER), the shared claim, and the
+    // endpoint's >=75 s shared last-attempt gate.
     let subset = missing_evidence.iter().all(|entry|
         *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"
         || *entry == "closed_trade_strategy_cohort"
@@ -1500,8 +1499,98 @@ fn decision_quote_worth_spending(
         *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs");
     let token_missing = missing_evidence.iter().any(|entry|
         *entry == "complete_token_control_ownership_and_exit_risk");
-    subset && (rugpull_could_unblock
-        || (fresh_missing && !token_missing))
+    let relevant = fresh_missing || token_missing;
+    relevant && (subset
+        || (is_hot && rugpull_could_unblock))
+}
+
+/// Exactly one runtime spends decision quotes (the research /
+/// calibration runtime; compose sets it). Fail-closed parse:
+/// anything but explicit true/1 means do not call.
+fn decision_quote_spender_enabled(value: Option<&str>) -> bool {
+    matches!(value, Some("true") | Some("1"))
+}
+
+/// Circularity break (2026-12-19): adapt Err where the only hard
+/// missing component is execution_readiness (plus incomplete_*
+/// field detail) on a hot candidate whose rugpull screen a fresh
+/// quote could unblock. Spending then re-adapting once can close
+/// the loop; any other hard missing component cannot.
+fn decision_quote_adapt_retry_eligible(
+    missing: &[&str], is_hot: bool, rugpull_could_unblock: bool,
+    spender: bool,
+) -> bool {
+    if !is_hot || !rugpull_could_unblock || !spender {
+        return false;
+    }
+    let mut execution_gap = false;
+    for entry in missing {
+        match *entry {
+            "execution_readiness"
+            | "incomplete_execution_exit_depth_and_all_in_costs" => {
+                execution_gap = true;
+            }
+            name if name.starts_with("incomplete_") => {}
+            _ => return false,
+        }
+    }
+    execution_gap
+}
+
+/// Venue-aware fresh decision quote fetch shared by the Ok-path
+/// spend and the adapt-Err circularity retry. Known curve/PumpSwap
+/// venue: curve producer only (Jupiter cannot route it). Otherwise
+/// Jupiter first, curve fallback. Mint/size contract and honest
+/// age are enforced; a mismatched or future-dated quote is None.
+fn fetch_fresh_decision_quote(
+    client: &PaperLedgerClient, mint: &str, quote_size_lamports: u64,
+    venue_quote_first: bool,
+) -> Option<FreshDecisionQuote> {
+    let curve_quote = |client: &PaperLedgerClient| client
+        .paper_curve_round_trip_quote(mint, quote_size_lamports)
+        .ok()
+        .filter(|quote| quote.mint == mint
+            && quote.quote_size_lamports == quote_size_lamports)
+        .and_then(|quote| {
+            let now_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let honest_age = match quote.observed_at_ms {
+                Some(observed) if observed <= now_ms + 250 =>
+                    quote.age_ms.max(now_ms.saturating_sub(observed)),
+                Some(_) => return None,
+                None => quote.age_ms,
+            };
+            Some((quote, honest_age))
+        })
+        .map(|(quote, honest_age)| FreshDecisionQuote {
+            sell_output_lamports: quote.sell_output_lamports,
+            age_ms: honest_age,
+            sell_price_impact_pct: quote.sell_price_impact_pct,
+            buy_price_impact_pct: quote.buy_price_impact_pct,
+            round_trip_cost_fraction: quote.round_trip_cost_fraction,
+            sell_depth_to_position_ratio:
+                quote.sell_depth_to_position_ratio,
+        });
+    let jupiter_quote = |client: &PaperLedgerClient| client
+        .paper_round_trip_quote(mint, quote_size_lamports, 3)
+        .ok()
+        .filter(|quote| quote.mint == mint
+            && quote.quote_size_lamports == quote_size_lamports)
+        .map(|quote| FreshDecisionQuote {
+            sell_output_lamports: quote.sell_output_lamports,
+            age_ms: quote.age_ms,
+            sell_price_impact_pct: quote.sell_price_impact_pct,
+            buy_price_impact_pct: Some(quote.buy_price_impact_pct),
+            round_trip_cost_fraction: None,
+            sell_depth_to_position_ratio: None,
+        });
+    if venue_quote_first {
+        curve_quote(client)
+    } else {
+        pick_fresh_quote(jupiter_quote(client), || curve_quote(client))
+    }
 }
 
 /// Named rugpull blockers with values, for the could_unblock=false
@@ -1688,6 +1777,8 @@ fn process_candidate_preselection(
         .unwrap_or_else(|_| "30000000".into()).parse()
         .map_err(|_| "invalid_paper_quote_size_lamports")?;
     if quote_size_lamports == 0 { return Err("paper_quote_size_must_be_positive".into()); }
+    let decision_quote_spender = decision_quote_spender_enabled(
+        env::var("PAPER_DECISION_QUOTE_SPENDER").ok().as_deref());
     let mut persisted = 0usize;
     let mut first_error: Option<String> = None;
     let mut cycle_funnel = DecisionFunnel::default();
@@ -1799,7 +1890,54 @@ fn process_candidate_preselection(
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
-            let (adapter_status, decision_json, pumpswap_assessment_json) = match adapt_collector_strategy_input(decoded, mint, now_ms()) {
+            // Circularity break: execution_readiness missing only
+            // because the quote is stale made adapt Err, and the
+            // spend lived inside Ok, so nothing ever refreshed it.
+            // Hot + could_unblock + spender: spend once, re-request
+            // the envelope, re-adapt once. Any failure keeps the
+            // original Err (fail-closed).
+            let mut decision_quote_already_spent = false;
+            let mut adapted = adapt_collector_strategy_input(
+                decoded.clone(), mint, now_ms());
+            if let Err(CollectorAdapterError::MissingComponents(missing)) =
+                &adapted
+            {
+                let could_unblock = decoded.parts.rugpull.as_ref()
+                    .map(|rugpull| pumppilot_engine::rugpull::
+                        fresh_sell_quote_could_unblock(rugpull))
+                    .unwrap_or(false);
+                if decision_quote_adapt_retry_eligible(
+                    missing, candidate_is_hot, could_unblock,
+                    decision_quote_spender)
+                {
+                    let venue_quote_first =
+                        pumpfun_pumpswap_quote != "null"
+                        || pumpfun_curve_quote != "null";
+                    if fetch_fresh_decision_quote(
+                        client, mint, quote_size_lamports,
+                        venue_quote_first).is_some()
+                    {
+                        decision_quote_already_spent = true;
+                        if let Ok(refreshed) =
+                            client.strategy_input_evidence(mint, account_id)
+                        {
+                            if let Ok(redecoded) =
+                                decode_collector_strategy_input_json(
+                                    refreshed.as_bytes(), mint)
+                            {
+                                let readapted =
+                                    adapt_collector_strategy_input(
+                                        redecoded, mint, now_ms());
+                                if readapted.is_ok() {
+                                    source_envelope = refreshed;
+                                    adapted = readapted;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (adapter_status, decision_json, pumpswap_assessment_json) = match adapted {
                 Ok(mut build) => {
                     decision_funnel.record_stage(FunnelStage::EvidenceValidated);
                     // Attach confirmed CurveMirror state as provenance only. It is
@@ -1827,9 +1965,11 @@ fn process_candidate_preselection(
                         eprintln!("{}", rugpull_blocker_log(
                             mint, &build.input.rugpull));
                     }
-                    if decision_quote_worth_spending(
-                        &build.missing_evidence, rugpull_could_unblock,
-                        candidate_is_hot)
+                    if decision_quote_spender
+                        && !decision_quote_already_spent
+                        && decision_quote_worth_spending(
+                            &build.missing_evidence, rugpull_could_unblock,
+                            candidate_is_hot)
                     {
                         // Venue semantics: Jupiter cannot route a
                         // pre-graduation bonding-curve mint
@@ -1846,64 +1986,9 @@ fn process_candidate_preselection(
                         // the 1.5 s freshness budget.
                         let venue_quote_first = pumpfun_pumpswap_quote != "null"
                             || pumpfun_curve_quote != "null";
-                        let curve_quote = |client: &PaperLedgerClient| client
-                            .paper_curve_round_trip_quote(mint, quote_size_lamports)
-                            .ok()
-                            // Mint/size contract + honest age from
-                            // observed_at_ms (audit 2026-12-19):
-                            // a mismatched or future-dated quote
-                            // never refreshes gates.
-                            .filter(|quote| quote.mint == mint
-                                && quote.quote_size_lamports
-                                    == quote_size_lamports)
-                            .and_then(|quote| {
-                                let now_ms = std::time::SystemTime::now()
-                                    .duration_since(
-                                        std::time::UNIX_EPOCH)
-                                    .map(|d| d.as_millis() as u64)
-                                    .unwrap_or(0);
-                                let honest_age = match quote.observed_at_ms {
-                                    Some(observed)
-                                        if observed <= now_ms + 250 =>
-                                        quote.age_ms.max(
-                                            now_ms.saturating_sub(observed)),
-                                    Some(_) => return None,
-                                    None => quote.age_ms,
-                                };
-                                Some((quote, honest_age))
-                            })
-                            .map(|(quote, honest_age)| FreshDecisionQuote {
-                                sell_output_lamports: quote.sell_output_lamports,
-                                age_ms: honest_age,
-                                sell_price_impact_pct: quote.sell_price_impact_pct,
-                                buy_price_impact_pct: quote.buy_price_impact_pct,
-                                round_trip_cost_fraction:
-                                    quote.round_trip_cost_fraction,
-                                sell_depth_to_position_ratio:
-                                    quote.sell_depth_to_position_ratio,
-                            });
-                        let jupiter_quote = |client: &PaperLedgerClient| client
-                            .paper_round_trip_quote(mint, quote_size_lamports, 3)
-                            .ok()
-                            .filter(|quote| quote.mint == mint
-                                && quote.quote_size_lamports
-                                    == quote_size_lamports)
-                            .map(|quote| FreshDecisionQuote {
-                                sell_output_lamports: quote.sell_output_lamports,
-                                age_ms: quote.age_ms,
-                                sell_price_impact_pct: quote.sell_price_impact_pct,
-                                buy_price_impact_pct: Some(quote.buy_price_impact_pct),
-                                round_trip_cost_fraction: None,
-                                sell_depth_to_position_ratio: None,
-                            });
-                        let fresh_quote = if venue_quote_first {
-                            // Known curve/PumpSwap venue: Jupiter
-                            // cannot route it; a throttled/failed
-                            // curve fetch must not burn gateway turns.
-                            curve_quote(client)
-                        } else {
-                            pick_fresh_quote(jupiter_quote(client), || curve_quote(client))
-                        };
+                        let fresh_quote = fetch_fresh_decision_quote(
+                            client, mint, quote_size_lamports,
+                            venue_quote_first);
                         match fresh_quote {
                             Some(fresh) => {
                                 let sell_output_lamports = fresh.sell_output_lamports;
@@ -3507,35 +3592,60 @@ mod tests {
 
     #[test]
     fn decision_quote_only_spent_when_bundle_ready() {
-        assert!(decision_quote_worth_spending(
-            &["fresh_size_specific_exit_quote_depth_and_all_in_costs"],
-            false, false));
-        assert!(decision_quote_worth_spending(
-            &["closed_trade_strategy_cohort",
-              "complete_token_control_ownership_and_exit_risk"],
-            true, false));
-        // No diagnostic burn: token control blocks and the screen
-        // cannot unblock (weak organic), so the throttle/grants
-        // stay reserved for the aligned cycle, hot or not.
-        assert!(!decision_quote_worth_spending(
-            &["complete_token_control_ownership_and_exit_risk",
-              "fresh_size_specific_exit_quote_depth_and_all_in_costs"],
-            false, true));
-        assert!(!decision_quote_worth_spending(
-            &["complete_token_control_ownership_and_exit_risk",
-              "closed_trade_strategy_cohort"],
-            false, true));
-        assert!(!decision_quote_worth_spending(
-            &["complete_token_control_ownership_and_exit_risk",
-              "closed_trade_strategy_cohort"],
-            false, false));
-        assert!(!decision_quote_worth_spending(
-            &["complete_launch_behaviour_evidence",
-              "fresh_size_specific_exit_quote_depth_and_all_in_costs"],
-            true, true));
+        let fresh = "fresh_size_specific_exit_quote_depth_and_all_in_costs";
+        let token = "complete_token_control_ownership_and_exit_risk";
+        let cohort = "closed_trade_strategy_cohort";
+        let launch = "complete_launch_behaviour_evidence";
+        // Subset with a relevant gap spends, hot or not, even when
+        // the rugpull screen cannot unblock yet (token+fresh,
+        // token+cohort): the quote is evidence, gates unchanged.
+        assert!(decision_quote_worth_spending(&[fresh], false, false));
+        assert!(decision_quote_worth_spending(&[cohort, token], true, false));
+        assert!(decision_quote_worth_spending(&[token, fresh], false, true));
+        assert!(decision_quote_worth_spending(&[token, cohort], false, true));
+        assert!(decision_quote_worth_spending(&[token, cohort], false, false));
+        // Outside the subset, only hot + could_unblock spends.
+        assert!(decision_quote_worth_spending(&[launch, fresh], true, true));
+        assert!(!decision_quote_worth_spending(&[launch, fresh], true, false));
+        assert!(!decision_quote_worth_spending(&[launch, fresh], false, true));
+        // No relevant gap: never spend.
         assert!(!decision_quote_worth_spending(&[], false, true));
-        assert!(!decision_quote_worth_spending(
-            &["closed_trade_strategy_cohort"], false, true));
+        assert!(!decision_quote_worth_spending(&[cohort], false, true));
+        assert!(!decision_quote_worth_spending(&[launch, cohort], true, true));
+    }
+
+    #[test]
+    fn decision_quote_spender_parse_fail_closed() {
+        assert!(decision_quote_spender_enabled(Some("true")));
+        assert!(decision_quote_spender_enabled(Some("1")));
+        assert!(!decision_quote_spender_enabled(None));
+        assert!(!decision_quote_spender_enabled(Some("false")));
+        assert!(!decision_quote_spender_enabled(Some("yes")));
+        assert!(!decision_quote_spender_enabled(Some("")));
+    }
+
+    #[test]
+    fn decision_quote_adapt_retry_only_execution_gap_hot() {
+        let eligible = ["execution_readiness",
+            "incomplete_token_control_ownership_or_exit_risk_fields"];
+        assert!(decision_quote_adapt_retry_eligible(
+            &eligible, true, true, true));
+        assert!(decision_quote_adapt_retry_eligible(
+            &["incomplete_execution_exit_depth_and_all_in_costs"],
+            true, true, true));
+        // Other hard component, non-hot, cannot unblock, or not
+        // the spender runtime: no spend.
+        assert!(!decision_quote_adapt_retry_eligible(
+            &["execution_readiness", "launch_behaviour"],
+            true, true, true));
+        assert!(!decision_quote_adapt_retry_eligible(
+            &eligible, false, true, true));
+        assert!(!decision_quote_adapt_retry_eligible(
+            &eligible, true, false, true));
+        assert!(!decision_quote_adapt_retry_eligible(
+            &eligible, true, true, false));
+        assert!(!decision_quote_adapt_retry_eligible(
+            &["incomplete_launch_behaviour_fields"], true, true, true));
     }
 
     fn fresh_quote(sell: u64, age: u64, impact: f64) -> FreshDecisionQuote {

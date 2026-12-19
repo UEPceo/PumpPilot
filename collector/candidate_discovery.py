@@ -822,6 +822,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                            AND (ge.from_entity_id=r.mint OR ge.to_entity_id=r.mint)
                           JOIN collector_decoded_events de
                             ON de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
                           JOIN collector_decoded_event_sources s
                             ON s.signature=de.signature AND s.event_index=de.event_index
                            AND s.program_id=de.program_id AND s.provider_id=ANY($4::text[])

@@ -97,7 +97,7 @@ async def check_database(database_url: str, expected_provider_ids: set[str]) -> 
         if missing:
             raise RuntimeError("database migrations missing: " + ", ".join(missing))
         feeds = await conn.fetch(
-            """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at
+            """SELECT provider_id,enabled,connected,integrity_blocked,last_heartbeat_at,last_slot
                FROM collector_feeds
                WHERE provider_id=ANY($1::text[]) ORDER BY provider_id""",
             sorted(expected_provider_ids),
@@ -117,6 +117,10 @@ async def check_database(database_url: str, expected_provider_ids: set[str]) -> 
             or row["last_heartbeat_at"] is None
             or not -30 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
         ]
+        slots = [row["last_slot"] for row in feeds]
+        if any(not isinstance(v, int) or v <= 0 for v in slots) \
+                or abs(slots[0] - slots[1]) > 32:
+            unhealthy = unhealthy or ["slot_dispersion"]
         if unhealthy:
             raise RuntimeError("configured provider pair is not healthy: " + ", ".join(unhealthy))
         return {"migrations": len(expected), "registered_providers": len(feeds),

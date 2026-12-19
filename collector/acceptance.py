@@ -92,7 +92,7 @@ def summarize_quote_attempts(rows):
     attempts = Counter()
     outcomes = Counter()
     served_ages, fetch_ms, lock_ms = [], [], []
-    reused = throttled = duplicates = served = 0
+    reused = throttled = duplicates = served = claim_held = 0
     age_histogram = Counter()
     for row in rows:
         venue = row.get("venue") or "unknown_venue"
@@ -106,6 +106,11 @@ def summarize_quote_attempts(rows):
             throttled += 1
         if row.get("duplicate") is True:
             duplicates += 1
+        if outcome == "quote_claim_held":
+            # Prevented duplicate: the claim loser spent zero RPC.
+            # Counted separately so duplicate_poller_endpoint stays
+            # honest about both prevented and actual duplicates.
+            claim_held += 1
         if outcome in ("served_fresh", "served_reused"):
             served += 1
             age = _int_or_none(row.get("age_ms"))
@@ -127,6 +132,7 @@ def summarize_quote_attempts(rows):
         "reused_persisted": reused,
         "throttle_conflicts": throttled,
         "duplicate_poller_endpoint": duplicates,
+        "quote_claim_held": claim_held,
         "served_age_ms": _block(served_ages),
         "served_age_histogram_ms": dict(sorted(age_histogram.items())),
         "pct_served_age_le_1500ms": (

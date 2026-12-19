@@ -27,6 +27,8 @@ services:
       PAPER_OBSERVATION_MINUTES: "0"
       PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}
       PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY: ${PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY:-4}
+      # Sole decision-quote spender (calibration is research-only).
+      PAPER_DECISION_QUOTE_SPENDER: "true"
     depends_on:
       api:
         condition: service_healthy

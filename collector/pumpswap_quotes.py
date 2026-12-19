@@ -1112,9 +1112,18 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
    LEFT JOIN paper_candidate_queue c ON c.mint=cand.mint
    LEFT JOIN token_launches l ON l.mint=cand.mint
    LEFT JOIN pumpswap_quote_poll_state p ON p.mint=cand.mint
-   WHERE p.mint IS NULL OR p.next_attempt_at<=now()
+   LEFT JOIN pump_quote_poll_state s ON s.mint=cand.mint
+   WHERE (s.mint IS NULL OR s.claim_expires_at IS NULL
+          OR s.claim_expires_at<=now())
+     -- Source-aware shared guard: a decision-endpoint attempt
+     -- pushed the shared next_attempt_at +90 s; this loop's 30 s
+     -- hot due-override must not re-spend that mint early.
+     AND (s.mint IS NULL
+          OR s.last_attempt_source IS DISTINCT FROM 'decision_endpoint'
+          OR s.next_attempt_at<=now())
+     AND (p.mint IS NULL OR p.next_attempt_at<=now()
       OR (cand.is_hot AND p.last_attempt_at
-            <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds')
+            <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
    ORDER BY CASE
               WHEN cand.is_hot THEN 0
               WHEN cand.candidate_state='awaiting_evidence'
@@ -1168,6 +1177,36 @@ async def pumpswap_quote_loop(pool) -> None:
                     async with semaphore:
                         observe_started = time.monotonic()
                         outcome = "ok"
+                        # Shared atomic claim before any RPC
+                        # (2026-12-19): curve poller / decision
+                        # endpoint / this loop can never spend
+                        # dual-RPC grants on the same mint at once.
+                        from .pumpfun_curve_quotes import (
+                            QUOTE_CLAIM_HELD, claim_quote_fetch,
+                            release_quote_claim)
+                        try:
+                            claim_token = await claim_quote_fetch(
+                                pool, mint, source="pumpswap_poller")
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            claim_token = None
+                            outcome = "quote_claim_unavailable"
+                        if outcome == "quote_claim_unavailable" \
+                                or claim_token is None:
+                            if outcome == "ok":
+                                outcome = QUOTE_CLAIM_HELD
+                            from .acceptance import record_acceptance_event
+                            await record_acceptance_event(
+                                pool, kind="quote_attempt", mint=mint,
+                                venue="pumpswap", source="poller",
+                                outcome=outcome,
+                                fetch_ms=int((time.monotonic()
+                                              - observe_started) * 1000),
+                                reused=False,
+                                duplicate=outcome == QUOTE_CLAIM_HELD,
+                                detail={"hot": is_hot})
+                            return
                         try:
                             try:
                                 snapshot, priority, priority_error = (
@@ -1209,6 +1248,11 @@ async def pumpswap_quote_loop(pool) -> None:
                                 async with conn.transaction():
                                     await persist_pumpswap_quote(conn, snapshot, quote)
                         except asyncio.CancelledError:
+                            try:
+                                await release_quote_claim(
+                                    pool, mint, claim_token)
+                            except Exception:
+                                pass
                             raise
                         except Exception as exc:
                             outcome = _safe_pumpswap_error(exc)
@@ -1233,7 +1277,9 @@ async def pumpswap_quote_loop(pool) -> None:
                             from .pumpfun_curve_quotes import (
                                 record_quote_poll_result)
                             await record_quote_poll_result(
-                                pool, mint, outcome, hot=is_hot)
+                                pool, mint, outcome, hot=is_hot,
+                                source="pumpswap_poller",
+                                claim_token=claim_token)
                         except Exception:
                             LOG.warning(
                                 "curve_poll_state_cross_record_failed "

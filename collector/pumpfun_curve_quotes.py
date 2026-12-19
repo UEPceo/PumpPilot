@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import json
 import logging
 import os
 import time
+import uuid
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from datetime import datetime, timezone
@@ -65,6 +67,22 @@ QUOTE_RETRY_BASE_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_BASE
 QUOTE_RETRY_MAX_SECONDS = max(QUOTE_RETRY_BASE_SECONDS, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_MAX_SECONDS", "1800")))
 QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPFUN_CURVE_QUOTE_SIZE_SOL", "0.03"))
 MAX_RESPONSE_BYTES = 2_000_000
+# Shared atomic quote claim (2026-12-19): curve poller, PumpSwap
+# loop and decision endpoint all claim the mint in the shared
+# pump_quote_poll_state BEFORE any RPC. The loser spends zero RPC
+# and reports quote_claim_held. TTL bounds a crashed holder: it
+# covers the fetch timeouts (hot 45 s / non-hot 60 s poller waits).
+QUOTE_CLAIM_TTL_SECONDS = 65
+QUOTE_CLAIM_HELD = "quote_claim_held"
+# Decision endpoint may only fetch when the shared last attempt is
+# at least this old, reserving the poller its slot; its record then
+# pushes next_attempt_at +90 s (see record_quote_poll_result).
+DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS = 75
+DECISION_QUOTE_NEXT_ATTEMPT_SECONDS = 90
+# Claim token of the in-flight observe_curve_mint in this task, so
+# the caller's record_quote_poll_result clears only its own claim.
+_QUOTE_CLAIM_CONTEXT: contextvars.ContextVar = contextvars.ContextVar(
+    "pumppilot_quote_claim", default=None)
 
 
 @dataclass(frozen=True)
@@ -545,36 +563,128 @@ async def persist_quote(
             )
 
 
+async def claim_quote_fetch(pool, mint: str, *, source: str,
+                            ttl_seconds: int = QUOTE_CLAIM_TTL_SECONDS):
+    """Atomically claim one mint's quote fetch; token or None.
+
+    Single upsert guarded by claim expiry: exactly one producer
+    (curve poller, PumpSwap loop, decision endpoint) wins, across
+    processes. The claim stamps last_attempt_at/last_attempt_source
+    immediately, so the endpoint's >=75 s shared-attempt gate and
+    the source-aware due-override see the in-flight attempt, not
+    only completed ones. Losers must spend zero RPC.
+    """
+    token = uuid.uuid4().hex
+    async with pool.acquire() as conn:
+        won = await conn.fetchval(
+            """INSERT INTO pump_quote_poll_state
+               (mint,last_attempt_at,next_attempt_at,consecutive_failures,
+                last_result,claim_token,claim_source,claim_expires_at,
+                last_attempt_source)
+               VALUES($1,now(),now()+$4::int*interval '1 second',0,
+                      'quote_claimed',$2,$3,
+                      now()+$4::int*interval '1 second',$3)
+               ON CONFLICT(mint) DO UPDATE SET
+                 claim_token=EXCLUDED.claim_token,
+                 claim_source=EXCLUDED.claim_source,
+                 claim_expires_at=EXCLUDED.claim_expires_at,
+                 last_attempt_at=now(),
+                 last_attempt_source=EXCLUDED.last_attempt_source,
+                 updated_at=now()
+               WHERE pump_quote_poll_state.claim_expires_at IS NULL
+                  OR pump_quote_poll_state.claim_expires_at<=now()
+               RETURNING claim_token""",
+            mint, token, source, int(ttl_seconds))
+    return token if won == token else None
+
+
+async def release_quote_claim(pool, mint: str, token: str | None) -> None:
+    """Clear a claim only when the token still owns it."""
+    if not token:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE pump_quote_poll_state
+               SET claim_token=NULL,claim_source=NULL,claim_expires_at=NULL,
+                   updated_at=now()
+               WHERE mint=$1 AND claim_token=$2""",
+            mint, token)
+
+
+async def shared_quote_last_attempt_age_seconds(pool, mint: str):
+    """Age of the shared last quote attempt, or None if never tried."""
+    async with pool.acquire() as conn:
+        age = await conn.fetchval(
+            """SELECT EXTRACT(EPOCH FROM (now()-last_attempt_at))
+               FROM pump_quote_poll_state WHERE mint=$1""", mint)
+    return float(age) if age is not None else None
+
+
 async def record_quote_poll_result(
     pool: asyncpg.Pool, mint: str, result: str, *, hot: bool = False,
+    source: str = "poller", claim_token: str | None = None,
 ) -> None:
-    """Persist per-mint due time and bounded exponential backoff."""
+    """Persist per-mint due time and bounded exponential backoff.
+
+    Clears the caller's own claim (explicit token, or the
+    observe_curve_mint context token for this mint). A
+    quote_claim_held result records nothing: the loser must not
+    push the winner's schedule or clear its claim. A decision-
+    endpoint record pushes next_attempt_at +90 s and stamps
+    last_attempt_source so the hot due-override cannot re-spend
+    the mint early from the poller side.
+    """
+    if result == QUOTE_CLAIM_HELD:
+        return
+    if claim_token is None:
+        context = _QUOTE_CLAIM_CONTEXT.get()
+        if context is not None and context[0] == mint:
+            claim_token = context[1]
     rate_limited = result in {
         "rpc_http_429", "rpc_epoch_http_error", "rpc_epoch_transport_failed",
         "rpc_transport_failed", "rpc_timeout",
     }
+    refresh_seconds = (
+        DECISION_QUOTE_NEXT_ATTEMPT_SECONDS
+        if source == "decision_endpoint"
+        else HOT_QUOTE_REFRESH_SECONDS if hot else QUOTE_REFRESH_SECONDS)
     async with pool.acquire() as conn:
         await conn.execute(
             """INSERT INTO pump_quote_poll_state
-               (mint,last_attempt_at,next_attempt_at,consecutive_failures,last_result)
+               (mint,last_attempt_at,next_attempt_at,consecutive_failures,last_result,
+                last_attempt_source)
                VALUES($1,now(),
                  now()+CASE WHEN $2='ok' THEN $3::int ELSE $4::int END*interval '1 second',
-                 CASE WHEN $2='ok' THEN 0 ELSE 1 END,$2)
+                 CASE WHEN $2='ok' THEN 0 ELSE 1 END,$2,$6)
                ON CONFLICT(mint) DO UPDATE SET
                  last_attempt_at=now(),
                  consecutive_failures=CASE WHEN $2='ok' THEN 0
                    ELSE LEAST(pump_quote_poll_state.consecutive_failures+1,8) END,
                  next_attempt_at=now()+CASE
                    WHEN $2='ok' THEN $3::int
+                   WHEN $6='decision_endpoint' THEN $3::int
                    ELSE LEAST($4::int * (1 << LEAST(
                      pump_quote_poll_state.consecutive_failures,3)), $5::int)
                  END*interval '1 second',
-                 last_result=$2,updated_at=now()""",
-            mint, result,
-            HOT_QUOTE_REFRESH_SECONDS if hot else QUOTE_REFRESH_SECONDS,
+                 last_result=$2,last_attempt_source=$6,
+                 claim_token=CASE WHEN $7::text IS NOT NULL
+                                   AND pump_quote_poll_state.claim_token=$7
+                                  THEN NULL
+                                  ELSE pump_quote_poll_state.claim_token END,
+                 claim_source=CASE WHEN $7::text IS NOT NULL
+                                    AND pump_quote_poll_state.claim_token=$7
+                                   THEN NULL
+                                   ELSE pump_quote_poll_state.claim_source END,
+                 claim_expires_at=CASE WHEN $7::text IS NOT NULL
+                                        AND pump_quote_poll_state.claim_token=$7
+                                       THEN NULL
+                                       ELSE pump_quote_poll_state.claim_expires_at END,
+                 updated_at=now()""",
+            mint, result, refresh_seconds,
             (QUOTE_RETRY_BASE_SECONDS if rate_limited else 120)
             if not hot else HOT_QUOTE_RETRY_BASE_SECONDS,
             HOT_QUOTE_RETRY_MAX_SECONDS if hot else QUOTE_RETRY_MAX_SECONDS,
+            source, claim_token,
         )
 
 
@@ -732,6 +842,40 @@ async def _observe_pumpswap_mint(pool, session, mint: str, *, hot: bool,
 
 
 async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
+                             *, hot: bool = False, source: str = "poller") -> str:
+    """Claim, then fetch and persist one quorum curve/PumpSwap quote.
+
+    The shared atomic claim is taken before any RPC (2026-12-19):
+    the loser returns quote_claim_held spending zero RPC. The claim
+    is held until the caller's record_quote_poll_result clears it
+    (closing the record-gap duplicate window) or the TTL expires;
+    cancellation releases it immediately so the bounded retry
+    schedule, not the TTL, governs the next attempt.
+    """
+    try:
+        token = await claim_quote_fetch(pool, mint, source=source)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        LOG.warning("quote_claim_unavailable mint=%s source=%s",
+                    mint[:10], source)
+        return "quote_claim_unavailable"
+    if token is None:
+        LOG.info("quote_claim_held mint=%s source=%s", mint[:10], source)
+        return QUOTE_CLAIM_HELD
+    _QUOTE_CLAIM_CONTEXT.set((mint, token))
+    try:
+        return await _observe_curve_mint_claimed(
+            pool, session, mint, hot=hot)
+    except asyncio.CancelledError:
+        try:
+            await release_quote_claim(pool, mint, token)
+        except Exception:
+            pass
+        raise
+
+
+async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
                              *, hot: bool = False) -> str:
     """Fetch and persist one quorum curve/PumpSwap quote; return outcome code.
 
@@ -950,8 +1094,15 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
    LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
    LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
    WHERE l.program_id=$1 AND l.completeness<>'invalid'
+     AND (p.mint IS NULL OR p.claim_expires_at IS NULL
+          OR p.claim_expires_at<=now())
      AND (p.mint IS NULL OR p.next_attempt_at<=now()
           OR (c.candidate_state='awaiting_engine_input'
+              -- Source-aware due-override: a decision-endpoint
+              -- attempt pushed next_attempt_at +90 s on purpose;
+              -- overriding it at 75 s would re-spend the mint the
+              -- endpoint just quoted. Poller attempts keep 75 s.
+              AND p.last_attempt_source IS DISTINCT FROM 'decision_endpoint'
               AND p.last_attempt_at
                     <= now()-interval '{HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
    ORDER BY CASE
@@ -1000,24 +1151,46 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                 async def observe(mint: str, is_hot: bool) -> None:
                     async with semaphore:
                         observe_started = time.monotonic()
+
+                        async def fetch_and_record() -> str:
+                            # Record inside the wait_for task: the
+                            # claim token lives in a contextvar set
+                            # by observe_curve_mint, and a child
+                            # task's context never propagates back
+                            # to this caller. Recording here clears
+                            # exactly our claim; claim loser records
+                            # nothing (winner's schedule untouched).
+                            outcome = await observe_curve_mint(
+                                pool, session, mint, hot=is_hot)
+                            if outcome != QUOTE_CLAIM_HELD:
+                                await record_quote_poll_result(
+                                    pool, mint, outcome, hot=is_hot)
+                            return outcome
+
                         try:
                             outcome = await asyncio.wait_for(
-                                observe_curve_mint(pool, session, mint, hot=is_hot),
+                                fetch_and_record(),
                                 timeout=45 if is_hot else 60)
                         except asyncio.TimeoutError:
                             # Head-of-line guard: one slow non-hot fetch
                             # (214 s in production) must not hold the
                             # batch past the hot freshness window.
+                            # Cancellation releases the claim inside
+                            # observe_curve_mint. Record the timeout
+                            # schedule here (no claim token in this
+                            # context, so a newer claim is untouched).
                             outcome = "observe_timeout"
-                        await record_quote_poll_result(
-                            pool, mint, outcome, hot=is_hot)
+                            await record_quote_poll_result(
+                                pool, mint, outcome, hot=is_hot)
                         from .acceptance import record_acceptance_event
                         await record_acceptance_event(
                             pool, kind="quote_attempt", mint=mint,
                             venue="curve_or_pumpswap", source="poller",
                             outcome="served_fresh" if outcome == "ok" else outcome,
                             fetch_ms=int((time.monotonic() - observe_started) * 1000),
-                            reused=False, detail={"hot": is_hot})
+                            reused=False,
+                            duplicate=outcome == QUOTE_CLAIM_HELD,
+                            detail={"hot": is_hot})
 
                 await asyncio.gather(*(
                     observe(row["mint"], bool(row["is_hot"])) for row in rows))

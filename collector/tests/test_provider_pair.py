@@ -31,9 +31,9 @@ class ConfiguredProviderPairTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         feeds = [
             {"provider_id": "chainstack", "connected": True, "integrity_blocked": False,
-             "last_heartbeat_at": now - timedelta(seconds=2)},
+             "last_heartbeat_at": now - timedelta(seconds=2), "last_slot": 1000},
             {"provider_id": "solana-public", "connected": True, "integrity_blocked": False,
-             "last_heartbeat_at": now - timedelta(seconds=3)},
+             "last_heartbeat_at": now - timedelta(seconds=3), "last_slot": 1010},
         ]
         self.assertTrue(provider_pair_healthy(feeds, ("chainstack", "solana-public"), now=now))
 
@@ -41,9 +41,9 @@ class ConfiguredProviderPairTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         feeds = [
             {"provider_id": "chainstack", "connected": True, "integrity_blocked": False,
-             "last_heartbeat_at": now - timedelta(seconds=2)},
+             "last_heartbeat_at": now - timedelta(seconds=2), "last_slot": 1000},
             {"provider_id": "solana-public", "connected": True, "integrity_blocked": True,
-             "last_heartbeat_at": now - timedelta(seconds=3)},
+             "last_heartbeat_at": now - timedelta(seconds=3), "last_slot": 1010},
         ]
         self.assertEqual(
             healthy_provider_ids(feeds, ("chainstack", "solana-public"), now=now),
@@ -55,9 +55,9 @@ class ConfiguredProviderPairTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         feeds = [
             {"provider_id": "chainstack", "connected": True, "integrity_blocked": False,
-             "last_heartbeat_at": now},
+             "last_heartbeat_at": now, "last_slot": 1000},
             {"provider_id": "helius", "connected": False, "integrity_blocked": False,
-             "last_heartbeat_at": now},
+             "last_heartbeat_at": now, "last_slot": 1000},
         ]
         self.assertFalse(provider_pair_healthy(feeds, ("chainstack", "solana-public"), now=now))
 
@@ -65,9 +65,9 @@ class ConfiguredProviderPairTests(unittest.TestCase):
         now = datetime.now(timezone.utc)
         feeds = [
             {"provider_id": "chainstack", "connected": True, "integrity_blocked": False,
-             "last_heartbeat_at": now},
+             "last_heartbeat_at": now, "last_slot": 1000},
             {"provider_id": "solana-public", "connected": True, "integrity_blocked": True,
-             "last_heartbeat_at": now},
+             "last_heartbeat_at": now, "last_slot": 1000},
         ]
         self.assertFalse(provider_pair_healthy(feeds, ("chainstack", "solana-public"), now=now))
         feeds[1]["integrity_blocked"] = False

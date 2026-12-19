@@ -407,6 +407,9 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
         api._curve_decision_quote_last_success.clear()
         with patch.object(api, "authenticate_internal_paper",
                           new=AsyncMock(return_value=None)), \
+             patch.object(curve_module,
+                          "shared_quote_last_attempt_age_seconds",
+                          new=AsyncMock(return_value=None)), \
              patch.object(curve_module, "observe_curve_mint",
                           new=AsyncMock(side_effect=lambda *a, **k: row.__setitem__("age_ms", 250) or "ok")) as observe, \
              patch.object(curve_module, "record_quote_poll_result",
@@ -432,8 +435,10 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
         api._curve_decision_quote_last_success.clear()
 
     def test_endpoint_failure_does_not_start_throttle(self):
-        # A failed fetch (e.g. two_https config/quorum) must not park
-        # the mint for 90 s: the next ask retries immediately.
+        # A failed fetch must not start the in-memory success
+        # throttle. (Shared last-attempt age is mocked absent here;
+        # in production the decision record pushes next +90 s and
+        # the endpoint re-asks only after the 75 s shared gate.)
         import asyncio
         from unittest.mock import AsyncMock, patch
         from aiohttp import web
@@ -468,6 +473,9 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
                 return b""
         api._curve_decision_quote_last_success.clear()
         with patch.object(api, "authenticate_internal_paper",
+                          new=AsyncMock(return_value=None)), \
+             patch.object(curve_module,
+                          "shared_quote_last_attempt_age_seconds",
                           new=AsyncMock(return_value=None)), \
              patch.object(curve_module, "observe_curve_mint",
                           new=AsyncMock(
