@@ -684,7 +684,6 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
                     priority_fee["latest_common_slot"] if priority_fee else None
                 ),
                 priority_fee_error=priority_error,
-                sampled_at=sampled_at,
             )
             async with pool.acquire() as conn:
                 async with conn.transaction():
