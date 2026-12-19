@@ -116,5 +116,33 @@ class BackupRotationTests(unittest.TestCase):
             self.assertTrue(fresh.exists())
 
 
+class PreDeployBackupScopeTests(unittest.TestCase):
+    """2026-12-19: a full-database pre-deploy pg_dump ran 1 h 45 min,
+    held a snapshot blocking vacuum, and pushed the disk to 90%.
+    Retention-bound telemetry data stays out of the dump; the ledger
+    and evidence tables stay in."""
+
+    def test_dump_excludes_retention_bound_telemetry_only(self):
+        script = (ROOT / "deployment" / "apply_vps_update.sh").read_text()
+        for table in (
+            "collector_raw_notifications",
+            "paper_strategy_observations",
+            "collector_market_snapshots",
+            "collector_ohlcv_candles",
+            "paper_strategy_shadow_outcomes",
+            "collector_transfer_observations",
+        ):
+            self.assertIn(f"--exclude-table-data={table}", script)
+        for table in (
+            "paper_accounts",
+            "paper_positions",
+            "paper_fills",
+            "paper_decisions",
+            "collector_decoded_events",
+            "live_execution_controls",
+        ):
+            self.assertNotIn(f"--exclude-table-data={table}", script)
+
+
 if __name__ == "__main__":
     unittest.main()

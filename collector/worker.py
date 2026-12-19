@@ -64,6 +64,10 @@ from .pumpswap_quotes import (
     pumpswap_quote_loop,
     validate_quote_size_config as validate_pumpswap_quote_size_config,
 )
+from .derived_retention import (
+    derived_retention_loop,
+    derived_retention_policy_from_env,
+)
 from .raw_payload_policy import stored_payload
 from .raw_retention import (
     pending_expiry_settings_from_env,
@@ -2407,6 +2411,7 @@ def validate_startup_config() -> None:
     retention_settings_from_env()
     pending_expiry_settings_from_env()
     retention_policy_from_env()
+    derived_retention_policy_from_env()
     validate_pending_retry_config()
     validate_readonly_config()
     LOG.info("collector startup configuration validated")
@@ -5132,6 +5137,7 @@ async def main() -> None:
             ("pumpswap-quotes", lambda: pumpswap_quote_loop(pool)),
             ("jupiter-route-quotes", lambda: jupiter_quote_loop(pool, providers)),
             ("raw-retention", lambda: retention_loop(pool)),
+            ("derived-retention", lambda: derived_retention_loop(pool)),
         ]
         if jito_probe_enabled:
             entries.append((
