@@ -100,11 +100,12 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(
                     """INSERT INTO collector_feeds
                          (provider_id,endpoint_label,enabled,connected,
-                          integrity_blocked,last_heartbeat_at)
-                       VALUES($1,'live-exec-test',TRUE,TRUE,FALSE,$2)
+                          integrity_blocked,last_heartbeat_at,last_slot)
+                       VALUES($1,'live-exec-test',TRUE,TRUE,FALSE,$2,1000)
                        ON CONFLICT(provider_id) DO UPDATE SET
                          enabled=TRUE,connected=TRUE,integrity_blocked=FALSE,
-                         last_heartbeat_at=EXCLUDED.last_heartbeat_at""",
+                         last_heartbeat_at=EXCLUDED.last_heartbeat_at,
+                         last_slot=EXCLUDED.last_slot""",
                     provider_id, now,
                 )
         async with self.pool.acquire() as conn:

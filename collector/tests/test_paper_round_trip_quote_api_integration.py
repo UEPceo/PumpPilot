@@ -88,10 +88,12 @@ class PaperRoundTripQuoteApiTests(unittest.IsolatedAsyncioTestCase):
             for provider_id in provider_ids:
                 await conn.execute(
                     """INSERT INTO collector_feeds(
-                         provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
-                       ) VALUES($1,$1,TRUE,TRUE,FALSE,now())
+                         provider_id,endpoint_label,enabled,connected,integrity_blocked,
+                         last_heartbeat_at,last_slot
+                       ) VALUES($1,$1,TRUE,TRUE,FALSE,now(),1000)
                        ON CONFLICT(provider_id) DO UPDATE SET enabled=TRUE,connected=TRUE,
-                         integrity_blocked=FALSE,last_heartbeat_at=now()""",
+                         integrity_blocked=FALSE,last_heartbeat_at=now(),
+                         last_slot=EXCLUDED.last_slot""",
                     provider_id,
                 )
             await conn.execute(

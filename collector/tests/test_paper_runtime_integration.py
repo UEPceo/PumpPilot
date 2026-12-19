@@ -43,10 +43,12 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for provider_id in (self.provider_a, self.provider_b):
                 await conn.execute(
                     """INSERT INTO collector_feeds(
-                         provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
-                       ) VALUES($1,$1,TRUE,TRUE,FALSE,now())
+                         provider_id,endpoint_label,enabled,connected,integrity_blocked,
+                         last_heartbeat_at,last_slot
+                       ) VALUES($1,$1,TRUE,TRUE,FALSE,now(),1000)
                        ON CONFLICT(provider_id) DO UPDATE SET enabled=TRUE,connected=TRUE,
-                         integrity_blocked=FALSE,last_heartbeat_at=now()""",
+                         integrity_blocked=FALSE,last_heartbeat_at=now(),
+                         last_slot=EXCLUDED.last_slot""",
                     provider_id,
                 )
             await conn.execute(
@@ -111,10 +113,13 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             await conn.execute(
                 """INSERT INTO wallet_graph_evidence(
-                     edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
-                   VALUES($1,$2,$3,123,0,$4,0.9,'runtime calibration fixture')
-                   ON CONFLICT(signature,event_index) DO NOTHING""",
+                     edge_id,provider_id,signature,slot,event_index,program_id,
+                     observed_at,confidence,note)
+                   VALUES($1,$2,$3,123,0,$5,$4,0.9,'runtime calibration fixture')
+                   ON CONFLICT(signature,event_index,program_id,provider_id)
+                     WHERE program_id IS NOT NULL DO NOTHING""",
                 edge_id, self.provider_a, self.calibration_signature, calibration_now,
+                PUMP_PROGRAM_ID,
             )
             await conn.execute(
                 """INSERT INTO collector_market_snapshots(
@@ -742,8 +747,9 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             for provider in (provider_a, provider_b):
                 await conn.execute(
                     """INSERT INTO collector_feeds
-                       (provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at)
-                       VALUES($1,$2,TRUE,TRUE,FALSE,now())""",
+                       (provider_id,endpoint_label,enabled,connected,integrity_blocked,
+                        last_heartbeat_at,last_slot)
+                       VALUES($1,$2,TRUE,TRUE,FALSE,now(),100)""",
                     provider, provider,
                 )
             await conn.execute(
@@ -773,9 +779,10 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
             await conn.execute(
                 """INSERT INTO wallet_graph_evidence
-                   (edge_id,provider_id,signature,slot,event_index,observed_at,confidence)
-                   VALUES($1,$2,$3,100,0,$4,0.9)""",
-                edge_id, provider_a, signature, now,
+                   (edge_id,provider_id,signature,slot,event_index,program_id,
+                    observed_at,confidence)
+                   VALUES($1,$2,$3,100,0,$5,$4,0.9)""",
+                edge_id, provider_a, signature, now, program,
             )
             await conn.executemany(
                 """INSERT INTO collector_decoded_event_sources
@@ -1149,14 +1156,16 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 for provider in (provider_a, provider_b):
                     await conn.execute(
                         """INSERT INTO collector_feeds(
-                             provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
-                           ) VALUES($1,$2,TRUE,TRUE,FALSE,now())""",
+                             provider_id,endpoint_label,enabled,connected,integrity_blocked,
+                             last_heartbeat_at,last_slot
+                           ) VALUES($1,$2,TRUE,TRUE,FALSE,now(),100)""",
                         provider, provider,
                     )
                 await conn.execute(
                     """INSERT INTO collector_feeds(
-                         provider_id,endpoint_label,enabled,connected,integrity_blocked,last_heartbeat_at
-                       ) VALUES($1,$2,TRUE,FALSE,FALSE,now())""",
+                         provider_id,endpoint_label,enabled,connected,integrity_blocked,
+                         last_heartbeat_at,last_slot
+                       ) VALUES($1,$2,TRUE,FALSE,FALSE,now(),100)""",
                     stale_provider, stale_provider,
                 )
                 await conn.execute(
