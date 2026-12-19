@@ -8,6 +8,10 @@ x-logging: &default-logging
 
 services:
   postgres:
+    mem_limit: 3g
+    memswap_limit: 3g
+    oom_score_adj: -500
+    init: true
     image: postgres:16
     restart: unless-stopped
     logging: *default-logging
@@ -83,6 +87,10 @@ services:
       - no-new-privileges:true
 
   migrate:
+    mem_limit: 512m
+    memswap_limit: 512m
+    oom_score_adj: 0
+    init: true
     build:
       context: ..
       dockerfile: collector/Dockerfile
@@ -98,6 +106,10 @@ services:
       - no-new-privileges:true
 
   api:
+    mem_limit: 1g
+    memswap_limit: 1g
+    oom_score_adj: 0
+    init: true
     build:
       context: ..
       dockerfile: collector/Dockerfile
@@ -188,11 +200,15 @@ services:
       # The entrypoint applies migrations before the API listens. The first boot
       # after a large index migration can take tens of minutes; a successful
       # health response still marks the container healthy immediately.
-      start_period: 75m
+      start_period: 60s
     security_opt:
       - no-new-privileges:true
 
   collector:
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    oom_score_adj: -200
+    init: true
     build:
       context: ..
       dockerfile: collector/Dockerfile
@@ -329,6 +345,10 @@ services:
       - no-new-privileges:true
 
   paper-runtime:
+    mem_limit: 512m
+    memswap_limit: 512m
+    oom_score_adj: 0
+    init: true
     build:
       context: ..
       dockerfile: engine/Dockerfile.paper-runtime
@@ -359,6 +379,10 @@ services:
   # Persistent opt-in worker. It consumes isolated localnet candidate intents
   # and invokes the loopback-only runner with one fresh ledger per intent.
   localnet-paper-worker:
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    oom_score_adj: 500
+    init: true
     profiles: ["localnet"]
     build:
       context: ..
@@ -400,6 +424,10 @@ services:
   # Explicitly opt-in, one-shot local validator. It is never part of normal
   # production startup and has no path to a remote transaction RPC.
   localnet-runner:
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    oom_score_adj: 500
+    init: true
     profiles: ["localnet"]
     build:
       context: ..

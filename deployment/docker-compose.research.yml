@@ -7,6 +7,10 @@ x-logging: &default-logging
 
 services:
   paper-runtime-research:
+    mem_limit: 512m
+    memswap_limit: 512m
+    oom_score_adj: 500
+    init: true
     profiles: [research]
     build:
       context: ..
@@ -29,6 +33,10 @@ services:
     security_opt:
       - no-new-privileges:true
   localnet-paper-worker-research:
+    mem_limit: 1536m
+    memswap_limit: 1536m
+    oom_score_adj: 500
+    init: true
     profiles: [research, localnet]
     build:
       context: ..

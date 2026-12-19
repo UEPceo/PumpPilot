@@ -271,7 +271,20 @@ async def main() -> None:
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=None)
     try:
         async with pool.acquire() as conn:
-            await conn.fetchval("SELECT pg_advisory_lock($1)", 731984205)
+            # Try-lock loop, never blocking pg_advisory_lock: a blocked
+            # waiter keeps a snapshot/vxid alive and CREATE INDEX
+            # CONCURRENTLY in the holder waits for it, deadlocking both
+            # migrators (2026-12-19, api+collector). Short attempts die
+            # and release their snapshot.
+            waited = 0
+            while not await conn.fetchval(
+                    "SELECT pg_try_advisory_lock($1)", 731984205):
+                if waited == 0:
+                    print("waiting for migration lock", flush=True)
+                await asyncio.sleep(2)
+                waited += 2
+                if waited > 2100:
+                    raise RuntimeError("migration_lock_timeout")
             try:
                 await conn.execute(
                     f"SET statement_timeout = '{ORDINARY_STATEMENT_TIMEOUT}'"

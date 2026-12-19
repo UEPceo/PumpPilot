@@ -1070,11 +1070,13 @@ async def discovery_loop(pool) -> None:
             await asyncio.sleep(DISCOVERY_INTERVAL_SECONDS)
 
     maintenance = asyncio.create_task(maintenance_loop(), name="hot-router-maintenance")
+    failures = 0
     try:
         while True:
             cycle_started = asyncio.get_running_loop().time()
             try:
                 count = await discover_candidates(pool)
+                failures = 0
                 if count:
                     LOG.info("candidate_discovery_refresh_count=%s", count)
                     if emit_candidate_wakeup(count):
@@ -1082,8 +1084,11 @@ async def discovery_loop(pool) -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                LOG.exception("candidate_discovery_failed error_type=%s", type(exc).__name__)
+                failures += 1
+                LOG.warning("candidate_discovery_failed error_type=%s failures=%s",
+                            type(exc).__name__, failures)
             elapsed = asyncio.get_running_loop().time() - cycle_started
-            await asyncio.sleep(max(0.0, DISCOVERY_INTERVAL_SECONDS - elapsed))
+            interval = min(120.0, DISCOVERY_INTERVAL_SECONDS * (2 ** min(failures, 4)))
+            await asyncio.sleep(max(0.0, interval - elapsed))
     finally:
         maintenance.cancel()

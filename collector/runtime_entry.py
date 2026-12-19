@@ -40,14 +40,51 @@ def _allowed_module(module: str) -> bool:
     return name.isidentifier() and name != "__init__"
 
 
+async def _verify_schema_head() -> None:
+    import asyncio
+    from pathlib import Path
+
+    import asyncpg
+
+    from collector.database_url_guard import validated_database_url
+
+    expected = {p.name for p in Path(__file__).with_name("migrations").glob("*.sql")}
+    deadline = asyncio.get_running_loop().time() + float(
+        os.getenv("PUMPPILOT_SCHEMA_WAIT_SECONDS", "900"))
+    while True:
+        try:
+            conn = await asyncpg.connect(
+                validated_database_url(os.getenv("DATABASE_URL", "")),
+                timeout=5, command_timeout=5)
+            try:
+                applied = {r[0] for r in await conn.fetch(
+                    "SELECT version FROM schema_migrations")}
+            finally:
+                await conn.close()
+            if expected <= applied:
+                return
+            missing = sorted(expected - applied)
+        except Exception as exc:  # DB not up yet / table absent
+            missing = [f"unreachable:{type(exc).__name__}"]
+        if asyncio.get_running_loop().time() > deadline:
+            raise SystemExit(f"schema_head_not_applied missing={missing[:5]}")
+        await asyncio.sleep(2)
+
+
 def main(argv: list[str] | None = None) -> None:
     module, extra = parse_module_command(sys.argv if argv is None else argv)
     # Import after parsing so a rejected command does not open a database connection.
     import asyncio
 
-    from collector.migrate import main as migrate_main
+    if module == "collector.migrate" or os.getenv("PUMPPILOT_RUN_MIGRATIONS") == "1":
+        from collector.migrate import main as migrate_main
 
-    asyncio.run(migrate_main())
+        asyncio.run(migrate_main())
+    else:
+        # Single-migrator rule (2026-12-19): api/collector migrating in
+        # parallel deadlocked on concurrent index builds. Services
+        # verify the schema head and wait for the migrate service.
+        asyncio.run(_verify_schema_head())
     if module == "collector.migrate":
         return
     os.execv(sys.executable, [sys.executable, "-m", module, *extra])
