@@ -20,6 +20,10 @@ ENDPOINT_GRACE_SECONDS = 120
 MAX_DEX_SNAPSHOT_GAP_SECONDS = 120
 MAX_OHLCV_GAP_SECONDS = 120
 MIN_SAMPLES = 3
+# Labels mature within 1h; observations older than this with a missing
+# label have no recoverable price path. Bounding the scan keeps the
+# labeler off the full observation history (DB load, 2026-12-19).
+LABEL_WINDOW_MS = 72 * 3600 * 1000
 LOG = logging.getLogger("pumppilot.shadow_outcomes")
 
 
@@ -111,7 +115,7 @@ def build_shadow_label(observation: dict, snapshots: list[dict], horizon_seconds
     }
 
 
-async def label_matured_observations(pool, *, limit: int = 200) -> int:
+async def label_matured_observations(pool, *, limit: int = 50) -> int:
     """Persist matured 5m/15m/60m labels; duplicate runs are idempotent."""
     if not 1 <= limit <= 1000:
         raise ValueError("shadow_label_limit_out_of_range")
@@ -128,7 +132,8 @@ async def label_matured_observations(pool, *, limit: int = 200) -> int:
                      SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
                             o.evidence,o.observed_at_ms
                      FROM paper_strategy_observations o
-                     WHERE EXISTS (
+                     WHERE o.observed_at_ms >= $1 - 259200000
+                       AND EXISTS (
                        SELECT 1
                        FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
                        WHERE o.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
@@ -303,7 +308,7 @@ def build_shadow_ohlcv_label(observation: dict, candles: list[dict], horizon_sec
     }
 
 
-async def label_matured_ohlcv_observations(pool, *, limit: int = 200) -> int:
+async def label_matured_ohlcv_observations(pool, *, limit: int = 50) -> int:
     """Fallback labels from 1m GeckoTerminal candles; kept distinct from DEX snapshots."""
     if not 1 <= limit <= 1000:
         raise ValueError("shadow_label_limit_out_of_range")
@@ -317,7 +322,8 @@ async def label_matured_ohlcv_observations(pool, *, limit: int = 200) -> int:
                      SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
                             o.evidence,o.observed_at_ms
                      FROM paper_strategy_observations o
-                     WHERE EXISTS (
+                     WHERE o.observed_at_ms >= $1 - 259200000
+                       AND EXISTS (
                        SELECT 1
                        FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
                        WHERE o.observed_at_ms <= $1-(h.seconds+120)::bigint*1000

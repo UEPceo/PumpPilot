@@ -4590,6 +4590,10 @@ fn run() -> Result<(), String> {
     // sites. A success at either site resets it; the freeze fires only
     // after sustained failure (see learner_refresh_failure_checked).
     let mut learner_refresh_failures = 0u32;
+    // Consecutive transient cycle failures (reconcile transport, market
+    // directive persistence). Retry without freeze; only sustained
+    // failure latches stale entries (releasable), never integrity.
+    let mut transient_cycle_failures = 0u32;
     let wakeup_socket = load_candidate_wakeup_socket()?;
     if wakeup_socket.is_some() {
         println!("candidate_wakeup_listener_ready bind=0.0.0.0:8091 throttle_ms={} authority=durable_queue_only", wakeup_throttle.as_millis());
@@ -4749,12 +4753,14 @@ fn run() -> Result<(), String> {
                 &client, &account_id, &instance_id, started_at_ms, cycles, &book,
                 &runtime, restored as u64, 0, 0, 0, 0, &error,
             );
-            eprintln!("paper_runtime_integrity_failure={};reconcile_ms={reconcile_ms}",
+            transient_cycle_failures += 1;
+            eprintln!("paper_runtime_reconcile_degraded={};reconcile_ms={reconcile_ms};consecutive_failures={transient_cycle_failures}",
                      safe_heartbeat_error(&error));
-            if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "paper_runtime_reconciliation_failed") {
-                return Err(format!("paper_runtime_reconciliation_failed:{freeze_error}"));
+            if transient_cycle_failures >= 3 {
+                let _ = client.sync_entry_freeze(&account_id, "latch_stale");
             }
             if max_cycles > 0 && cycles >= max_cycles { break Err(error); }
+            std::thread::sleep(Duration::from_secs(interval));
             continue;
         }
         let reconcile_ms = reconcile_started.elapsed().as_millis();
@@ -4832,12 +4838,15 @@ fn run() -> Result<(), String> {
                         &runtime, restored as u64, candidate_observations,
                         local_roundtrips_imported, 0, 0, &error,
                     );
-                    eprintln!("paper_runtime_market_observation_failure={}",
+                    transient_cycle_failures += 1;
+                    eprintln!("paper_runtime_market_observation_degraded={};consecutive_failures={transient_cycle_failures}",
                              safe_heartbeat_error(&error));
-                    if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "market_observation_or_directive_persistence_failed") {
-                        return Err(format!("market_observation_or_directive_persistence_failed:{freeze_error}"));
+                    if transient_cycle_failures >= 3 {
+                        let _ = client.sync_entry_freeze(&account_id, "latch_stale");
                     }
-                    return Err(error);
+                    if max_cycles > 0 && cycles >= max_cycles { break Err(error); }
+                    std::thread::sleep(Duration::from_secs(interval));
+                    continue;
                 }
             };
         // Reconcile the just-persisted entries/exits before exposing any newly closed
@@ -4849,10 +4858,15 @@ fn run() -> Result<(), String> {
                 &runtime, restored as u64, candidate_observations,
                 local_roundtrips_imported, 0, directives, &error,
             );
-            if let Err(freeze_error) = freeze_account_checked(&client, &account_id, "post_execution_paper_reconciliation_failed") {
-                return Err(format!("post_execution_paper_reconciliation_failed:{freeze_error}"));
+            transient_cycle_failures += 1;
+            eprintln!("paper_runtime_post_execution_reconcile_degraded={};consecutive_failures={transient_cycle_failures}",
+                     safe_heartbeat_error(&error));
+            if transient_cycle_failures >= 3 {
+                let _ = client.sync_entry_freeze(&account_id, "latch_stale");
             }
-            return Err(format!("post_execution_paper_reconciliation:{}", safe_heartbeat_error(&error)));
+            if max_cycles > 0 && cycles >= max_cycles { break Err(error); }
+            std::thread::sleep(Duration::from_secs(interval));
+            continue;
         }
 
         // Append only newly committed outcomes after the full position snapshot reconciles.
@@ -4892,13 +4906,15 @@ fn run() -> Result<(), String> {
                     cycle_ms, market_concurrency
                 );
                 println!("{}", cycle_latency_log_line(cycles, &cycle_latency));
-                client.record_runtime_heartbeat(
+                if let Err(error) = client.record_runtime_heartbeat(
                     &account_id, &instance_id, heartbeat_status, started_at_ms, now_ms(), cycles,
                     book.positions().len().min(u32::MAX as usize) as u32,
                     restored as u64, runtime.learner.recorded_count() as u64,
                     candidate_observations as u64, local_roundtrips_imported as u64,
                     outcomes as u64, directives as u64, heartbeat_error.as_deref(),
-                ).map_err(|error| format!("paper_runtime_cycle_heartbeat_failed:{error}"))?;
+                ) {
+                    eprintln!("paper_runtime_cycle_heartbeat_degraded={}", safe_heartbeat_error(&error.to_string()));
+                }
             },
             Err(error) => {
                 record_degraded_heartbeat(
@@ -4915,6 +4931,7 @@ fn run() -> Result<(), String> {
                 // cycle retries the refresh.
             }
         }
+        transient_cycle_failures = 0;
         if max_cycles > 0 && cycles >= max_cycles {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"bounded_observation_complete\",\"cycles\":{}}}", cycles);
             break Ok(());

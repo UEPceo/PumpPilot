@@ -831,25 +831,22 @@ impl PaperBook {
         Self::from_recovery(snapshot).map_err(str::to_string)
     }
 
-    /// Reconcile local state against a fresh server-reconciled snapshot. Any transport,
-    /// validation or state mismatch freezes entries and pauses the strategy.
+    /// Reconcile local state against a fresh server-reconciled snapshot.
+    /// Transport failure latches entries locally and is retryable;
+    /// validation or state mismatch freezes entries on the server.
     pub fn reconcile_persisted(
         &mut self, client: &PaperLedgerClient, account_id: &str,
     ) -> Result<(), String> {
         let snapshot = match client.recovery_snapshot(account_id) {
             Ok(snapshot) => snapshot,
             Err(error) => {
+                // Transport failure is not divergence: latch entries
+                // locally for this process and let the daemon retry next
+                // cycle. A server integrity freeze here would pause the
+                // account until operator unpause for a transient API/DB
+                // outage (2026-12-19). Divergence below still freezes.
                 self.latch_integrity_freeze();
-                // A refused server freeze must not be silent: the local
-                // latch holds for this process, but a restart would restore
-                // the account unfrozen. Surface the failure in the error so
-                // the daemon logs and stops instead of continuing unfrozen.
-                // Only the stable reason code is embedded; the transport
-                // detail stays out of the daemon's fatal log line.
-                if client.freeze_account(account_id, "snapshot_transport_or_validation_failure").is_err() {
-                    return Err(format!("{error}:paper_freeze_failed:snapshot_transport_or_validation_failure"));
-                }
-                return Err(error.to_string());
+                return Err(format!("transient_snapshot_unavailable:{error}"));
             }
         };
         if self.reconcile_snapshot(snapshot).is_err() {
