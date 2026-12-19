@@ -1637,6 +1637,7 @@ fn process_candidate_preselection(
                         };
                         match fresh_quote {
                             Some((sell_output_lamports, quote_age_ms, sell_price_impact_pct)) => {
+                                decision_funnel.record_quote_age_ms(quote_age_ms);
                                 let received_at = Instant::now();
                                 let age_ms = quote_age_with_elapsed_ms(quote_age_ms, received_at);
                                 decision_quote_usable = fresh_quote_usable(&(
@@ -1687,7 +1688,10 @@ fn process_candidate_preselection(
                     build.apply_calibration_mode(calibration_mode_allowed);
                     // The builder's missing-evidence gate is authoritative. Never bypass it
                     // by invoking the learner directly on a partially populated StrategyInput.
+                    let decision_started = Instant::now();
                     let base_decision = build.evaluate();
+                    decision_funnel.record_decision_ms(
+                        decision_started.elapsed().as_millis() as u64);
                     decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
                     let decision = if matches!(
                         base_decision.action,

@@ -362,6 +362,15 @@ GROUP BY state
 """
 
 
+ACCEPTANCE_SQL = """
+SELECT kind,mint,venue,source,outcome,quote_id,age_ms,fetch_ms,
+       lock_wait_ms,reused,duplicate,detail
+FROM collector_acceptance_events
+WHERE recorded_at >= now() - make_interval(mins => $1)
+ORDER BY recorded_at DESC LIMIT 20000
+"""
+
+
 async def fetch_audit_observability(conn, *, window_minutes=360,
                                     candidate_limit=500, disk_path=None):
     """Assemble the observability block from one read-only connection."""
@@ -374,9 +383,27 @@ async def fetch_audit_observability(conn, *, window_minutes=360,
     database_row = await conn.fetchrow(DB_DATABASE_SQL)
     table_rows = [dict(row) for row in await conn.fetch(DB_TABLES_SQL)]
     connection_rows = [dict(row) for row in await conn.fetch(DB_CONNECTIONS_SQL)]
+    # Audit v2 acceptance: quote reuse/throttle/duplicates, % served
+    # <=1.5 s, hot cycle latencies. Missing table (pre-migration) is
+    # named unavailable, never zeros.
+    try:
+        acceptance_rows = [dict(row) for row in await conn.fetch(
+            ACCEPTANCE_SQL, window_minutes)]
+        from .acceptance import summarize_hot_cycles, summarize_quote_attempts
+        acceptance = {
+            "status": "reported",
+            "quote_attempts": summarize_quote_attempts(
+                [r for r in acceptance_rows if r["kind"] == "quote_attempt"]),
+            "hot_activity": summarize_hot_cycles(
+                [r for r in acceptance_rows if r["kind"] == "hot_activity_cycle"]),
+        }
+    except Exception:
+        acceptance = {"status": "unavailable",
+                      "reason": "acceptance_events_query_failed"}
     return {
         "status": "reported",
         "window_minutes": window_minutes,
+        "acceptance": acceptance,
         "venue_coverage": venue_coverage(venue_rows),
         "stage_latency": latency_percentiles(latency_rows),
         "database_slo": db_slo_summary(

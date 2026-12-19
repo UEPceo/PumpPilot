@@ -326,6 +326,55 @@
           "type": "u64"
         }
       ]
+    },
+    {
+      "name": "buy_exact_quote_in",
+      "discriminator": [
+        198,
+        46,
+        21,
+        82,
+        180,
+        217,
+        232,
+        112
+      ],
+      "accounts": [
+        "pool",
+        "user",
+        "global_config",
+        "base_mint",
+        "quote_mint",
+        "user_base_token_account",
+        "user_quote_token_account",
+        "pool_base_token_account",
+        "pool_quote_token_account",
+        "protocol_fee_recipient",
+        "protocol_fee_recipient_token_account",
+        "base_token_program",
+        "quote_token_program",
+        "system_program",
+        "associated_token_program",
+        "event_authority",
+        "program",
+        "coin_creator_vault_ata",
+        "coin_creator_vault_authority",
+        "global_volume_accumulator",
+        "user_volume_accumulator",
+        "fee_config",
+        "fee_program"
+      ],
+      "args": [
+        {
+          "name": "spendable_quote_in",
+          "type": "u64"
+        },
+        {
+          "name": "min_base_amount_out",
+          "type": "u64"
+        }
+      ],
+      "provenance": "observed_onchain_2026-12-19_anchor_global_buy_exact_quote_in_account_prefix_matches_buy_trailing_accounts_unpinned"
     }
   ]
 }

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v4-create-pool-provenance"
+DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v5-buy-exact-quote-in"
 SUPPORTED_RELATIONS = {
     "create": "created",
     "create_v2": "created",
@@ -13,6 +13,13 @@ SUPPORTED_RELATIONS = {
     "buy": "bought",
     "buy_v2": "bought",
     "buy_exact_quote_in_v2": "bought",
+    # Observed on-chain 2026-12-19 (hot mint: 146 sells vs 4 buys
+    # decoded while buys_m5>1000): PumpSwap buy_exact_quote_in is
+    # absent from the pinned IDL snapshot, so every such buy was
+    # silently skipped and unique_buyers_5m stayed 0 with
+    # dual_flow>0. Account prefix matches buy; trailing accounts
+    # are unpinned and unused.
+    "buy_exact_quote_in": "bought",
     "sell": "sold",
     "sell_v2": "sold",
 }
@@ -33,7 +40,7 @@ QUOTE_MINT_DECIMALS = {
 
 def _exact_quote_in_argument(instruction_data: bytes, definition: dict[str, Any]) -> int | None:
     """Decode only Pump's exact quote-in argument; max-cost/min-output caps are not fills."""
-    if definition.get("name") != "buy_exact_quote_in_v2":
+    if definition.get("name") not in {"buy_exact_quote_in_v2", "buy_exact_quote_in"}:
         return None
     args = definition.get("args") or []
     if (len(args) != 2
@@ -336,7 +343,7 @@ def decode_transaction(transaction: dict[str, Any], registry: dict[str, dict[str
         if not exact_quote_is_quote_asset:
             exact_quote_amount = None
         exact_quote_source = (
-            "pumpswap_idl_buy_exact_quote_in_v2"
+            f"pumpswap_idl_{name}"
             if exact_quote_amount is not None
             and program_id == "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
             else "pump_idl_buy_exact_quote_in_v2"
