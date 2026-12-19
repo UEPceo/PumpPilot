@@ -423,19 +423,23 @@ LOG_PERSIST_QUEUE_SIZE = max(
     64, int(os.getenv("COLLECTOR_LOG_PERSIST_QUEUE_SIZE", "2048")))
 LOG_PERSIST_WORKERS = max(
     1, min(8, int(os.getenv("COLLECTOR_LOG_PERSIST_WORKERS", "4"))))
-LOG_PERSIST_BATCH_SIZE = 64
+LOG_PERSIST_BATCH_SIZE = 128
 # Load shedding (2026-12-19 saturation incident): reception classifies
-# before enqueueing. A conclusively prefiltered (terminal) item above
-# the shed watermark is shed with a counter instead of disconnecting
-# both feeds in a 1 s reconnect loop; its terminal row is not evidence
-# any gate can authorize on, and slot-coverage backfill recreates the
-# exact mint-scoped pair row from the dual-verified block if a launch
-# slot needs it, so shedding fails closed, never open. Pending
+# before enqueueing. A conclusively prefiltered (terminal) item is
+# shed with a counter instead of disconnecting both feeds in a 1 s
+# reconnect loop; its terminal row is not evidence any gate can
+# authorize on, and slot-coverage backfill recreates the exact
+# mint-scoped pair row from the dual-verified block if a launch slot
+# needs it, so shedding fails closed, never open. Production after
+# #640 measured ~225 raw inserts/s of which ~43% were terminal rows
+# competing with pending evidence for the same queue/Postgres, so
+# terminal items shed unconditionally (watermark 0): persisting them
+# was the unnecessary load. Pending
 # (decode-candidate) items are never shed: saturation still
 # disconnects the feed, but the reconnect backoff no longer resets on
 # a bare resubscribe -- it clears only once the queue drains below
 # the low watermark.
-LOG_PERSIST_SHED_HIGH_WATERMARK = 0.75
+LOG_PERSIST_SHED_HIGH_WATERMARK = 0.0
 LOG_PERSIST_DRAIN_LOW_WATERMARK = 0.25
 LOG_PERSIST_SATURATION_BACKOFF_MIN_SECONDS = 5.0
 LOG_PERSIST_SATURATION_BACKOFF_MAX_SECONDS = 30.0

@@ -49,22 +49,20 @@ class HubSheddingBackoffTests(unittest.TestCase):
         hub.ensure_started = lambda: None
         return hub
 
-    def test_prefiltered_shed_above_watermark_pending_never_shed(self):
+    def test_prefiltered_shed_always_pending_never_shed(self):
         hub = self._hub()
-        for index in range(3):  # fraction reaches 0.75
-            self.assertTrue(hub.enqueue_log(
-                {"dedup_key": ("a", f"p{index}", "prog"),
-                 "provider_id": "a"}))
-        # Conclusively terminal item: shed with counter, no disconnect.
+        # Conclusively terminal item sheds even on an empty queue:
+        # persisting it was ~43% of raw insert load in production.
         self.assertTrue(hub.enqueue_log(
             {"dedup_key": ("a", "term", "prog"), "provider_id": "a"},
             sheddable=True))
         self.assertEqual(hub.shed_prefiltered_count, 1)
-        self.assertEqual(hub._log_queue.qsize(), 3)
+        self.assertEqual(hub._log_queue.qsize(), 0)
         self.assertEqual(hub.saturation_count, 0)
-        # Pending evidence still queues, then saturates honestly.
-        self.assertTrue(hub.enqueue_log(
-            {"dedup_key": ("a", "p3", "prog"), "provider_id": "a"}))
+        for index in range(4):
+            self.assertTrue(hub.enqueue_log(
+                {"dedup_key": ("a", f"p{index}", "prog"),
+                 "provider_id": "a"}))
         self.assertFalse(hub.enqueue_log(
             {"dedup_key": ("a", "p4", "prog"), "provider_id": "a"}))
         self.assertEqual(hub.saturation_count, 1)
