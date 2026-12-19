@@ -548,6 +548,9 @@ pub struct CurveRoundTripQuote {
     pub curve_address: String,
     pub slot: u64,
     pub age_ms: u64,
+    /// Wall-clock observation time; daemon recomputes honest age
+    /// from it instead of trusting age_ms at DB-read time.
+    pub observed_at_ms: Option<u64>,
     pub quote_size_lamports: u64,
     pub sell_output_lamports: u64,
     pub sell_price_impact_pct: f64,
@@ -1403,6 +1406,7 @@ pub fn parse_curve_round_trip_quote(input: &str) -> Result<CurveRoundTripQuote, 
         curve_address: string(root, "curve_address")?,
         slot: optional_u64(root, "slot")?.ok_or("curve_slot_missing")?,
         age_ms: number(root, "age_ms")? as u64,
+        observed_at_ms: optional_u64(root, "observed_at_ms")?,
         quote_size_lamports: optional_u64(root, "quote_size_lamports")?
             .ok_or("curve_quote_size_missing")?,
         sell_output_lamports: optional_u64(root, "sell_output_lamports")?

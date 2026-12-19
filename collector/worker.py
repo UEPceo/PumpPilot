@@ -40,7 +40,7 @@ from .onchain_transfers import decode_direct_transfers
 from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
-    CURVE_QUOTABLE_EXISTS_SQL, MATURITY_CANDLES_1M,
+    ACTIVITY_BUYS_M5_SQL, CURVE_QUOTABLE_EXISTS_SQL, MATURITY_CANDLES_1M,
     MATURITY_NEAR_CANDLES_1M, discovery_loop, emit_trade_event_wakeup,
     maturity_reachable_sql,
 )
@@ -3453,11 +3453,23 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                        LIMIT 16"""
 
 
+def _hot_activity_env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
 HOT_ACTIVITY_POLL_SECONDS = max(
-    10, min(60, int(os.getenv("COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", "15"))))
-HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(
-    1, min(8, int(os.getenv(
-        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", "6"))))
+    10, min(60, _hot_activity_env_int(
+        "COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", 15)))
+# Combined offered rate is clamped to the 24/min hot cap whatever
+# the env says (audit 2026-12-19: 10 s/8 offered 48/min, and a
+# non-integer env crashed import).
+HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(1, min(
+    8, _hot_activity_env_int(
+        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", 6),
+    max(1, (24 * HOT_ACTIVITY_POLL_SECONDS) // 60)))
 
 
 async def hot_activity_loop(pool, session, providers, registry) -> None:
@@ -3489,15 +3501,12 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
         cycle_started = time.monotonic()
         try:
             async with pool.acquire() as conn:
+                # Same proven-activity definition as the router
+                # (latest snapshot window): a 10-minute-old spike
+                # must not monopolise hot decode (audit 2026-12-19).
                 rows = await conn.fetch(
-                    """SELECT q.mint,
-                              (SELECT MAX(ms.buys_m5)
-                               FROM collector_market_snapshots ms
-                               WHERE ms.token_mint=q.mint
-                                 AND ms.target_is_base=TRUE
-                                 AND ms.liquidity_usd>=50
-                                 AND ms.observed_at>=now()-interval '10 minutes'
-                                 AND ms.observed_at<=now()) AS buys_m5
+                    f"""SELECT q.mint,
+                              {ACTIVITY_BUYS_M5_SQL} AS buys_m5
                        FROM paper_candidate_queue q
                        WHERE q.candidate_state='awaiting_engine_input'
                        ORDER BY buys_m5 DESC NULLS LAST,
@@ -3537,7 +3546,7 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
         if resolver.bearer_token else None)
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress",
-        "params": [mint, {"limit": 30, "commitment": COMMITMENT}],
+        "params": [mint, {"limit": 50, "commitment": COMMITMENT}],
     }
     async with session.post(
             resolver.http_url, json=request, headers=headers,
@@ -3569,7 +3578,9 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
         block_time = item.get("blockTime")
         if not isinstance(signature, str) or not isinstance(slot, int):
             continue
-        if isinstance(block_time, (int, float)) and block_time < cutoff:
+        # Missing blockTime cannot prove recency: skip rather than
+        # spend a grant outside the organic window.
+        if not isinstance(block_time, (int, float)) or block_time < cutoff:
             continue
         candidates.append((signature, slot))
     if not candidates:
@@ -3583,6 +3594,23 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
                    HAVING count(DISTINCT provider_id) >= 2""",
                 [sig for sig, _ in candidates])
         }
+        # Terminal provider-B raw rows can never start a decode
+        # (mark_decode_attempt_started returns None): excluding
+        # them stops one uncompletable signature eating a cycle
+        # slot every 15 s (audit 2026-12-19).
+        terminal = {
+            row["signature"] for row in await conn.fetch(
+                """SELECT signature FROM collector_raw_notifications
+                   WHERE provider_id=$1 AND signature = ANY($2::text[])
+                     AND (decode_status IN
+                            ('failed_transaction','decode_error')
+                          OR (decode_status IN
+                                ('decoded','no_matching_instruction')
+                              AND decoder_version IS NOT DISTINCT FROM $3))""",
+                resolver.provider_id,
+                [sig for sig, _ in candidates], DECODER_VERSION)
+        }
+        decoded |= terminal
     # Recency first: organic_buyers_30s only counts the last 30 s,
     # so the newest signatures must win the bounded decode budget.
     todo = sorted(

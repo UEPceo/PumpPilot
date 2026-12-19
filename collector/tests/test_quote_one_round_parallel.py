@@ -228,7 +228,7 @@ class DiscoveryPreselectionTest(unittest.TestCase):
                   / "candidate_discovery.py").read_text()
         self.assertLess(source.index("selected AS MATERIALIZED"),
                         source.index("flow AS ("))
-        self.assertEqual(source.count("FROM selected r"), 4)
+        self.assertEqual(source.count("FROM selected r"), 6)
 
 
 class PumpSwapStageTimingsTest(unittest.TestCase):
@@ -258,3 +258,81 @@ class PumpSwapStageTimingsTest(unittest.TestCase):
         self.assertIsNone(error)
         self.assertIn("snapshot", timings)
         self.assertIn("priority_wait", timings)
+
+
+class AuditFixes20261219Test(unittest.TestCase):
+    """Regressions from the late code audit of 01a4eec8."""
+
+    def test_hot_cap_and_ratio_are_hard_bounds_under_contention(self):
+        import time as time_module
+        from collector.rpc_rate_limit import (
+            ProviderRateState, _SlotWaiter, _choose_waiter)
+        loop = asyncio.new_event_loop()
+        try:
+            now = time_module.monotonic()
+            for setup in ("cap", "ratio"):
+                state = ProviderRateState(asyncio.Lock())
+                hot = _SlotWaiter("decode", "hot_activity_decode",
+                                  now, loop.create_future())
+                evidence = _SlotWaiter("evidence", "mint_authorities",
+                                       now, loop.create_future())
+                state.waiters.extend([hot, evidence])
+                state.other_grants_since_evidence = 2
+                if setup == "cap":
+                    state.hot_decode_grant_history.extend([now - 1] * 24)
+                else:
+                    state.hot_grants_since_other = 3
+                self.assertIs(_choose_waiter(state, now), evidence, setup)
+                hot.future.cancel(); evidence.future.cancel()
+            # Signature page does not consume the decode cap.
+            state = ProviderRateState(asyncio.Lock())
+            sig = _SlotWaiter("decode", "hot_activity_signatures",
+                              now, loop.create_future())
+            hot = _SlotWaiter("decode", "hot_activity_decode",
+                              now, loop.create_future())
+            state.waiters.extend([sig, hot])
+            state.hot_decode_grant_history.extend([now - 1] * 24)
+            self.assertIs(_choose_waiter(state, now), sig)
+            sig.future.cancel(); hot.future.cancel()
+        finally:
+            loop.close()
+
+    def test_router_organic_never_jumps_tier4_and_slot_aligned(self):
+        self.assertIn("AND reachability_tier < 4",
+                      HOT_ROUTER_SQL)
+        self.assertIn("AND s.slot=e.slot", HOT_ROUTER_SQL)
+
+    def test_decision_tuple_and_size_contracts(self):
+        from pathlib import Path
+        source = (Path(__file__).resolve().parents[1]
+                  / "api.py").read_text()
+        self.assertIn("_decision_tuple_complete", source)
+        self.assertIn("quote_size_lamports=$2", source)
+        self.assertIn("quote_input_raw=$2", source)
+        self.assertFalse(api._decision_tuple_complete(
+            {"buy_price_impact_pct": None,
+             "round_trip_cost_fraction": 0.1,
+             "sell_depth_to_position_ratio": 3.0}))
+        self.assertTrue(api._decision_tuple_complete(
+            {"buy_price_impact_pct": 1.0,
+             "round_trip_cost_fraction": 0.1,
+             "sell_depth_to_position_ratio": 3.0}))
+
+    def test_hot_activity_worker_guards(self):
+        from pathlib import Path
+        source = (Path(__file__).resolve().parents[1]
+                  / "worker.py").read_text()
+        self.assertIn("ACTIVITY_BUYS_M5_SQL", source)
+        self.assertIn('"limit": 50', source)
+        self.assertIn("not isinstance(block_time, (int, float))", source)
+        self.assertIn("failed_transaction','decode_error'", source)
+        self.assertIn("(24 * HOT_ACTIVITY_POLL_SECONDS) // 60", source)
+
+    def test_graph_uses_indexed_branches(self):
+        from pathlib import Path
+        source = (Path(__file__).resolve().parents[1]
+                  / "candidate_discovery.py").read_text()
+        self.assertIn("g.from_entity_id=r2.mint", source)
+        self.assertIn("g.to_entity_id=r2.mint", source)
+        self.assertNotIn(
+            "ON g.from_entity_id=r.mint OR g.to_entity_id=r.mint", source)
