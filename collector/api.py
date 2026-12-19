@@ -4255,15 +4255,11 @@ async def _account_risk_snapshot_uncached(pool, account_id):
     except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
         return None, "paper_ledger_recovery_or_risk_policy_invalid"
 
-# Singleflight + short TTL cache for strategy-input envelopes
-# (2026-12-19): two runtimes ask for the same hot mints in the same
-# cycle and each assembly costs ~25 DB reads. Concurrent asks share
-# one assembly; a 2 s TTL serve keeps generated_at_ms and every
-# component observed_at_ms original, so Rust freshness judging
-# (10 s envelope window, 120 s components) stays honest. Auth is
-# verified per request before any cached body is served.
-_STRATEGY_INPUT_CACHE_TTL_SECONDS = 2.0
-_strategy_input_cache: dict = {}
+# Singleflight for strategy-input envelopes (2026-12-19): two
+# runtimes ask for the same hot mints in the same cycle and each
+# assembly costs ~25 DB reads. Concurrent asks share one assembly;
+# no TTL cache, so freshness semantics are exactly as before.
+# Auth is verified per request before joining a flight.
 _strategy_input_inflight: dict = {}
 
 
@@ -4273,10 +4269,6 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     mint = request.match_info.get("mint", "")
     account_id = request.query.get("account_id", "")
     key = (mint, account_id)
-    now_mono = time.monotonic()
-    cached = _strategy_input_cache.get(key)
-    if cached is not None and now_mono - cached[0] < _STRATEGY_INPUT_CACHE_TTL_SECONDS:
-        return web.Response(body=cached[1], content_type="application/json")
     inflight = _strategy_input_inflight.get(key)
     if inflight is not None:
         body = await asyncio.shield(inflight)
@@ -4284,11 +4276,9 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
     future = asyncio.get_running_loop().create_future()
     _strategy_input_inflight[key] = future
     try:
-        response = await _internal_strategy_input_evidence_uncached(request)
+        response = await _internal_strategy_input_evidence_uncached(
+            request, authenticated=True)
         body = response.body
-        if len(_strategy_input_cache) > 256:
-            _strategy_input_cache.clear()
-        _strategy_input_cache[key] = (time.monotonic(), body)
         if not future.done():
             future.set_result(body)
         return response
@@ -4302,12 +4292,16 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         _strategy_input_inflight.pop(key, None)
 
 
-async def _internal_strategy_input_evidence_uncached(request: web.Request) -> web.Response:
+async def _internal_strategy_input_evidence_uncached(
+        request: web.Request, *, authenticated: bool = False) -> web.Response:
     """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
     evidence_started = time.monotonic()
     timings: dict[str, int] = {}
     raw = await request.read()
-    await authenticate_internal_paper(request, raw)
+    if not authenticated:
+        # The singleflight wrapper already verified HMAC+nonce;
+        # verifying again would trip nonce replay protection.
+        await authenticate_internal_paper(request, raw)
     timings["auth"] = round((time.monotonic() - evidence_started) * 1000)
     mint = request.match_info.get("mint", "")
     if not 32 <= len(mint) <= 44 or any(
