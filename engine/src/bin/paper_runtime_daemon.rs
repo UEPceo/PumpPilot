@@ -1500,8 +1500,12 @@ fn decision_quote_worth_spending(
     let token_missing = missing_evidence.iter().any(|entry|
         *entry == "complete_token_control_ownership_and_exit_risk");
     let relevant = fresh_missing || token_missing;
-    relevant && (subset
-        || (is_hot && rugpull_could_unblock))
+    // 2026-12-19: diagnostic spend in cycles that cannot pass
+    // rugpull burned the shared 75/90 s window for the coherent
+    // cycle. Real RPC only when a fresh quote could unblock;
+    // persisted reuse (zero RPC) still serves other cycles.
+    let _ = subset;
+    relevant && is_hot && rugpull_could_unblock
 }
 
 /// Exactly one runtime spends decision quotes (the research /
@@ -1897,6 +1901,7 @@ fn process_candidate_preselection(
             // the envelope, re-adapt once. Any failure keeps the
             // original Err (fail-closed).
             let mut decision_quote_already_spent = false;
+            let mut adapt_retry_fresh_quote: Option<FreshDecisionQuote> = None;
             let mut adapted = adapt_collector_strategy_input(
                 decoded.clone(), mint, now_ms());
             if let Err(CollectorAdapterError::MissingComponents(missing)) =
@@ -1913,11 +1918,17 @@ fn process_candidate_preselection(
                     let venue_quote_first =
                         pumpfun_pumpswap_quote != "null"
                         || pumpfun_curve_quote != "null";
-                    if fetch_fresh_decision_quote(
+                    let adapt_retry_quote = fetch_fresh_decision_quote(
                         client, mint, quote_size_lamports,
-                        venue_quote_first).is_some()
+                        venue_quote_first);
+                    if adapt_retry_quote.is_some()
                     {
                         decision_quote_already_spent = true;
+                        // Carry the spent quote into the Ok build
+                        // below instead of discarding it (2026-12-19:
+                        // re-adapted envelope aged past 1.5 s and
+                        // stayed SellQuoteStale despite the spend).
+                        adapt_retry_fresh_quote = adapt_retry_quote;
                         if let Ok(refreshed) =
                             client.strategy_input_evidence(mint, account_id)
                         {
@@ -1965,11 +1976,12 @@ fn process_candidate_preselection(
                         eprintln!("{}", rugpull_blocker_log(
                             mint, &build.input.rugpull));
                     }
-                    if decision_quote_spender
+                    if adapt_retry_fresh_quote.is_some()
+                        || (decision_quote_spender
                         && !decision_quote_already_spent
                         && decision_quote_worth_spending(
                             &build.missing_evidence, rugpull_could_unblock,
-                            candidate_is_hot)
+                            candidate_is_hot))
                     {
                         // Venue semantics: Jupiter cannot route a
                         // pre-graduation bonding-curve mint
@@ -1986,9 +1998,12 @@ fn process_candidate_preselection(
                         // the 1.5 s freshness budget.
                         let venue_quote_first = pumpfun_pumpswap_quote != "null"
                             || pumpfun_curve_quote != "null";
-                        let fresh_quote = fetch_fresh_decision_quote(
-                            client, mint, quote_size_lamports,
-                            venue_quote_first);
+                        let fresh_quote = match adapt_retry_fresh_quote.take() {
+                            Some(carried) => Some(carried),
+                            None => fetch_fresh_decision_quote(
+                                client, mint, quote_size_lamports,
+                                venue_quote_first),
+                        };
                         match fresh_quote {
                             Some(fresh) => {
                                 let sell_output_lamports = fresh.sell_output_lamports;
@@ -3596,14 +3611,13 @@ mod tests {
         let token = "complete_token_control_ownership_and_exit_risk";
         let cohort = "closed_trade_strategy_cohort";
         let launch = "complete_launch_behaviour_evidence";
-        // Subset with a relevant gap spends, hot or not, even when
-        // the rugpull screen cannot unblock yet (token+fresh,
-        // token+cohort): the quote is evidence, gates unchanged.
-        assert!(decision_quote_worth_spending(&[fresh], false, false));
-        assert!(decision_quote_worth_spending(&[cohort, token], true, false));
-        assert!(decision_quote_worth_spending(&[token, fresh], false, true));
-        assert!(decision_quote_worth_spending(&[token, cohort], false, true));
-        assert!(decision_quote_worth_spending(&[token, cohort], false, false));
+        // Real RPC only hot + could_unblock (2026-12-19): cycles
+        // that cannot pass rugpull must not burn the shared window.
+        assert!(!decision_quote_worth_spending(&[fresh], false, false));
+        assert!(decision_quote_worth_spending(&[cohort, token], true, true));
+        assert!(!decision_quote_worth_spending(&[token, fresh], false, true));
+        assert!(!decision_quote_worth_spending(&[token, cohort], false, true));
+        assert!(!decision_quote_worth_spending(&[token, cohort], true, false));
         // Outside the subset, only hot + could_unblock spends.
         assert!(decision_quote_worth_spending(&[launch, fresh], true, true));
         assert!(!decision_quote_worth_spending(&[launch, fresh], true, false));
