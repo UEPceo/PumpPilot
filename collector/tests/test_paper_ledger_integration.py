@@ -683,7 +683,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                         body["mint"], Decimal(price), observed_at + timedelta(seconds=index * 60),
                     )
             from collector.shadow_outcomes import label_matured_observations
-            labelled = await label_matured_observations(self.pool)
+            labelled = await label_matured_observations(self.pool, limit=1000)
             self.assertEqual(labelled, 1)
             async with self.pool.acquire() as conn:
                 shadow = await conn.fetchrow(
