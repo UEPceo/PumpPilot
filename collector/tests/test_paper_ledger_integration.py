@@ -632,7 +632,7 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "provider_agreement_coverage_pct": 100.0,
                 },
                 "engine_version": "test-adaptive-indicators",
-                "observed_at_ms": 1796198400000,
+                "observed_at_ms": int(time.time() * 1000) - 2 * 3600 * 1000,
             }
             raw = json.dumps(body, separators=(",", ":")).encode()
             replay_body = dict(body, observed_at_ms=body["observed_at_ms"] + 5000)
