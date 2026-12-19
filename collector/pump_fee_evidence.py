@@ -146,7 +146,12 @@ async def _rpc_multiple_accounts(
     session: aiohttp.ClientSession, url: str, bearer: str,
     addresses: list[str], min_context_slot: int | None = None,
     *, priority: str = "background", aged: bool = False,
-) -> list[RpcAccountEvidence]:
+    allow_missing: frozenset = frozenset(),
+) -> list:
+    # allow_missing: candidate accounts (e.g. derived vault ATAs for
+    # both token programs) that may legitimately not exist; they come
+    # back as None and the dual caller requires both providers to
+    # agree on missingness exactly like byte identity.
     """Fetch a bounded account set at one provider context slot."""
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
     config = {"encoding": "base64", "commitment": "confirmed"}
@@ -177,6 +182,9 @@ async def _rpc_multiple_accounts(
         raise PumpFeeEvidenceError("rpc_multiple_accounts_value_invalid")
     rows = []
     for address, value in zip(addresses, values):
+        if value is None and address in allow_missing:
+            rows.append(None)
+            continue
         if not isinstance(value, dict):
             raise PumpFeeEvidenceError("rpc_account_missing")
         owner, data = value.get("owner"), value.get("data")
@@ -208,7 +216,8 @@ async def fetch_dual_rpc_account_batch(
     session: aiohttp.ClientSession, *, addresses: list[str], rpc_a: str, rpc_b: str,
     bearer_a: str = "", bearer_b: str = "", min_context_slot: int | None = None,
     max_slot_gap: int = 2, priority: str = "background",
-) -> dict[str, tuple[RpcAccountEvidence, RpcAccountEvidence]]:
+    allow_missing: frozenset = frozenset(),
+) -> dict:
     """Fetch one account batch from each independent RPC and require byte-identical quorum.
 
     Slot-gap alignment (2026-12-18): independent per-provider queues
@@ -230,11 +239,15 @@ async def fetch_dual_rpc_account_batch(
                 or min_context_slot <= 0
             ))):
         raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
+    if addresses[0] in allow_missing or not allow_missing.issubset(set(addresses)):
+        raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
     rows_a, rows_b = await asyncio.gather(
         _rpc_multiple_accounts(session, rpc_a, bearer_a, addresses,
-                               min_context_slot, priority=priority),
+                               min_context_slot, priority=priority,
+                               allow_missing=allow_missing),
         _rpc_multiple_accounts(session, rpc_b, bearer_b, addresses,
-                               min_context_slot, priority=priority),
+                               min_context_slot, priority=priority,
+                               allow_missing=allow_missing),
     )
     # Volatile accounts (pool/vault/supply) change between reads:
     # differing bytes at differing slots is timing, not disagreement.
@@ -243,8 +256,10 @@ async def fetch_dual_rpc_account_batch(
     # disagreement fails closed without retry.
     for _ in range(4):
         identical = all(
-            account_a.owner == account_b.owner
-            and account_a.data == account_b.data
+            (account_a is None and account_b is None)
+            or (account_a is not None and account_b is not None
+                and account_a.owner == account_b.owner
+                and account_a.data == account_b.data)
             for account_a, account_b in zip(rows_a, rows_b))
         if rows_a[0].slot == rows_b[0].slot:
             break
@@ -254,19 +269,25 @@ async def fetch_dual_rpc_account_batch(
             rows_a = await _aligned_reread(
                 _rpc_multiple_accounts(
                     session, rpc_a, bearer_a, addresses, rows_b[0].slot,
-                    priority=priority, aged=True),
+                    priority=priority, aged=True,
+                    allow_missing=allow_missing),
                 "rpc_account_batch_provider_slot_gap")
         else:
             rows_b = await _aligned_reread(
                 _rpc_multiple_accounts(
                     session, rpc_b, bearer_b, addresses, rows_a[0].slot,
-                    priority=priority, aged=True),
+                    priority=priority, aged=True,
+                    allow_missing=allow_missing),
                 "rpc_account_batch_provider_slot_gap")
     if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
         raise PumpFeeEvidenceError("rpc_account_batch_provider_slot_gap")
     result = {}
     for address, account_a, account_b in zip(addresses, rows_a, rows_b):
-        if account_a.owner != account_b.owner or account_a.data != account_b.data:
+        if account_a is None and account_b is None:
+            result[address] = (None, None)
+            continue
+        if account_a is None or account_b is None \
+                or account_a.owner != account_b.owner or account_a.data != account_b.data:
             raise PumpFeeEvidenceError(
                 f"fee_account_provider_state_conflict:{address[:10]}"
                 f":slots={account_a.slot}/{account_b.slot}")

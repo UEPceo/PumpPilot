@@ -118,6 +118,25 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any,
         min_context_slot=curve_state.slot, max_slot_gap=PUMP_PROVIDER_MAX_SLOT_GAP,
         priority=priority,
     )
+    return await build_fee_schedule_from_pairs(
+        session, curve_state=curve_state, addresses=addresses,
+        account_pairs=account_pairs, rpc_a=rpc_a, rpc_b=rpc_b,
+        bearer_a=bearer_a, bearer_b=bearer_b, priority=priority)
+
+
+async def build_fee_schedule_from_pairs(session, *, curve_state, addresses,
+                                        account_pairs, rpc_a, rpc_b,
+                                        bearer_a="", bearer_b="",
+                                        priority="background",
+                                        epoch_task=None):
+    """Fee schedule from an already-fetched dual batch (one-round quote).
+
+    The curve+fee merged batch (2026-12-19) reads curve, global,
+    fee_config and mint in one getMultipleAccounts per provider;
+    this builds the identical schedule from those pairs. Only a
+    Token-2022 mint still needs the dual epoch read; ``epoch_task``
+    lets the caller run it in parallel with the priority-fee read.
+    """
     global_ev = _dual_rpc_evidence_from_batch(
         "pump_global", addresses["global"], account_pairs[addresses["global"]],
         PUMP_PROGRAM_ID, decode_pump_global_fees,
@@ -131,10 +150,15 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any,
     )
     epoch = None
     if mint_owner == TOKEN_2022_PROGRAM_ID:
-        epoch = await fetch_dual_rpc_epoch(
-            session, rpc_a=rpc_a, rpc_b=rpc_b,
-            bearer_a=bearer_a, bearer_b=bearer_b, priority=priority,
-        )
+        if epoch_task is not None:
+            epoch = await epoch_task
+        else:
+            epoch = await fetch_dual_rpc_epoch(
+                session, rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b, priority=priority,
+            )
+    elif epoch_task is not None:
+        epoch_task.cancel()
     return build_bonding_curve_fee_schedule_for_state(
         curve_state=curve_state, global_evidence=global_ev,
         fee_config_evidence=config_ev, mint_owner=mint_owner,

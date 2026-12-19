@@ -62,11 +62,25 @@ impl StrategyInputBuild {
         age_ms: u64,
         sell_price_impact_pct: f64,
     ) -> bool {
-        if !crate::rugpull::refresh_sell_quote_from_fresh_quote(
+        self.refresh_rugpull_sell_quote_tuple(
+            sell_output_lamports, age_ms, sell_price_impact_pct, None)
+    }
+
+    /// Tuple variant: also re-measures rugpull sell depth from the
+    /// fresh quote's reserves (2026-12-19).
+    pub fn refresh_rugpull_sell_quote_tuple(
+        &mut self,
+        sell_output_lamports: u64,
+        age_ms: u64,
+        sell_price_impact_pct: f64,
+        sell_depth_to_position_ratio: Option<f64>,
+    ) -> bool {
+        if !crate::rugpull::refresh_sell_quote_tuple(
             &mut self.input.rugpull,
             sell_output_lamports,
             age_ms,
             sell_price_impact_pct,
+            sell_depth_to_position_ratio,
         ) {
             return false;
         }
@@ -91,8 +105,41 @@ impl StrategyInputBuild {
     /// invalid costs keep the build WATCH-only. Returns true when the
     /// execution entry was cleared.
     pub fn refresh_execution_sell_quote(&mut self, age_ms: u64) -> bool {
+        self.refresh_execution_fresh_quote(age_ms, None, None, None, None)
+    }
+
+    /// Full-tuple execution refresh (2026-12-19): depth, all-in cost
+    /// and both impacts are replaced from the fresh quote's own
+    /// reserves when supplied, instead of judging the envelope's
+    /// older values against the fresh age. The same completeness
+    /// bars judge the result; invalid tuple values fail closed by
+    /// leaving the blocker in place.
+    pub fn refresh_execution_fresh_quote(
+        &mut self,
+        age_ms: u64,
+        sell_depth_to_position_ratio: Option<f64>,
+        round_trip_cost_fraction: Option<f64>,
+        estimated_entry_impact_pct: Option<f64>,
+        estimated_exit_impact_pct: Option<f64>,
+    ) -> bool {
         self.input.execution.sell_quote_fresh = age_ms <= 3_000;
         self.input.execution.sell_quote_age_ms = Some(age_ms);
+        if sell_depth_to_position_ratio.is_some() {
+            self.input.execution.sell_depth_to_position_ratio =
+                sell_depth_to_position_ratio;
+        }
+        if round_trip_cost_fraction.is_some() {
+            self.input.execution.round_trip_cost_fraction =
+                round_trip_cost_fraction;
+        }
+        if estimated_entry_impact_pct.is_some() {
+            self.input.execution.estimated_entry_impact_pct =
+                estimated_entry_impact_pct;
+        }
+        if estimated_exit_impact_pct.is_some() {
+            self.input.execution.estimated_exit_impact_pct =
+                estimated_exit_impact_pct;
+        }
         if !execution_evidence_is_complete(&self.input.execution) {
             return false;
         }

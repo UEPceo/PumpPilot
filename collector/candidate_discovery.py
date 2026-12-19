@@ -336,6 +336,17 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
            q.dual_provider_flow_events,q.unique_buyers_5m,
            q.unique_buyers_as_of,
            {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
+           -- Decoded organic buyers in the last 30 s (ranking only;
+           -- the envelope gate uses the dual-source direction-
+           -- consistent definition). Hot-activity decode makes this
+           -- observable for hot mints; unknown/low never blocks.
+           (SELECT count(DISTINCT e.actor_wallet)
+            FROM collector_decoded_events e
+            WHERE e.mint=q.mint AND e.relation='bought'
+              AND COALESCE(e.observed_at,e.received_at)
+                    >= now()-interval '30 seconds'
+              AND COALESCE(e.observed_at,e.received_at) <= now()
+           ) AS organic_buyers_30s,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
            {KNOWN_IRRECOVERABLE_SQL} AS is_known_irrecoverable,
@@ -370,6 +381,14 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                      -- lease. buys_m5 NULL (no fresh snapshot)
                      -- never evicts.
                      AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 40)
+                     -- Sustained weak organic demand loses
+                     -- stickiness (2026-12-19): a lease held >=2 min
+                     -- with organic_buyers_30s<=2 cannot pass the
+                     -- rugpull WeakOrganicDemand bar; a fresh lease
+                     -- keeps its grace period to be decoded.
+                     AND NOT (organic_buyers_30s <= 2
+                              AND hot_since_at
+                                    <= now()-interval '2 minutes')
                 THEN 0 ELSE 1 END AS lease_tier
     FROM eligible
 ), ranked AS (
@@ -380,6 +399,11 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       -- >=16 buys/min; a sticky dead mint must not
                       -- block it (2026-12-18). Ranking only.
                       (CASE WHEN buys_m5 >= 80 THEN 0 ELSE 1 END) ASC,
+                      -- Proven organic demand (>=3 buyers/30 s)
+                      -- ranks ahead of lease stickiness: buyers
+                      -- cannot be manufactured inside a lease.
+                      (CASE WHEN organic_buyers_30s >= 3
+                            THEN 0 ELSE 1 END) ASC,
                       lease_tier ASC,
                       -- Proven activity before coverage/score for
                       -- non-lease rows (sticky members unaffected):

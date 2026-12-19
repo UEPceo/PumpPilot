@@ -2816,7 +2816,61 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
 # retry cadence stays bounded by the daemon cycle and the shared
 # provider pacing grants every RPC call already waits on.
 _CURVE_DECISION_QUOTE_THROTTLE_SECONDS = 90.0
-_curve_decision_quote_last_success: dict[str, float] = {}
+# A quote served already older than the 1.5 s rugpull gate must not
+# burn the full 90 s throttle (2026-12-19): it gets a short retry
+# window that still bounds diagnostic spend to <=2 grants/provider
+# per mint per window, while a usable (<=1.5 s) serve keeps 90 s.
+_CURVE_DECISION_QUOTE_STALE_RETRY_SECONDS = 30.0
+_curve_decision_quote_last_success: dict[str, tuple] = {}
+
+
+def _arm_decision_quote_throttle(mint: str, age_ms: int) -> float:
+    window = (_CURVE_DECISION_QUOTE_THROTTLE_SECONDS if age_ms <= 1_500
+              else _CURVE_DECISION_QUOTE_STALE_RETRY_SECONDS)
+    _curve_decision_quote_last_success[mint] = (time.monotonic(), window)
+    return window
+
+
+def _decision_quote_throttle_age(mint: str, now_mono: float):
+    """Seconds since the throttling serve, or None when not throttled."""
+    entry = _curve_decision_quote_last_success.get(mint)
+    if entry is None:
+        return None
+    served_mono, window = entry
+    age = now_mono - served_mono
+    return age if age < window else None
+
+
+def _decision_quote_execution_tuple(venue: str, row: dict,
+                                    quote_size_lamports: int) -> dict:
+    """Complete depth/cost/impact tuple from the same reserves.
+
+    The decision quote previously refreshed only sell output/age/
+    impact, leaving depth/cost/buy-impact judged on the envelope's
+    older quote (2026-12-19). Depth is measured at the quote size
+    (the research position cap), same multiples/2 pp cap as the
+    envelope ladder. Any unprovable field stays None, fail-closed.
+    """
+    now = datetime.now(timezone.utc)
+    if venue == VENUE_PUMP_BONDING_CURVE:
+        data = curve_execution_data(row, now=now, quorum_fields={})
+        depth = curve_sell_depth_ratio(row, quote_size_lamports)
+    else:
+        data = pumpswap_execution_data(row, now=now, quorum_fields={})
+        depth = pumpswap_sell_depth_ratio(row, quote_size_lamports)
+    if data is None:
+        return {"buy_price_impact_pct": None,
+                "round_trip_cost_fraction": None,
+                "sell_depth_to_position_ratio": None}
+    try:
+        buy_impact = float(data["buy_price_impact_pct"])
+    except (TypeError, ValueError):
+        buy_impact = None
+    return {
+        "buy_price_impact_pct": buy_impact,
+        "round_trip_cost_fraction": data.get("round_trip_cost_fraction"),
+        "sell_depth_to_position_ratio": depth,
+    }
 
 
 _curve_decision_quote_locks: dict[str, asyncio.Lock] = {}
@@ -2832,8 +2886,7 @@ def _evict_decision_quote_state(now_mono: float | None = None) -> None:
         return
     now_mono = time.monotonic() if now_mono is None else now_mono
     for mint in list(_curve_decision_quote_locks):
-        last = _curve_decision_quote_last_success.get(mint)
-        if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
+        if _decision_quote_throttle_age(mint, now_mono) is not None:
             continue
         if not _curve_decision_quote_locks[mint].locked():
             del _curve_decision_quote_locks[mint]
@@ -2849,8 +2902,13 @@ async def _persisted_decision_quote(pool, mint: str):
     """
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """SELECT quote_id,curve_address,slot,curve_complete,
-                      quote_size_lamports,sell_impact_pct_gross::text,
+            """SELECT quote_id,mint,curve_address,slot,curve_complete,
+                      quote_mint,creator,execution_ready,
+                      virtual_token_reserves::text,virtual_quote_reserves::text,
+                      real_token_reserves::text,real_quote_reserves::text,
+                      token_total_supply::text,
+                      quote_size_lamports,buy_impact_pct_gross::text,
+                      sell_impact_pct_gross::text,
                       provider_quorum,fee_schedule_complete,
                       net_quote_payload,observed_at,
                       GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
@@ -2858,7 +2916,7 @@ async def _persisted_decision_quote(pool, mint: str):
                WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
             mint)
         pool_row = await conn.fetchrow(
-            """SELECT quote_id,pool_address,slot,quote_input_raw,
+            """SELECT quote_id,mint,pool_address,slot,quote_input_raw,
                       quote_payload,fee_provenance,observed_at,
                       GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                FROM pumpfun_pumpswap_quotes
@@ -2888,6 +2946,9 @@ async def _persisted_decision_quote(pool, mint: str):
                 "buy_tokens_received_raw": str(net.get("tokens_received_raw")),
                 "sell_output_lamports": sell_net,
                 "sell_price_impact_pct": row["sell_impact_pct_gross"],
+                **_decision_quote_execution_tuple(
+                    VENUE_PUMP_BONDING_CURVE, dict(row),
+                    int(row["quote_size_lamports"])),
                 "network_fees_complete": True,
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
@@ -2910,6 +2971,9 @@ async def _persisted_decision_quote(pool, mint: str):
                 "buy_tokens_received_raw": str(payload.get("base_received_raw")),
                 "sell_output_lamports": int(payload["sell_quote_net_raw"]),
                 "sell_price_impact_pct": payload.get("sell_impact_pct_gross"),
+                **_decision_quote_execution_tuple(
+                    VENUE_PUMPSWAP, dict(pool_row),
+                    int(pool_row["quote_input_raw"])),
                 "network_fees_complete": True,
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
@@ -3008,16 +3072,16 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                 reused=True, duplicate=False)
             return web.json_response(persisted)
         now_mono = time.monotonic()
-        last = _curve_decision_quote_last_success.get(mint)
-        if last is not None and now_mono - last < _CURVE_DECISION_QUOTE_THROTTLE_SECONDS:
+        throttle_age = _decision_quote_throttle_age(mint, now_mono)
+        if throttle_age is not None:
             LOG.info(
                 "curve_decision_quote_throttled mint=%s throttle_age_s=%.1f "
-                "lock_wait_ms=%s", mint[:10], now_mono - last, lock_wait_ms)
+                "lock_wait_ms=%s", mint[:10], throttle_age, lock_wait_ms)
             await record_acceptance_event(
                 pool, kind="quote_attempt", mint=mint, venue="curve_or_pumpswap",
                 source="decision_endpoint", outcome="throttled",
                 lock_wait_ms=lock_wait_ms, reused=False, duplicate=False,
-                detail={"throttle_age_s": round(now_mono - last, 1)})
+                detail={"throttle_age_s": round(throttle_age, 1)})
             raise web.HTTPConflict(text="curve_decision_quote_throttled")
         timeout = ClientTimeout(total=30)
         fetch_started_at = datetime.now(timezone.utc)
@@ -3040,8 +3104,12 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         await record_quote_poll_result(pool, mint, outcome, hot=True)
     async with pool.acquire() as conn:
         row = await conn.fetchrow(
-            """SELECT quote_id,curve_address,slot,curve_complete,quote_mint,
-                      quote_size_lamports,sell_impact_pct_gross::text,
+            """SELECT quote_id,mint,curve_address,slot,curve_complete,quote_mint,
+                      creator,virtual_token_reserves::text,
+                      virtual_quote_reserves::text,real_token_reserves::text,
+                      real_quote_reserves::text,token_total_supply::text,
+                      quote_size_lamports,buy_impact_pct_gross::text,
+                      sell_impact_pct_gross::text,
                       provider_quorum,fee_schedule_complete,execution_ready,
                       net_quote_payload,observed_at,
                       GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
@@ -3088,7 +3156,7 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             raise web.HTTPConflict(
                 text=f"pumpswap_quote_incomplete:outcome={outcome}")
         payload = _json_object(pool_row["quote_payload"])
-        _curve_decision_quote_last_success[mint] = time.monotonic()
+        _arm_decision_quote_throttle(mint, int(pool_row["age_ms"]))
         await _record_served_quote(
             pool, mint, VENUE_PUMPSWAP, pool_row["quote_id"],
             pool_row["age_ms"], fetch_ms, lock_wait_ms, fetch_started_at)
@@ -3106,6 +3174,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             "buy_tokens_received_raw": str(payload.get("base_received_raw")),
             "sell_output_lamports": int(payload["sell_quote_net_raw"]),
             "sell_price_impact_pct": payload.get("sell_impact_pct_gross"),
+            **_decision_quote_execution_tuple(
+                VENUE_PUMPSWAP, dict(pool_row),
+                int(pool_row["quote_input_raw"])),
             "network_fees_complete": True,
             "transfer_fee_complete": True,
             "quote_only": True,
@@ -3133,7 +3204,7 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             or chain.get("execution_costs_complete") is not True):
         raise web.HTTPConflict(
             text=f"curve_quote_incomplete:outcome={outcome}")
-    _curve_decision_quote_last_success[mint] = time.monotonic()
+    _arm_decision_quote_throttle(mint, int(row["age_ms"]))
     await _record_served_quote(
         pool, mint, VENUE_PUMP_BONDING_CURVE, row["quote_id"],
         row["age_ms"], fetch_ms, lock_wait_ms, fetch_started_at)
@@ -3150,6 +3221,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         "buy_tokens_received_raw": str(net.get("tokens_received_raw")),
         "sell_output_lamports": sell_net,
         "sell_price_impact_pct": row["sell_impact_pct_gross"],
+        **_decision_quote_execution_tuple(
+            VENUE_PUMP_BONDING_CURVE, dict(row),
+            int(row["quote_size_lamports"])),
         "network_fees_complete": True,
         "transfer_fee_complete": True,
         "quote_only": True,
@@ -4181,12 +4255,53 @@ async def _account_risk_snapshot_uncached(pool, account_id):
     except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
         return None, "paper_ledger_recovery_or_risk_policy_invalid"
 
+# Singleflight for strategy-input envelopes (2026-12-19): two
+# runtimes ask for the same hot mints in the same cycle and each
+# assembly costs ~25 DB reads. Concurrent asks share one assembly;
+# no TTL cache, so freshness semantics are exactly as before.
+# Auth is verified per request before joining a flight.
+_strategy_input_inflight: dict = {}
+
+
 async def internal_strategy_input_evidence(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    account_id = request.query.get("account_id", "")
+    key = (mint, account_id)
+    inflight = _strategy_input_inflight.get(key)
+    if inflight is not None:
+        body = await asyncio.shield(inflight)
+        return web.Response(body=body, content_type="application/json")
+    future = asyncio.get_running_loop().create_future()
+    _strategy_input_inflight[key] = future
+    try:
+        response = await _internal_strategy_input_evidence_uncached(
+            request, authenticated=True)
+        body = response.body
+        if not future.done():
+            future.set_result(body)
+        return response
+    except BaseException as exc:
+        if not future.done():
+            future.set_exception(exc)
+            # Avoid unretrieved-exception noise when no waiter joined.
+            future.exception()
+        raise
+    finally:
+        _strategy_input_inflight.pop(key, None)
+
+
+async def _internal_strategy_input_evidence_uncached(
+        request: web.Request, *, authenticated: bool = False) -> web.Response:
     """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
     evidence_started = time.monotonic()
     timings: dict[str, int] = {}
     raw = await request.read()
-    await authenticate_internal_paper(request, raw)
+    if not authenticated:
+        # The singleflight wrapper already verified HMAC+nonce;
+        # verifying again would trip nonce replay protection.
+        await authenticate_internal_paper(request, raw)
     timings["auth"] = round((time.monotonic() - evidence_started) * 1000)
     mint = request.match_info.get("mint", "")
     if not 32 <= len(mint) <= 44 or any(
