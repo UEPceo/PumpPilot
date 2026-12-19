@@ -981,3 +981,14 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 5. Completar PAPER E2E con quotes/costes completos y ledger reconciliado; exigir cohorte ≥300 trades cerrados y edge neto OOS antes de reconsiderar LIVE.
 
 **Estado:** #534, #535, #537 y #538 fusionadas. El primer tramo durable Collector→Rust→CurveMirror está en main, optimizado para reinicios y opt-in. Sin despliegue VPS; PAPER fail-closed y LIVE desarmado.
+
+
+## 14 dic 2026 — Integridad CurveMirror y preparación PAPER E2E (continuación)
+
+- **PR #541 fusionada** en `main`: `a0cd8a50bb5323ab02fddec368c01bb903946b6f`. CI run `49395279297` completado en verde, 7/7 jobs (Rust, Virtual Lab, Android/APK, PostgreSQL/API, Devnet, Compose y Collector).
+- El daemon suprime la provenance CurveMirror de StrategyInput tras cualquier error de sincronización o gap; solo la vuelve a exponer después de una sincronización confirmed sin gaps. La observación sigue siendo indicativa (`execution_ready=false`) y no modifica decisiones ni autoriza fills.
+- **No desplegado en VPS.** La protección está en GitHub; la VPS puede seguir ejecutando un checkout anterior.
+- **Siguiente P0:** invalidación durable de snapshots ante discrepancia tardía de blockhash/parentSlot/firmas o cobertura de slot que pasa de completa a incompleta; reconstrucción del mirror desde journal hasta un safe-prefix verificable; pruebas de restart, replay y recuperación.
+- **PAPER E2E sigue sin aceptación:** el daemon ya conecta el journal/snapshot con CurveMirror y adjunta provenance observacional, pero esto no constituye un productor de quote ejecutable ni una ruta completa BUY→SELL. Los módulos de sizing research, ExitEngine/confirmación de directivas y learners auxiliares (FTRL/Thompson/drift) no deben conectarse a autorización hasta garantizar que consumen quotes netas completas y outcomes cerrados/reconciliados.
+- **Plan de pruebas tras mantenimiento VPS:** inventario y respaldo verificable; aplicar migraciones pendientes en orden; comprobar servicios, quorum y colas; mantener cuenta PAPER pausada/congelada durante smoke tests; después ejecutar observación read-only y solo habilitar PAPER con aprobación expresa, tamaños mínimos económicos y ledger reconciliado. No borrar journal, raw evidence no terminal, quotes, fills ni outcomes.
+- LIVE, firma y broadcast permanecen deshabilitados. No declarar rentabilidad, reducción de latencia ni readiness por CI o por presencia de módulos.
