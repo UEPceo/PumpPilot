@@ -423,7 +423,22 @@ LOG_PERSIST_QUEUE_SIZE = max(
     64, int(os.getenv("COLLECTOR_LOG_PERSIST_QUEUE_SIZE", "2048")))
 LOG_PERSIST_WORKERS = max(
     1, min(8, int(os.getenv("COLLECTOR_LOG_PERSIST_WORKERS", "4"))))
-LOG_PERSIST_BATCH_SIZE = 16
+LOG_PERSIST_BATCH_SIZE = 64
+# Load shedding (2026-12-19 saturation incident): reception classifies
+# before enqueueing. A conclusively prefiltered (terminal) item above
+# the shed watermark is shed with a counter instead of disconnecting
+# both feeds in a 1 s reconnect loop; its terminal row is not evidence
+# any gate can authorize on, and slot-coverage backfill recreates the
+# exact mint-scoped pair row from the dual-verified block if a launch
+# slot needs it, so shedding fails closed, never open. Pending
+# (decode-candidate) items are never shed: saturation still
+# disconnects the feed, but the reconnect backoff no longer resets on
+# a bare resubscribe -- it clears only once the queue drains below
+# the low watermark.
+LOG_PERSIST_SHED_HIGH_WATERMARK = 0.75
+LOG_PERSIST_DRAIN_LOW_WATERMARK = 0.25
+LOG_PERSIST_SATURATION_BACKOFF_MIN_SECONDS = 5.0
+LOG_PERSIST_SATURATION_BACKOFF_MAX_SECONDS = 30.0
 
 
 class FeedPersistenceHub:
@@ -434,9 +449,11 @@ class FeedPersistenceHub:
     regression judgement); a writer flushes at most once per
     second per provider. Logs: a bounded queue drained by workers
     in batches; persistence is idempotent (raw upserts), duplicate
-    in-flight items are deduped, and saturation returns False so
-    the caller disconnects the feed (not healthy) instead of
-    silently dropping evidence or blocking reception.
+    in-flight items are deduped, and saturation of pending evidence
+    returns False so the caller disconnects the feed (not healthy)
+    instead of silently dropping evidence or blocking reception.
+    Conclusively prefiltered items may be shed above the high
+    watermark (counted, fail-closed; see constants above).
     """
 
     def __init__(self, pool, *, queue_size: int = LOG_PERSIST_QUEUE_SIZE,
@@ -452,6 +469,9 @@ class FeedPersistenceHub:
         self._workers = workers
         self._tasks: list[asyncio.Task] = []
         self.saturation_count = 0
+        self.shed_prefiltered_count = 0
+        self._saturated = False
+        self._saturation_backoff_seconds = 0.0
 
     # -- lifecycle ---------------------------------------------------
     def ensure_started(self) -> None:
@@ -537,21 +557,92 @@ class FeedPersistenceHub:
             await self.flush_heartbeats()
 
     # -- logs --------------------------------------------------------
-    def enqueue_log(self, item: dict) -> bool:
-        """Queue one log item; False on saturation (disconnect)."""
+    def queue_fraction(self) -> float:
+        capacity = self._log_queue.maxsize
+        if capacity <= 0:
+            return 0.0
+        return self._log_queue.qsize() / capacity
+
+    def _refresh_saturation(self) -> None:
+        if (self._saturated
+                and self.queue_fraction()
+                <= LOG_PERSIST_DRAIN_LOW_WATERMARK):
+            self._saturated = False
+            self._saturation_backoff_seconds = 0.0
+            LOG.info(
+                "feed_log_persist_drained queue=%s "
+                "shed_prefiltered=%s saturations=%s",
+                self._log_queue.qsize(), self.shed_prefiltered_count,
+                self.saturation_count)
+
+    def note_saturation(self) -> float:
+        """Record saturation; return the reconnect backoff to use.
+
+        The backoff doubles per saturation episode and is cleared
+        only by draining below the low watermark, never by a bare
+        resubscribe (the 1 s reconnect loop of 2026-12-19).
+        """
+        self._saturated = True
+        if self._saturation_backoff_seconds <= 0:
+            self._saturation_backoff_seconds = (
+                LOG_PERSIST_SATURATION_BACKOFF_MIN_SECONDS)
+        else:
+            self._saturation_backoff_seconds = min(
+                LOG_PERSIST_SATURATION_BACKOFF_MAX_SECONDS,
+                self._saturation_backoff_seconds * 2)
+        return self._saturation_backoff_seconds
+
+    def saturation_backoff_seconds(self) -> float:
+        self._refresh_saturation()
+        return self._saturation_backoff_seconds if self._saturated else 0.0
+
+    def reconnect_delay_reset_allowed(self) -> bool:
+        """True only when no saturation is outstanding (drained)."""
+        self._refresh_saturation()
+        return not self._saturated
+
+    def _shed_prefiltered(self, item: dict) -> bool:
+        self.shed_prefiltered_count += 1
+        if (self.shed_prefiltered_count == 1
+                or self.shed_prefiltered_count % 500 == 0):
+            LOG.warning(
+                "feed_log_persist_shed_prefiltered provider_id=%s "
+                "queue=%s shed_total=%s recovery=slot_coverage_backfill",
+                item.get("provider_id"), self._log_queue.qsize(),
+                self.shed_prefiltered_count)
+        return True
+
+    def enqueue_log(self, item: dict, *, sheddable: bool = False) -> bool:
+        """Queue one log item; False on pending saturation.
+
+        ``sheddable`` is set only for items reception already
+        classified conclusively terminal (failed/no-matching):
+        above the shed watermark they are shed with a counter
+        instead of disconnecting the feed. Pending evidence is
+        never shed.
+        """
         self.ensure_started()
+        self._refresh_saturation()
         key = item.get("dedup_key")
         if key is not None and key in self._log_pending:
             return True  # idempotent duplicate already in flight
+        if (sheddable
+                and self.queue_fraction()
+                >= LOG_PERSIST_SHED_HIGH_WATERMARK):
+            return self._shed_prefiltered(item)
         try:
             self._log_queue.put_nowait(item)
         except asyncio.QueueFull:
+            if sheddable:
+                return self._shed_prefiltered(item)
             self.saturation_count += 1
+            backoff = self.note_saturation()
             LOG.warning(
                 "feed_log_persist_saturated provider_id=%s queue=%s "
-                "saturations=%s feed_not_healthy=true",
+                "saturations=%s reconnect_backoff_seconds=%.0f "
+                "feed_not_healthy=true",
                 item.get("provider_id"), self._log_queue.qsize(),
-                self.saturation_count)
+                self.saturation_count, backoff)
             return False
         if key is not None:
             self._log_pending.add(key)
@@ -567,22 +658,149 @@ class FeedPersistenceHub:
             except asyncio.QueueEmpty:
                 pass
             try:
-                results = await asyncio.gather(
-                    *(self._persist_log_item(item) for item in batch),
-                    return_exceptions=True)
-                for item, result in zip(batch, results):
-                    if isinstance(result, Exception) and not isinstance(
-                            result, asyncio.CancelledError):
-                        LOG.warning(
-                            "feed_log_persist_failed provider_id=%s "
-                            "error_type=%s", item.get("provider_id"),
-                            type(result).__name__)
+                try:
+                    await self._persist_log_batch(batch)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # One multi-row statement failed: fall back to
+                    # the per-item path so one bad row cannot lose
+                    # the whole batch (idempotent upserts make the
+                    # retry safe even if the batch partially landed
+                    # -- a single statement never partially lands).
+                    LOG.warning(
+                        "feed_log_persist_batch_failed batch=%s "
+                        "error_type=%s fallback=per_item",
+                        len(batch), type(exc).__name__)
+                    results = await asyncio.gather(
+                        *(self._persist_log_item(item) for item in batch),
+                        return_exceptions=True)
+                    for item, result in zip(batch, results):
+                        if isinstance(result, Exception) and not isinstance(
+                                result, asyncio.CancelledError):
+                            LOG.warning(
+                                "feed_log_persist_failed provider_id=%s "
+                                "error_type=%s", item.get("provider_id"),
+                                type(result).__name__)
             finally:
                 for item in batch:
                     key = item.get("dedup_key")
                     if key is not None:
                         self._log_pending.discard(key)
                     self._log_queue.task_done()
+
+    async def _persist_log_batch(self, batch: list[dict]) -> None:
+        """Persist a whole batch in one multi-row INSERT.
+
+        The old worker gathered up to 16 single-row inserts, each
+        acquiring its own pool connection: under the PumpSwap
+        firehose that was 87 statements/s plus pool contention
+        against the same Postgres serving PAPER evidence. Rows are
+        expanded (Yellowstone items carry one row per matched
+        program), classified at reception when the caller already
+        did, and written by store_raw_notifications_batch in one
+        statement; decode enqueue and Yellowstone metrics then run
+        per item exactly as before.
+        """
+        rows: list[dict] = []
+        for item in batch:
+            provider = item["provider"]
+            if item["kind"] == "yellowstone":
+                prefilter_by_program = item.get(
+                    "prefilter_by_program") or {}
+                for program_id in item["matched_programs"]:
+                    if program_id in prefilter_by_program:
+                        status = prefilter_by_program[program_id]
+                    else:
+                        status = classify_notification_before_hydration(
+                            item["notification"], program_id,
+                            item["registry"])
+                    rows.append({
+                        "item": item, "provider": provider,
+                        "program_id": program_id,
+                        "signature": item["signature"],
+                        "slot": item["slot"],
+                        "payload": item["notification"],
+                        "transaction": item["transaction"],
+                        "prefilter_status": status,
+                        "transaction_index": item["transaction_index"],
+                    })
+            else:
+                if "prefilter_status" in item:
+                    status = item["prefilter_status"]
+                else:
+                    status = classify_notification_before_hydration(
+                        item["message"], item["program_id"],
+                        item["registry"])
+                rows.append({
+                    "item": item, "provider": provider,
+                    "program_id": item["program_id"],
+                    "signature": item["signature"],
+                    "slot": item["slot"],
+                    "payload": item["message"],
+                    "transaction": None,
+                    "prefilter_status": status,
+                    "transaction_index": None,
+                })
+        ids = await store_raw_notifications_batch(self.pool, rows)
+        # Per-item completion: decode enqueue for pending rows and
+        # Yellowstone stream metrics, unchanged semantics.
+        per_item: dict[int, dict] = {}
+        for row in rows:
+            item = row["item"]
+            stats = per_item.setdefault(id(item), {
+                "persisted": 0, "prefiltered": 0, "accepted": 0})
+            raw_id = ids.get((row["provider"].provider_id,
+                              row["signature"], row["program_id"]))
+            if raw_id is None:
+                continue
+            stats["persisted"] += 1
+            if row["prefilter_status"] is not None:
+                stats["prefiltered"] += 1
+                continue
+            provider = row["provider"]
+            if item["kind"] == "yellowstone":
+                notification = (
+                    provider, raw_id, row["signature"], row["slot"],
+                    item["received_at"],
+                    item["stream_received_monotonic"])
+            else:
+                notification = (
+                    provider, raw_id, row["signature"], row["slot"],
+                    item["received_at"])
+            if enqueue_persisted_notification(
+                    item["decode_queue"], notification,
+                    provider.provider_id):
+                stats["accepted"] += 1
+        for item in batch:
+            if item["kind"] != "yellowstone":
+                continue
+            stats = per_item.get(id(item), {
+                "persisted": 0, "prefiltered": 0, "accepted": 0})
+            provider = item["provider"]
+            metrics = YELLOWSTONE_STREAM_METRICS
+            metrics.record(
+                protobuf_bytes=item["protobuf_bytes"],
+                complete=item["payload_complete"],
+                program_match_confirmed=item["program_match_confirmed"],
+                persisted_raw_rows=stats["persisted"],
+                prefiltered_raw_rows=stats["prefiltered"],
+                queue_accepted_raw_rows=stats["accepted"],
+                receive_to_queue_ms=(
+                    time.monotonic()
+                    - item["stream_received_monotonic"]) * 1000.0,
+                slot_offset=item["slot_offset"],
+                persist_ms=0.0,
+                queue_dispatch_ms=0.0,
+            )
+            capacity = metrics.snapshot_if_due(
+                queue_depth=item["decode_queue"].qsize(),
+                queue_capacity=item["decode_queue"].maxsize)
+            if capacity is not None:
+                LOG.info(
+                    "yellowstone_stream_capacity provider=%s metrics=%s",
+                    provider.provider_id,
+                    json.dumps(capacity, sort_keys=True))
 
     async def _persist_log_item(self, item: dict) -> None:
         provider = item["provider"]
@@ -593,8 +811,11 @@ class FeedPersistenceHub:
             await self._persist_yellowstone_item(item)
             return
         # Websocket logsNotification for one program.
-        prefilter_status = classify_notification_before_hydration(
-            item["message"], item["program_id"], registry)
+        if "prefilter_status" in item:
+            prefilter_status = item["prefilter_status"]
+        else:
+            prefilter_status = classify_notification_before_hydration(
+                item["message"], item["program_id"], registry)
         raw_id = await store_raw_notification(
             self.pool, provider.provider_id, item["signature"],
             item["slot"], item["program_id"], item["message"],
@@ -614,9 +835,13 @@ class FeedPersistenceHub:
         received_at = item["received_at"]
         persisted_rows = prefiltered_rows = queue_accepted_rows = 0
         persist_started = time.monotonic()
+        prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
-            prefilter_status = classify_notification_before_hydration(
-                item["notification"], program_id, registry)
+            if program_id in prefilter_by_program:
+                prefilter_status = prefilter_by_program[program_id]
+            else:
+                prefilter_status = classify_notification_before_hydration(
+                    item["notification"], program_id, registry)
             if item["transaction"] is not None:
                 raw_id = await store_raw_yellowstone_notification(
                     self.pool, provider.provider_id, item["signature"],
@@ -662,6 +887,110 @@ class FeedPersistenceHub:
             LOG.info("yellowstone_stream_capacity provider=%s metrics=%s",
                      provider.provider_id,
                      json.dumps(capacity, sort_keys=True))
+
+
+async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
+    """One multi-row upsert for a feed batch; returns {(provider,
+    signature, program): raw_id} for rows inserted or enriched.
+
+    Semantics mirror store_raw_notification /
+    store_raw_yellowstone_notification exactly: terminal prefilter
+    rows store only the payload stub, pending rows keep the full
+    payload, a conflict only enriches a missing raw_transaction /
+    transaction_index (never downgrades status or payload), and a
+    conflict that enriches nothing returns no id (the row was
+    already persisted and queued/decoded by its first arrival;
+    pending-retry remains the recovery path). Duplicate keys inside
+    one batch are merged first -- ON CONFLICT DO UPDATE cannot
+    affect the same row twice in one statement -- preferring the
+    row that carries a transaction and, on classification doubt,
+    pending over terminal (fail-open to decode, never to entry).
+    """
+    merged: dict[tuple, dict] = {}
+    for row in rows:
+        status = row.get("prefilter_status")
+        if status not in {None, "failed_transaction",
+                          "no_matching_instruction"}:
+            raise ValueError(
+                "unsupported_raw_notification_prefilter_status")
+        index = row.get("transaction_index")
+        if (index is not None
+                and (isinstance(index, bool)
+                     or not isinstance(index, int)
+                     or not 0 <= index <= 2**63 - 1)):
+            raise ValueError("raw_notification_transaction_index_invalid")
+        key = (row["provider"].provider_id, row["signature"],
+               row["program_id"])
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = dict(row)
+            continue
+        if existing.get("transaction") is None and row.get("transaction") is not None:
+            existing["transaction"] = row["transaction"]
+            existing["payload"] = row["payload"]
+        if existing.get("transaction_index") is None:
+            existing["transaction_index"] = index
+        if status is None:
+            existing["prefilter_status"] = None
+    unique = list(merged.values())
+    if not unique:
+        return {}
+    async with pool.acquire() as conn:
+        fetched = await conn.fetch(
+            """INSERT INTO collector_raw_notifications
+               (provider_id,signature,slot,program_id,raw_payload,
+                raw_transaction,transaction_fetched_at,decode_status,
+                decoder_version,last_decode_attempt_at,transaction_index)
+               SELECT u.provider_id,u.signature,u.slot,u.program_id,
+                      u.raw_payload,u.raw_transaction,
+                      CASE WHEN u.raw_transaction IS NULL
+                           THEN NULL ELSE now() END,
+                      COALESCE(u.prefilter_status,'pending'),
+                      CASE WHEN u.prefilter_status IS NULL
+                           THEN NULL ELSE $9 END,
+                      now(),u.transaction_index
+               FROM unnest($1::text[],$2::text[],$3::bigint[],
+                           $4::text[],$5::jsonb[],$6::jsonb[],
+                           $7::text[],$8::bigint[])
+                    AS u(provider_id,signature,slot,program_id,
+                         raw_payload,raw_transaction,
+                         prefilter_status,transaction_index)
+               ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
+                 raw_transaction=COALESCE(
+                   collector_raw_notifications.raw_transaction,
+                   EXCLUDED.raw_transaction),
+                 transaction_fetched_at=COALESCE(
+                   collector_raw_notifications.transaction_fetched_at,
+                   EXCLUDED.transaction_fetched_at),
+                 transaction_index=COALESCE(
+                   collector_raw_notifications.transaction_index,
+                   EXCLUDED.transaction_index)
+               WHERE (EXCLUDED.raw_transaction IS NOT NULL
+                      AND collector_raw_notifications.raw_transaction
+                          IS NULL)
+                  OR (EXCLUDED.transaction_index IS NOT NULL
+                      AND collector_raw_notifications.transaction_index
+                          IS NULL)
+               RETURNING id,provider_id,signature,program_id""",
+            [row["provider"].provider_id for row in unique],
+            [row["signature"] for row in unique],
+            [int(row["slot"]) for row in unique],
+            [row["program_id"] for row in unique],
+            [json.dumps(stored_payload(
+                row["payload"], row.get("prefilter_status")))
+             for row in unique],
+            [json.dumps(row["transaction"])
+             if row.get("transaction") is not None else None
+             for row in unique],
+            [row.get("prefilter_status") for row in unique],
+            [row.get("transaction_index") for row in unique],
+            DECODER_VERSION,
+        )
+    return {
+        (row["provider_id"], row["signature"], row["program_id"]):
+            int(row["id"])
+        for row in fetched
+    }
 
 
 async def store_raw_notification(
@@ -2546,7 +2875,11 @@ async def consume_publicnode_yellowstone(
                         provider.provider_id, config.endpoint,
                     )
                     first_update = False
-                    delay = 1.0
+                    # Saturation backoff survives a bare resubscribe:
+                    # it resets only once the persist queue drained
+                    # below the low watermark.
+                    if hub.reconnect_delay_reset_allowed():
+                        delay = 1.0
                 kind = update.WhichOneof("update_oneof")
                 if kind == "slot":
                     slot = int(update.slot.slot)
@@ -2615,6 +2948,17 @@ async def consume_publicnode_yellowstone(
                         )
 
                 received_at = stream_received_at
+                # Classify at reception, before enqueueing: a
+                # conclusively terminal transaction is sheddable
+                # under saturation instead of disconnecting the feed.
+                prefilter_by_program = {
+                    program_id: classify_notification_before_hydration(
+                        notification, program_id, registry)
+                    for program_id in matched_programs
+                }
+                sheddable = bool(prefilter_by_program) and all(
+                    status is not None
+                    for status in prefilter_by_program.values())
                 if not hub.enqueue_log({
                         "kind": "yellowstone",
                         "provider": provider,
@@ -2639,7 +2983,8 @@ async def consume_publicnode_yellowstone(
                             if latest_observed_slot > slot else None),
                         "dedup_key": (provider.provider_id, signature,
                                       "yellowstone"),
-                }):
+                        "prefilter_by_program": prefilter_by_program,
+                }, sheddable=sheddable):
                     # Saturation: feed is not healthy; disconnect
                     # and reconnect instead of dropping evidence.
                     raise RuntimeError("feed_log_persist_saturated")
@@ -2658,6 +3003,8 @@ async def consume_publicnode_yellowstone(
                         delay = config.reconnect_max_seconds
                 except Exception:
                     pass
+            if str(exc) == "feed_log_persist_saturated":
+                delay = max(delay, hub.saturation_backoff_seconds())
             retry_in = min(random.uniform(delay * 0.8, delay * 1.2), config.reconnect_max_seconds)
             LOG.warning(
                 "provider disconnected id=%s transport=yellowstone_grpc endpoint=%s reason=%s retry_in=%.1fs",
@@ -2711,7 +3058,8 @@ async def consume_provider(
                             raise RuntimeError("logsSubscribe rejected by provider")
                         subscription_to_program[int(message["result"])] = request_to_program[request_id]
                         pending.remove(request_id)
-                delay = 1
+                if hub.reconnect_delay_reset_allowed():
+                    delay = 1
                 last_logs_at = time.monotonic()
                 unknown_subscription_logged = False
                 while True:
@@ -2765,8 +3113,13 @@ async def consume_provider(
                     # Do not use delayed log slots as provider
                     # heartbeats: a valid older transaction can
                     # arrive after a newer slotNotification.
-                    # Classification + durable INSERT happen in the
-                    # hub workers, never on reception.
+                    # Classify at reception (cheap log-stack scan)
+                    # so conclusively terminal items are sheddable
+                    # under saturation; the durable INSERT still
+                    # happens in the hub workers, never on reception.
+                    prefilter_status = (
+                        classify_notification_before_hydration(
+                            message, program_id, registry))
                     if not hub.enqueue_log({
                             "kind": "websocket",
                             "provider": provider,
@@ -2779,12 +3132,15 @@ async def consume_provider(
                             "message": message,
                             "dedup_key": (provider.provider_id,
                                           signature, program_id),
-                    }):
+                            "prefilter_status": prefilter_status,
+                    }, sheddable=prefilter_status is not None):
                         raise RuntimeError("feed_log_persist_saturated")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             delay = provider_reconnect_delay(exc, provider.provider_id, delay)
+            if str(exc) == "feed_log_persist_saturated":
+                delay = max(delay, hub.saturation_backoff_seconds())
             reason = provider_disconnect_reason(exc)
             if reason.endswith("_401") or reason.endswith("_403"):
                 LOG.warning(

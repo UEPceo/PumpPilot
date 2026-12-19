@@ -254,6 +254,15 @@ KNOWN_IRRECOVERABLE_SQL = """(
       SELECT 1 FROM collector_mint_slot_coverage cov
       WHERE cov.mint=q.mint AND cov.complete=FALSE
         AND (cov.gap_reason='block_unavailable'
+             -- A first-3-slot row proven by a single witness with
+             -- a block gap/disagreement/shape failure cannot
+             -- complete dual coverage inside the lease either:
+             -- the missing witness is the archival-dead provider.
+             OR (cov.gap_reason IN ('provider_block_disagreement',
+                                    'block_shape_incomplete')
+                 AND (SELECT count(DISTINCT w)
+                      FROM unnest(COALESCE(cov.observed_by,
+                                           ARRAY[]::text[])) w) < 2)
              -- A launch pair row that exhausted decode retries can
              -- never turn terminal, so coverage can never complete:
              -- named exhausted, same lease consequence as archival.
@@ -337,10 +346,12 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
            q.unique_buyers_as_of,
            {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
            -- Organic buyers in the last 30 s with the envelope's
-           -- own definition (dual-provider sources + direction-
-           -- consistent token delta), so router tiers judge the
-           -- same metric the gate blocks on (2026-12-19: the old
-           -- single-source count was inflated vs the envelope).
+           -- exact definition (collector/api.py _sec_launch_flow):
+           -- direction-consistent token delta plus a decoded-event
+           -- source from provider A ($3) AND provider B ($4)
+           -- specifically -- not any two providers, so a tiebreaker
+           -- or fallback witness can never inflate the router count
+           -- above what the gate will see (2026-12-19 unification).
            (SELECT count(DISTINCT e.actor_wallet)
             FROM collector_decoded_events e
             JOIN collector_event_balance_deltas d
@@ -352,21 +363,43 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
               AND COALESCE(e.observed_at,e.received_at)
                     >= now()-interval '30 seconds'
               AND COALESCE(e.observed_at,e.received_at) <= now()
-              AND (SELECT count(DISTINCT s.provider_id)
+              AND EXISTS (SELECT 1
                    FROM collector_decoded_event_sources s
                    WHERE s.signature=e.signature
                      AND s.event_index=e.event_index
                      AND s.program_id=e.program_id
-                     AND s.slot=e.slot
+                     AND s.provider_id=$3 AND s.slot=e.slot
                      AND s.mint=e.mint
                      AND s.actor_wallet=e.actor_wallet
-                     AND s.relation=e.relation) >= 2
+                     AND s.relation=e.relation)
+              AND EXISTS (SELECT 1
+                   FROM collector_decoded_event_sources s
+                   WHERE s.signature=e.signature
+                     AND s.event_index=e.event_index
+                     AND s.program_id=e.program_id
+                     AND s.provider_id=$4 AND s.slot=e.slot
+                     AND s.mint=e.mint
+                     AND s.actor_wallet=e.actor_wallet
+                     AND s.relation=e.relation)
            ) AS organic_buyers_30s,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
            {KNOWN_IRRECOVERABLE_SQL} AS is_known_irrecoverable,
            {MATURITY_REACHABLE_SQL} AS is_mature,
-           CASE WHEN {COVERAGE_COMPLETE_EXISTS_SQL} THEN 0 ELSE 1 END
+           -- Coverage state, not just complete/incomplete
+           -- (2026-12-19): 0 = first-3-slots dual coverage
+           -- complete, 1 = never attempted (producible inside the
+           -- lease), 2 = attempted and still incomplete (single-
+           -- provider/block-gap rows included; proven-dead reasons
+           -- are already tier 4 via KNOWN_IRRECOVERABLE_SQL).
+           CASE WHEN {COVERAGE_COMPLETE_EXISTS_SQL} THEN 0
+                WHEN EXISTS (
+                  SELECT 1 FROM collector_mint_slot_coverage cov2
+                  WHERE cov2.mint=q.mint
+                    AND cov2.slot IN (l.created_slot,
+                                      l.created_slot+1,
+                                      l.created_slot+2))
+                THEN 2 ELSE 1 END
              AS coverage_tier,
            {ACCOUNTED_TIER_SQL} AS accounted_tier
     FROM paper_candidate_queue q
@@ -407,7 +440,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                 THEN 0 ELSE 1 END AS lease_tier
     FROM eligible
 ), ranked AS (
-    SELECT mint,ROW_NUMBER() OVER (
+    SELECT mint,reachability_tier,ROW_NUMBER() OVER (
              ORDER BY -- Proven organic demand at the strategy bar
                       -- (>=8 buyers/30 s) jumps reachability: buyers
                       -- cannot be manufactured inside a lease.
@@ -426,13 +459,15 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       (CASE WHEN organic_buyers_30s >= 3
                             THEN 0 ELSE 1 END) ASC,
                       lease_tier ASC,
-                      -- Proven activity before coverage/score for
-                      -- non-lease rows (sticky members unaffected):
-                      -- coverage can be produced inside the lease,
-                      -- buyers cannot.
+                      -- Coverage state before non-lease activity
+                      -- (2026-12-19): a coverage-complete mint can
+                      -- validate now, while an attempted-incomplete
+                      -- first-3-slots mint may never complete launch
+                      -- fields; sticky lease members are unaffected
+                      -- (lease_tier ranks first).
+                      coverage_tier ASC,
                       (CASE WHEN lease_tier=1 THEN buys_m5 END)
                         DESC NULLS LAST,
-                      coverage_tier ASC,
                       accounted_tier ASC,
                       -- 5m window fields cannot close before created+5m;
                       -- prefer mints old enough to validate (lease sticky
@@ -444,7 +479,15 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
            ) AS rn
     FROM tiered
 ), hot AS (
-    SELECT mint FROM ranked WHERE rn <= $1::int
+    -- Tier 4 (known-nonquotable / known-irrecoverable, including
+    -- single-provider first-3-slots launches) never fills the hot
+    -- set (2026-12-19): promoting it burned the lease and the
+    -- free-tier producer quota (token-risk, census, quotes) on a
+    -- mint that cannot validate, while an empty slot costs
+    -- nothing and discovery re-routes every cycle. The set may
+    -- legitimately hold fewer than $1 mints.
+    SELECT mint FROM ranked
+    WHERE rn <= $1::int AND reachability_tier < 4
 ), promoted AS (
     UPDATE paper_candidate_queue q
     SET candidate_state='awaiting_engine_input',
@@ -538,7 +581,12 @@ async def route_hot_candidates(conn) -> None:
     that only a manual query could name.
     """
     counts = await conn.fetchrow(HOT_ELIGIBILITY_COUNTS_SQL)
-    await conn.execute(HOT_ROUTER_SQL, HOT_SET_MAX, HOT_LEASE_MINUTES)
+    provider_ids = configured_provider_ids()
+    provider_a = provider_ids[0] if len(provider_ids) == 2 else ""
+    provider_b = provider_ids[1] if len(provider_ids) == 2 else ""
+    await conn.execute(
+        HOT_ROUTER_SQL, HOT_SET_MAX, HOT_LEASE_MINUTES,
+        provider_a, provider_b)
     hot_after = await conn.fetchval(
         "SELECT count(*) FROM paper_candidate_queue "
         "WHERE candidate_state='awaiting_engine_input'"

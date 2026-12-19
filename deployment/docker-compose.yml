@@ -364,6 +364,11 @@ services:
     build:
       context: ..
       dockerfile: engine/Dockerfile.paper-runtime
+    # Shared tag with paper-runtime-research (research override):
+    # without it each service built its own project-scoped image and
+    # the research decision-quote spender kept running the previous
+    # deploy's binary while paper-runtime moved on (2026-12-19).
+    image: pumppilot-paper-runtime:latest
     restart: unless-stopped
     logging: *default-logging
     environment:

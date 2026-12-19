@@ -15,6 +15,9 @@ services:
     build:
       context: ..
       dockerfile: engine/Dockerfile.paper-runtime
+    # Same shared tag as paper-runtime: one build, one image ID for
+    # both runtimes; the spender can never lag a deploy behind.
+    image: pumppilot-paper-runtime:latest
     restart: unless-stopped
     logging: *default-logging
     environment:
