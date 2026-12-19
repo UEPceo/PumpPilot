@@ -285,9 +285,36 @@ class AuditFixes20261219Test(unittest.TestCase):
                 if setup == "cap":
                     state.hot_decode_grant_history.extend([now - 1] * 24)
                 else:
-                    state.hot_grants_since_other = 3
+                    state.hot_grants_since_other = 6
                 self.assertIs(_choose_waiter(state, now), evidence, setup)
                 hot.future.cancel(); evidence.future.cancel()
+            # Interleave 6:1 (2026-12-19): below 6 hot grants since
+            # the last other grant, hot still wins over non-aged
+            # evidence; the rolling 24/min cap above still binds.
+            from collector.rpc_rate_limit import (
+                HOT_ACTIVITY_CAP_PER_MINUTE,
+                HOT_ACTIVITY_GRANTS_PER_OTHER)
+            self.assertEqual(HOT_ACTIVITY_GRANTS_PER_OTHER, 6)
+            self.assertEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 24)
+            state = ProviderRateState(asyncio.Lock())
+            hot = _SlotWaiter("decode", "hot_activity_decode",
+                              now, loop.create_future())
+            evidence = _SlotWaiter("evidence", "mint_authorities",
+                                   now, loop.create_future())
+            state.waiters.extend([hot, evidence])
+            state.other_grants_since_evidence = 2
+            state.hot_grants_since_other = 5
+            self.assertIs(_choose_waiter(state, now), hot)
+            hot.future.cancel(); evidence.future.cancel()
+            # Aged evidence still jumps first, even at 0 hot grants.
+            state = ProviderRateState(asyncio.Lock())
+            hot = _SlotWaiter("decode", "hot_activity_decode",
+                              now, loop.create_future())
+            aged = _SlotWaiter("evidence", "mint_authorities",
+                               now - 10, loop.create_future())
+            state.waiters.extend([hot, aged])
+            self.assertIs(_choose_waiter(state, now), aged)
+            hot.future.cancel(); aged.future.cancel()
             # Signature page does not consume the decode cap.
             state = ProviderRateState(asyncio.Lock())
             sig = _SlotWaiter("decode", "hot_activity_signatures",

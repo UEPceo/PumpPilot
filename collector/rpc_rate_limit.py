@@ -81,11 +81,13 @@ EVIDENCE_MAX_WAIT_SECONDS = 6.0
 # (production cycle 37-69 s, organic=0 sustained). Hot activity now
 # concentrates on one primary mint, 6 signatures/15 s = 24/min,
 # reallocating generic-decode grants inside the same 40/min/provider
-# ceiling. Under contention at most 3 hot grants land per other-class
-# grant, so evidence/background keep a floor; aged evidence (pair
-# completion) still jumps first.
+# ceiling. Under contention at most 6 hot grants land per other-class
+# grant (2026-12-19, was 3: the 6-signature focus cycle must land
+# inside the 30 s organic window, and 3:1 stretched it past the
+# window), so evidence/background keep a floor; aged evidence (pair
+# completion) still jumps first and the rolling 24/min cap holds.
 HOT_ACTIVITY_CAP_PER_MINUTE = 24
-HOT_ACTIVITY_GRANTS_PER_OTHER = 3
+HOT_ACTIVITY_GRANTS_PER_OTHER = 6
 HOT_ACTIVITY_CALLERS = frozenset(
     {"hot_activity_decode", "hot_activity_signatures"})
 # Only decode grants count toward the 24/min hot cap: the signature
@@ -385,7 +387,7 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
         (w for w in decode_waiters
          if w.caller not in HOT_DECODE_CALLERS), None)
     # Hard bounds (audit 2026-12-19): when hot is cap-blocked or
-    # 3:1-blocked and anyone else waits, hot must not re-enter via
+    # 6:1-blocked and anyone else waits, hot must not re-enter via
     # the generic decode fallback. Uncontended hot still proceeds.
     hot_blocked = hot_decode is not None and (
         not hot_within_cap
@@ -426,7 +428,7 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
     if signature_waiter is not None:
         return signature_waiter
     # Time-critical hot activity before non-aged evidence/background,
-    # bounded 3:1 under contention so other classes keep their floor.
+    # bounded 6:1 under contention so other classes keep their floor.
     if hot_within_cap and (
             (evidence is None and background is None)
             or state.hot_grants_since_other
@@ -451,7 +453,7 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
         return background
     if evidence is not None:
         return evidence
-    # Only hot waits (possibly cap/3:1-blocked): uncontended, proceed
+    # Only hot waits (possibly cap/6:1-blocked): uncontended, proceed
     # rather than idle the provider slot.
     return hot_decode
 

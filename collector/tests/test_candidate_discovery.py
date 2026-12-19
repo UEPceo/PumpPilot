@@ -380,10 +380,39 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertLess(
             sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"),
             sql.index("(CASE WHEN lease_tier=1 THEN preselection_score END)"))
-        # The rest of the awaiting pool is demoted and its lease cleared.
-        self.assertIn(
-            "SET candidate_state='awaiting_evidence',hot_since_at=NULL", sql)
+        # The rest of the awaiting pool is demoted and its lease
+        # cleared, except proven-dead rows (below).
+        self.assertIn("SET candidate_state='awaiting_evidence',", sql)
         self.assertIn("q.mint NOT IN (SELECT mint FROM hot)", sql)
+
+    def test_router_proven_dead_excluded_and_readmitted_on_organic(self):
+        sql = HOT_ROUTER_SQL
+        # Definition: hot >=2 min with organic_buyers_30s<=2.
+        self.assertIn(
+            "(hot_since_at IS NOT NULL\n"
+            "            AND hot_since_at <= now()-interval '2 minutes'\n"
+            "            AND organic_buyers_30s <= 2) AS proven_dead", sql)
+        # Excluded from ranking (no wasted rn slot) and from the
+        # hot CTE like tier 4.
+        self.assertIn("WHERE NOT proven_dead", sql)
+        self.assertIn(
+            "WHERE rn <= $1::int AND reachability_tier < 4 "
+            "AND NOT proven_dead", sql)
+        # Demotion keeps the stamp only for proven-dead rows, so
+        # exclusion persists across cycles; re-entry is automatic
+        # once organic>=3 because proven_dead then evaluates false
+        # (no other state to clear). Fresh mints (NULL stamp) are
+        # never proven-dead by construction of the predicate.
+        self.assertIn(
+            "hot_since_at=CASE WHEN COALESCE(t.proven_dead,FALSE)\n"
+            "                      THEN q.hot_since_at ELSE NULL END", sql)
+        self.assertIn("LEFT JOIN tiered t ON t.mint=q2.mint", sql)
+        # Top1 alone never excludes: the proven_dead predicate
+        # mentions no holder concentration (that stays tier 4 with
+        # proven vault identity).
+        predicate = sql.split("AS proven_dead")[0].rsplit(
+            "-- Proven dead (2026-12-19)", 1)[1]
+        self.assertNotIn("top1", predicate)
 
     def test_discovery_flow_window_is_bounded_above(self):
         import inspect

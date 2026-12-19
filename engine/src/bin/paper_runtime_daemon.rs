@@ -1480,8 +1480,23 @@ fn pick_fresh_quote(
     }
 }
 
+/// Demand bars the strategy entry gate itself applies
+/// (strategy.rs: organic_buyers_30s >= 8 and unique_buyers_5m >= 20).
+/// A fresh quote cannot manufacture buyers: spending while demand is
+/// below either bar (organic 3-7 passed the rugpull weak-demand
+/// screen yet could never enter) burned the shared 75/90 s quote
+/// window for the later coherent cycle (2026-12-19). Missing
+/// behaviour values are unconfirmed demand, fail-closed.
+fn decision_quote_demand_confirmed(
+    organic_buyers_30s: Option<u32>, unique_buyers_5m: Option<u32>,
+) -> bool {
+    organic_buyers_30s.map(|v| v >= 8).unwrap_or(false)
+        && unique_buyers_5m.map(|v| v >= 20).unwrap_or(false)
+}
+
 fn decision_quote_worth_spending(
     missing_evidence: &[&str], rugpull_could_unblock: bool, is_hot: bool,
+    demand_confirmed: bool,
 ) -> bool {
     // Spend policy only; entry gates unchanged (2026-12-19).
     // Relaxed: subset of {fresh quote, cohort, token control} with
@@ -1505,7 +1520,7 @@ fn decision_quote_worth_spending(
     // cycle. Real RPC only when a fresh quote could unblock;
     // persisted reuse (zero RPC) still serves other cycles.
     let _ = subset;
-    relevant && is_hot && rugpull_could_unblock
+    relevant && is_hot && rugpull_could_unblock && demand_confirmed
 }
 
 /// Exactly one runtime spends decision quotes (the research /
@@ -1522,9 +1537,9 @@ fn decision_quote_spender_enabled(value: Option<&str>) -> bool {
 /// the loop; any other hard missing component cannot.
 fn decision_quote_adapt_retry_eligible(
     missing: &[&str], is_hot: bool, rugpull_could_unblock: bool,
-    spender: bool,
+    spender: bool, demand_confirmed: bool,
 ) -> bool {
-    if !is_hot || !rugpull_could_unblock || !spender {
+    if !is_hot || !rugpull_could_unblock || !spender || !demand_confirmed {
         return false;
     }
     let mut execution_gap = false;
@@ -1768,10 +1783,15 @@ fn process_candidate_preselection(
     let hot_prefetch_ms = prefetch_started.elapsed().as_millis();
     let mut nonhot_prefetch_ms = 0u128;
     let mut nonhot_prefetched = false;
-    let watch_prepersist_started = Instant::now();
-    let prepersisted_watch = prepersist_nonhot_watch(
-        client, account_id, &candidates, strategy_input_concurrency);
-    let watch_prepersist_ms = watch_prepersist_started.elapsed().as_millis();
+    // Non-hot WATCH prepersist runs after the hot set is evaluated
+    // (at the hot->non-hot transition below, alongside the deferred
+    // non-hot persists): running it between the hot prefetch and the
+    // hot evaluation aged hot evidence by the whole parallel watch
+    // persist (2026-12-19). Persistence semantics are unchanged:
+    // same ids, still before any non-hot candidate is evaluated, so
+    // the inline retry of a failed prepersist is preserved.
+    let mut prepersisted_watch: HashSet<String> = HashSet::new();
+    let mut watch_prepersist_ms = 0u128;
     let deferred_decision_persists: std::cell::RefCell<Vec<(
         String, String, String, String, u64)>> =
         std::cell::RefCell::new(Vec::new());
@@ -1804,6 +1824,12 @@ fn process_candidate_preselection(
             ));
             nonhot_prefetch_ms = nonhot_started.elapsed().as_millis();
             nonhot_prefetched = true;
+            let watch_prepersist_started = Instant::now();
+            prepersisted_watch = prepersist_nonhot_watch(
+                client, account_id, &candidates,
+                strategy_input_concurrency);
+            watch_prepersist_ms =
+                watch_prepersist_started.elapsed().as_millis();
         }
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
         let candidate_result = (|| -> Result<DecisionFunnel, String> {
@@ -1911,9 +1937,17 @@ fn process_candidate_preselection(
                     .map(|rugpull| pumppilot_engine::rugpull::
                         fresh_sell_quote_could_unblock(rugpull))
                     .unwrap_or(false);
+                // Demand from the decoded launch behaviour (the
+                // same values adapt copies into build.input.behaviour
+                // on the Ok path); absent behaviour never confirms.
+                let demand_confirmed = decoded.parts.behaviour.as_ref()
+                    .map(|behaviour| decision_quote_demand_confirmed(
+                        behaviour.organic_buyers_30s,
+                        behaviour.unique_buyers_5m))
+                    .unwrap_or(false);
                 if decision_quote_adapt_retry_eligible(
                     missing, candidate_is_hot, could_unblock,
-                    decision_quote_spender)
+                    decision_quote_spender, demand_confirmed)
                 {
                     let venue_quote_first =
                         pumpfun_pumpswap_quote != "null"
@@ -1981,7 +2015,10 @@ fn process_candidate_preselection(
                         && !decision_quote_already_spent
                         && decision_quote_worth_spending(
                             &build.missing_evidence, rugpull_could_unblock,
-                            candidate_is_hot))
+                            candidate_is_hot,
+                            decision_quote_demand_confirmed(
+                                build.input.behaviour.organic_buyers_30s,
+                                build.input.behaviour.unique_buyers_5m)))
                     {
                         // Venue semantics: Jupiter cannot route a
                         // pre-graduation bonding-curve mint
@@ -3613,19 +3650,43 @@ mod tests {
         let launch = "complete_launch_behaviour_evidence";
         // Real RPC only hot + could_unblock (2026-12-19): cycles
         // that cannot pass rugpull must not burn the shared window.
-        assert!(!decision_quote_worth_spending(&[fresh], false, false));
-        assert!(decision_quote_worth_spending(&[cohort, token], true, true));
-        assert!(!decision_quote_worth_spending(&[token, fresh], false, true));
-        assert!(!decision_quote_worth_spending(&[token, cohort], false, true));
-        assert!(!decision_quote_worth_spending(&[token, cohort], true, false));
+        assert!(!decision_quote_worth_spending(&[fresh], false, false, true));
+        assert!(decision_quote_worth_spending(&[cohort, token], true, true, true));
+        assert!(!decision_quote_worth_spending(&[token, fresh], false, true, true));
+        assert!(!decision_quote_worth_spending(&[token, cohort], false, true, true));
+        assert!(!decision_quote_worth_spending(&[token, cohort], true, false, true));
         // Outside the subset, only hot + could_unblock spends.
-        assert!(decision_quote_worth_spending(&[launch, fresh], true, true));
-        assert!(!decision_quote_worth_spending(&[launch, fresh], true, false));
-        assert!(!decision_quote_worth_spending(&[launch, fresh], false, true));
+        assert!(decision_quote_worth_spending(&[launch, fresh], true, true, true));
+        assert!(!decision_quote_worth_spending(&[launch, fresh], true, false, true));
+        assert!(!decision_quote_worth_spending(&[launch, fresh], false, true, true));
+        // Demand unconfirmed (organic 3-7 / unique <20 / unknown):
+        // never spend, however ready the rest of the bundle is.
+        assert!(!decision_quote_worth_spending(
+            &[cohort, token], true, true, false));
+        assert!(!decision_quote_worth_spending(
+            &[launch, fresh], true, true, false));
         // No relevant gap: never spend.
-        assert!(!decision_quote_worth_spending(&[], false, true));
-        assert!(!decision_quote_worth_spending(&[cohort], false, true));
-        assert!(!decision_quote_worth_spending(&[launch, cohort], true, true));
+        assert!(!decision_quote_worth_spending(&[], false, true, true));
+        assert!(!decision_quote_worth_spending(&[cohort], false, true, true));
+        assert!(!decision_quote_worth_spending(&[launch, cohort], true, true, true));
+    }
+
+    #[test]
+    fn decision_quote_demand_matrix_matches_entry_bars() {
+        // Entry bars unchanged: organic >= 8 and unique >= 20.
+        assert!(decision_quote_demand_confirmed(Some(8), Some(20)));
+        assert!(decision_quote_demand_confirmed(Some(30), Some(80)));
+        // Organic 3-7 passes weak-demand rugpull but cannot enter.
+        for organic in [0, 2, 3, 7] {
+            assert!(!decision_quote_demand_confirmed(
+                Some(organic), Some(50)), "organic={organic}");
+        }
+        assert!(!decision_quote_demand_confirmed(Some(12), Some(19)));
+        assert!(!decision_quote_demand_confirmed(Some(12), Some(0)));
+        // Unknown demand never confirms (fail-closed).
+        assert!(!decision_quote_demand_confirmed(None, Some(50)));
+        assert!(!decision_quote_demand_confirmed(Some(12), None));
+        assert!(!decision_quote_demand_confirmed(None, None));
     }
 
     #[test]
@@ -3643,23 +3704,26 @@ mod tests {
         let eligible = ["execution_readiness",
             "incomplete_token_control_ownership_or_exit_risk_fields"];
         assert!(decision_quote_adapt_retry_eligible(
-            &eligible, true, true, true));
+            &eligible, true, true, true, true));
         assert!(decision_quote_adapt_retry_eligible(
             &["incomplete_execution_exit_depth_and_all_in_costs"],
-            true, true, true));
+            true, true, true, true));
         // Other hard component, non-hot, cannot unblock, or not
         // the spender runtime: no spend.
         assert!(!decision_quote_adapt_retry_eligible(
             &["execution_readiness", "launch_behaviour"],
-            true, true, true));
+            true, true, true, true));
         assert!(!decision_quote_adapt_retry_eligible(
-            &eligible, false, true, true));
+            &eligible, false, true, true, true));
         assert!(!decision_quote_adapt_retry_eligible(
-            &eligible, true, false, true));
+            &eligible, true, false, true, true));
         assert!(!decision_quote_adapt_retry_eligible(
-            &eligible, true, true, false));
+            &eligible, true, true, false, true));
+        // Demand unconfirmed: no spend either.
         assert!(!decision_quote_adapt_retry_eligible(
-            &["incomplete_launch_behaviour_fields"], true, true, true));
+            &eligible, true, true, true, false));
+        assert!(!decision_quote_adapt_retry_eligible(
+            &["incomplete_launch_behaviour_fields"], true, true, true, true));
     }
 
     fn fresh_quote(sell: u64, age: u64, impact: f64) -> FreshDecisionQuote {

@@ -577,8 +577,15 @@ class FeedPersistenceHub:
             cell["received_at"] = received_at
 
     async def flush_heartbeats(self, *, force: bool = False) -> int:
+        # Providers flush in parallel (2026-12-19): sequential
+        # awaits made provider B's heartbeat land a full DB round
+        # trip after A's, inflating apparent slot dispersion.
+        # Selection (interval bound, generation check, cell pop,
+        # last-flush stamp) stays synchronous before the gather, so
+        # coalescing/invalidate semantics are unchanged; each
+        # provider writes its own feed row independently.
         now = time.monotonic()
-        flushed = 0
+        due = []
         for provider_id, cell in list(self._cells.items()):
             if not force and now - self._last_flush.get(
                     provider_id, 0.0) < self.flush_interval:
@@ -588,18 +595,26 @@ class FeedPersistenceHub:
                 continue
             self._cells.pop(provider_id, None)
             self._last_flush[provider_id] = now
-            try:
-                await update_heartbeat(
-                    self.pool, provider_id, cell["slot"],
-                    received_at=cell["received_at"],
-                    lowest_slot=cell["lowest_slot"])
-                flushed += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
+            due.append((provider_id, cell))
+        if not due:
+            return 0
+        results = await asyncio.gather(
+            *(update_heartbeat(
+                self.pool, provider_id, cell["slot"],
+                received_at=cell["received_at"],
+                lowest_slot=cell["lowest_slot"])
+              for provider_id, cell in due),
+            return_exceptions=True)
+        flushed = 0
+        for (provider_id, _cell), result in zip(due, results):
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
                 LOG.warning(
                     "feed_heartbeat_flush_failed provider_id=%s "
-                    "error_type=%s", provider_id, type(exc).__name__)
+                    "error_type=%s", provider_id, type(result).__name__)
+            else:
+                flushed += 1
         return flushed
 
     async def _heartbeat_writer(self) -> None:
@@ -4257,30 +4272,32 @@ def hot_activity_meets_gate(organic_buyers_30s, unique_buyers_5m) -> bool:
 
 
 def hot_activity_allocation(total: int, primary_meets: bool,
-                            secondary_meets: bool | None) -> tuple[int, int]:
-    """Adaptive split of the hot decode budget (2026-12-19).
+                            secondary_meets: bool | None,
+                            *, focus_primary: bool = True) -> tuple[int, int]:
+    """Rotating-focus split of the hot decode budget (2026-12-19).
 
-    Total stays 6 signatures/15 s = 24/min cap. Primary in deficit
-    keeps the concentration that made organic>=8 reachable (4+2);
-    primary meeting the gate while the secondary does not shifts
-    the majority to the secondary (2+4, keeping primary freshness
-    instead of 0+6 starving its 30 s window); both meeting returns
-    to 4+2. A single hot mint takes the whole budget. Non-default
-    totals scale proportionally and always sum to ``total``.
+    Total stays 6 signatures/15 s = 24/min cap. The old 4+2 split
+    made organic>=8 near-impossible for the primary (8 decodes per
+    30 s window at best, before failures) and impossible for the
+    secondary (4). The whole budget now focuses on one mint (6+0)
+    and the caller rotates the focus every cycle, so each mint in
+    deficit gets a full-concentration cycle; when the focus mint
+    meets the gate and the other does not, the budget goes to the
+    mint still in deficit regardless of rotation. A single hot
+    mint takes the whole budget. Always sums to ``total`` (the
+    graph-finalization slot still comes out of the same total).
     """
     total = max(0, int(total))
     if secondary_meets is None:
         return total, 0
     if primary_meets and not secondary_meets:
-        primary_share = 2
-    else:
-        primary_share = 4
-    primary = round(total * primary_share / 6)
-    primary = max(0, min(total, primary))
-    return primary, total - primary
+        return 0, total
+    if secondary_meets and not primary_meets:
+        return total, 0
+    return (total, 0) if focus_primary else (0, total)
 
 
-def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int]]:
+def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int, float]]:
     """Merge A/B getSignaturesForAddress pages, fail-closed.
 
     Dedup by signature. A signature is excluded when any reporting
@@ -4288,7 +4305,11 @@ def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int]]:
     be proven), is older than the cutoff, or the pages disagree on
     its slot. One page failing entirely is handled by the caller:
     the surviving page still discovers, decode still requires the
-    dual A/B views.
+    dual A/B views. Returns (signature, slot, block_time): the
+    blockTime is preserved (2026-12-19) so the caller can bound
+    decode age inside the 30 s organic window; when pages report
+    different blockTimes for one signature the oldest is kept, so
+    age is never understated.
     """
     merged: dict[str, tuple[int, float]] = {}
     excluded: set[str] = set()
@@ -4316,8 +4337,11 @@ def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int]]:
                 merged.pop(signature, None)
                 continue
             if signature not in excluded:
-                merged[signature] = (slot, float(block_time))
-    return [(sig, slot) for sig, (slot, _bt) in merged.items()
+                merged[signature] = (
+                    slot,
+                    min(float(block_time), previous[1])
+                    if previous is not None else float(block_time))
+    return [(sig, slot, bt) for sig, (slot, bt) in merged.items()
             if sig not in excluded]
 
 
@@ -4420,9 +4444,10 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     unique_buyers_5m stayed 0 while buys_m5 was in the hundreds
     (2026-12-18). Concentrating all 6 signatures/15 s on the
     primary made organic>=8 reachable but starved the secondary
-    hot mint entirely (2026-12-19): the loop now reads LIMIT 2 and
-    splits the same total adaptively (see hot_activity_allocation),
-    discovers signatures from BOTH providers' pages in parallel,
+    hot mint entirely (2026-12-19): the loop reads LIMIT 2 and
+    focuses the same total on one mint per cycle (6+0, rotating
+    focus; see hot_activity_allocation), discovers signatures
+    from BOTH providers' pages in parallel,
     and reserves one slot of the same total for directed graph
     finalization when a hot event lacks one A/B source. Cap stays
     24/min inside the existing 40/min/provider ceiling; evidence
@@ -4433,6 +4458,9 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     provider_map = {p.provider_id: p for p in providers}
     LOG.info("hot_activity_started poll_seconds=%s per_cycle=%s",
              HOT_ACTIVITY_POLL_SECONDS, HOT_ACTIVITY_SIGNATURES_PER_CYCLE)
+    # Rotating focus mint (6+0): alternates every cycle with two
+    # hot mints; a focus mint leaving the set resets to the top row.
+    focus_mint = None
     while True:
         cycle_started = time.monotonic()
         try:
@@ -4488,16 +4516,28 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                 meets = [hot_activity_meets_gate(
                     int(row["organic_buyers_30s"] or 0),
                     int(row["unique_buyers_5m"] or 0)) for row in rows]
+                if focus_mint not in mints:
+                    focus_mint = mints[0]
                 allocation = hot_activity_allocation(
                     activity_total, meets[0],
-                    meets[1] if len(rows) > 1 else None)
+                    meets[1] if len(rows) > 1 else None,
+                    focus_primary=(focus_mint == mints[0]))
                 jobs = []
                 for row, budget in zip(rows, allocation):
                     if budget > 0:
                         jobs.append(_hot_activity_cycle(
                             pool, session, providers, provider_map,
                             registry, row["mint"],
-                            signatures_per_cycle=budget))
+                            signatures_per_cycle=budget,
+                            organic_deficit=(
+                                int(row["organic_buyers_30s"] or 0)
+                                < HOT_ACTIVITY_ORGANIC_MIN)))
+                # Rotate the focus for the next cycle (when the
+                # focus already meets the gate, allocation above
+                # already gave this cycle to the deficit mint).
+                if len(mints) > 1:
+                    focus_mint = (mints[1] if focus_mint == mints[0]
+                                  else mints[0])
                 if graph_candidate is not None:
                     jobs.append(_hot_graph_finalize_one(
                         pool, session, provider_map, registry,
@@ -4554,9 +4594,16 @@ async def _hot_signature_page(session, provider, mint):
     return page if isinstance(page, list) else None
 
 
+# In organic deficit only signatures at most this old can still
+# count toward organic_buyers_30s once decoded; older grants are
+# wasted on the 5 m count generic decode already samples.
+HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS = 25
+
+
 async def _hot_activity_cycle(pool, session, providers, provider_map,
                               registry, mint,
-                              signatures_per_cycle=None) -> None:
+                              signatures_per_cycle=None,
+                              organic_deficit: bool = False) -> None:
     if signatures_per_cycle is None:
         signatures_per_cycle = HOT_ACTIVITY_SIGNATURES_PER_CYCLE
     if signatures_per_cycle <= 0:
@@ -4592,7 +4639,7 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                      AND provider_id = ANY($2::text[])
                    GROUP BY signature
                    HAVING count(DISTINCT provider_id) >= 2""",
-                [sig for sig, _ in candidates], list(provider_map))
+                [sig for sig, _slot, _bt in candidates], list(provider_map))
         }
         # Terminal provider-B raw rows can never start a decode
         # (mark_decode_attempt_started returns None): excluding
@@ -4608,13 +4655,23 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                                 ('decoded','no_matching_instruction')
                               AND decoder_version IS NOT DISTINCT FROM $3))""",
                 resolver.provider_id,
-                [sig for sig, _ in candidates], DECODER_VERSION)
+                [sig for sig, _slot, _bt in candidates], DECODER_VERSION)
         }
         decoded |= terminal
     # Recency first: organic_buyers_30s only counts the last 30 s,
     # so the newest signatures must win the bounded decode budget.
+    # In organic deficit the todo list is bounded to blockTime age
+    # <=25 s (2026-12-19): decoding a 60 s-old signature cannot
+    # raise organic_buyers_30s, it only burns a focus-cycle grant.
+    # Outside deficit the 90 s discovery cutoff above still applies
+    # (unique_buyers_5m feed). Age uses the preserved blockTime.
+    now_epoch = time.time()
     todo = sorted(
-        ((sig, slot) for sig, slot in candidates if sig not in decoded),
+        ((sig, slot) for sig, slot, block_time in candidates
+         if sig not in decoded
+         and (not organic_deficit
+              or now_epoch - block_time
+              <= HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS)),
         key=lambda item: item[1], reverse=True)[:signatures_per_cycle]
     if not todo:
         return

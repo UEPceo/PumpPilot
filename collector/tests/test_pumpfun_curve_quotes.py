@@ -5,8 +5,10 @@ from unittest.mock import AsyncMock, patch
 from solders.pubkey import Pubkey
 
 from collector.pumpfun_curve_quotes import (
-    BONDING_CURVE_DISCRIMINATOR, HOT_QUOTE_DUE_OVERRIDE_SECONDS,
-    HOT_QUOTE_RETRY_BASE_SECONDS, PUMP_PROGRAM_ID,
+    BONDING_CURVE_DISCRIMINATOR, DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS,
+    HOT_QUOTE_DUE_OVERRIDE_SECONDS, HOT_QUOTE_REFRESH_SECONDS,
+    HOT_QUOTE_RETRY_BASE_SECONDS, HOT_QUOTE_RETRY_MAX_SECONDS,
+    PUMP_PROGRAM_ID,
     CurveState, curve_authorization_failure, decode_curve_account, derive_bonding_curve,
     CURVE_QUOTE_CANDIDATE_SQL,
     quote_curve_round_trip, _record_quote_poll_result, _rpc_curve,
@@ -179,17 +181,28 @@ class CurveQuoteCandidatePriorityTests(unittest.TestCase):
 
     def test_hot_mint_due_override_requotes_before_120s_bound(self):
         # A pre-promotion non-hot schedule stored next_attempt_at
-        # +180 s; hot mints are due again 75 s after the last
-        # attempt so the fresh quote lands inside the 120 s
-        # envelope freshness bound.
-        self.assertEqual(HOT_QUOTE_DUE_OVERRIDE_SECONDS, 75)
+        # +180 s; hot mints are due again 100 s after the last
+        # attempt (2026-12-19, was 75) so the fresh quote lands
+        # inside the 120 s envelope freshness bound without racing
+        # the decision endpoint, whose minimum attempt age stays
+        # 75 s: the endpoint owns the 75-100 s window exclusively.
+        self.assertEqual(HOT_QUOTE_DUE_OVERRIDE_SECONDS, 100)
         self.assertLess(HOT_QUOTE_DUE_OVERRIDE_SECONDS, 120)
+        self.assertEqual(DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS, 75)
+        self.assertLess(DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS,
+                        HOT_QUOTE_DUE_OVERRIDE_SECONDS)
+        # Hot refresh 105 s, inside the 120 s component bound;
+        # failure retries unchanged (15/60).
+        self.assertEqual(HOT_QUOTE_REFRESH_SECONDS, 105)
+        self.assertLess(HOT_QUOTE_REFRESH_SECONDS, 120)
+        self.assertEqual(HOT_QUOTE_RETRY_BASE_SECONDS, 15)
+        self.assertEqual(HOT_QUOTE_RETRY_MAX_SECONDS, 60)
         sql = CURVE_QUOTE_CANDIDATE_SQL
         self.assertIn("p.next_attempt_at<=now()", sql)
         self.assertIn(
             "AND p.last_attempt_source IS DISTINCT FROM 'decision_endpoint'\n"
             "              AND p.last_attempt_at\n"
-            "                    <= now()-interval '75 seconds')", sql)
+            "                    <= now()-interval '100 seconds')", sql)
         # Source-aware: a decision-endpoint attempt is not re-spent
         # by the poller override, and a live claim excludes the mint.
         self.assertIn("p.claim_expires_at IS NULL", sql)

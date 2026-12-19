@@ -39,7 +39,7 @@ from .live_kill_switch import (
 from .holder_samples import census_agreement, holder_agreement
 from .provider_pair import (
     configured_holder_provider_ids, configured_provider_ids,
-    healthy_provider_ids, provider_pair_healthy,
+    healthy_provider_ids, pair_slot_dispersion, provider_pair_healthy,
 )
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
@@ -4195,12 +4195,22 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
         list(provider_ids),
     ) if provider_ids else []
     calibration_now = datetime.now(timezone.utc)
-    healthy_feeds = sum(
-        bool(row["connected"]) and not bool(row["integrity_blocked"])
-        and row["last_heartbeat_at"] is not None
-        and -30 <= (calibration_now-row["last_heartbeat_at"]).total_seconds() <= 30
+    # Healthy count reflects pair slot dispersion (2026-12-19):
+    # the old per-row sum reported 2 healthy feeds for two fresh
+    # heartbeats >32 slots apart, a pair provider_pair_healthy
+    # rightly rejects. healthy_provider_ids is the single
+    # definition (fresh + connected + dispersion-bounded).
+    healthy_feeds = len(healthy_provider_ids(
+        provider_feeds, provider_ids, now=calibration_now,
+        max_age_seconds=30))
+    slot_dispersion = pair_slot_dispersion(provider_feeds, provider_ids)
+    heartbeat_ages = {
+        row["provider_id"]: (
+            round((calibration_now
+                   - row["last_heartbeat_at"]).total_seconds(), 1)
+            if row["last_heartbeat_at"] is not None else None)
         for row in provider_feeds
-    )
+    }
     dual_feeds_healthy = provider_pair_healthy(
         provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
     )
@@ -4218,8 +4228,10 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
     reasons = [name for name, passed in checks.items() if not passed]
     if not ready:
         LOG.warning(
-            "learning_calibration_not_ready reasons=%s healthy_feeds=%d counts=%s",
-            ",".join(reasons), healthy_feeds, counts,
+            "learning_calibration_not_ready reasons=%s healthy_feeds=%d "
+            "slot_dispersion=%s heartbeat_ages=%s counts=%s",
+            ",".join(reasons), healthy_feeds, slot_dispersion,
+            heartbeat_ages, counts,
         )
     if config["completed_at"] is not None:
         await conn.execute(
