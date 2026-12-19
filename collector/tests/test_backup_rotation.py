@@ -89,6 +89,32 @@ class BackupRotationTests(unittest.TestCase):
             self.assertTrue(link.is_symlink())
             self.assertTrue(target.exists())
 
+    def test_stale_reserve_removed_fresh_reserve_kept(self):
+        # 2026-12-19: a reserve orphaned by a killed deploy held 5 GiB for a
+        # day and pushed the disk to the 80% warning. Only old reserves go;
+        # a fresh one may belong to a deploy still dumping.
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            stale = directory / ".pumppilot-backup-reserve-stale1"
+            stale.write_bytes(b"x" * 10)
+            old = time.time() - 24 * 3600
+            os.utime(stale, (old, old))
+            fresh = directory / ".pumppilot-backup-reserve-fresh1"
+            fresh.write_bytes(b"x" * 10)
+            script = (
+                f'source "{LIBRARY}"; '
+                f'prune_stale_backup_reserves "{directory}" 360'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(stale.exists())
+            self.assertTrue(fresh.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -159,6 +159,9 @@ if [[ ! "$BACKUP_MAX_GIB" =~ ^[0-9]+$ ]] || (( BACKUP_MAX_GIB < 1 || BACKUP_MAX_
   echo "ERROR: PUMPPILOT_BACKUP_MAX_GIB must be an integer between 1 and 200." >&2
   exit 1
 fi
+# A deploy killed mid-dump leaves its 5 GiB reserve behind (EXIT trap never
+# runs); reclaim reserves older than any plausible dump before preflight.
+prune_stale_backup_reserves "$BACKUP_DIR" 360
 prune_pumppilot_backups "$BACKUP_DIR" "$((BACKUP_KEEP_COUNT - 1))" "$BACKUP_MAX_GIB"
 POSTGRES_CONTAINER_ID="$("${COMPOSE[@]}" ps -q postgres)"
 if [[ -z "$POSTGRES_CONTAINER_ID" ]]; then
