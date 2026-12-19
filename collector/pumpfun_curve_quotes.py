@@ -45,22 +45,28 @@ QUOTE_REFRESH_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_REFRESH_SECON
 # 180 s refresh made a fresh curve component a coin flip and the loop
 # selected by oldest attempt across all launches, so hot mints waited
 # behind background launches. Hot mints are selected first and refresh
-# at 90 s: worst case 2 mints x ~4 background grants/provider per
-# 90 s ~= 5.3 grants/min/provider of the ~8/min background share, and
-# the decision-boundary endpoint records its fetch here too so the
-# loop does not duplicate it. Never above 90: 120 s bound minus fetch
-# and envelope assembly time.
+# at 105 s (2026-12-19, was 90): still inside the 120 s bound with
+# fetch/envelope slack, and no longer racing the decision endpoint
+# (see due-override below). Worst case 2 mints x ~4 background
+# grants/provider per 105 s ~= 4.6 grants/min/provider of the ~8/min
+# background share, and the decision-boundary endpoint records its
+# fetch here too so the loop does not duplicate it. Never above 105:
+# 120 s bound minus fetch and envelope assembly time.
 HOT_QUOTE_REFRESH_SECONDS = max(
-    60, min(90, int(os.getenv("PUMPFUN_CURVE_HOT_QUOTE_REFRESH_SECONDS", "90"))))
+    60, min(105, int(os.getenv("PUMPFUN_CURVE_HOT_QUOTE_REFRESH_SECONDS", "105"))))
 # A mint quoted while non-hot is scheduled +180 s; if the router then
-# promotes it, next_attempt_at alone left a 60 s hole past the 120 s
+# promotes it, next_attempt_at alone left a hole past the 120 s
 # envelope freshness bound before the producer would re-quote it
 # (2026-12-18; the Jupiter producer already overrides hot due time).
-# Hot mints become due again 75 s after the last attempt regardless
-# of the stored next_attempt_at, leaving 45 s of slack to land the
-# fresh quote inside the bound. Hot failures retry from 15 s
-# (15/30/60 backoff) instead of 30 s for the same reason.
-HOT_QUOTE_DUE_OVERRIDE_SECONDS = 75
+# Hot mints become due again 100 s after the last attempt regardless
+# of the stored next_attempt_at (2026-12-19, was 75): the old 75 s
+# equalled the decision endpoint's minimum attempt age, so poller
+# and endpoint became eligible in the same instant and the poller
+# could burn the window the coherent decision cycle needed. At
+# 100 s the endpoint owns 75-100 s exclusively and the poller still
+# lands a fresh quote inside the 120 s bound. Hot failures retry
+# from 15 s (15/30/60 backoff), unchanged.
+HOT_QUOTE_DUE_OVERRIDE_SECONDS = 100
 HOT_QUOTE_RETRY_BASE_SECONDS = 15
 HOT_QUOTE_RETRY_MAX_SECONDS = 60
 QUOTE_RETRY_BASE_SECONDS = max(60, int(os.getenv("PUMPFUN_CURVE_QUOTE_RETRY_BASE_SECONDS", "300")))
@@ -1100,8 +1106,8 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
           OR (c.candidate_state='awaiting_engine_input'
               -- Source-aware due-override: a decision-endpoint
               -- attempt pushed next_attempt_at +90 s on purpose;
-              -- overriding it at 75 s would re-spend the mint the
-              -- endpoint just quoted. Poller attempts keep 75 s.
+              -- overriding it would re-spend the mint the
+              -- endpoint just quoted. Poller attempts: 100 s.
               AND p.last_attempt_source IS DISTINCT FROM 'decision_endpoint'
               AND p.last_attempt_at
                     <= now()-interval '{HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))

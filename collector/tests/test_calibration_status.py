@@ -178,6 +178,63 @@ class CalibrationStatusTests(unittest.TestCase):
         # Feed health stays a live check after the skip.
         self.assertIn("dual_feeds_healthy", handler)
 
+    def test_healthy_feeds_reflect_slot_dispersion(self):
+        # C2 (2026-12-19): two fresh heartbeats >32 slots apart are
+        # not 2 healthy feeds; healthy_solana_providers must use
+        # the dispersion-aware healthy_provider_ids definition and
+        # the not-ready log carries dispersion/ages.
+        import os
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        from collector import api
+
+        now = datetime.now(timezone.utc)
+        config = {
+            "started_at": now - timedelta(days=2),
+            "min_duration_seconds": 86400,
+            "required_decoded_events": 5000,
+            "required_graph_edges": 500,
+            "required_curve_quotes": 500,
+            "required_market_snapshots": 100,
+            "completed_at": now - timedelta(days=1),
+        }
+
+        class Conn:
+            def __init__(self, feeds):
+                self.feeds = feeds
+
+            async def fetchrow(self, sql, *args):
+                return config
+
+            async def fetch(self, sql, *args):
+                return self.feeds
+
+            async def execute(self, sql, *args):
+                return "UPDATE 1"
+
+        def feed(provider_id, slot):
+            return {"provider_id": provider_id, "connected": True,
+                    "integrity_blocked": False,
+                    "last_heartbeat_at": now - timedelta(seconds=2),
+                    "last_slot": slot}
+
+        env = {"SOLANA_PROVIDER_A_ID": "publicnode",
+               "SOLANA_PROVIDER_B_ID": "solana-public"}
+        with patch.dict(os.environ, env):
+            dispersed = asyncio.run(api._runtime_calibration_status(
+                Conn([feed("publicnode", 1000),
+                      feed("solana-public", 1100)])))
+            coherent = asyncio.run(api._runtime_calibration_status(
+                Conn([feed("publicnode", 1000),
+                      feed("solana-public", 1010)])))
+        self.assertEqual(dispersed["healthy_solana_providers"], 0)
+        self.assertFalse(dispersed["checks"]["dual_feeds_healthy"])
+        self.assertFalse(dispersed["ready"])
+        self.assertEqual(coherent["healthy_solana_providers"], 2)
+        self.assertTrue(coherent["checks"]["dual_feeds_healthy"])
+        self.assertTrue(coherent["ready"])
+
     def test_api_service_receives_dual_rpc_pair_for_decision_quote(self):
         # The decision-boundary curve/PumpSwap quote endpoint runs in
         # the api service and reads venue state dual-RPC; without A/B

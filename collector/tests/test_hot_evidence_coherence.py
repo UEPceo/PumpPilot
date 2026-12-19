@@ -310,19 +310,51 @@ class GraphIdentityTests(unittest.TestCase):
 
 class HotActivityTests(unittest.TestCase):
     def test_allocation_matrix(self):
+        # Rotating focus 6+0 (2026-12-19): both in deficit, the
+        # focus mint takes the whole budget and rotation alternates.
         self.assertEqual(worker.hot_activity_allocation(6, False, False),
-                         (4, 2))
-        self.assertEqual(worker.hot_activity_allocation(6, False, True),
-                         (4, 2))
+                         (6, 0))
+        self.assertEqual(
+            worker.hot_activity_allocation(6, False, False,
+                                           focus_primary=False),
+            (0, 6))
+        # Focus meets / other in deficit: budget to the deficit
+        # mint regardless of rotation.
         self.assertEqual(worker.hot_activity_allocation(6, True, False),
-                         (2, 4))
+                         (0, 6))
+        self.assertEqual(
+            worker.hot_activity_allocation(6, True, False,
+                                           focus_primary=False),
+            (0, 6))
+        self.assertEqual(worker.hot_activity_allocation(6, False, True),
+                         (6, 0))
+        self.assertEqual(
+            worker.hot_activity_allocation(6, False, True,
+                                           focus_primary=False),
+            (6, 0))
+        # Both meet: focus rotation still applies (freshness).
         self.assertEqual(worker.hot_activity_allocation(6, True, True),
-                         (4, 2))
+                         (6, 0))
+        self.assertEqual(
+            worker.hot_activity_allocation(6, True, True,
+                                           focus_primary=False),
+            (0, 6))
         self.assertEqual(worker.hot_activity_allocation(6, True, None),
                          (6, 0))
-        # Graph finalization slot inside total: 5 activity + 1 graph.
-        primary, secondary = worker.hot_activity_allocation(5, True, False)
-        self.assertEqual(primary + secondary, 5)
+        # Graph finalization slot inside total: 5 activity + 1 graph;
+        # sum and 24/min cap (6 per 15 s cycle) unchanged.
+        for total in (5, 6):
+            for primary_meets in (False, True):
+                for secondary_meets in (False, True, None):
+                    for focus in (True, False):
+                        primary, secondary = \
+                            worker.hot_activity_allocation(
+                                total, primary_meets, secondary_meets,
+                                focus_primary=focus)
+                        self.assertEqual(primary + secondary, total)
+                        self.assertIn(0, (primary, secondary))
+        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 6)
+        self.assertEqual(worker.HOT_ACTIVITY_POLL_SECONDS, 15)
 
     def test_merge_pages_fail_closed(self):
         cutoff = 1000.0
@@ -340,13 +372,50 @@ class HotActivityTests(unittest.TestCase):
         ]
         merged = worker.merge_signature_pages([page_a, page_b],
                                               cutoff=cutoff)
-        self.assertEqual(merged, [("s1", 10)])
+        # blockTime preserved for the deficit age bound.
+        self.assertEqual(merged, [("s1", 10, 1100.0)])
+
+    def test_merge_pages_keeps_oldest_block_time(self):
+        # Age must never be understated when pages disagree on
+        # blockTime for the same signature/slot.
+        page_a = [{"signature": "s1", "slot": 10, "blockTime": 1100,
+                   "err": None}]
+        page_b = [{"signature": "s1", "slot": 10, "blockTime": 1090,
+                   "err": None}]
+        self.assertEqual(
+            worker.merge_signature_pages([page_a, page_b], cutoff=1000.0),
+            [("s1", 10, 1090.0)])
+        self.assertEqual(
+            worker.merge_signature_pages([page_b, page_a], cutoff=1000.0),
+            [("s1", 10, 1090.0)])
+        # Deficit bound constant: todo age <=25 s in organic deficit.
+        self.assertEqual(
+            worker.HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS, 25)
 
     def test_hot_loop_limit_two(self):
         source = Path(worker.__file__).read_text()
         loop = source[source.index("async def hot_activity_loop"):]
         loop = loop[:loop.index("\nasync def ", 10)]
         self.assertIn("LIMIT 2", loop)
+        # Focus rotates every cycle and deficit age bound is wired.
+        self.assertIn("focus_mint", loop)
+        self.assertIn("organic_deficit=", loop)
+
+    def test_daemon_prepersist_after_hot_evaluation(self):
+        # C1 (2026-12-19): non-hot WATCH prepersist must not sit
+        # between the hot prefetch and hot evaluation; it runs at
+        # the hot->non-hot transition.
+        source = (ROOT / "engine/src/bin/paper_runtime_daemon.rs") \
+            .read_text()
+        fn = source[source.index("fn process_candidate_preselection"):]
+        fn = fn[:fn.index("\nfn unhealthy_context")]
+        self.assertEqual(fn.count("prepersist_nonhot_watch("), 1)
+        self.assertGreater(
+            fn.index("prepersist_nonhot_watch("),
+            fn.index("if !candidate_is_hot && !nonhot_prefetched"))
+        self.assertGreater(
+            fn.index("prepersist_nonhot_watch("),
+            fn.index("let hot_prefetch_ms"))
 
 
 class HeartbeatHubTests(unittest.IsolatedAsyncioTestCase):
@@ -378,6 +447,32 @@ class HeartbeatHubTests(unittest.IsolatedAsyncioTestCase):
             hub.invalidate("a")
             self.assertEqual(await hub.flush_heartbeats(force=True), 0)
             update.assert_not_awaited()
+        await hub.aclose(drain_timeout=0.1)
+
+    async def test_flush_parallel_per_provider_failure_isolated(self):
+        hub = worker.FeedPersistenceHub(object(), workers=1)
+        started = []
+
+        both_started = asyncio.Event()
+
+        async def fake_update(pool, provider_id, slot, *,
+                              received_at, lowest_slot):
+            started.append(provider_id)
+            if len(started) == 2:
+                both_started.set()
+            # Barrier: a sequential flush would deadlock here
+            # (first provider waiting for the second to start).
+            await asyncio.wait_for(both_started.wait(), timeout=2)
+            if provider_id == "b":
+                raise RuntimeError("db down")
+
+        with patch.object(worker, "update_heartbeat",
+                          side_effect=fake_update):
+            hub.offer_heartbeat("a", 100, NOW)
+            hub.offer_heartbeat("b", 101, NOW)
+            flushed = await hub.flush_heartbeats(force=True)
+        self.assertEqual(sorted(started), ["a", "b"])
+        self.assertEqual(flushed, 1)  # b failed, a still flushed
         await hub.aclose(drain_timeout=0.1)
 
     async def test_log_queue_saturation_and_dedup(self):

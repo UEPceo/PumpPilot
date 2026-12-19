@@ -334,6 +334,16 @@ KNOWN_IRRECOVERABLE_SQL = """(
 # is proven dead (known buys_m5<20 and zero unique buyers in the
 # queue's 5m count) loses stickiness; a missing snapshot never
 # evicts. Activity only ranks: every evidence gate is unchanged.
+# Proven-dead exclusion (2026-12-19): a mint hot for >=2 min with
+# organic_buyers_30s<=2 previously only lost stickiness, kept
+# eligibility and was re-leased forever, occupying a hot slot
+# (top1 51% / organic 0 in production). It is now excluded from
+# the hot set like tier 4. Demotion keeps its hot_since_at stamp
+# (only for proven-dead rows) so the exclusion persists across
+# cycles instead of resetting the 2 min grace every demotion;
+# re-entry is automatic once organic_buyers_30s>=3. A fresh mint
+# (no stamp) is never proven-dead. Top1 alone never excludes:
+# that stays tier 4 only with a proven vault identity.
 # Every other awaiting row is demoted to awaiting_evidence with its lease cleared.
 # Blocked/expired rows are never promoted or demoted here. Promotion
 # stamps hot_since_at=now() only when it was NULL or the lease had
@@ -437,10 +447,16 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                      AND NOT (organic_buyers_30s <= 2
                               AND hot_since_at
                                     <= now()-interval '2 minutes')
-                THEN 0 ELSE 1 END AS lease_tier
+                THEN 0 ELSE 1 END AS lease_tier,
+           -- Proven dead (2026-12-19): hot >=2 min and organic
+           -- demand still <=2. Excluded from hot like tier 4;
+           -- organic>=3 readmits automatically (see header).
+           (hot_since_at IS NOT NULL
+            AND hot_since_at <= now()-interval '2 minutes'
+            AND organic_buyers_30s <= 2) AS proven_dead
     FROM eligible
 ), ranked AS (
-    SELECT mint,reachability_tier,ROW_NUMBER() OVER (
+    SELECT mint,reachability_tier,proven_dead,ROW_NUMBER() OVER (
              ORDER BY -- Proven organic demand at the strategy bar
                       -- (>=8 buyers/30 s) jumps reachability: buyers
                       -- cannot be manufactured inside a lease.
@@ -478,6 +494,9 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       last_seen_at DESC,mint ASC
            ) AS rn
     FROM tiered
+    -- Proven-dead rows are ranked out entirely so they cannot
+    -- waste an rn slot the hot CTE would then discard.
+    WHERE NOT proven_dead
 ), hot AS (
     -- Tier 4 (known-nonquotable / known-irrecoverable, including
     -- single-provider first-3-slots launches) never fills the hot
@@ -487,7 +506,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     -- nothing and discovery re-routes every cycle. The set may
     -- legitimately hold fewer than $1 mints.
     SELECT mint FROM ranked
-    WHERE rn <= $1::int AND reachability_tier < 4
+    WHERE rn <= $1::int AND reachability_tier < 4 AND NOT proven_dead
 ), promoted AS (
     UPDATE paper_candidate_queue q
     SET candidate_state='awaiting_engine_input',
@@ -502,10 +521,21 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     RETURNING q.mint
 )
 UPDATE paper_candidate_queue q
-SET candidate_state='awaiting_evidence',hot_since_at=NULL,updated_at=now()
-WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+SET candidate_state='awaiting_evidence',
+    -- Proven-dead rows keep hot_since_at: clearing it would reset
+    -- the >=2 min grace and re-lease the mint next cycle while
+    -- organic is still <=2. Every other demotion clears the lease.
+    hot_since_at=CASE WHEN COALESCE(t.proven_dead,FALSE)
+                      THEN q.hot_since_at ELSE NULL END,
+    updated_at=now()
+FROM paper_candidate_queue q2
+LEFT JOIN tiered t ON t.mint=q2.mint
+WHERE q.mint=q2.mint
+  AND q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
   AND q.mint NOT IN (SELECT mint FROM hot)
-  AND (q.candidate_state<>'awaiting_evidence' OR q.hot_since_at IS NOT NULL)"""
+  AND (q.candidate_state<>'awaiting_evidence'
+       OR (q.hot_since_at IS NOT NULL
+           AND NOT COALESCE(t.proven_dead,FALSE)))"""
 
 
 HOT_ELIGIBILITY_COUNTS_SQL = f"""SELECT
