@@ -298,6 +298,39 @@ for service in postgres api collector paper-runtime; do
   fi
 done
 
+# Shared-image verification (2026-12-19): api/collector/migrate share
+# pumppilot-collector:latest and both paper runtimes share
+# pumppilot-paper-runtime:latest. A service recreated from a stale
+# project-scoped image (the research decision-quote spender lagged a
+# whole deploy) must fail the deploy loudly, not run old code.
+service_image_id() {
+  local container_id
+  container_id="$("$@" ps -q "$SERVICE_NAME" 2>/dev/null | head -n1)"
+  if [[ -z "$container_id" ]]; then
+    echo ""
+    return
+  fi
+  docker inspect --format '{{.Image}}' "$container_id" 2>/dev/null || echo ""
+}
+SERVICE_NAME=api; api_image="$(service_image_id "${COMPOSE[@]}")"
+SERVICE_NAME=collector; collector_image="$(service_image_id "${COMPOSE[@]}")"
+SERVICE_NAME=paper-runtime; paper_image="$(service_image_id "${COMPOSE[@]}")"
+if [[ -z "$api_image" || "$api_image" != "$collector_image" ]]; then
+  echo "ERROR: api/collector image mismatch api=$api_image collector=$collector_image" >&2
+  exit 1
+fi
+echo "Shared collector image verified: api=collector=$api_image"
+if grep -q '^PAPER_RESEARCH_ACCOUNT_ID=..*' deployment/.env 2>/dev/null; then
+  RESEARCH_COMPOSE=(docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f deployment/docker-compose.research.yml --profile research --profile localnet)
+  SERVICE_NAME=paper-runtime-research
+  research_image="$(service_image_id "${RESEARCH_COMPOSE[@]}")"
+  if [[ -z "$paper_image" || "$research_image" != "$paper_image" ]]; then
+    echo "ERROR: paper-runtime/research image mismatch paper=$paper_image research=$research_image (spender must run this deploy)" >&2
+    exit 1
+  fi
+  echo "Shared paper-runtime image verified: paper-runtime=paper-runtime-research=$paper_image"
+fi
+
 missing_migrations="$(db_query "
 SELECT string_agg(expected.version, ',')
 FROM (VALUES

@@ -4841,6 +4841,17 @@ async def _internal_strategy_input_evidence_uncached(
         _evidence_section(pool, slots, timings, "launch_flow", _sec_launch_flow),
         _evidence_rows_timed(),
     )
+    # Feed health is judged on one fresh single-statement read of
+    # both provider rows taken at component-build time, not on the
+    # phase-1 read that may be seconds old under load (2026-12-19:
+    # a stale phase-1 heartbeat made healthy feeds look gapped and
+    # stale_component masked the real blocker). A failed re-read
+    # keeps the older phase-1 rows: fail-closed, never fresher.
+    try:
+        feed_rows = await _evidence_section(
+            pool, slots, timings, "feeds_final", _sec_feeds)
+    except Exception:
+        pass
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
@@ -4853,10 +4864,6 @@ async def _internal_strategy_input_evidence_uncached(
     ]
     feed_healthy = provider_pair_healthy(
         feed_rows, provider_ids, now=now, max_age_seconds=30
-    )
-    feed_observed_at = (
-        min(row["last_heartbeat_at"] for row in feed_rows if row["last_heartbeat_at"] is not None)
-        if feed_rows and all(row["last_heartbeat_at"] is not None for row in feed_rows) else None
     )
     components = {}
     holder_data = None
@@ -5027,14 +5034,14 @@ async def _internal_strategy_input_evidence_uncached(
         # though the graph was just evaluated against healthy dual feeds
         # (2026-12-17 funnel: stale_component-onchain_graph on 13-14 of 20).
         # Event recency stays explicit in latest_event_age_ms for the
-        # strategy to judge. Unhealthy feeds keep the old event timestamp,
-        # so a feed gap still ages the component out fail-closed.
+        # strategy to judge. Provenance is the live evaluation time
+        # even when feeds are unhealthy (2026-12-19): falling back
+        # to the latest event/checkpoint made stale_component mask
+        # the real blockers. A feed gap still hard-blocks entry via
+        # launch_behaviour/token_control feed_gap_detected and the
+        # None live-flow fields; freshness here authorizes nothing.
         latest_event_ms = int(graph["latest_event_at"].timestamp() * 1000) if graph["latest_event_at"] else None
-        observed_ms = (
-            int(feed_observed_at.timestamp() * 1000)
-            if feed_healthy and feed_observed_at is not None
-            else latest_event_ms
-        )
+        observed_ms = now_ms
         components["onchain_graph"] = {
             "status": "partial",
             "source": "wallet_graph_edges+wallet_graph_evidence",
@@ -5066,15 +5073,14 @@ async def _internal_strategy_input_evidence_uncached(
         # launch_behaviour stale 120 s after the last milestone forever,
         # while the live parts (dual-provider flow windows, feed health)
         # are evaluated at query time. Provenance follows the live feed
-        # observation when feeds are healthy; the checkpoint keeps its own
-        # captured_at inside data. Unhealthy feeds keep the conservative
-        # minimum so a feed gap still ages the component out.
-        launch_observed = checkpoint["captured_at"] if checkpoint else (launch["created_at"] if launch else None)
-        if feed_healthy and feed_observed_at is not None:
-            observed_ms = int(feed_observed_at.timestamp() * 1000)
-        else:
-            component_times = [value for value in (launch_observed, feed_observed_at) if value is not None]
-            observed_ms = int(min(component_times).timestamp() * 1000) if component_times else None
+        # observation; the checkpoint keeps its own captured_at
+        # inside data. When feeds are unhealthy the component is
+        # still observed live (2026-12-19): falling back to the
+        # old checkpoint made stale_component-launch_behaviour mask
+        # feed_gap_detected and the None organic/unique/reconciled
+        # fields, which are the real, hard-blocking reasons. Live
+        # provenance authorizes nothing while feed_gap is true.
+        observed_ms = now_ms
         components["launch_behaviour"] = {
             "status": "partial",
             "source": "collector_feeds+dual_provider_capital_flow+token_launches+launch_checkpoints",

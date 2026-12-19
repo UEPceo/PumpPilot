@@ -372,9 +372,11 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertLess(
             sql.index("lease_tier ASC"),
             sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"))
+        # Coverage state ranks before non-lease activity since
+        # 2026-12-19 (attempted-incomplete first-3-slots demoted).
         self.assertLess(
-            sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"),
-            sql.index("coverage_tier ASC"))
+            sql.index("coverage_tier ASC"),
+            sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"))
         self.assertLess(
             sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"),
             sql.index("(CASE WHEN lease_tier=1 THEN preselection_score END)"))
@@ -428,7 +430,11 @@ class HotSetRouterTests(unittest.TestCase):
         ) as logs:
             asyncio.run(route_hot_candidates(connection))
         self.assertEqual(connection.sql, HOT_ROUTER_SQL)
-        self.assertEqual(connection.args, (HOT_SET_MAX, HOT_LEASE_MINUTES))
+        self.assertEqual(connection.args[:2],
+                         (HOT_SET_MAX, HOT_LEASE_MINUTES))
+        # Provider A/B ids ride along for the envelope-identical
+        # organic count ($3/$4); empty when unconfigured.
+        self.assertEqual(len(connection.args), 4)
         # Eligibility funnel is logged even when eligible_complete=0.
         self.assertTrue(any(
             "hot_eligibility awaiting=64 eligible_complete=0" in line
