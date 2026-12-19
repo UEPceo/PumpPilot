@@ -365,9 +365,9 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertIn("AS buys_m5", sql)
         self.assertIn(
             "AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 40)", sql)
-        self.assertIn("CASE WHEN buys_m5 >= 80 THEN 0 ELSE 1 END", sql)
+        self.assertIn("CASE WHEN buys_m5 >= 120 THEN 0 ELSE 1 END", sql)
         self.assertLess(
-            sql.index("CASE WHEN buys_m5 >= 80"),
+            sql.index("CASE WHEN buys_m5 >= 120"),
             sql.index("lease_tier ASC"))
         self.assertLess(
             sql.index("lease_tier ASC"),

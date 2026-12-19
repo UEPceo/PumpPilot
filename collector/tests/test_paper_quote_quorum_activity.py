@@ -244,7 +244,7 @@ class ActivityAndRouterSqlTests(unittest.TestCase):
         # buys_m5<40 cannot reach ub>=20 with partial sampling,
         # regardless of a nonzero unique-buyer count.
         self.assertIn("buys_m5 < 40", HOT_ROUTER_SQL)
-        self.assertIn("buys_m5 >= 80", HOT_ROUTER_SQL)
+        self.assertIn("buys_m5 >= 120", HOT_ROUTER_SQL)
 
     def test_exhausted_coverage_is_known_irrecoverable(self):
         self.assertIn("watched_notifications_retry_exhausted%",

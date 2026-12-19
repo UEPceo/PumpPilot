@@ -73,6 +73,21 @@ EVIDENCE_OTHER_GRANTS_BETWEEN = 2
 # share bound. The per-provider interval ceiling is unchanged, so
 # total free-tier rate does not rise; decode only yields ordering.
 EVIDENCE_MAX_WAIT_SECONDS = 6.0
+# Hot-activity temporal priority (2026-12-19): organic_buyers_30s is
+# judged on blockTime in a 30 s window, while evidence components stay
+# valid 120 s. The old 12/min cap split 6+6 across two hot mints in
+# 60 s bursts made >=8 distinct buyers/30 s mathematically
+# unreachable and the burst persisted after the window expired
+# (production cycle 37-69 s, organic=0 sustained). Hot activity now
+# concentrates on one primary mint, 6 signatures/15 s = 24/min,
+# reallocating generic-decode grants inside the same 40/min/provider
+# ceiling. Under contention at most 3 hot grants land per other-class
+# grant, so evidence/background keep a floor; aged evidence (pair
+# completion) still jumps first.
+HOT_ACTIVITY_CAP_PER_MINUTE = 24
+HOT_ACTIVITY_GRANTS_PER_OTHER = 3
+HOT_ACTIVITY_CALLERS = frozenset(
+    {"hot_activity_decode", "hot_activity_signatures"})
 DEFAULT_PRIORITY = BACKGROUND_PRIORITY
 
 # Alchemy free-tier global gate (operator notice 2026-12-18 13:05 CET:
@@ -130,6 +145,7 @@ class ProviderRateState:
     # afterwards two other grants must land before the next one while
     # anyone else is waiting.
     other_grants_since_evidence: int = EVIDENCE_OTHER_GRANTS_BETWEEN
+    hot_grants_since_other: int = 0
     caller_slot_grants: dict = None
     caller_wait_seconds_total: dict = None
     caller_wait_seconds_max: dict = None
@@ -289,10 +305,10 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             "caller_wait_seconds_max": {
                 k: round(v, 3) for k, v in sorted(
                     state.caller_wait_seconds_max.items())},
-            # Hot decode share cap (12/min/provider) usage, so the
+            # Hot activity share cap (24/min/provider) usage, so the
             # cap binding is observable in rpc_capacity (audit v2).
             "hot_decode_grants_last_60s": len(state.hot_decode_grant_history),
-            "hot_decode_cap_per_minute": 12,
+            "hot_decode_cap_per_minute": HOT_ACTIVITY_CAP_PER_MINUTE,
             "decode_background_ratio": _decode_background_ratio(),
         })
         if reset:
@@ -354,26 +370,46 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
             state.hot_decode_grant_history[0] < now - 60:
         state.hot_decode_grant_history.popleft()
     hot_decode = next(
-        (w for w in decode_waiters if w.caller == "hot_activity_decode"),
+        (w for w in decode_waiters if w.caller in HOT_ACTIVITY_CALLERS),
         None)
-    # Hot activity jumps generic FIFO, share-bounded to 12/min/
-    # provider; total ceiling unchanged (2026-12-18).
-    decode = (hot_decode if hot_decode is not None
-              and len(state.hot_decode_grant_history) < 12
+    hot_within_cap = (
+        hot_decode is not None
+        and len(state.hot_decode_grant_history)
+        < HOT_ACTIVITY_CAP_PER_MINUTE)
+    decode = (hot_decode if hot_within_cap
               else next((w for w in decode_waiters
-                         if w.caller != "hot_activity_decode"), None)
+                         if w.caller not in HOT_ACTIVITY_CALLERS), None)
               or hot_decode)
     evidence_waiters = [w for w in live if w.priority == EVIDENCE_PRIORITY]
-    evidence = (min(evidence_waiters, key=lambda w: w.requested_at)
+    # Priority-fee evidence completes before the pricing snapshot it
+    # prices (2026-12-19): sampled_at starts at snapshot reception,
+    # so granting the snapshot first made the quote wait a full
+    # pacing interval for priority and miss the 1.5 s rugpull gate
+    # (median served age 1,587 ms, only 12% <=1,500 ms). Same grants
+    # and ceiling, only ordering inside evidence; aged evidence
+    # below still jumps first so a snapshot cannot starve.
+    priority_fee_waiters = [
+        w for w in evidence_waiters if w.caller == "priority_fee"]
+    evidence = (min(priority_fee_waiters or evidence_waiters,
+                    key=lambda w: w.requested_at)
                 if evidence_waiters else None)
     background_waiters = [w for w in live if w.priority == BACKGROUND_PRIORITY]
     background = (_fairest_background(state, background_waiters, now)
                   if background_waiters else None)
     # Background's ratio turn is guaranteed even against evidence:
     # evidence must not become a second way to starve it.
-    if evidence is not None and \
-            now - evidence.requested_at >= EVIDENCE_MAX_WAIT_SECONDS:
-        return evidence
+    aged_evidence = [
+        w for w in evidence_waiters
+        if now - w.requested_at >= EVIDENCE_MAX_WAIT_SECONDS]
+    if aged_evidence:
+        return min(aged_evidence, key=lambda w: w.requested_at)
+    # Time-critical hot activity before non-aged evidence/background,
+    # bounded 3:1 under contention so other classes keep their floor.
+    if hot_within_cap and (
+            (evidence is None and background is None)
+            or state.hot_grants_since_other
+            < HOT_ACTIVITY_GRANTS_PER_OTHER):
+        return hot_decode
     if (background is not None and decode is not None
             and state.decode_grants_since_background
             >= _decode_background_ratio()):
@@ -446,8 +482,12 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             state.caller_wait_seconds_max[waiter.caller] = max(
                 state.caller_wait_seconds_max.get(waiter.caller, 0.0),
                 caller_wait)
+            if waiter.caller in HOT_ACTIVITY_CALLERS:
+                state.hot_grants_since_other += 1
+            else:
+                state.hot_grants_since_other = 0
             if waiter.priority == DECODE_PRIORITY:
-                if waiter.caller == "hot_activity_decode":
+                if waiter.caller in HOT_ACTIVITY_CALLERS:
                     state.hot_decode_grant_history.append(granted_at)
                 state.decode_slot_grants += 1
                 state.decode_grants_since_background += 1

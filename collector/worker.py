@@ -3454,25 +3454,30 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
 
 
 HOT_ACTIVITY_POLL_SECONDS = max(
-    15, int(os.getenv("COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", "60")))
+    10, min(60, int(os.getenv("COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", "15"))))
 HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(
-    1, min(12, int(os.getenv(
-        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", "12"))))
+    1, min(8, int(os.getenv(
+        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", "6"))))
 
 
 async def hot_activity_loop(pool, session, providers, registry) -> None:
-    """Decode recent trades of the hot set, directed by signature.
+    """Decode recent trades of the primary hot mint, directed by signature.
 
     Generic decode sampling over ~850 pending signatures/min/provider
     almost never hits 20 buys of the same hot mint in 5 min, so
     unique_buyers_5m stayed 0 while buys_m5 was in the hundreds
-    (2026-12-18). This loop covers both hot mints in parallel,
-    discovers their newest signatures via provider B
-    (getSignaturesForAddress, background grant), and decodes up to
-    HOT_ACTIVITY_SIGNATURES_PER_CYCLE of them through the normal dual
-    decode_and_persist path. All grants stay inside the existing
-    40/min/provider ceiling; evidence produced is identical (dual
-    sources, direction-consistent deltas), thresholds unchanged.
+    (2026-12-18). Splitting 12 signatures/min across both hot mints
+    in 60 s bursts then made organic_buyers_30s>=8 unreachable by
+    construction and persisted after its 30 s blockTime window
+    expired (2026-12-19 production: cycle 37-69 s, organic=0).
+    This loop concentrates on the primary hot mint (highest proven
+    buys_m5), discovers its newest signatures via provider B every
+    15 s and decodes 6/cycle (24/min) through the normal dual
+    decode_and_persist path, reallocating generic-decode grants
+    inside the existing 40/min/provider ceiling. Evidence produced
+    is identical (dual sources, direction-consistent deltas);
+    thresholds unchanged. The secondary hot mint keeps every other
+    producer and becomes primary when its activity ranks first.
     """
     if len(providers) != 2:
         raise RuntimeError("hot_activity_requires_provider_pair")
@@ -3496,20 +3501,13 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                        FROM paper_candidate_queue q
                        WHERE q.candidate_state='awaiting_engine_input'
                        ORDER BY buys_m5 DESC NULLS LAST,
-                                q.hot_since_at NULLS LAST, q.mint LIMIT 2""")
+                                q.unique_buyers_5m DESC,
+                                q.hot_since_at NULLS LAST, q.mint LIMIT 1""")
             if rows:
-                # Both hot mints in parallel, splitting the same
-                # per-cycle signature budget (6+6 of 12): previously
-                # one mint monopolized the 52-73 s cycle and the
-                # other hot mint's organic window stayed empty
-                # (2026-12-19). Same grants/min/provider ceiling.
-                per_mint = max(
-                    1, HOT_ACTIVITY_SIGNATURES_PER_CYCLE // len(rows))
-                await asyncio.gather(*(
-                    _hot_activity_cycle(
-                        pool, session, resolver, provider_map, registry,
-                        row["mint"], signatures_per_cycle=per_mint)
-                    for row in rows))
+                await _hot_activity_cycle(
+                    pool, session, resolver, provider_map, registry,
+                    rows[0]["mint"],
+                    signatures_per_cycle=HOT_ACTIVITY_SIGNATURES_PER_CYCLE)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3539,7 +3537,7 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
         if resolver.bearer_token else None)
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress",
-        "params": [mint, {"limit": 50, "commitment": COMMITMENT}],
+        "params": [mint, {"limit": 30, "commitment": COMMITMENT}],
     }
     async with session.post(
             resolver.http_url, json=request, headers=headers,
@@ -3559,7 +3557,10 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
     page = body.get("result") if isinstance(body, dict) else None
     if not isinstance(page, list):
         return
-    cutoff = time.time() - 240
+    # Only signatures that can still land inside the 30 s organic
+    # window (plus decode slack) are worth a grant; older ones only
+    # feed the 5 m count, which generic decode already samples.
+    cutoff = time.time() - 90
     candidates = []
     for item in page:
         if not isinstance(item, dict) or item.get("err") is not None:
@@ -3589,7 +3590,7 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
         key=lambda item: item[1], reverse=True)[:signatures_per_cycle]
     if not todo:
         return
-    semaphore = asyncio.Semaphore(4)
+    semaphore = asyncio.Semaphore(6)
 
     async def decode_one(signature: str, slot: int) -> None:
         async with semaphore:
@@ -3908,7 +3909,13 @@ async def main() -> None:
             )
         LOG.info("holder provider registered provider_id=%s kind=%s", holder_id, holder_kind)
     timeout = aiohttp.ClientTimeout(total=HTTP_TIMEOUT_SECONDS)
-    connector = aiohttp.TCPConnector(limit=MAX_HTTP_CONCURRENCY, ttl_dns_cache=300)
+    # Decouple the shared session connector from decode concurrency
+    # (2026-12-19): limit=2 queued granted RPC sends behind each
+    # other, wasting pacing slots and delaying one side of dual
+    # pairs. The per-provider grant limiter remains the ceiling;
+    # this only overlaps HTTP/DB waits.
+    connector = aiohttp.TCPConnector(
+        limit=max(16, MAX_HTTP_CONCURRENCY), ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)
     decode_queue = FreshnessDecodeQueue(maxsize=MAX_PENDING_DECODE)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:

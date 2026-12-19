@@ -639,6 +639,98 @@ async def _fetch_merged_curve_batch(session, mint: str, *, priority: str):
     return state, addresses, account_pairs, sampled_at
 
 
+async def _known_pumpswap_venue(pool, mint: str) -> bool:
+    """True when a persisted PumpSwap quote proves graduation.
+
+    Graduation is irreversible and the quote row only exists after
+    dual-RPC pool/vault quorum, so a hot mint with one never needs
+    the bonding-curve batch again (2026-12-19: that batch spent a
+    grant/provider and queued ahead of the PumpSwap snapshot that
+    actually prices the mint). Fail-soft False: the full curve path
+    remains the discovery route and fails closed on its own bars.
+    """
+    try:
+        async with pool.acquire() as conn:
+            return bool(await conn.fetchval(
+                """SELECT EXISTS(
+                     SELECT 1 FROM pumpfun_pumpswap_quotes
+                     WHERE mint=$1)""", mint))
+    except Exception:
+        return False
+
+
+async def _observe_pumpswap_mint(pool, session, mint: str, *, hot: bool,
+                                 rpc_a: str, rpc_b: str,
+                                 bearer_a: str, bearer_b: str,
+                                 stage_ms: dict) -> str:
+    """Fetch, price and persist one PumpSwap quote; return outcome.
+
+    Shared by the graduated branch and the known-venue fast path so
+    both are byte-identical. Snapshot/priority/persist timings are
+    recorded into stage_ms: priority_wait and persist directly age
+    the served quote from sampled_at, snapshot wait does not.
+    """
+    from .pumpswap_quotes import (
+        ATA_RENT_EXEMPT_LAMPORTS, PumpSwapVaultIdentityError,
+        fetch_pumpswap_snapshot_and_priority,
+        quote_pumpswap_round_trip,
+        persist_pool_vault_identity, persist_pumpswap_quote,
+    )
+    snapshot_started = time.monotonic()
+    try:
+        snapshot, priority_fee, priority_error = (
+            await fetch_pumpswap_snapshot_and_priority(
+                session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b, hot=hot,
+                timings=stage_ms))
+    except PumpSwapVaultIdentityError as identity_exc:
+        stage_ms["pumpswap"] = int(
+            (time.monotonic() - snapshot_started) * 1000)
+        async with pool.acquire() as conn:
+            await persist_pool_vault_identity(
+                conn, identity_exc.identity)
+        raise
+    stage_ms["pumpswap"] = int(
+        (time.monotonic() - snapshot_started) * 1000)
+    outcome = priority_error or "ok"
+    quote_lamports = int(
+        (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(
+            rounding=ROUND_CEILING
+        )
+    )
+    quote = quote_pumpswap_round_trip(
+        snapshot, quote_lamports,
+        buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE, sell_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
+        buy_priority_fee_raw=priority_fee["priority_fee_lamports"] if priority_fee else None,
+        sell_priority_fee_raw=priority_fee["priority_fee_lamports"] if priority_fee else None,
+        buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+        buy_rent_raw=ATA_RENT_EXEMPT_LAMPORTS, sell_rent_raw=0,
+    )
+    quote = replace(
+        quote,
+        priority_fee_cu_price_micro_lamports=(
+            priority_fee["price_micro_lamports_per_cu"] if priority_fee else None
+        ),
+        priority_fee_compute_unit_limit=(
+            priority_fee["compute_unit_limit"] if priority_fee else 1_400_000
+        ),
+        priority_fee_common_samples=(
+            priority_fee["common_samples"] if priority_fee else 0
+        ),
+        priority_fee_latest_common_slot=(
+            priority_fee["latest_common_slot"] if priority_fee else None
+        ),
+        priority_fee_error=priority_error,
+    )
+    persist_started = time.monotonic()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await persist_pumpswap_quote(conn, snapshot, quote)
+    stage_ms["persist"] = int(
+        (time.monotonic() - persist_started) * 1000)
+    return outcome
+
+
 async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
                              *, hot: bool = False) -> str:
     """Fetch and persist one quorum curve/PumpSwap quote; return outcome code.
@@ -655,6 +747,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     outcome = "ok"
     rpc_priority = "evidence" if hot else "background"
     graduated = False
+    fast_path = False
     started = time.monotonic()
     stage_ms: dict[str, int] = {}
     rpc_a = os.getenv("SOLANA_PROVIDER_A_HTTP", "").strip()
@@ -664,174 +757,147 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     priority_task = None
     epoch_task = None
     try:
-        if hot:
-            # Priority fee in parallel with the pricing batch: the
-            # writable account (curve PDA) is known upfront and the
-            # sample-age bar is judged post-hoc against the batch
-            # slot with the unchanged 20-slot bound. Graduated mints
-            # discard this curve-scoped sample and use the PumpSwap
-            # helper's own parallel read.
-            from .pumpswap_quotes import (
-                PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS,
-                fetch_dual_rpc_priority_fee_quote,
-            )
-            priority_task = asyncio.create_task(
-                fetch_dual_rpc_priority_fee_quote(
-                    session, rpc_a=rpc_a, rpc_b=rpc_b,
-                    bearer_a=bearer_a, bearer_b=bearer_b,
-                    writable_accounts=[derive_bonding_curve(mint)],
-                    reference_slot=None, priority=rpc_priority))
-            # Epoch only when the mint is already known Token-2022
-            # (dual authority observations): starting it blind would
-            # spend a grant on SPL mints that never need it.
-            known_owner = None
-            try:
-                async with pool.acquire() as conn:
-                    known_owner = await conn.fetchval(
-                        """SELECT owner_program
-                           FROM collector_mint_authority_observations
-                           WHERE mint=$1
-                           GROUP BY owner_program
-                           HAVING count(DISTINCT provider_id) >= 2
-                           LIMIT 1""", mint)
-            except Exception:
-                known_owner = None
-            if known_owner == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb":
-                from .pump_fee_evidence import fetch_dual_rpc_epoch
-                epoch_task = asyncio.create_task(fetch_dual_rpc_epoch(
-                    session, rpc_a=rpc_a, rpc_b=rpc_b,
-                    bearer_a=bearer_a, bearer_b=bearer_b,
-                    priority=rpc_priority))
-        batch_started = time.monotonic()
-        state, fee_addresses, account_pairs, sampled_at = (
-            await _fetch_merged_curve_batch(
-                session, mint, priority=rpc_priority))
-        stage_ms["batch"] = int((time.monotonic() - batch_started) * 1000)
-        if state.complete:
+        if hot and await _known_pumpswap_venue(pool, mint):
+            # Known-venue fast path: no curve batch, no curve-scoped
+            # priority/epoch grants; PumpSwap failure is the outcome,
+            # never a fallback that spends more (fail-closed).
             graduated = True
-            if priority_task is not None:
-                priority_task.cancel()
-                priority_task = None
-            if epoch_task is not None:
-                epoch_task.cancel()
-                epoch_task = None
-            from .pumpswap_quotes import (
-                ATA_RENT_EXEMPT_LAMPORTS, PumpSwapVaultIdentityError,
-                fetch_pumpswap_snapshot_and_priority,
-                quote_pumpswap_round_trip,
-                persist_pool_vault_identity, persist_pumpswap_quote,
-            )
-            snapshot_started = time.monotonic()
-            try:
-                snapshot, priority_fee, priority_error = (
-                    await fetch_pumpswap_snapshot_and_priority(
-                        session, mint=state.mint, rpc_a=rpc_a, rpc_b=rpc_b,
-                        bearer_a=bearer_a, bearer_b=bearer_b, hot=hot))
-            except PumpSwapVaultIdentityError as identity_exc:
-                async with pool.acquire() as conn:
-                    await persist_pool_vault_identity(
-                        conn, identity_exc.identity)
-                raise
-            stage_ms["pumpswap"] = int(
-                (time.monotonic() - snapshot_started) * 1000)
-            if priority_error is not None:
-                outcome = priority_error
-            quote_lamports = int(
-                (QUOTE_SIZE_SOL * LAMPORTS_PER_SOL).to_integral_value(
-                    rounding=ROUND_CEILING
-                )
-            )
-            quote = quote_pumpswap_round_trip(
-                snapshot, quote_lamports,
-                buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE, sell_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
-                buy_priority_fee_raw=priority_fee["priority_fee_lamports"] if priority_fee else None,
-                sell_priority_fee_raw=priority_fee["priority_fee_lamports"] if priority_fee else None,
-                buy_jito_tip_raw=0, sell_jito_tip_raw=0,
-                buy_rent_raw=ATA_RENT_EXEMPT_LAMPORTS, sell_rent_raw=0,
-            )
-            quote = replace(
-                quote,
-                priority_fee_cu_price_micro_lamports=(
-                    priority_fee["price_micro_lamports_per_cu"] if priority_fee else None
-                ),
-                priority_fee_compute_unit_limit=(
-                    priority_fee["compute_unit_limit"] if priority_fee else 1_400_000
-                ),
-                priority_fee_common_samples=(
-                    priority_fee["common_samples"] if priority_fee else 0
-                ),
-                priority_fee_latest_common_slot=(
-                    priority_fee["latest_common_slot"] if priority_fee else None
-                ),
-                priority_fee_error=priority_error,
-            )
-            async with pool.acquire() as conn:
-                async with conn.transaction():
-                    await persist_pumpswap_quote(conn, snapshot, quote)
+            fast_path = True
+            outcome = await _observe_pumpswap_mint(
+                pool, session, mint, hot=hot,
+                rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b,
+                stage_ms=stage_ms)
         else:
-            from .pump_fee_quote_integration import (
-                build_fee_schedule_from_pairs,
-            )
-            fee_evidence = None
-            fee_error = None
-            try:
-                fee_evidence = await build_fee_schedule_from_pairs(
-                    session, curve_state=state, addresses=fee_addresses,
-                    account_pairs=account_pairs, rpc_a=rpc_a, rpc_b=rpc_b,
-                    bearer_a=bearer_a, bearer_b=bearer_b,
-                    priority=rpc_priority, epoch_task=epoch_task)
-                epoch_task = None
-            except Exception as fee_exc:
-                fee_error = _safe_fee_error_code(fee_exc)
-                outcome = fee_error
-                LOG.warning(
-                    "pump_fee_schedule_unavailable mint=%s reason=%s",
-                    mint[:10], fee_error,
+            if hot:
+                # Priority fee in parallel with the pricing batch: the
+                # writable account (curve PDA) is known upfront and the
+                # sample-age bar is judged post-hoc against the batch
+                # slot with the unchanged 20-slot bound. Graduated mints
+                # discard this curve-scoped sample and use the PumpSwap
+                # helper's own parallel read.
+                from .pumpswap_quotes import (
+                    PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS,
+                    fetch_dual_rpc_priority_fee_quote,
                 )
-            priority_fee = None
-            priority_error = None
-            if fee_evidence is None:
-                priority_error = (
-                    "priority_fee_skipped_fee_evidence_unavailable"
-                )
+                priority_task = asyncio.create_task(
+                    fetch_dual_rpc_priority_fee_quote(
+                        session, rpc_a=rpc_a, rpc_b=rpc_b,
+                        bearer_a=bearer_a, bearer_b=bearer_b,
+                        writable_accounts=[derive_bonding_curve(mint)],
+                        reference_slot=None, priority=rpc_priority))
+                # Epoch only when the mint is already known Token-2022
+                # (dual authority observations): starting it blind would
+                # spend a grant on SPL mints that never need it.
+                known_owner = None
+                try:
+                    async with pool.acquire() as conn:
+                        known_owner = await conn.fetchval(
+                            """SELECT owner_program
+                               FROM collector_mint_authority_observations
+                               WHERE mint=$1
+                               GROUP BY owner_program
+                               HAVING count(DISTINCT provider_id) >= 2
+                               LIMIT 1""", mint)
+                except Exception:
+                    known_owner = None
+                if known_owner == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb":
+                    from .pump_fee_evidence import fetch_dual_rpc_epoch
+                    epoch_task = asyncio.create_task(fetch_dual_rpc_epoch(
+                        session, rpc_a=rpc_a, rpc_b=rpc_b,
+                        bearer_a=bearer_a, bearer_b=bearer_b,
+                        priority=rpc_priority))
+            batch_started = time.monotonic()
+            state, fee_addresses, account_pairs, sampled_at = (
+                await _fetch_merged_curve_batch(
+                    session, mint, priority=rpc_priority))
+            stage_ms["batch"] = int((time.monotonic() - batch_started) * 1000)
+            if state.complete:
+                graduated = True
                 if priority_task is not None:
                     priority_task.cancel()
                     priority_task = None
-            elif priority_task is not None:
+                if epoch_task is not None:
+                    epoch_task.cancel()
+                    epoch_task = None
+                outcome = await _observe_pumpswap_mint(
+                    pool, session, state.mint, hot=hot,
+                    rpc_a=rpc_a, rpc_b=rpc_b,
+                    bearer_a=bearer_a, bearer_b=bearer_b,
+                    stage_ms=stage_ms)
+            else:
+                from .pump_fee_quote_integration import (
+                    build_fee_schedule_from_pairs,
+                )
+                fee_evidence = None
+                fee_error = None
                 try:
-                    priority_fee = await priority_task
-                    if (priority_fee["latest_common_slot"] < state.slot
-                            - PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS):
-                        priority_fee = None
-                        priority_error = "priority_fee_samples_stale"
-                        outcome = priority_error
-                except Exception as priority_exc:
-                    priority_error = _safe_fee_error_code(priority_exc)
-                    outcome = priority_error
-                priority_task = None
-            elif fee_evidence is not None:
-                try:
-                    from .pumpswap_quotes import (
-                        fetch_dual_rpc_priority_fee_quote)
-                    priority_fee = await fetch_dual_rpc_priority_fee_quote(
-                        session, rpc_a=rpc_a, rpc_b=rpc_b,
+                    fee_evidence = await build_fee_schedule_from_pairs(
+                        session, curve_state=state, addresses=fee_addresses,
+                        account_pairs=account_pairs, rpc_a=rpc_a, rpc_b=rpc_b,
                         bearer_a=bearer_a, bearer_b=bearer_b,
-                        writable_accounts=[state.address],
-                        reference_slot=state.slot, priority=rpc_priority,
+                        priority=rpc_priority, epoch_task=epoch_task)
+                    epoch_task = None
+                except Exception as fee_exc:
+                    fee_error = _safe_fee_error_code(fee_exc)
+                    outcome = fee_error
+                    LOG.warning(
+                        "pump_fee_schedule_unavailable mint=%s reason=%s",
+                        mint[:10], fee_error,
                     )
-                except Exception as priority_exc:
-                    priority_error = _safe_fee_error_code(priority_exc)
-                    outcome = priority_error
-            await persist_quote(
-                pool, state, QUOTE_SIZE_SOL, fee_evidence,
-                fee_evidence_error=fee_error,
-                priority_fee_lamports=(
-                    priority_fee["priority_fee_lamports"] if priority_fee else None
-                ),
-                priority_fee_provenance=priority_fee,
-                priority_fee_error=priority_error,
-                sampled_at=sampled_at,
-            )
+                priority_fee = None
+                priority_error = None
+                if fee_evidence is None:
+                    priority_error = (
+                        "priority_fee_skipped_fee_evidence_unavailable"
+                    )
+                    if priority_task is not None:
+                        priority_task.cancel()
+                        priority_task = None
+                elif priority_task is not None:
+                    priority_wait_started = time.monotonic()
+                    try:
+                        priority_fee = await priority_task
+                        if (priority_fee["latest_common_slot"] < state.slot
+                                - PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS):
+                            priority_fee = None
+                            priority_error = "priority_fee_samples_stale"
+                            outcome = priority_error
+                    except Exception as priority_exc:
+                        priority_error = _safe_fee_error_code(priority_exc)
+                        outcome = priority_error
+                    stage_ms["priority_wait"] = int(
+                        (time.monotonic() - priority_wait_started) * 1000)
+                    priority_task = None
+                elif fee_evidence is not None:
+                    try:
+                        from .pumpswap_quotes import (
+                            fetch_dual_rpc_priority_fee_quote)
+                        priority_fee = await fetch_dual_rpc_priority_fee_quote(
+                            session, rpc_a=rpc_a, rpc_b=rpc_b,
+                            bearer_a=bearer_a, bearer_b=bearer_b,
+                            writable_accounts=[state.address],
+                            reference_slot=state.slot, priority=rpc_priority,
+                        )
+                    except Exception as priority_exc:
+                        priority_error = _safe_fee_error_code(priority_exc)
+                        outcome = priority_error
+                if "priority_wait_started" in locals():
+                    stage_ms.setdefault("priority_wait", int(
+                        (time.monotonic() - priority_wait_started) * 1000))
+                persist_started = time.monotonic()
+                await persist_quote(
+                    pool, state, QUOTE_SIZE_SOL, fee_evidence,
+                    fee_evidence_error=fee_error,
+                    priority_fee_lamports=(
+                        priority_fee["priority_fee_lamports"] if priority_fee else None
+                    ),
+                    priority_fee_provenance=priority_fee,
+                    priority_fee_error=priority_error,
+                    sampled_at=sampled_at,
+                )
+                stage_ms["persist"] = int(
+                    (time.monotonic() - persist_started) * 1000)
     except asyncio.CancelledError:
         if priority_task is not None:
             priority_task.cancel()
@@ -849,11 +915,14 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
             mint[:10], outcome,
         )
     LOG.info(
-        "quote_fetch mint=%s hot=%s graduated=%s outcome=%s total_ms=%d "
-        "batch_ms=%s pumpswap_ms=%s",
-        mint[:10], hot, graduated, outcome,
+        "quote_fetch mint=%s hot=%s graduated=%s fast_path=%s outcome=%s "
+        "total_ms=%d batch_ms=%s pumpswap_ms=%s snapshot_ms=%s "
+        "priority_wait_ms=%s persist_ms=%s",
+        mint[:10], hot, graduated, fast_path, outcome,
         int((time.monotonic() - started) * 1000),
-        stage_ms.get("batch"), stage_ms.get("pumpswap"))
+        stage_ms.get("batch"), stage_ms.get("pumpswap"),
+        stage_ms.get("snapshot"), stage_ms.get("priority_wait"),
+        stage_ms.get("persist"))
     if graduated:
         try:
             from .pumpswap_quotes import record_pumpswap_quote_poll_result

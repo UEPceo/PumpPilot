@@ -94,21 +94,21 @@ class DecisionThrottleTest(unittest.TestCase):
     def tearDown(self):
         api._curve_decision_quote_last_success.clear()
 
-    def test_usable_serve_throttles_90s_stale_serve_retries_30s(self):
+    def test_usable_serve_throttles_90s_stale_serve_retries_5s(self):
         api._arm_decision_quote_throttle("mint-usable", 1_200)
         _, window = api._curve_decision_quote_last_success["mint-usable"]
         self.assertEqual(window, 90.0)
         api._arm_decision_quote_throttle("mint-stale", 2_400)
         _, window = api._curve_decision_quote_last_success["mint-stale"]
-        self.assertEqual(window, 30.0)
+        self.assertEqual(window, 5.0)
         self.assertIsNotNone(
             api._decision_quote_throttle_age("mint-stale", 10**9)
             if False else api._decision_quote_throttle_age(
                 "mint-stale",
-                api._curve_decision_quote_last_success["mint-stale"][0] + 5))
+                api._curve_decision_quote_last_success["mint-stale"][0] + 2))
         self.assertIsNone(api._decision_quote_throttle_age(
             "mint-stale",
-            api._curve_decision_quote_last_success["mint-stale"][0] + 31))
+            api._curve_decision_quote_last_success["mint-stale"][0] + 6))
 
 
 class CensusQueueTest(unittest.TestCase):
@@ -122,12 +122,139 @@ class CensusQueueTest(unittest.TestCase):
 
 class RouterOrganicTierTest(unittest.TestCase):
     def test_organic_tier_before_stickiness(self):
+        self.assertIn("organic_buyers_30s >= 8", HOT_ROUTER_SQL)
         self.assertIn("organic_buyers_30s >= 3", HOT_ROUTER_SQL)
         self.assertIn("organic_buyers_30s <= 2", HOT_ROUTER_SQL)
+        self.assertIn("buys_m5 >= 120", HOT_ROUTER_SQL)
+        self.assertIn("collector_event_balance_deltas", HOT_ROUTER_SQL)
+        self.assertIn("direction_consistent=TRUE", HOT_ROUTER_SQL)
         self.assertLess(
-            HOT_ROUTER_SQL.index("organic_buyers_30s >= 3"),
-            HOT_ROUTER_SQL.index("lease_tier ASC,\n                      -- Proven activity"))
+            HOT_ROUTER_SQL.index("organic_buyers_30s >= 8"),
+            HOT_ROUTER_SQL.index("reachability_tier ASC"))
+
+
+class HotActivityConcentrationTest(unittest.TestCase):
+    def test_primary_mint_continuous_within_ceiling(self):
+        from collector import worker
+        from collector.rpc_rate_limit import HOT_ACTIVITY_CAP_PER_MINUTE
+        self.assertEqual(worker.HOT_ACTIVITY_POLL_SECONDS, 15)
+        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 6)
+        self.assertEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 24)
+        self.assertEqual(
+            worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE * 60
+            // worker.HOT_ACTIVITY_POLL_SECONDS,
+            HOT_ACTIVITY_CAP_PER_MINUTE)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class KnownVenueFastPathTest(unittest.TestCase):
+    def _run_observe(self, *, known, helper_side_effect=None):
+        from collector import pumpfun_curve_quotes as curve
+        from collector import pumpswap_quotes
+        mint = "So11111111111111111111111111111111111111112"
+        with patch.dict("os.environ", {
+                "SOLANA_PROVIDER_A_HTTP": "https://a.example",
+                "SOLANA_PROVIDER_B_HTTP": "https://b.example"}), \
+             patch.object(curve, "_known_pumpswap_venue",
+                          new=AsyncMock(return_value=known)), \
+             patch.object(curve, "_observe_pumpswap_mint",
+                          new=AsyncMock(
+                              side_effect=helper_side_effect,
+                              return_value="ok")) as helper, \
+             patch.object(curve, "_fetch_merged_curve_batch",
+                          new=AsyncMock(side_effect=RuntimeError(
+                              "curve_batch_must_not_run"))) as batch, \
+             patch.object(pumpswap_quotes,
+                          "record_pumpswap_quote_poll_result",
+                          new=AsyncMock(return_value=None)):
+            outcome = asyncio.run(curve.observe_curve_mint(
+                object(), object(), mint, hot=True))
+        return outcome, helper, batch
+
+    def test_known_pumpswap_skips_curve_batch(self):
+        outcome, helper, batch = self._run_observe(known=True)
+        self.assertEqual(outcome, "ok")
+        helper.assert_awaited_once()
+        batch.assert_not_awaited()
+
+    def test_unknown_venue_keeps_curve_discovery_path(self):
+        outcome, helper, batch = self._run_observe(known=False)
+        self.assertEqual(outcome, "curve_batch_must_not_run")
+        helper.assert_not_awaited()
+        batch.assert_awaited_once()
+
+    def test_fast_path_failure_never_falls_back_to_curve(self):
+        outcome, helper, batch = self._run_observe(
+            known=True,
+            helper_side_effect=RuntimeError("pumpswap_snapshot_failed"))
+        self.assertEqual(outcome, "pumpswap_snapshot_failed")
+        helper.assert_awaited_once()
+        batch.assert_not_awaited()
+
+
+class PriorityBeforeSnapshotSchedulerTest(unittest.TestCase):
+    def test_priority_fee_evidence_before_snapshot_but_aged_first(self):
+        import time as time_module
+        from collector.rpc_rate_limit import (
+            ProviderRateState, _SlotWaiter, _choose_waiter)
+        loop = asyncio.new_event_loop()
+        try:
+            now = time_module.monotonic()
+            state = ProviderRateState(asyncio.Lock())
+            state.other_grants_since_evidence = 2
+            snapshot = _SlotWaiter(
+                "evidence", "pump_fee_evidence", now - 1,
+                loop.create_future())
+            priority = _SlotWaiter(
+                "evidence", "priority_fee", now,
+                loop.create_future())
+            state.waiters.extend([snapshot, priority])
+            self.assertIs(_choose_waiter(state, now), priority)
+            snapshot.requested_at = now - 7
+            self.assertIs(_choose_waiter(state, now), snapshot)
+            snapshot.future.cancel()
+            priority.future.cancel()
+        finally:
+            loop.close()
+
+
+class DiscoveryPreselectionTest(unittest.TestCase):
+    def test_aggregates_only_for_selected_universe(self):
+        from pathlib import Path
+        source = (Path(__file__).resolve().parents[1]
+                  / "candidate_discovery.py").read_text()
+        self.assertLess(source.index("selected AS MATERIALIZED"),
+                        source.index("flow AS ("))
+        self.assertEqual(source.count("FROM selected r"), 4)
+
+
+class PumpSwapStageTimingsTest(unittest.TestCase):
+    def test_snapshot_and_priority_wait_timings_recorded(self):
+        from types import SimpleNamespace
+        from collector import pumpswap_quotes as pumpswap
+        snapshot = SimpleNamespace(
+            pool_address="pool",
+            pool=SimpleNamespace(base_vault="base", quote_vault="quote"),
+            provider_a_slot=100, provider_b_slot=100)
+        timings = {}
+        with patch.object(
+                pumpswap, "fetch_pumpswap_snapshot",
+                new=AsyncMock(return_value=snapshot)), \
+             patch.object(
+                pumpswap, "fetch_dual_rpc_priority_fee_quote",
+                new=AsyncMock(return_value={
+                    "latest_common_slot": 100,
+                    "priority_fee_lamports": 1})):
+            result, priority, error = asyncio.run(
+                pumpswap.fetch_pumpswap_snapshot_and_priority(
+                    object(), mint="mint", rpc_a="https://a.example",
+                    rpc_b="https://b.example", hot=False,
+                    timings=timings))
+        self.assertIs(result, snapshot)
+        self.assertIsNotNone(priority)
+        self.assertIsNone(error)
+        self.assertIn("snapshot", timings)
+        self.assertIn("priority_wait", timings)
