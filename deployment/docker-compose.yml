@@ -95,6 +95,8 @@ services:
     # (2026-12-19, migration 119). pull_policy=build forces a build
     # on every compose run/up of this service.
     pull_policy: build
+    # Shared tag with api/collector: any build updates all three.
+    image: pumppilot-collector:latest
     mem_limit: 512m
     memswap_limit: 512m
     oom_score_adj: 0
@@ -121,6 +123,7 @@ services:
     build:
       context: ..
       dockerfile: collector/Dockerfile
+    image: pumppilot-collector:latest
     command: ["python", "-m", "collector.api"]
     restart: unless-stopped
     logging: *default-logging
