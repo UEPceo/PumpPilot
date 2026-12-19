@@ -300,7 +300,7 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(conn.calls), 3)
         for sql, args in conn.calls:
             self.assertIn("LIMIT $3", sql)
-            self.assertEqual(args[-1], 100_001)
+            self.assertEqual(args[-1], 1_001)
 
     async def test_backlog_probe_sums_per_status_under_global_cap(self):
         # 2026-12-16 VPS: the ANY(...) probe shape scanned the received-at
