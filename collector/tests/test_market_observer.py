@@ -204,3 +204,29 @@ class MarketObserverWatchConstraintTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(inserts), 2)
         for query in inserts:
             self.assertIn("'Watch',$4,FALSE,0,7", query)
+
+
+class IndexPredicateAndDecouplingTests(unittest.TestCase):
+    def test_preselection_dedup_repeats_partial_index_predicate(self):
+        # Migration 119 partial index is unusable unless the query
+        # repeats evidence ? 'bootstrap_snapshot_id' verbatim.
+        import inspect
+        from collector import market_observer
+        source = inspect.getsource(market_observer.persist_preselection_observations)
+        self.assertIn("o.evidence ? 'bootstrap_snapshot_id'", source)
+
+    def test_snapshot_loop_does_not_run_shadow_or_preselection_inline(self):
+        import inspect
+        from collector import market_observer
+        source = inspect.getsource(market_observer.run_with_pool)
+        self.assertIn("_preselection_loop", source)
+        self.assertIn("_shadow_label_loop", source)
+        self.assertNotIn("label_matured_observations(pool)", source)
+        self.assertNotIn("persist_preselection_observations(pool)", source)
+
+    def test_quality_index_migration_registered(self):
+        from collector.migrate import CONCURRENT_INDEX_MIGRATIONS
+        self.assertEqual(
+            CONCURRENT_INDEX_MIGRATIONS.get("121_shadow_quality_window_index.sql"),
+            "idx_shadow_outcomes_quality_window",
+        )

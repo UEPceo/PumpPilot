@@ -104,6 +104,7 @@ class DeploymentEntrypointTests(unittest.TestCase):
         self.assertIn("COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS", compose)
         self.assertIn('command: ["python", "-m", "collector.api"]', compose)
         self.assertIn("start_period: 60s", compose)
+        self.assertIn("pull_policy: build", compose)
         script = (root / "deployment" / "apply_vps_update.sh").read_text(encoding="utf-8")
         self.assertIn("057_mint_extension_controls.sql", script)
         self.assertIn("058_raw_notification_received_at_index.sql", script)
