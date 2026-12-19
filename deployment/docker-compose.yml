@@ -8,8 +8,11 @@ x-logging: &default-logging
 
 services:
   postgres:
-    mem_limit: 3g
-    memswap_limit: 3g
+    # 4g, not 3g: shared_buffers=2GB is shmem charged to the memcg,
+    # so 3g left <1g for backends/work_mem/maintenance and the kernel
+    # OOM-killed a backend on 2026-12-19, forcing a 190 s redo.
+    mem_limit: 4g
+    memswap_limit: 4g
     oom_score_adj: -500
     init: true
     image: postgres:16
