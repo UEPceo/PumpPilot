@@ -60,8 +60,8 @@ supervisor waits with `asyncio.wait(..., return_when=FIRST_COMPLETED)`:
   (stop intake, drain the decode queue, cancel the rest within
   `COLLECTOR_SHUTDOWN_GRACE_SECONDS`) instead of terminating the process
   mid-flight. A second SIGTERM is ignored so a drain in progress is not
-  interrupted. Both Compose files set `stop_grace_period: 200s` on the
-  collector service — above the 180 s default grace plus the pool close —
+  interrupted. Both Compose files set `stop_grace_period: 45s` on the
+  collector service — above the 25 s default grace plus the pool close —
   or Docker would SIGKILL the worker after its 10 s default before the
   drain finishes. This closes audit gap P2-10.
 

@@ -113,7 +113,11 @@ DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS = (
 DECODE_QUEUE_FRESH_PER_OLDEST = _DECODE_THROUGHPUT.decode_queue_fresh_per_oldest
 HTTP_TIMEOUT_SECONDS = float(os.getenv("COLLECTOR_HTTP_TIMEOUT_SECONDS", "8"))
 COLLECTOR_RUN_SECONDS = int(os.getenv("COLLECTOR_RUN_SECONDS", "0"))
-SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "180"))
+# 2026-12-19: 180 s drain meant every deploy left ~3 min without a
+# collector (background loops kept the saturated queue from draining).
+# Queued rows are already persisted as pending and recovered by the
+# retry loop, so a short drain loses nothing.
+SHUTDOWN_GRACE_SECONDS = float(os.getenv("COLLECTOR_SHUTDOWN_GRACE_SECONDS", "25"))
 # Backoff before the background-task supervisor recreates a task that failed.
 BACKGROUND_TASK_RESTART_DELAY_SECONDS = float(
     os.getenv("COLLECTOR_TASK_RESTART_DELAY_SECONDS", "5")
@@ -1664,9 +1668,16 @@ COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
 # General pending claim (phase 2): unchanged gates and max-age, but no
 # slot-only coverage EXISTS competing with unrelated rows; coverage
 # pairs have their own pair-exact phase above.
-PENDING_RETRY_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-   FROM collector_raw_notifications r
-   WHERE r.provider_id=ANY($2::text[])
+# Two-phase claim (2026-12-19): the priority CASE with three EXISTS ran
+# over every row in the 900 s window (~25k rows scattered in an 18 GB
+# heap) and timed out at the 10 s pool limit every cycle, so the general
+# phase claimed nothing. Prefilter the newest 400 eligible rows first
+# (received_at index), then rank only those; same gates, same order.
+PENDING_RETRY_CLAIM_SQL = f"""WITH eligible AS MATERIALIZED (
+     SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at,
+            r.program_id,r.decode_status,r.last_decode_attempt_at
+     FROM collector_raw_notifications r
+     WHERE r.provider_id=ANY($2::text[])
      AND (
        r.decode_status IN ('pending','transaction_unavailable')
        OR (
@@ -1684,6 +1695,11 @@ PENDING_RETRY_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
             secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
           )
      )
+     ORDER BY r.received_at DESC, r.id DESC
+     LIMIT 400
+   )
+   SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+   FROM eligible r
    -- Hot-targeted activity producer inside the existing decode
    -- share (2026-12-18): a pending row whose sibling provider
    -- already decoded a bought/sold event for a hot mint needs one
@@ -1730,7 +1746,7 @@ PENDING_RETRY_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
              THEN 2 ELSE 3 END,
             r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
             r.received_at DESC, r.id
-   LIMIT $1 FOR UPDATE SKIP LOCKED"""
+   LIMIT $1"""
 
 
 async def _claim_pending_rows(conn, rows, claimed: list) -> None:
@@ -4054,11 +4070,19 @@ async def main() -> None:
             for task in consumer_tasks:
                 task.cancel()
             await asyncio.gather(*consumer_tasks, return_exceptions=True)
-            await drain_decode_queue(decode_queue, SHUTDOWN_GRACE_SECONDS)
+            # Cancel background loops before draining: they compete for
+            # the same pool and kept the queue from ever draining.
+            decode_tasks = [
+                task for task, (name, _factory) in zip(tasks, entries)
+                if name.startswith("decode-worker-")
+            ]
             for task in tasks:
-                if task not in consumer_tasks:
+                if task not in consumer_tasks and task not in decode_tasks:
                     task.cancel()
-            done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_GRACE_SECONDS)
+            await drain_decode_queue(decode_queue, SHUTDOWN_GRACE_SECONDS)
+            for task in decode_tasks:
+                task.cancel()
+            done, pending = await asyncio.wait(tasks, timeout=10)
             if pending:
                 LOG.error("collector shutdown grace expired pending_tasks=%s; cancelling again",
                           len(pending))

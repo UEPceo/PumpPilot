@@ -131,7 +131,7 @@ class ShadowLabelerQueryTests(unittest.IsolatedAsyncioTestCase):
         pool = Pool()
         self.assertEqual(await label_matured_observations(pool, limit=17), 0)
         query = pool.conn.query
-        self.assertIn("WITH candidates AS MATERIALIZED", query)
+        self.assertIn("WITH recent AS MATERIALIZED", query)
         self.assertIn("LEFT JOIN LATERAL", query)
         self.assertIn("hashtextextended", query)
         self.assertIn("LIMIT $3", query)
@@ -171,7 +171,7 @@ class ShadowOhlcvLabelerQueryTests(unittest.IsolatedAsyncioTestCase):
         query = pool.conn.query
         self.assertIn("collector_ohlcv_candles", query)
         self.assertIn("timeframe_seconds=60", query)
-        self.assertIn("WITH candidates AS MATERIALIZED", query)
+        self.assertIn("WITH recent AS MATERIALIZED", query)
         self.assertIn("LEFT JOIN LATERAL", query)
         self.assertIn("hashtextextended", query)
         self.assertIn("LIMIT $3", query)

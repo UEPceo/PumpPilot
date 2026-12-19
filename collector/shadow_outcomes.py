@@ -128,12 +128,25 @@ async def label_matured_observations(pool, *, limit: int = 50) -> int:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984210)
             observations = await conn.fetch(
-                """WITH candidates AS MATERIALIZED (
+                """WITH recent AS MATERIALIZED (
+                     -- Bounded newest-first scan (2026-12-19): the previous
+                     -- shape hash-sorted ~1M rows over 3 days and was
+                     -- cancelled at the 10 s pool timeout every cycle,
+                     -- burning cores and producing zero labels. The
+                     -- observed_at_ms index serves this window; evidence
+                     -- (TOAST) is only fetched for the selected batch.
                      SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
-                            o.evidence,o.observed_at_ms
+                            o.observed_at_ms
                      FROM paper_strategy_observations o
                      WHERE o.observed_at_ms >= $1::bigint - 259200000
-                       AND EXISTS (
+                       AND o.observed_at_ms <= $1::bigint - 420000
+                     ORDER BY o.observed_at_ms DESC
+                     LIMIT 5000
+                   ), candidates AS MATERIALIZED (
+                     SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
+                            o.observed_at_ms
+                     FROM recent o
+                     WHERE EXISTS (
                        SELECT 1
                        FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
                        WHERE o.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
@@ -151,7 +164,7 @@ async def label_matured_observations(pool, *, limit: int = 50) -> int:
                      ), o.observed_at_ms ASC
                      LIMIT $3
                    )
-                   SELECT c.*,
+                   SELECT c.*, o2.evidence,
                           ARRAY(
                             SELECT h.seconds
                             FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
@@ -168,6 +181,9 @@ async def label_matured_observations(pool, *, limit: int = 50) -> int:
                           e.pair_address,
                           e.observed_at AS entry_at
                    FROM candidates c
+                   JOIN paper_strategy_observations o2
+                     ON o2.account_id=c.account_id
+                    AND o2.observation_id=c.observation_id
                    LEFT JOIN LATERAL (
                      SELECT snapshot_id,pair_address,observed_at
                      FROM collector_market_snapshots s
@@ -318,12 +334,25 @@ async def label_matured_ohlcv_observations(pool, *, limit: int = 50) -> int:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984210)
             observations = await conn.fetch(
-                """WITH candidates AS MATERIALIZED (
+                """WITH recent AS MATERIALIZED (
+                     -- Bounded newest-first scan (2026-12-19): the previous
+                     -- shape hash-sorted ~1M rows over 3 days and was
+                     -- cancelled at the 10 s pool timeout every cycle,
+                     -- burning cores and producing zero labels. The
+                     -- observed_at_ms index serves this window; evidence
+                     -- (TOAST) is only fetched for the selected batch.
                      SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
-                            o.evidence,o.observed_at_ms
+                            o.observed_at_ms
                      FROM paper_strategy_observations o
                      WHERE o.observed_at_ms >= $1::bigint - 259200000
-                       AND EXISTS (
+                       AND o.observed_at_ms <= $1::bigint - 420000
+                     ORDER BY o.observed_at_ms DESC
+                     LIMIT 5000
+                   ), candidates AS MATERIALIZED (
+                     SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
+                            o.observed_at_ms
+                     FROM recent o
+                     WHERE EXISTS (
                        SELECT 1
                        FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
                        WHERE o.observed_at_ms <= $1-(h.seconds+120)::bigint*1000
@@ -339,7 +368,7 @@ async def label_matured_ohlcv_observations(pool, *, limit: int = 50) -> int:
                      ), o.observed_at_ms ASC
                      LIMIT $3
                    )
-                   SELECT c.*,
+                   SELECT c.*, o2.evidence,
                           ARRAY(
                             SELECT h.seconds
                             FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
@@ -355,6 +384,9 @@ async def label_matured_ohlcv_observations(pool, *, limit: int = 50) -> int:
                           e.pair_address,
                           e.candle_opened_at AS entry_at
                    FROM candidates c
+                   JOIN paper_strategy_observations o2
+                     ON o2.account_id=c.account_id
+                    AND o2.observation_id=c.observation_id
                    LEFT JOIN LATERAL (
                      SELECT pair_address,candle_opened_at
                      FROM collector_ohlcv_candles candle
