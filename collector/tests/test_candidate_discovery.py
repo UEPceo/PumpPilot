@@ -441,6 +441,20 @@ class HotSetRouterTests(unittest.TestCase):
             for line in logs.output
         ))
 
+    def test_router_maintenance_decoupled_from_discovery_fetch(self):
+        import inspect
+        from collector.candidate_discovery import discovery_loop, hot_router_maintenance
+        self.assertIn("maintenance_loop", inspect.getsource(discovery_loop))
+        self.assertIn("route_hot_candidates", inspect.getsource(hot_router_maintenance))
+
+    def test_flow_driven_by_recent_events_and_graph_evidence_boolean(self):
+        import inspect
+        from collector.candidate_discovery import discover_candidates
+        source = inspect.getsource(discover_candidates)
+        self.assertIn("recent_flow_events AS MATERIALIZED", source)
+        self.assertIn("CASE WHEN EXISTS", source)
+        self.assertNotIn("COUNT(DISTINCT e.id) AS evidence_count", source)
+
     def test_hot_lease_migration_adds_column_idempotently(self):
         from pathlib import Path
         migration = (

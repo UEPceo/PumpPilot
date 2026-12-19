@@ -1000,8 +1000,15 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                 async def observe(mint: str, is_hot: bool) -> None:
                     async with semaphore:
                         observe_started = time.monotonic()
-                        outcome = await observe_curve_mint(
-                            pool, session, mint, hot=is_hot)
+                        try:
+                            outcome = await asyncio.wait_for(
+                                observe_curve_mint(pool, session, mint, hot=is_hot),
+                                timeout=45 if is_hot else 60)
+                        except asyncio.TimeoutError:
+                            # Head-of-line guard: one slow non-hot fetch
+                            # (214 s in production) must not hold the
+                            # batch past the hot freshness window.
+                            outcome = "observe_timeout"
                         await record_quote_poll_result(
                             pool, mint, outcome, hot=is_hot)
                         from .acceptance import record_acceptance_event

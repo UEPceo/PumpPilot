@@ -322,7 +322,8 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                        LIMIT 1
                      ) s ON TRUE
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
-                       AND q.last_seen_at>=now()-interval '2 hours'
+                       AND (q.last_seen_at>=now()-interval '2 hours'
+                            OR q.candidate_state='awaiting_engine_input')
                      GROUP BY q.mint,s.pair_address,q.candidate_state
                      UNION ALL
                      -- Newly decoded launches/swaps are queued for market history

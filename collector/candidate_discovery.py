@@ -759,6 +759,15 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                           last_seen DESC,mint ASC
                  LIMIT $3
                ),
+               recent_flow_events AS MATERIALIZED (
+                 SELECT e.mint,e.signature,e.event_index,e.program_id,
+                        e.actor_wallet,e.relation,e.slot
+                 FROM selected r
+                 JOIN collector_decoded_events e ON e.mint=r.mint
+                 WHERE e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at) >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+               ),
                flow AS (
                  -- Buyer/seller counts from dual-provider decoded
                  -- events with direction-consistent token deltas
@@ -774,8 +783,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         count(DISTINCT (e.signature,e.event_index,e.program_id)) AS event_count,
                         count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='bought') AS buyers,
                         count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='sold') AS sellers
-                 FROM selected r
-                 JOIN collector_decoded_events e ON e.mint=r.mint
+                 FROM recent_flow_events e
                  JOIN collector_event_balance_deltas d
                    ON d.signature=e.signature AND d.event_index=e.event_index
                   AND d.program_id=e.program_id AND d.mint=e.mint
@@ -783,10 +791,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                   AND d.direction_consistent=TRUE
                   AND ((e.relation='bought' AND d.token_delta_raw>0)
                        OR (e.relation='sold' AND d.token_delta_raw<0))
-                 WHERE e.relation IN ('bought','sold')
-                   AND COALESCE(e.observed_at,e.received_at) >= now()-interval '5 minutes'
-                   AND COALESCE(e.observed_at,e.received_at) <= now()
-                   AND (SELECT count(DISTINCT s.provider_id)
+                 WHERE (SELECT count(DISTINCT s.provider_id)
                         FROM collector_decoded_event_sources s
                         WHERE s.signature=e.signature AND s.event_index=e.event_index
                           AND s.program_id=e.program_id
@@ -811,7 +816,20 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         COALESCE(SUM(g.event_count),0) AS event_count,
                         COUNT(DISTINCT g.relation) AS relation_types,
                         MAX(g.last_seen_at) AS latest_event_at,
-                        COUNT(DISTINCT e.id) AS evidence_count
+                        CASE WHEN EXISTS (
+                          SELECT 1 FROM wallet_graph_evidence e
+                          JOIN wallet_graph_edges ge ON ge.id=e.edge_id
+                           AND (ge.from_entity_id=r.mint OR ge.to_entity_id=r.mint)
+                          JOIN collector_decoded_events de
+                            ON de.signature=e.signature AND de.event_index=e.event_index
+                          JOIN collector_decoded_event_sources s
+                            ON s.signature=de.signature AND s.event_index=de.event_index
+                           AND s.program_id=de.program_id AND s.provider_id=ANY($4::text[])
+                           AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                           AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                          GROUP BY de.program_id
+                          HAVING COUNT(DISTINCT s.provider_id)=2
+                        ) THEN 1 ELSE 0 END AS evidence_count
                  FROM selected r
                  -- Indexed branches instead of an OR join over the
                  -- whole edge table (discovery still timed out
@@ -830,19 +848,6 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                    JOIN wallet_graph_edges g ON g.to_entity_id=r2.mint
                     AND g.from_entity_id<>r2.mint
                  ) g ON g.mint=r.mint
-                 LEFT JOIN wallet_graph_evidence e ON e.edge_id=g.id
-                   AND EXISTS (
-                        SELECT 1
-                        FROM collector_decoded_events de
-                        JOIN collector_decoded_event_sources s
-                          ON s.signature=de.signature AND s.event_index=de.event_index
-                         AND s.program_id=de.program_id AND s.provider_id=ANY($4::text[])
-                         AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
-                         AND s.relation=de.relation AND s.instruction_name=de.instruction_name
-                        WHERE de.signature=e.signature AND de.event_index=e.event_index
-                        GROUP BY de.program_id
-                        HAVING COUNT(DISTINCT s.provider_id)=2
-                   )
                  GROUP BY r.mint
                )
                SELECT r.mint,r.last_seen,r.last_slot,
@@ -1039,16 +1044,46 @@ def emit_candidate_wakeup(count: int, *, environ=None, socket_factory=None) -> b
         return False
 
 
+async def hot_router_maintenance(pool) -> None:
+    """Expire + route independently of the heavy discovery fetch.
+
+    Production 2026-12-19: discovery timed out every cycle under DB
+    load and, because expire/route lived at the end of its
+    transaction, the hot lease never rotated for >2 h. Maintenance
+    is cheap (router ~52 ms) and must run even when discovery fails.
+    """
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await expire_stale_candidates(conn)
+            await route_hot_candidates(conn)
+
+
 async def discovery_loop(pool) -> None:
-    while True:
-        try:
-            count = await discover_candidates(pool)
-            if count:
-                LOG.info("candidate_discovery_refresh_count=%s", count)
-                if emit_candidate_wakeup(count):
-                    LOG.info("candidate_runtime_wakeup_sent candidates=%s", count)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            LOG.exception("candidate_discovery_failed error_type=%s", type(exc).__name__)
-        await asyncio.sleep(DISCOVERY_INTERVAL_SECONDS)
+    async def maintenance_loop() -> None:
+        while True:
+            try:
+                await hot_router_maintenance(pool)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning("hot_router_maintenance_failed error_type=%s", type(exc).__name__)
+            await asyncio.sleep(DISCOVERY_INTERVAL_SECONDS)
+
+    maintenance = asyncio.create_task(maintenance_loop(), name="hot-router-maintenance")
+    try:
+        while True:
+            cycle_started = asyncio.get_running_loop().time()
+            try:
+                count = await discover_candidates(pool)
+                if count:
+                    LOG.info("candidate_discovery_refresh_count=%s", count)
+                    if emit_candidate_wakeup(count):
+                        LOG.info("candidate_runtime_wakeup_sent candidates=%s", count)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.exception("candidate_discovery_failed error_type=%s", type(exc).__name__)
+            elapsed = asyncio.get_running_loop().time() - cycle_started
+            await asyncio.sleep(max(0.0, DISCOVERY_INTERVAL_SECONDS - elapsed))
+    finally:
+        maintenance.cancel()
