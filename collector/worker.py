@@ -9,6 +9,7 @@ import asyncio
 import json
 import logging
 import os
+import hashlib
 import random
 import re
 import signal
@@ -444,6 +445,51 @@ LOG_PERSIST_DRAIN_LOW_WATERMARK = 0.25
 LOG_PERSIST_SATURATION_BACKOFF_MIN_SECONDS = 5.0
 LOG_PERSIST_SATURATION_BACKOFF_MAX_SECONDS = 30.0
 
+# Generic buy/sell admission sampling (2026-12-19): feed admission
+# ~14,000 pending/min vs decode ~36/min; Postgres paid insert+index+
+# retention for rows never decoded (64% of exec, load >10/4 vCPU,
+# feed queue saturations disconnecting both providers). Create/
+# create_pool and any unknown/truncated log are always admitted;
+# conclusively buy/sell-only items are admitted deterministically
+# 1-in-N by signature hash (same signature = same decision on both
+# providers, preserving dual pairs). Hot/awaiting evidence does not
+# depend on this lane: hot activity fetches signatures directly and
+# slot-coverage backfill recreates launch-slot pair rows from the
+# dual-verified block. Shed items fabricate nothing: fail-closed.
+GENERIC_TRADE_SAMPLE_DENOMINATOR = max(1, int(os.getenv(
+    "COLLECTOR_GENERIC_TRADE_SAMPLE_DENOMINATOR", "200")))
+_TRADE_ONLY_INSTRUCTIONS = {
+    "buy", "buy_v2", "buy_exact_quote_in", "buy_exact_quote_in_v2",
+    "sell", "sell_v2",
+}
+
+
+def generic_trade_sample_shed(notification: dict, signature: str) -> bool:
+    """True only for conclusively buy/sell-only logs outside sample."""
+    if GENERIC_TRADE_SAMPLE_DENOMINATOR <= 1:
+        return False
+    params = notification.get("params")
+    result = params.get("result") if isinstance(params, dict) else None
+    value = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(value, dict) or value.get("err") is not None:
+        return False
+    logs = value.get("logs")
+    if not isinstance(logs, list) or not logs:
+        return False
+    names = []
+    for line in logs:
+        if not isinstance(line, str) or "log truncated" in line.lower():
+            return False
+        match = re.fullmatch(r"Program log: Instruction: ([A-Za-z0-9_]+)", line)
+        if match is not None:
+            names.append(re.sub(r"(?<!^)(?=[A-Z])", "_",
+                                match.group(1)).lower())
+    if not names or any(name not in _TRADE_ONLY_INSTRUCTIONS
+                        for name in names):
+        return False
+    digest = hashlib.sha256(signature.encode()).digest()
+    return int.from_bytes(digest[:8], "big") % GENERIC_TRADE_SAMPLE_DENOMINATOR != 0
+
 
 class FeedPersistenceHub:
     """Coalescing heartbeat cells + bounded log persistence queue.
@@ -474,6 +520,7 @@ class FeedPersistenceHub:
         self._tasks: list[asyncio.Task] = []
         self.saturation_count = 0
         self.shed_prefiltered_count = 0
+        self.shed_sampled_count = 0
         self._saturated = False
         self._saturation_backoff_seconds = 0.0
 
@@ -616,7 +663,8 @@ class FeedPersistenceHub:
                 self.shed_prefiltered_count)
         return True
 
-    def enqueue_log(self, item: dict, *, sheddable: bool = False) -> bool:
+    def enqueue_log(self, item: dict, *, sheddable: bool = False,
+                    sample_shed: bool = False) -> bool:
         """Queue one log item; False on pending saturation.
 
         ``sheddable`` is set only for items reception already
@@ -630,6 +678,16 @@ class FeedPersistenceHub:
         key = item.get("dedup_key")
         if key is not None and key in self._log_pending:
             return True  # idempotent duplicate already in flight
+        if sample_shed:
+            self.shed_sampled_count += 1
+            if (self.shed_sampled_count == 1
+                    or self.shed_sampled_count % 5000 == 0):
+                LOG.info(
+                    "feed_log_persist_shed_sampled provider_id=%s "
+                    "shed_total=%s denominator=%s",
+                    item.get("provider_id"), self.shed_sampled_count,
+                    GENERIC_TRADE_SAMPLE_DENOMINATOR)
+            return True
         if (sheddable
                 and self.queue_fraction()
                 >= LOG_PERSIST_SHED_HIGH_WATERMARK):
@@ -2988,7 +3046,9 @@ async def consume_publicnode_yellowstone(
                         "dedup_key": (provider.provider_id, signature,
                                       "yellowstone"),
                         "prefilter_by_program": prefilter_by_program,
-                }, sheddable=sheddable):
+                }, sheddable=sheddable,
+                   sample_shed=(not sheddable and generic_trade_sample_shed(
+                       notification, signature))):
                     # Saturation: feed is not healthy; disconnect
                     # and reconnect instead of dropping evidence.
                     raise RuntimeError("feed_log_persist_saturated")
@@ -3137,7 +3197,10 @@ async def consume_provider(
                             "dedup_key": (provider.provider_id,
                                           signature, program_id),
                             "prefilter_status": prefilter_status,
-                    }, sheddable=prefilter_status is not None):
+                    }, sheddable=prefilter_status is not None,
+                       sample_shed=(prefilter_status is None
+                                    and generic_trade_sample_shed(
+                                        message, signature))):
                         raise RuntimeError("feed_log_persist_saturated")
         except asyncio.CancelledError:
             raise

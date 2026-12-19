@@ -2028,9 +2028,14 @@ async def _authenticate_internal(request: web.Request, body: bytes, secret: str,
             )
             if inserted is None:
                 raise web.HTTPUnauthorized(text="internal paper request replayed")
-            await conn.execute(
-                "DELETE FROM paper_internal_nonces WHERE expires_at < now()"
-            )
+            # Cleanup on ~1/64 requests only (2026-12-19: delete on
+            # every auth cost 854 s exec/3.6 h under PG saturation).
+            # Expired rows lingering minutes cannot replay: insert
+            # conflict still rejects reuse inside the expiry window.
+            if hash(nonce) % 64 == 0:
+                await conn.execute(
+                    "DELETE FROM paper_internal_nonces WHERE expires_at < now()"
+                )
 
 
 async def authenticate_internal_paper(request: web.Request, body: bytes) -> None:
@@ -3040,11 +3045,11 @@ async def _quote_attempt_duplicate(pool, mint, served_quote_id, fetch_started_at
                 """SELECT EXISTS(
                      SELECT 1 FROM pumpfun_pumpswap_quotes
                      WHERE mint=$1 AND quote_id<>$2
-                       AND observed_at >= $3 - interval '5 seconds'
+                       AND observed_at >= $3::timestamptz - interval '5 seconds'
                      UNION ALL
                      SELECT 1 FROM pumpfun_curve_quotes
                      WHERE mint=$1 AND quote_id<>$2
-                       AND observed_at >= $3 - interval '5 seconds')""",
+                       AND observed_at >= $3::timestamptz - interval '5 seconds')""",
                 mint, int(served_quote_id or -1), fetch_started_at)
         return bool(found)
     except Exception:

@@ -59,6 +59,10 @@ CONCURRENT_DROP_INDEX_MIGRATIONS = {
         "collector_raw_retry_idx",
         "collector_raw_retry_active_idx",
     ),
+    "123_unused_indexes_drop.sql": (
+        "collector_ohlcv_candles_pair_time_idx",
+        "paper_strategy_observations_account_time_idx",
+    ),
 }
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),
