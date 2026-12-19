@@ -87,6 +87,11 @@ services:
       - no-new-privileges:true
 
   migrate:
+    # Always rebuild: a stale migrate image silently skips new
+    # migrations on manual deploys that build only app services
+    # (2026-12-19, migration 119). pull_policy=build forces a build
+    # on every compose run/up of this service.
+    pull_policy: build
     mem_limit: 512m
     memswap_limit: 512m
     oom_score_adj: 0

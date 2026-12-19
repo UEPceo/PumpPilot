@@ -347,6 +347,38 @@ fn audit_safe_collector_envelope(raw: &str) -> String {
     raw.replace("\"entry_authorization_supported\"", "\"entry_gate_supported\"")
 }
 
+/// Startup restores race the api container on every deploy: a connect
+/// refusal or 503 while api is still starting used to freeze the
+/// account and exit, and compose restart-looped the daemon into the
+/// same race (2026-12-19). Transient transport errors retry with
+/// bounded exponential backoff; integrity/semantic errors keep the
+/// immediate freeze-and-exit path unchanged.
+fn startup_error_is_transient(error: &str) -> bool {
+    [
+        "internal runtime DNS",
+        "internal runtime connect",
+        "internal runtime read timeout",
+        "internal runtime write",
+        "internal runtime read:",
+        "HTTP 429",
+        "HTTP 500",
+        "HTTP 502",
+        "HTTP 503",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
+}
+
+const STARTUP_RESTORE_MAX_ATTEMPTS: u32 = 6;
+
+fn startup_retry_delay(attempt: u32) -> Duration {
+    Duration::from_secs((1u64 << attempt.min(5)).min(30))
+}
+
+fn startup_retry_due(error: &str, attempt: u32) -> bool {
+    startup_error_is_transient(error) && attempt + 1 < STARTUP_RESTORE_MAX_ATTEMPTS
+}
+
 fn record_startup_failure_heartbeat(
     client: &PaperLedgerClient, account_id: &str, instance_id: &str,
     started_at_ms: u64, reason: &str,
@@ -4496,9 +4528,21 @@ fn run() -> Result<(), String> {
     let instance_id = format!("paper-runtime-{}", started_at_ms);
 
     // Both restores must succeed before the daemon announces readiness.
-    let mut book = match PaperBook::restore_persisted(&client, &account_id) {
-        Ok(book) => book,
-        Err(error) => {
+    let mut book_attempt = 0u32;
+    let mut book = loop {
+        match PaperBook::restore_persisted(&client, &account_id) {
+            Ok(book) => break book,
+            Err(error) if startup_retry_due(&error.to_string(), book_attempt) => {
+                let delay = startup_retry_delay(book_attempt);
+                eprintln!(
+                    "paper_runtime_startup_restore_retry stage=book attempt={} delay_secs={} error={}",
+                    book_attempt + 1, delay.as_secs(),
+                    safe_heartbeat_error(&error.to_string())
+                );
+                thread::sleep(delay);
+                book_attempt += 1;
+            }
+            Err(error) => {
             record_startup_failure_heartbeat(
                 &client, &account_id, &instance_id, started_at_ms, &error,
             );
@@ -4506,6 +4550,7 @@ fn run() -> Result<(), String> {
                 return Err(format!("startup_position_recovery_failed:{freeze_error}"));
             }
             return Err(format!("startup_position_recovery_failed:{}", safe_heartbeat_error(&error)));
+            }
         }
     };
     let mut runtime = AdaptiveNetEdgeRuntime::default();
@@ -4526,7 +4571,9 @@ fn run() -> Result<(), String> {
     // full keyset replay when no snapshot exists or it fails validation.
     // A snapshot load is followed by a keyset catch-up from its cursor,
     // so closes committed after the snapshot are picked up, never lost.
-    let restored = match runtime.restore_learner_history_with_snapshot(&client, &account_id) {
+    let mut learner_attempt = 0u32;
+    let restored = loop {
+        match runtime.restore_learner_history_with_snapshot(&client, &account_id) {
         Ok(outcome) => {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learner_history_restored\",\"source\":\"{}\",\"restored\":{},\"refreshed_after_snapshot\":{}}}",
                 if outcome.used_snapshot { "snapshot" } else { "replay" },
@@ -4539,7 +4586,17 @@ fn run() -> Result<(), String> {
                     eprintln!("paper_runtime_learner_snapshot_persist_degraded={}", safe_heartbeat_error(&error));
                 }
             }
-            outcome.restored_count
+            break outcome.restored_count;
+        }
+        Err(error) if startup_retry_due(&error.to_string(), learner_attempt) => {
+            let delay = startup_retry_delay(learner_attempt);
+            eprintln!(
+                "paper_runtime_startup_restore_retry stage=learner attempt={} delay_secs={} error={}",
+                learner_attempt + 1, delay.as_secs(),
+                safe_heartbeat_error(&error.to_string())
+            );
+            thread::sleep(delay);
+            learner_attempt += 1;
         }
         Err(error) => {
             record_degraded_heartbeat(
@@ -4550,6 +4607,7 @@ fn run() -> Result<(), String> {
                 return Err(format!("startup_edge_history_recovery_failed:{freeze_error}"));
             }
             return Err(format!("startup_edge_history_recovery_failed:{}", safe_heartbeat_error(&error)));
+        }
         }
     };
     let (ftrl_samples, thompson_samples, drift_buckets) = runtime.auxiliary_learner_counts();
@@ -5088,6 +5146,20 @@ mod candidate_queue_json_tests {
         assert!(super::build_curve_mirror_observation_if_valid(
             true, "11111111111111111111111111111111", &mirror, None, 1,
         ).is_none());
+    }
+
+    #[test]
+    fn startup_retry_only_for_transient_transport_errors() {
+        assert!(super::startup_retry_due("internal runtime connect: refused", 0));
+        assert!(super::startup_retry_due("HTTP 503 unavailable", 0));
+        assert!(!super::startup_retry_due("HTTP 400 invalid", 0));
+        assert!(!super::startup_retry_due("integrity_check_failed", 0));
+        assert!(!super::startup_retry_due(
+            "internal runtime connect: refused",
+            super::STARTUP_RESTORE_MAX_ATTEMPTS - 1,
+        ));
+        assert_eq!(super::startup_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(super::startup_retry_delay(10), Duration::from_secs(30));
     }
 
     #[test]

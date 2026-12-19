@@ -281,6 +281,11 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
                      AND NOT EXISTS (
                        SELECT 1 FROM paper_strategy_observations o
                        WHERE o.account_id=$1 AND o.mint=c.mint
+                         -- Repeat the partial-index predicate of migration
+                         -- 119 exactly: Postgres cannot prove
+                         -- evidence ? 'bootstrap_snapshot_id' from the
+                         -- ->> equality, so without it the index is unusable.
+                         AND o.evidence ? 'bootstrap_snapshot_id'
                          AND o.evidence->>'bootstrap_snapshot_id'=s.snapshot_id::text
                      )
                    ORDER BY c.preselection_score DESC,s.observed_at DESC
@@ -361,17 +366,76 @@ async def ensure_learning_calibration_session(pool: asyncpg.Pool) -> None:
         )
 
 
+async def _preselection_loop(pool: asyncpg.Pool) -> None:
+    """Preselection bootstrap on its own cadence (2026-12-19).
+
+    It used to run inline after each snapshot batch, so a slow dedup
+    query stalled the 2 s hot snapshot poll. Advisory lock inside
+    persist_preselection_observations keeps it single-writer;
+    failures back off instead of hammering a sick pool.
+    """
+    delay = max(30, SHADOW_LABEL_INTERVAL_SECONDS)
+    while True:
+        try:
+            observed = await persist_preselection_observations(pool)
+            if observed:
+                LOG.info("strategy preselection observations persisted=%d", observed)
+            delay = max(30, SHADOW_LABEL_INTERVAL_SECONDS)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("strategy preselection observer failed type=%s", type(exc).__name__)
+            delay = min(300, delay * 2)
+        await asyncio.sleep(delay)
+
+
+async def _shadow_label_loop(pool: asyncpg.Pool) -> None:
+    """Shadow labeling on its own cadence, parallel to snapshots.
+
+    Same decoupling as preselection: labeling matured observations
+    must never delay hot token_snapshot refresh. Both labelers stay
+    sequential inside this loop (shared tables); failures back off.
+    """
+    delay = SHADOW_LABEL_INTERVAL_SECONDS
+    while True:
+        failed = False
+        try:
+            labelled = await label_matured_observations(pool)
+            if labelled:
+                LOG.info("strategy shadow outcomes labelled dexscreener=%d", labelled)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failed = True
+            LOG.warning("strategy dexscreener shadow labeler failed type=%s", type(exc).__name__)
+        try:
+            ohlcv_labelled = await label_matured_ohlcv_observations(pool)
+            if ohlcv_labelled:
+                LOG.info("strategy shadow outcomes labelled geckoterminal_1m=%d", ohlcv_labelled)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            failed = True
+            LOG.warning("strategy OHLCV shadow labeler failed type=%s", type(exc).__name__)
+        delay = min(300, delay * 2) if failed else SHADOW_LABEL_INTERVAL_SECONDS
+        await asyncio.sleep(delay)
+
+
 async def run_with_pool(pool: asyncpg.Pool) -> None:
-    """Run market snapshots and OHLCV ingestion using the collector's shared DB pool."""
+    """Run market snapshots and OHLCV ingestion using the collector's shared DB pool.
+
+    Snapshot polling, preselection bootstrap and shadow labeling run
+    as independent tasks: none may stall the 2 s hot snapshot cadence.
+    """
     timeout = aiohttp.ClientTimeout(total=8)
     connector = aiohttp.TCPConnector(limit=4, ttl_dns_cache=300)
-    ohlcv_task = None
+    tasks: list[asyncio.Task] = []
     try:
         await ensure_learning_calibration_session(pool)
-        next_shadow_label_at = 0.0
-        next_preselection_at = 0.0
         async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-            ohlcv_task = await start_ohlcv_task(pool, session)
+            tasks.append(await start_ohlcv_task(pool, session))
+            tasks.append(asyncio.create_task(_preselection_loop(pool)))
+            tasks.append(asyncio.create_task(_shadow_label_loop(pool)))
             while True:
                 try:
                     mints = await claim_tokens(pool)
@@ -395,44 +459,15 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
                     except Exception as exc:
                         await mark_batch_error(pool, mints, type(exc).__name__)
                         LOG.warning("market snapshot batch failed type=%s", type(exc).__name__)
-                loop_now = asyncio.get_running_loop().time()
-                if loop_now >= next_preselection_at:
-                    try:
-                        observed = await persist_preselection_observations(pool)
-                        if observed:
-                            LOG.info("strategy preselection observations persisted=%d", observed)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        LOG.warning("strategy preselection observer failed type=%s", type(exc).__name__)
-                    next_preselection_at = loop_now + max(30, SHADOW_LABEL_INTERVAL_SECONDS)
-                if loop_now >= next_shadow_label_at:
-                    try:
-                        labelled = await label_matured_observations(pool)
-                        if labelled:
-                            LOG.info("strategy shadow outcomes labelled dexscreener=%d", labelled)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        LOG.warning("strategy dexscreener shadow labeler failed type=%s", type(exc).__name__)
-                    try:
-                        ohlcv_labelled = await label_matured_ohlcv_observations(pool)
-                        if ohlcv_labelled:
-                            LOG.info("strategy shadow outcomes labelled geckoterminal_1m=%d", ohlcv_labelled)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        LOG.warning("strategy OHLCV shadow labeler failed type=%s", type(exc).__name__)
-                    next_shadow_label_at = loop_now + SHADOW_LABEL_INTERVAL_SECONDS
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
     finally:
-        if ohlcv_task is not None:
-            ohlcv_task.cancel()
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
             try:
-                await ohlcv_task
+                await task
             except asyncio.CancelledError:
                 pass
-
 
 async def run() -> None:
     database_url = os.getenv("DATABASE_URL", "").strip()
