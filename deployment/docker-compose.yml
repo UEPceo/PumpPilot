@@ -343,6 +343,17 @@ services:
       # retry claims only rows younger than 15 minutes.
       COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-24}
       COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-1000}
+      # Derived-table retention (2026-12-19 disk incident: observations,
+      # snapshots, OHLCV, shadow outcomes and transfer observations had
+      # no retention and ~4.5 GB/day combined inflow). Floors protect
+      # live windows (shadow labeling reads observations 72 h back).
+      COLLECTOR_SNAPSHOT_RETENTION_HOURS: ${COLLECTOR_SNAPSHOT_RETENTION_HOURS:-48}
+      COLLECTOR_OBSERVATION_RETENTION_HOURS: ${COLLECTOR_OBSERVATION_RETENTION_HOURS:-72}
+      COLLECTOR_SHADOW_RETENTION_HOURS: ${COLLECTOR_SHADOW_RETENTION_HOURS:-168}
+      COLLECTOR_OHLCV_RETENTION_HOURS: ${COLLECTOR_OHLCV_RETENTION_HOURS:-336}
+      COLLECTOR_TRANSFER_RETENTION_HOURS: ${COLLECTOR_TRANSFER_RETENTION_HOURS:-168}
+      COLLECTOR_DERIVED_RETENTION_BATCH: ${COLLECTOR_DERIVED_RETENTION_BATCH:-1000}
+      COLLECTOR_DERIVED_RETENTION_CYCLE_BUDGET_SECONDS: ${COLLECTOR_DERIVED_RETENTION_CYCLE_BUDGET_SECONDS:-60}
       COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-25}
       # 2 mints/min x 3 background calls/provider fits the ~8/min
       # background share of the free RPC budget; score order keeps the

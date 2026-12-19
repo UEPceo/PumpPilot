@@ -40,6 +40,10 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "119_preselection_bootstrap_index.sql": "idx_strategy_obs_bootstrap_snapshot",
     "120_shadow_label_window_index.sql": "idx_strategy_obs_observed_ms",
     "121_shadow_quality_window_index.sql": "idx_shadow_outcomes_quality_window",
+    # Age indexes for derived-table retention deletes (2026-12-19).
+    "125_shadow_outcomes_observed_index.sql": "idx_shadow_outcomes_observed_ms",
+    "126_ohlcv_candle_opened_index.sql": "idx_ohlcv_candles_candle_opened",
+    "127_transfer_received_index.sql": "idx_transfer_observations_received",
 }
 # DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
 # holding several drops cannot run as one multi-statement string either
@@ -62,6 +66,18 @@ CONCURRENT_DROP_INDEX_MIGRATIONS = {
     "123_unused_indexes_drop.sql": (
         "collector_ohlcv_candles_pair_time_idx",
         "paper_strategy_observations_account_time_idx",
+    ),
+    # 2026-12-19 disk incident: 0 scans since Postgres start, ~2.4 GB
+    # maintained on every insert/delete. idx_collector_raw_retry_fair
+    # alone is 1.9 GB; the two-phase retry claim no longer orders by
+    # (provider_id, last_decode_attempt_at), so nothing picks it.
+    "124_unused_indexes_drop_2026_12_19.sql": (
+        "idx_collector_raw_retry_fair",
+        "collector_transfer_observations_destination_time_idx",
+        "paper_strategy_shadow_outcomes_mint_time_idx",
+        "collector_transfer_observations_wallet_time_idx",
+        "collector_event_sources_signature_idx",
+        "paper_decisions_mint_time_idx",
     ),
 }
 REQUIRED_SCHEMA_COLUMNS = (

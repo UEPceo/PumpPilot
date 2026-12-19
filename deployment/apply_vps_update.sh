@@ -217,10 +217,28 @@ fi
 
 # Take and verify a host-side backup before any schema change. Keep it outside
 # the checkout so it cannot dirty git status or be accidentally committed.
+#
+# Retention-bound telemetry data is excluded (schema is kept): raw
+# notifications (48 h window), strategy observations, market snapshots,
+# OHLCV candles, shadow outcomes and transfer observations are ~53 GB of
+# the ~58 GB database, are deleted by retention within days anyway, and
+# made the 2026-12-19 pre-deploy dump run 1 h 45 min, hold a snapshot
+# that blocked vacuum and index drops, and push the shared disk to 90%.
+# This backup exists to roll back migrations and the PAPER ledger
+# (accounts, positions, fills, decisions, controls, decoded evidence,
+# quotes, graph evidence), all of which stay in the dump. Restoring it
+# recreates the excluded tables empty; ingestion refills them.
 BACKUP_FILE="$(mktemp "$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
-echo "Creating a PostgreSQL custom-format backup before migrations (5 GiB reserve held)."
+echo "Creating a PostgreSQL custom-format backup before migrations (5 GiB reserve held, retention-bound telemetry data excluded)."
 if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
-  'pg_dump -Fc -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
+  'pg_dump -Fc --lock-wait-timeout=60s \
+     --exclude-table-data=collector_raw_notifications \
+     --exclude-table-data=paper_strategy_observations \
+     --exclude-table-data=collector_market_snapshots \
+     --exclude-table-data=collector_ohlcv_candles \
+     --exclude-table-data=paper_strategy_shadow_outcomes \
+     --exclude-table-data=collector_transfer_observations \
+     -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
   rm -f "$BACKUP_FILE"
   echo "ERROR: PostgreSQL backup failed; migrations were not started." >&2
   exit 1

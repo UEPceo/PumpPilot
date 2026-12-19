@@ -126,36 +126,48 @@ received-at index oldest-first filtering status and timed out past 60 s per
 cycle on 2026-12-16 once few old terminal rows remained among millions of
 pre-cutoff rows.
 
-## OHLCV candles and market snapshots: no row retention (deliberate)
+## Derived tables: bounded retention (2026-12-19, supersedes 2026-12-16)
 
-`collector_ohlcv_candles` (~3.1M rows / 2.5 GB on 2026-12-16) and
-`collector_market_snapshots` (~6.2 GB) grow without a deletion window, and
-that is a reviewed decision, not an oversight:
+Until 2026-12-19 the derived tables had no deletion window, deliberately:
+live reads are short-window and research tools (`ohlcv_walk_forward`,
+`market_replay`, shadow walk-forward) replay arbitrary history, so a
+window truncates research evidence. That decision assumed poller-bounded
+growth orders of magnitude below raw inflow. Measured on 2026-12-19
+evening it no longer holds: observations ~390 rows/min (8.3 GB),
+snapshots ~560/min (6.8 GB), transfer observations ~145/min (1.8 GB),
+shadow outcomes ~145/min (1.3 GB), OHLCV ~40/min (4.0 GB) -- ~4.5 GB/day
+combined, `n_tup_del = 0` on all of them. The monitor raised disk
+critical at 86.4%; a pre-deploy `pg_dump` of the full 58 GB database
+then ran 1 h 45 min, held a snapshot blocking vacuum and concurrent
+index drops, and pushed the disk to 90% before the monitor aborted it
+(migrations had not started; the partial dump and 5 GiB reserve were
+removed by the script's own failure path, disk back to 73% after also
+dropping six zero-scan indexes, migration 124).
 
-- **Live strategy reads are short-window** — evidence candles take the
-  newest 120 closed 60 s candles of the best pair from the last 30 minutes
-  of snapshots; candidate discovery counts candles in 30 minutes; the
-  calibration count reads the newest snapshots only. Nothing live needs
-  old rows, and migrations 099/100 make those reads bounded index-only
-  probes regardless of table size, so growth no longer taxes the hot path.
-- **Research consumers read arbitrary history**: `ohlcv_walk_forward`
-  replays candles from an operator-chosen `since` with point-in-time
-  liquidity joins into snapshots, and `market_replay` replays snapshots
-  from an operator-chosen `since`. Deleting old candles/snapshots would
-  silently truncate the evidence those tools exist to measure — the same
-  reason decoded events and PAPER ledger rows are never purged. A
-  retention window here is an evidence-policy decision for the operator,
-  not a performance fix.
-- **Growth is poller-bounded, not inflow-bounded**: rows arrive only for
-  polled candidate pairs at GeckoTerminal/DexScreener cadence, orders of
-  magnitude below raw-notification inflow, and the disk guard below warns
-  long before either table can repeat the raw incident.
-- **First lever if size bites**: neither table's `raw_payload` JSONB is
-  read back anywhere (verified 2026-12-16: insert-only). Stubbing it at
-  insert, mirroring `raw_payload_policy.py`, would cut most of the bytes
-  while keeping every derived column and row. That is still an evidence
-  decision (verbatim provider payloads are lost) and needs its own
-  reviewed change with operator sign-off.
+`collector/derived_retention.py` now bounds each table by an age window
+whose floor protects its live consumer: snapshots 48 h (live evidence
+<= 1 h), observations 72 h (shadow labeling reads 72 h back; floor is
+72 h), shadow outcomes 7 d (quality window 48 h), OHLCV 14 d (72 h
+labeling plus exit horizon), transfer observations 7 d by `received_at`
+(funding-graph evidence; `observed_at` is on-chain event time and can be
+years old). Batches are bounded `SKIP LOCKED` deletes, oldest first,
+repeated within a cycle budget with the same ~50% IO duty pacing as raw
+retention. Age indexes: 087/120 already existed; migrations 125-127 add
+shadow/OHLCV/transfer. Research replay beyond these windows is
+truncated -- that is the accepted cost, recorded here; raise a window
+via env (max 30 d) before it matters, knowing steady-state disk rises
+linearly. The PAPER ledger (including decisions), decoded
+events/sources, quotes and wallet-graph evidence are still never purged
+by retention.
+
+The pre-deploy backup changed with the same incident:
+`deployment/apply_vps_update.sh` now dumps with
+`--exclude-table-data` for the retention-bound tables above plus raw
+notifications (schema kept, ~53 GB of the ~58 GB database). The backup
+exists to roll back migrations and the ledger, which stay in the dump;
+restoring recreates the excluded tables empty and ingestion refills
+them. A full dump remains possible by hand when an operator wants an
+archive, on a disk with room for it.
 
 ## Disk guard: warning now, degradation as a deliberate follow-up
 
@@ -179,6 +191,13 @@ then.
 | `COLLECTOR_PENDING_EXPIRY_HOURS` | 24 | 6–336 |
 | `COLLECTOR_PENDING_EXPIRY_BATCH` | 1000 | 1–5000 |
 | `COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS` | 30 | 5–300 |
+| `COLLECTOR_SNAPSHOT_RETENTION_HOURS` | 48 | 24–720 |
+| `COLLECTOR_OBSERVATION_RETENTION_HOURS` | 72 | 72–720 |
+| `COLLECTOR_SHADOW_RETENTION_HOURS` | 168 | 72–720 |
+| `COLLECTOR_OHLCV_RETENTION_HOURS` | 336 | 96–720 |
+| `COLLECTOR_TRANSFER_RETENTION_HOURS` | 168 | 48–720 |
+| `COLLECTOR_DERIVED_RETENTION_BATCH` | 1000 | 1–5000 |
+| `COLLECTOR_DERIVED_RETENTION_CYCLE_BUDGET_SECONDS` | 60 | 5–300 |
 
 Batch sizes are per status per round. Raising windows raises steady-state
 disk linearly; check the table above before doing so.

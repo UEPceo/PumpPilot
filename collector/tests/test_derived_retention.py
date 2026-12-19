@@ -1,0 +1,144 @@
+"""Derived tables must stay bounded without pruning live windows.
+
+Incident 2026-12-19: disk critical at 86.4% and falling to 90% during a
+1 h 45 min pre-deploy pg_dump. The derived tables had no retention at
+all (n_tup_del = 0) and ~4.5 GB/day of combined inflow, so any backup
+or backlog pushed the shared disk over the edge.
+"""
+import asyncio
+import unittest
+
+from collector.derived_retention import (
+    DERIVED_TABLES,
+    delete_batch_sql,
+    derived_retention_cycle,
+    derived_retention_policy_from_env,
+)
+
+
+class FakeConnection:
+    def __init__(self, rows_per_call):
+        self.calls = []
+        self.rows_per_call = list(rows_per_call)
+
+    async def fetch(self, sql, *args, timeout=None):
+        self.calls.append((sql, args, timeout))
+        count = self.rows_per_call.pop(0) if self.rows_per_call else 0
+        return [object()] * count
+
+
+class FakeAcquire:
+    def __init__(self, conn):
+        self.conn = conn
+
+    async def __aenter__(self):
+        return self.conn
+
+    async def __aexit__(self, *exc):
+        return False
+
+
+class FakePool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def acquire(self):
+        return FakeAcquire(self.conn)
+
+
+class DerivedRetentionPolicyTests(unittest.TestCase):
+    def test_defaults_protect_live_windows(self):
+        policy = derived_retention_policy_from_env({})
+        self.assertEqual(
+            policy.windows_hours["paper_strategy_observations"], 72
+        )
+        self.assertEqual(
+            policy.windows_hours["collector_market_snapshots"], 48
+        )
+        self.assertEqual(policy.batch_size, 1000)
+
+    def test_observation_window_below_shadow_labeling_fails_closed(self):
+        with self.assertRaises(RuntimeError):
+            derived_retention_policy_from_env(
+                {"COLLECTOR_OBSERVATION_RETENTION_HOURS": "24"}
+            )
+
+    def test_invalid_batch_fails_closed(self):
+        with self.assertRaises(RuntimeError):
+            derived_retention_policy_from_env(
+                {"COLLECTOR_DERIVED_RETENTION_BATCH": "0"}
+            )
+        with self.assertRaises(RuntimeError):
+            derived_retention_policy_from_env(
+                {"COLLECTOR_DERIVED_RETENTION_BATCH": "soon"}
+            )
+
+
+class DerivedRetentionSqlTests(unittest.TestCase):
+    def test_every_table_delete_is_bounded_and_skip_locked(self):
+        for table in DERIVED_TABLES:
+            sql = delete_batch_sql(table)
+            self.assertIn(f"DELETE FROM {table.name}", sql)
+            self.assertIn("LIMIT $2", sql)
+            self.assertIn("FOR UPDATE SKIP LOCKED", sql)
+            self.assertIn(f"ORDER BY {table.age_column}", sql)
+
+    def test_transfer_ages_by_received_not_event_time(self):
+        table = next(
+            t for t in DERIVED_TABLES
+            if t.name == "collector_transfer_observations"
+        )
+        self.assertEqual(table.age_column, "received_at")
+
+
+class DerivedRetentionCycleTests(unittest.TestCase):
+    def test_cycle_repeats_while_saturated_within_budget(self):
+        policy = derived_retention_policy_from_env(
+            {"COLLECTOR_DERIVED_RETENTION_BATCH": "2"}
+        )
+        # Round 1 saturates on the first table; round 2 drains.
+        conn = FakeConnection([2, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+        ticks = iter([0.0, 0.0, 1.0, 2.0, 2.0, 3.0])
+        sleeps = []
+
+        async def fake_sleep(seconds):
+            sleeps.append(seconds)
+
+        result = asyncio.run(
+            derived_retention_cycle(
+                FakePool(conn),
+                policy,
+                clock=lambda: next(ticks),
+                sleep=fake_sleep,
+            )
+        )
+        self.assertEqual(result["rounds"], 2)
+        self.assertFalse(result["behind"])
+        self.assertEqual(
+            result["deleted"]["collector_market_snapshots"], 3
+        )
+        self.assertEqual(len(sleeps), 1)
+
+    def test_cycle_stops_at_budget_when_behind(self):
+        policy = derived_retention_policy_from_env(
+            {
+                "COLLECTOR_DERIVED_RETENTION_BATCH": "2",
+                "COLLECTOR_DERIVED_RETENTION_CYCLE_BUDGET_SECONDS": "5",
+            }
+        )
+        conn = FakeConnection([2, 2, 2, 2, 2])
+        ticks = iter([0.0, 0.0, 10.0])
+        result = asyncio.run(
+            derived_retention_cycle(
+                FakePool(conn),
+                policy,
+                clock=lambda: next(ticks),
+                sleep=lambda seconds: asyncio.sleep(0),
+            )
+        )
+        self.assertEqual(result["rounds"], 1)
+        self.assertTrue(result["behind"])
+
+
+if __name__ == "__main__":
+    unittest.main()
