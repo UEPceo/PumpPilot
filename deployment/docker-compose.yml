@@ -223,6 +223,7 @@ services:
     build:
       context: ..
       dockerfile: collector/Dockerfile
+    image: pumppilot-collector:latest
     command: ["python", "-m", "collector.worker"]
     restart: unless-stopped
     logging: *default-logging
