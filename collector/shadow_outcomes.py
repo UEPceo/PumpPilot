@@ -132,7 +132,7 @@ async def label_matured_observations(pool, *, limit: int = 50) -> int:
                      SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
                             o.evidence,o.observed_at_ms
                      FROM paper_strategy_observations o
-                     WHERE o.observed_at_ms >= $1 - 259200000
+                     WHERE o.observed_at_ms >= $1::bigint - 259200000
                        AND EXISTS (
                        SELECT 1
                        FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
@@ -322,7 +322,7 @@ async def label_matured_ohlcv_observations(pool, *, limit: int = 50) -> int:
                      SELECT o.account_id,o.observation_id,o.mint,o.action,o.score,
                             o.evidence,o.observed_at_ms
                      FROM paper_strategy_observations o
-                     WHERE o.observed_at_ms >= $1 - 259200000
+                     WHERE o.observed_at_ms >= $1::bigint - 259200000
                        AND EXISTS (
                        SELECT 1
                        FROM unnest(ARRAY[300,900,3600]::int[]) h(seconds)
