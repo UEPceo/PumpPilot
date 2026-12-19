@@ -456,16 +456,38 @@ LOG_PERSIST_SATURATION_BACKOFF_MAX_SECONDS = 30.0
 # depend on this lane: hot activity fetches signatures directly and
 # slot-coverage backfill recreates launch-slot pair rows from the
 # dual-verified block. Shed items fabricate nothing: fail-closed.
+#
+# Attribution fix (2026-12-19 evening): the first version required
+# EVERY "Instruction:" log line in the transaction to be buy/sell,
+# but real trades always carry ancillary instructions from other
+# programs (TransferChecked, InitializeAccount3, GetFeesWithQuoteMint,
+# Jupiter Route, ...), so sampling never fired in production (0 sheds
+# in 30 min; 1.27M pending admitted in 1 h vs 1,738 decoded; queue
+# saturation disconnects 65/2 h, slot dispersion >32, ready flapping).
+# Names are now attributed to the watched program's invocation stack
+# frames only, exactly like classify_notification_before_hydration;
+# ancillary instructions of other programs neither qualify nor
+# disqualify. Any watched create/create_pool/unknown instruction,
+# truncated or malformed stack keeps the item (fail-open admission).
 GENERIC_TRADE_SAMPLE_DENOMINATOR = max(1, int(os.getenv(
     "COLLECTOR_GENERIC_TRADE_SAMPLE_DENOMINATOR", "200")))
 _TRADE_ONLY_INSTRUCTIONS = {
-    "buy", "buy_v2", "buy_exact_quote_in", "buy_exact_quote_in_v2",
-    "sell", "sell_v2",
+    "buy", "buy_v2", "buy_v3",
+    "buy_exact_quote_in", "buy_exact_quote_in_v2",
+    "buy_exact_quote_in_v3",
+    "sell", "sell_v2", "sell_v3",
 }
 
 
-def generic_trade_sample_shed(notification: dict, signature: str) -> bool:
-    """True only for conclusively buy/sell-only logs outside sample."""
+def generic_trade_sample_shed(notification: dict, signature: str,
+                              program_ids) -> bool:
+    """True only when every watched program conclusively only traded.
+
+    ``program_ids`` is the watched program (websocket lane) or the
+    matched programs (Yellowstone lane); each must have at least one
+    invocation and every attributed instruction must be a generic
+    buy/sell variant. Anything inconclusive is admitted.
+    """
     if GENERIC_TRADE_SAMPLE_DENOMINATOR <= 1:
         return False
     params = notification.get("params")
@@ -473,20 +495,18 @@ def generic_trade_sample_shed(notification: dict, signature: str) -> bool:
     value = result.get("value") if isinstance(result, dict) else None
     if not isinstance(value, dict) or value.get("err") is not None:
         return False
-    logs = value.get("logs")
-    if not isinstance(logs, list) or not logs:
+    program_ids = list(program_ids or ())
+    if not program_ids:
         return False
-    names = []
-    for line in logs:
-        if not isinstance(line, str) or "log truncated" in line.lower():
+    for program_id in program_ids:
+        scanned = _scan_watched_instructions(notification, program_id)
+        if scanned is None:
             return False
-        match = re.fullmatch(r"Program log: Instruction: ([A-Za-z0-9_]+)", line)
-        if match is not None:
-            names.append(re.sub(r"(?<!^)(?=[A-Z])", "_",
-                                match.group(1)).lower())
-    if not names or any(name not in _TRADE_ONLY_INSTRUCTIONS
-                        for name in names):
-        return False
+        names, _invocations, _nameless_ancillary = scanned
+        if not names:
+            return False
+        if any(name not in _TRADE_ONLY_INSTRUCTIONS for name in names):
+            return False
     digest = hashlib.sha256(signature.encode()).digest()
     return int.from_bytes(digest[:8], "big") % GENERIC_TRADE_SAMPLE_DENOMINATOR != 0
 
@@ -669,8 +689,10 @@ class FeedPersistenceHub:
 
     def _shed_prefiltered(self, item: dict) -> bool:
         self.shed_prefiltered_count += 1
+        # Every 5000, not 500: at production shed rates (~1,600/s)
+        # the 500 cadence emitted ~3 warnings/s of pure log load.
         if (self.shed_prefiltered_count == 1
-                or self.shed_prefiltered_count % 500 == 0):
+                or self.shed_prefiltered_count % 5000 == 0):
             LOG.warning(
                 "feed_log_persist_shed_prefiltered provider_id=%s "
                 "queue=%s shed_total=%s recovery=slot_coverage_backfill",
@@ -1103,22 +1125,33 @@ async def store_raw_notification(
         return int(row["id"]) if row else None
 
 
-def classify_notification_before_hydration(
-    notification: dict, program_id: str, registry: dict | None = None,
-) -> str | None:
-    """Prefilter only when every watched invocation is IDL-known and unsupported.
+def _scan_watched_instructions(
+    notification: dict, program_id: str,
+) -> tuple[list[str], int, int] | None:
+    """(names, invocations, nameless_ancillary) for ``program_id``.
 
-    Missing, malformed, truncated, unknown or structurally incomplete logs fail open.
-    Instruction names are attributed only to the current invocation stack frame, so a
-    nested CPI instruction cannot be mistaken for the watched program's instruction.
+    Names are attributed only to the current invocation stack frame,
+    so a nested CPI instruction cannot be mistaken for the watched
+    program's instruction, and ancillary instructions of other
+    programs are ignored. Returns None when the log stack is missing,
+    malformed, truncated or structurally incomplete (inconclusive:
+    callers fail open).
+
+    A watched frame closing without an instruction name is counted
+    as ``nameless_ancillary`` only when nested under a watched frame
+    that did name its instruction: production Pump/PumpSwap trades
+    self-CPI for event emission (invoke [2] with no Instruction line
+    in ~80% of pending rows, 2026-12-19), so treating those frames
+    as inconclusive made trade sampling never fire. A nameless
+    watched frame anywhere else (top level, or under another
+    program) stays inconclusive. Callers that need every invocation
+    named (the terminal prefilter) must reject nameless_ancillary.
     """
     params = notification.get("params")
     result = params.get("result") if isinstance(params, dict) else None
     value = result.get("value") if isinstance(result, dict) else None
-    if not isinstance(value, dict):
+    if not isinstance(value, dict) or value.get("err") is not None:
         return None
-    if value.get("err") is not None:
-        return "failed_transaction"
     logs = value.get("logs")
     if not isinstance(logs, list) or not logs:
         return None
@@ -1129,16 +1162,10 @@ def classify_notification_before_hydration(
     if sum(len(line.encode("utf-8")) for line in logs) >= 9000:
         return None
 
-    known_names = {
-        entry.get("name") for entry in (registry or {}).values()
-        if isinstance(entry, dict) and entry.get("program_id") == program_id
-        and isinstance(entry.get("name"), str)
-    }
-    # An intact log stack with no invocation of the watched program is
-    # independently conclusive; the IDL is needed only to classify its instructions.
     stack: list[dict[str, Any]] = []
     watched_invocations = 0
     watched_instruction_names: list[str] = []
+    nameless_ancillary = 0
     for line in logs:
         if line.startswith("Program ") and " invoke [" in line:
             match = re.fullmatch(r"Program (\S+) invoke \[(\d+)\]", line)
@@ -1161,8 +1188,6 @@ def classify_notification_before_hydration(
                     return None
                 raw_name = instruction_match.group(1)
                 name = re.sub(r"(?<!^)(?=[A-Z])", "_", raw_name).lower()
-                if name not in known_names:
-                    return None
                 stack[-1]["instruction"] = name
                 watched_instruction_names.append(name)
             continue
@@ -1175,13 +1200,52 @@ def classify_notification_before_hydration(
                 return None
             frame = stack.pop()
             if frame["program_id"] == program_id and frame["instruction"] is None:
-                return None
+                if any(ancestor["program_id"] == program_id
+                       and ancestor["instruction"] is not None
+                       for ancestor in stack):
+                    nameless_ancillary += 1
+                else:
+                    return None
 
     if stack:
         return None
+    return watched_instruction_names, watched_invocations, nameless_ancillary
+
+
+def classify_notification_before_hydration(
+    notification: dict, program_id: str, registry: dict | None = None,
+) -> str | None:
+    """Prefilter only when every watched invocation is IDL-known and unsupported.
+
+    Missing, malformed, truncated, unknown or structurally incomplete logs fail open.
+    Instruction names are attributed only to the current invocation stack frame, so a
+    nested CPI instruction cannot be mistaken for the watched program's instruction.
+    """
+    params = notification.get("params")
+    result = params.get("result") if isinstance(params, dict) else None
+    value = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(value, dict):
+        return None
+    if value.get("err") is not None:
+        return "failed_transaction"
+    scanned = _scan_watched_instructions(notification, program_id)
+    if scanned is None:
+        return None
+    (watched_instruction_names, watched_invocations,
+     nameless_ancillary) = scanned
+    # An intact log stack with no invocation of the watched program is
+    # independently conclusive; the IDL is needed only to classify its instructions.
     if watched_invocations == 0:
         return "no_matching_instruction"
-    if not known_names or len(watched_instruction_names) != watched_invocations:
+    known_names = {
+        entry.get("name") for entry in (registry or {}).values()
+        if isinstance(entry, dict) and entry.get("program_id") == program_id
+        and isinstance(entry.get("name"), str)
+    }
+    if (not known_names or nameless_ancillary
+            or len(watched_instruction_names) != watched_invocations):
+        return None
+    if any(name not in known_names for name in watched_instruction_names):
         return None
     if any(name in SUPPORTED_RELATIONS for name in watched_instruction_names):
         return None
@@ -3063,7 +3127,7 @@ async def consume_publicnode_yellowstone(
                         "prefilter_by_program": prefilter_by_program,
                 }, sheddable=sheddable,
                    sample_shed=(not sheddable and generic_trade_sample_shed(
-                       notification, signature))):
+                       notification, signature, matched_programs))):
                     # Saturation: feed is not healthy; disconnect
                     # and reconnect instead of dropping evidence.
                     raise RuntimeError("feed_log_persist_saturated")
@@ -3215,7 +3279,7 @@ async def consume_provider(
                     }, sheddable=prefilter_status is not None,
                        sample_shed=(prefilter_status is None
                                     and generic_trade_sample_shed(
-                                        message, signature))):
+                                        message, signature, (program_id,)))):
                         raise RuntimeError("feed_log_persist_saturated")
         except asyncio.CancelledError:
             raise
