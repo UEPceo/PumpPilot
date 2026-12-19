@@ -543,6 +543,7 @@ async def fetch_pumpswap_snapshot(
 async def fetch_pumpswap_snapshot_and_priority(
     session, *, mint: str, rpc_a: str, rpc_b: str,
     bearer_a: str = "", bearer_b: str = "", hot: bool = False,
+    timings: dict | None = None,
 ):
     """Snapshot + priority fee; hot reads priority in parallel.
 
@@ -554,6 +555,8 @@ async def fetch_pumpswap_snapshot_and_priority(
     a failed snapshot never spends the priority grant. Returns
     (snapshot, priority_dict_or_None, priority_error_or_None);
     snapshot failures raise exactly as fetch_pumpswap_snapshot.
+    Optional timings records snapshot_ms and the post-snapshot
+    priority_wait_ms that directly ages the served quote.
     """
     priority = "evidence" if hot else "background"
     priority_task = None
@@ -572,14 +575,29 @@ async def fetch_pumpswap_snapshot_and_priority(
                 bearer_a=bearer_a, bearer_b=bearer_b,
                 writable_accounts=writable,
                 reference_slot=None, priority=priority))
+    snapshot_started = time.monotonic()
     try:
         snapshot = await fetch_pumpswap_snapshot(
             session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
             bearer_a=bearer_a, bearer_b=bearer_b, priority=priority)
     except BaseException:
+        if timings is not None:
+            timings["snapshot"] = int(
+                (time.monotonic() - snapshot_started) * 1000)
         if priority_task is not None:
             priority_task.cancel()
         raise
+    if timings is not None:
+        timings["snapshot"] = int(
+            (time.monotonic() - snapshot_started) * 1000)
+    priority_wait_started = time.monotonic()
+
+    def finish(priority_fee, priority_error):
+        if timings is not None:
+            timings["priority_wait"] = int(
+                (time.monotonic() - priority_wait_started) * 1000)
+        return snapshot, priority_fee, priority_error
+
     if priority_task is None:
         try:
             priority_fee = await fetch_dual_rpc_priority_fee_quote(
@@ -593,26 +611,25 @@ async def fetch_pumpswap_snapshot_and_priority(
                 reference_slot=max(snapshot.provider_a_slot,
                                    snapshot.provider_b_slot),
                 priority=priority)
-            return snapshot, priority_fee, None
+            return finish(priority_fee, None)
         except Exception as exc:
-            return snapshot, None, _safe_pumpswap_error(exc)
+            return finish(None, _safe_pumpswap_error(exc))
     try:
         priority_fee = await priority_task
     except Exception as exc:
-        return snapshot, None, _safe_pumpswap_error(exc)
+        return finish(None, _safe_pumpswap_error(exc))
     if (snapshot.pool.base_vault not in writable
             or snapshot.pool.quote_vault not in writable):
         # Priority was sampled for candidate vaults the pool does
         # not use; discarding is fail-closed (quote incomplete),
         # never re-spent in the same cycle.
-        return snapshot, None, "priority_fee_vault_candidate_mismatch"
+        return finish(None, "priority_fee_vault_candidate_mismatch")
     reference_slot = max(snapshot.provider_a_slot,
                          snapshot.provider_b_slot)
     if (priority_fee["latest_common_slot"]
             < reference_slot - PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS):
-        return snapshot, None, "priority_fee_samples_stale"
-    return snapshot, priority_fee, None
-
+        return finish(None, "priority_fee_samples_stale")
+    return finish(priority_fee, None)
 
 def estimate_priority_fee_from_samples(
     samples_a: list[dict[str, Any]], samples_b: list[dict[str, Any]], *,

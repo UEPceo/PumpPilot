@@ -2817,10 +2817,11 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
 # provider pacing grants every RPC call already waits on.
 _CURVE_DECISION_QUOTE_THROTTLE_SECONDS = 90.0
 # A quote served already older than the 1.5 s rugpull gate must not
-# burn the full 90 s throttle (2026-12-19): it gets a short retry
-# window that still bounds diagnostic spend to <=2 grants/provider
-# per mint per window, while a usable (<=1.5 s) serve keeps 90 s.
-_CURVE_DECISION_QUOTE_STALE_RETRY_SECONDS = 30.0
+# burn the full 90 s throttle (2026-12-19): it gets a 5 s retry
+# window (spend is now reserved for could-unblock cycles, so this
+# cannot become diagnostic burn), while a usable (<=1.5 s) serve
+# keeps 90 s.
+_CURVE_DECISION_QUOTE_STALE_RETRY_SECONDS = 5.0
 _curve_decision_quote_last_success: dict[str, tuple] = {}
 
 
@@ -2900,29 +2901,38 @@ async def _persisted_decision_quote(pool, mint: str):
     the first runtime's fetch inside the 1.5 s gate instead of a
     throttled 409 (2026-12-18). Same completeness bars as fetch.
     """
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """SELECT quote_id,mint,curve_address,slot,curve_complete,
-                      quote_mint,creator,execution_ready,
-                      virtual_token_reserves::text,virtual_quote_reserves::text,
-                      real_token_reserves::text,real_quote_reserves::text,
-                      token_total_supply::text,
-                      quote_size_lamports,buy_impact_pct_gross::text,
-                      sell_impact_pct_gross::text,
-                      provider_quorum,fee_schedule_complete,
-                      net_quote_payload,observed_at,
-                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
-               FROM pumpfun_curve_quotes
-               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-            mint)
-        pool_row = await conn.fetchrow(
-            """SELECT quote_id,mint,pool_address,slot,quote_input_raw,
-                      quote_payload,fee_provenance,observed_at,
-                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
-               FROM pumpfun_pumpswap_quotes
-               WHERE mint=$1 AND quote_input_raw=30000000
-               ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-            mint)
+    async def fetch_curve_row():
+        async with pool.acquire() as conn:
+            return await conn.fetchrow(
+                """SELECT quote_id,mint,curve_address,slot,curve_complete,
+                          quote_mint,creator,execution_ready,
+                          virtual_token_reserves::text,virtual_quote_reserves::text,
+                          real_token_reserves::text,real_quote_reserves::text,
+                          token_total_supply::text,
+                          quote_size_lamports,buy_impact_pct_gross::text,
+                          sell_impact_pct_gross::text,
+                          provider_quorum,fee_schedule_complete,
+                          net_quote_payload,observed_at,
+                          GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+                   FROM pumpfun_curve_quotes
+                   WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+                mint)
+
+    async def fetch_pool_row():
+        async with pool.acquire() as conn:
+            return await conn.fetchrow(
+                """SELECT quote_id,mint,pool_address,slot,quote_input_raw,
+                          quote_payload,fee_provenance,observed_at,
+                          GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+                   FROM pumpfun_pumpswap_quotes
+                   WHERE mint=$1 AND quote_input_raw=30000000
+                   ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+                mint)
+
+    # Independent venue reads in parallel: sequential re-reads aged
+    # the quote inside the 1.5 s gate for no ordering benefit.
+    row, pool_row = await asyncio.gather(
+        fetch_curve_row(), fetch_pool_row())
     candidates = []
     if row is not None and row["curve_complete"] is False \
             and row["age_ms"] <= 1_500:
@@ -3101,37 +3111,50 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             raise web.HTTPBadGateway(
                 text=f"fresh_curve_quote_unavailable:{type(exc).__name__}") from exc
         fetch_ms = int((time.monotonic() - fetch_started_mono) * 1000)
-        await record_quote_poll_result(pool, mint, outcome, hot=True)
-    async with pool.acquire() as conn:
-        row = await conn.fetchrow(
-            """SELECT quote_id,mint,curve_address,slot,curve_complete,quote_mint,
-                      creator,virtual_token_reserves::text,
-                      virtual_quote_reserves::text,real_token_reserves::text,
-                      real_quote_reserves::text,token_total_supply::text,
-                      quote_size_lamports,buy_impact_pct_gross::text,
-                      sell_impact_pct_gross::text,
-                      provider_quorum,fee_schedule_complete,execution_ready,
-                      net_quote_payload,observed_at,
-                      GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
-               FROM pumpfun_curve_quotes
-               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-            mint,
-        )
-    if row is None or row["curve_complete"] is not False:
+
+        async def fetch_latest_curve_row():
+            async with pool.acquire() as conn:
+                return await conn.fetchrow(
+                    """SELECT quote_id,mint,curve_address,slot,curve_complete,quote_mint,
+                              creator,virtual_token_reserves::text,
+                              virtual_quote_reserves::text,real_token_reserves::text,
+                              real_quote_reserves::text,token_total_supply::text,
+                              quote_size_lamports,buy_impact_pct_gross::text,
+                              sell_impact_pct_gross::text,
+                              provider_quorum,fee_schedule_complete,execution_ready,
+                              net_quote_payload,observed_at,
+                              GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+                       FROM pumpfun_curve_quotes
+                       WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+                    mint,
+                )
+
+        async def fetch_latest_pool_row():
+            async with pool.acquire() as conn:
+                return await conn.fetchrow(
+                    """SELECT quote_id,mint,pool_address,slot,quote_input_raw,
+                              quote_payload,fee_provenance,observed_at,
+                              GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
+                       FROM pumpfun_pumpswap_quotes
+                       WHERE mint=$1 AND quote_input_raw=30000000
+                       ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+                    mint,
+                )
+
+        # Poll-state recording and both venue re-reads are
+        # independent processes; running them linearly aged the
+        # served quote after sampled_at (2026-12-19).
+        _, row, pool_row = await asyncio.gather(
+            record_quote_poll_result(pool, mint, outcome, hot=True),
+            fetch_latest_curve_row(),
+            fetch_latest_pool_row())
+    if (row is None or row["curve_complete"] is not False
+            or (pool_row is not None
+                and pool_row["observed_at"] > row["observed_at"])):
         # Graduated mint: observe_curve_mint persisted a dual-RPC
         # PumpSwap quote instead (boost pools included, 2026-12-18).
         # Same <=3 s freshness and complete-cost bar; validated by
         # exact recomputation from the persisted quorum reserves.
-        async with pool.acquire() as conn:
-            pool_row = await conn.fetchrow(
-                """SELECT quote_id,mint,pool_address,slot,quote_input_raw,
-                          quote_payload,fee_provenance,observed_at,
-                          GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
-                   FROM pumpfun_pumpswap_quotes
-                   WHERE mint=$1 AND quote_input_raw=30000000
-                   ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-                mint,
-            )
         if pool_row is None:
             raise web.HTTPConflict(text="curve_quote_not_bonding_curve_venue")
         if pool_row["age_ms"] > 3_000:

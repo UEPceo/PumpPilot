@@ -336,16 +336,30 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
            q.dual_provider_flow_events,q.unique_buyers_5m,
            q.unique_buyers_as_of,
            {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
-           -- Decoded organic buyers in the last 30 s (ranking only;
-           -- the envelope gate uses the dual-source direction-
-           -- consistent definition). Hot-activity decode makes this
-           -- observable for hot mints; unknown/low never blocks.
+           -- Organic buyers in the last 30 s with the envelope's
+           -- own definition (dual-provider sources + direction-
+           -- consistent token delta), so router tiers judge the
+           -- same metric the gate blocks on (2026-12-19: the old
+           -- single-source count was inflated vs the envelope).
            (SELECT count(DISTINCT e.actor_wallet)
             FROM collector_decoded_events e
+            JOIN collector_event_balance_deltas d
+              ON d.signature=e.signature AND d.event_index=e.event_index
+             AND d.program_id=e.program_id AND d.mint=e.mint
+             AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+             AND d.direction_consistent=TRUE AND d.token_delta_raw>0
             WHERE e.mint=q.mint AND e.relation='bought'
               AND COALESCE(e.observed_at,e.received_at)
                     >= now()-interval '30 seconds'
               AND COALESCE(e.observed_at,e.received_at) <= now()
+              AND (SELECT count(DISTINCT s.provider_id)
+                   FROM collector_decoded_event_sources s
+                   WHERE s.signature=e.signature
+                     AND s.event_index=e.event_index
+                     AND s.program_id=e.program_id
+                     AND s.mint=e.mint
+                     AND s.actor_wallet=e.actor_wallet
+                     AND s.relation=e.relation) >= 2
            ) AS organic_buyers_30s,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
@@ -393,15 +407,17 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     FROM eligible
 ), ranked AS (
     SELECT mint,ROW_NUMBER() OVER (
-             ORDER BY reachability_tier ASC,
-                      -- Activity-reachable (buys_m5>=80) ahead of
-                      -- lease stickiness: organic>=8/30s needs
-                      -- >=16 buys/min; a sticky dead mint must not
-                      -- block it (2026-12-18). Ranking only.
-                      (CASE WHEN buys_m5 >= 80 THEN 0 ELSE 1 END) ASC,
-                      -- Proven organic demand (>=3 buyers/30 s)
-                      -- ranks ahead of lease stickiness: buyers
+             ORDER BY -- Proven organic demand at the strategy bar
+                      -- (>=8 buyers/30 s) jumps reachability: buyers
                       -- cannot be manufactured inside a lease.
+                      (CASE WHEN organic_buyers_30s >= 8
+                            THEN 0 ELSE 1 END) ASC,
+                      reachability_tier ASC,
+                      -- Activity-reachable ahead of lease stickiness:
+                      -- organic>=8/30s with sells/repeats needs
+                      -- buys_m5>=120 realistically, not 80
+                      -- (2026-12-19). Ranking only.
+                      (CASE WHEN buys_m5 >= 120 THEN 0 ELSE 1 END) ASC,
                       (CASE WHEN organic_buyers_30s >= 3
                             THEN 0 ELSE 1 END) ASC,
                       lease_tier ASC,
@@ -720,6 +736,24 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  ) sources
                  GROUP BY mint
                ),
+               selected AS MATERIALIZED (
+                 -- Preselect the exact returned universe before the
+                 -- expensive flow/candle/graph aggregates
+                 -- (2026-12-19: aggregates ran for every mint seen
+                 -- in 10 min, then LIMIT discarded most of them;
+                 -- discovery timed out 179/h at the pool's 10 s
+                 -- command timeout and the hot router never ran).
+                 -- Ordering is the final ordering, so the returned
+                 -- set is unchanged; only discarded work is gone.
+                 SELECT mint,last_seen,last_slot,queue_priority,buyers_as_of
+                 FROM recent
+                 ORDER BY queue_priority DESC,
+                          (CASE WHEN queue_priority>0
+                                THEN buyers_as_of END)
+                            ASC NULLS FIRST,
+                          last_seen DESC,mint ASC
+                 LIMIT $3
+               ),
                flow AS (
                  -- Buyer/seller counts from dual-provider decoded
                  -- events with direction-consistent token deltas
@@ -735,7 +769,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         count(DISTINCT (e.signature,e.event_index,e.program_id)) AS event_count,
                         count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='bought') AS buyers,
                         count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='sold') AS sellers
-                 FROM recent r
+                 FROM selected r
                  JOIN collector_decoded_events e ON e.mint=r.mint
                  JOIN collector_event_balance_deltas d
                    ON d.signature=e.signature AND d.event_index=e.event_index
@@ -758,7 +792,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                ),
                candles AS (
                  SELECT c.token_mint,count(*) AS candle_count
-                 FROM recent r
+                 FROM selected r
                  JOIN collector_ohlcv_candles c ON c.token_mint=r.mint
                  WHERE c.timeframe_seconds=60
                    AND c.candle_opened_at >= now()-interval '45 minutes'
@@ -773,7 +807,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         COUNT(DISTINCT g.relation) AS relation_types,
                         MAX(g.last_seen_at) AS latest_event_at,
                         COUNT(DISTINCT e.id) AS evidence_count
-                 FROM recent r
+                 FROM selected r
                  JOIN wallet_graph_edges g
                    ON g.from_entity_id=r.mint OR g.to_entity_id=r.mint
                  LEFT JOIN wallet_graph_evidence e ON e.edge_id=g.id
@@ -812,7 +846,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                       k.sell_depth_to_position_ratio,k.sell_price_impact_pct,
                       k.creator_sold_supply_pct,k.related_wallet_sold_supply_pct,
                       k.top1_holder_pct,k.top5_holder_pct,k.top10_holder_pct
-               FROM recent r
+               FROM selected r
                LEFT JOIN LATERAL (
                  SELECT snapshot_id,price_usd,liquidity_usd,observed_at
                  FROM collector_market_snapshots m0

@@ -1451,15 +1451,15 @@ fn pick_fresh_quote(
 fn decision_quote_worth_spending(
     missing_evidence: &[&str], rugpull_could_unblock: bool, is_hot: bool,
 ) -> bool {
-    // Spend when the only blockers are the fresh quote itself,
-    // token control and/or the cohort (2026-12-19): previously a
-    // weak-organic rugpull screen (could_unblock=false) meant the
-    // endpoint was never spent and quote_validated stayed 0, so
-    // nobody could tell whether the quote leg itself was healthy.
-    // The diagnostic-only case (token control blocks, fresh quote
-    // not itself missing, screen cannot unblock) is hot-only and
-    // bounded by the endpoint throttle; entry stays fail-closed
-    // on every other gate exactly as before.
+    // Reserve the spend for cycles where it can coincide
+    // (2026-12-19): diagnostic spends while WeakOrganicDemand
+    // blocked burned the 30/90 s throttle and dual-RPC grants, so
+    // the aligned cycle found the quote throttled (57 throttled vs
+    // 32 served in 15 min). Spend only when the fresh quote can
+    // actually unblock the rugpull screen, or when token control
+    // already passes and only the fresh quote/cohort are missing.
+    // Entry gates are unchanged; this is spend policy only.
+    let _ = is_hot;
     let subset = missing_evidence.iter().all(|entry|
         *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"
         || *entry == "closed_trade_strategy_cohort"
@@ -1468,8 +1468,8 @@ fn decision_quote_worth_spending(
         *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs");
     let token_missing = missing_evidence.iter().any(|entry|
         *entry == "complete_token_control_ownership_and_exit_risk");
-    subset && (fresh_missing || token_missing)
-        && (rugpull_could_unblock || fresh_missing || is_hot)
+    subset && (rugpull_could_unblock
+        || (fresh_missing && !token_missing))
 }
 
 /// Named rugpull blockers with values, for the could_unblock=false
@@ -3456,14 +3456,14 @@ mod tests {
             &["closed_trade_strategy_cohort",
               "complete_token_control_ownership_and_exit_risk"],
             true, false));
-        // Diagnostic spend: token control blocks and the screen
-        // cannot unblock (weak organic), but a hot mint still gets
-        // its quote leg measured; non-hot does not burn grants.
-        assert!(decision_quote_worth_spending(
+        // No diagnostic burn: token control blocks and the screen
+        // cannot unblock (weak organic), so the throttle/grants
+        // stay reserved for the aligned cycle, hot or not.
+        assert!(!decision_quote_worth_spending(
             &["complete_token_control_ownership_and_exit_risk",
               "fresh_size_specific_exit_quote_depth_and_all_in_costs"],
             false, true));
-        assert!(decision_quote_worth_spending(
+        assert!(!decision_quote_worth_spending(
             &["complete_token_control_ownership_and_exit_risk",
               "closed_trade_strategy_cohort"],
             false, true));

@@ -235,7 +235,7 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             coverage.future.cancel()
 
             # Hot activity decode jumps generic FIFO, bounded to
-            # 12 grants/min/provider.
+            # 24 grants/min/provider (concentrated primary mint).
             state = ProviderRateState(asyncio.Lock())
             generic = _SlotWaiter("decode", "decode_get_transaction",
                                   now - 10, loop.create_future())
@@ -243,7 +243,7 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
                               now, loop.create_future())
             state.waiters.extend([generic, hot])
             self.assertIs(_choose_waiter(state, now), hot)
-            state.hot_decode_grant_history.extend([now - 1] * 12)
+            state.hot_decode_grant_history.extend([now - 1] * 24)
             self.assertIs(_choose_waiter(state, now), generic)
             generic.future.cancel()
             hot.future.cancel()
