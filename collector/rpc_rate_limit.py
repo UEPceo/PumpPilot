@@ -416,6 +416,15 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
         if now - w.requested_at >= EVIDENCE_MAX_WAIT_SECONDS]
     if aged_evidence:
         return min(aged_evidence, key=lambda w: w.requested_at)
+    # Signature page keeps temporal priority (it starts the hot
+    # cycle) without consuming the decode cap: treating it as
+    # generic decode made it wait 16-19 s behind hot decodes and
+    # stretched the cycle to ~30 s (production 2026-12-19).
+    signature_waiter = next(
+        (w for w in decode_waiters
+         if w.caller == "hot_activity_signatures"), None)
+    if signature_waiter is not None:
+        return signature_waiter
     # Time-critical hot activity before non-aged evidence/background,
     # bounded 3:1 under contention so other classes keep their floor.
     if hot_within_cap and (
