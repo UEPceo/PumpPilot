@@ -39,6 +39,30 @@ def configured_tiebreaker_id(environ: Mapping[str, str] | None = None) -> tuple[
     return (provider_c, http_url)
 
 
+# A/B slot dispersion bound for pair health (2026-12-19): two fresh
+# heartbeats 100 slots apart are not a coherent pair, however recent
+# each timestamp is. Same 32-slot agreement bar as the rest of the
+# collector; heartbeat age bound unchanged (30 s default).
+MAX_PAIR_SLOT_DISPERSION = 32
+
+
+def pair_slot_dispersion(feeds: Sequence[Mapping],
+                         provider_ids: Sequence[str]) -> int | None:
+    """|last_slot A - last_slot B|, or None when unprovable."""
+    slots = {}
+    for row in feeds:
+        row = dict(row) if not isinstance(row, dict) else row
+        if row.get("provider_id") in set(provider_ids):
+            slots[row["provider_id"]] = row.get("last_slot")
+    if set(slots) != set(provider_ids) or len(provider_ids) != 2:
+        return None
+    values = [slots[provider_id] for provider_id in provider_ids]
+    if any(not isinstance(v, int) or isinstance(v, bool) or v <= 0
+           for v in values):
+        return None
+    return abs(values[0] - values[1])
+
+
 def _feed_row_healthy(row: Mapping, *, now: datetime, max_age_seconds: int) -> bool:
     """One feed row is healthy: connected, not integrity-blocked, fresh heartbeat."""
     heartbeat = row.get("last_heartbeat_at")
@@ -67,6 +91,15 @@ def healthy_provider_ids(
     """
     current = now or datetime.now(timezone.utc)
     wanted = set(provider_ids)
+    # Pair dispersion: when both configured rows are present, slots
+    # must be provable and within 32, else neither side counts as a
+    # healthy pair member (fail-closed).
+    present = {dict(row).get("provider_id") if not isinstance(row, dict)
+               else row.get("provider_id") for row in feeds}
+    if len(provider_ids) == 2 and set(provider_ids) <= present:
+        dispersion = pair_slot_dispersion(feeds, provider_ids)
+        if dispersion is None or dispersion > MAX_PAIR_SLOT_DISPERSION:
+            return ()
     healthy = []
     for row in feeds:
         row = dict(row) if not isinstance(row, dict) else row

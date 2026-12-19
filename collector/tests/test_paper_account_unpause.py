@@ -80,6 +80,7 @@ class PaperUnpauseProviderPreflightTests(unittest.IsolatedAsyncioTestCase):
             "connected": True,
             "integrity_blocked": False,
             "last_heartbeat_at": datetime.now(timezone.utc),
+            "last_slot": 1000,
         }
 
     async def test_preflight_queries_only_the_configured_pair(self):

@@ -36,9 +36,10 @@ from .learner_snapshot import MAX_LEARNER_SNAPSHOT_BYTES, validate_learner_snaps
 from .live_kill_switch import (
     engage_kill_switch, kill_switch_status, release_kill_switch,
 )
-from .holder_samples import holder_agreement
+from .holder_samples import census_agreement, holder_agreement
 from .provider_pair import (
-    configured_holder_provider_ids, configured_provider_ids, provider_pair_healthy,
+    configured_holder_provider_ids, configured_provider_ids,
+    healthy_provider_ids, provider_pair_healthy,
 )
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
@@ -895,6 +896,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                                AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                                AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                               WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
                               GROUP BY de.program_id
                             ) pair_counts
                           ),0) AS provider_agreement_count
@@ -908,6 +910,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
                         AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                         AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                        WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
                        GROUP BY de.program_id
                        HAVING COUNT(DISTINCT s.provider_id)>=1
                      )
@@ -1319,7 +1322,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
         )
         provider_ids = configured_provider_ids()
         feeds = await conn.fetch(
-            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
                FROM collector_feeds
                WHERE enabled=TRUE AND provider_id=ANY($1::text[])
                ORDER BY provider_id""",
@@ -1560,7 +1563,7 @@ async def internal_market_context(request: web.Request) -> web.Response:
                            ELSE (100.0*COUNT(*) FILTER (WHERE provider_count=2)/COUNT(*)) END
                         AS provider_agreement_coverage_pct
                FROM (
-                 SELECT e.id,
+                 SELECT e.signature,e.event_index,e.program_id,
                         CASE WHEN EXISTS (
                           SELECT 1
                           FROM collector_decoded_events de
@@ -1570,13 +1573,14 @@ async def internal_market_context(request: web.Request) -> web.Response:
                            AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                            AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                           WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
                           GROUP BY de.program_id
                           HAVING COUNT(DISTINCT s.provider_id)=2
                         ) THEN 2 ELSE 0 END AS provider_count
                  FROM wallet_graph_evidence e
                  JOIN wallet_graph_edges g ON g.id=e.edge_id
                  WHERE g.from_entity_id=$1 OR g.to_entity_id=$1
-                 GROUP BY e.id
+                 GROUP BY e.signature,e.event_index,e.program_id
                ) evidence""", mint, list(provider_ids)
         )
     graph_age_ms = (
@@ -1908,7 +1912,7 @@ async def market_flow_observation(request: web.Request) -> web.Response:
             mint, window_minutes, list(provider_ids),
         )
         feeds = await conn.fetch(
-            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
                FROM collector_feeds
                WHERE enabled=TRUE AND provider_id=ANY($1::text[])
                ORDER BY provider_id""",
@@ -3083,8 +3087,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     except ValueError:
         raise web.HTTPBadRequest(text="invalid_quote_size")
     from .pumpfun_curve_quotes import (
-        LAMPORTS_PER_SOL, QUOTE_SIZE_SOL, observe_curve_mint,
-        record_quote_poll_result,
+        DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS, LAMPORTS_PER_SOL,
+        QUOTE_CLAIM_HELD, QUOTE_SIZE_SOL, observe_curve_mint,
+        record_quote_poll_result, shared_quote_last_attempt_age_seconds,
     )
     from decimal import ROUND_CEILING
     producer_size = int(
@@ -3121,12 +3126,43 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                 lock_wait_ms=lock_wait_ms, reused=False, duplicate=False,
                 detail={"throttle_age_s": round(throttle_age, 1)})
             raise web.HTTPConflict(text="curve_decision_quote_throttled")
+        # Shared-attempt gate (2026-12-19): the endpoint fetches
+        # only when the shared last attempt (poller or endpoint,
+        # claim-stamped) is >=75 s old, reserving the poller its
+        # slot. Inside the window it rechecks the persisted quote
+        # (the poller may have just landed one) and otherwise
+        # 409s spending zero RPC.
+        attempt_age = await shared_quote_last_attempt_age_seconds(pool, mint)
+        if attempt_age is not None \
+                and attempt_age < DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS:
+            persisted = await _persisted_decision_quote(
+                pool, mint, producer_size)
+            if persisted is not None:
+                await record_acceptance_event(
+                    pool, kind="quote_attempt", mint=mint,
+                    venue=persisted.get("venue"),
+                    source="decision_endpoint", outcome="served_reused",
+                    quote_id=persisted.get("quote_id"),
+                    age_ms=persisted.get("age_ms"),
+                    lock_wait_ms=lock_wait_ms, reused=True,
+                    duplicate=False,
+                    detail={"shared_attempt_age_s": round(attempt_age, 1)})
+                return web.json_response(persisted)
+            await record_acceptance_event(
+                pool, kind="quote_attempt", mint=mint,
+                venue="curve_or_pumpswap", source="decision_endpoint",
+                outcome=QUOTE_CLAIM_HELD, lock_wait_ms=lock_wait_ms,
+                reused=False, duplicate=True,
+                detail={"shared_attempt_age_s": round(attempt_age, 1)})
+            raise web.HTTPConflict(text=QUOTE_CLAIM_HELD)
         timeout = ClientTimeout(total=30)
         fetch_started_at = datetime.now(timezone.utc)
         fetch_started_mono = time.monotonic()
         try:
             async with ClientSession(timeout=timeout) as session:
-                outcome = await observe_curve_mint(pool, session, mint, hot=True)
+                outcome = await observe_curve_mint(
+                    pool, session, mint, hot=True,
+                    source="decision_endpoint")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3139,6 +3175,29 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             raise web.HTTPBadGateway(
                 text=f"fresh_curve_quote_unavailable:{type(exc).__name__}") from exc
         fetch_ms = int((time.monotonic() - fetch_started_mono) * 1000)
+        if outcome == QUOTE_CLAIM_HELD:
+            # Lost the shared claim to a poller between the age
+            # gate and the claim: zero RPC spent here. Serve the
+            # winner's persisted quote if it already landed fresh,
+            # else 409; never record over the winner's schedule.
+            persisted = await _persisted_decision_quote(
+                pool, mint, producer_size)
+            if persisted is not None:
+                await record_acceptance_event(
+                    pool, kind="quote_attempt", mint=mint,
+                    venue=persisted.get("venue"),
+                    source="decision_endpoint", outcome="served_reused",
+                    quote_id=persisted.get("quote_id"),
+                    age_ms=persisted.get("age_ms"), fetch_ms=fetch_ms,
+                    lock_wait_ms=lock_wait_ms, reused=True,
+                    duplicate=False, detail={"claim_held": True})
+                return web.json_response(persisted)
+            await record_acceptance_event(
+                pool, kind="quote_attempt", mint=mint,
+                venue="curve_or_pumpswap", source="decision_endpoint",
+                outcome=QUOTE_CLAIM_HELD, fetch_ms=fetch_ms,
+                lock_wait_ms=lock_wait_ms, reused=False, duplicate=True)
+            raise web.HTTPConflict(text=QUOTE_CLAIM_HELD)
 
         async def fetch_latest_curve_row():
             async with pool.acquire() as conn:
@@ -3174,7 +3233,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         # independent processes; running them linearly aged the
         # served quote after sampled_at (2026-12-19).
         _, row, pool_row = await asyncio.gather(
-            record_quote_poll_result(pool, mint, outcome, hot=True),
+            record_quote_poll_result(
+                pool, mint, outcome, hot=True,
+                source="decision_endpoint"),
             fetch_latest_curve_row(),
             fetch_latest_pool_row())
         # Lock held through selection/throttle/response: releasing
@@ -4122,7 +4183,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
                 started=True, started_at=_json_time(config["started_at"]),
             )
     provider_feeds = await conn.fetch(
-        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
            FROM collector_feeds
            WHERE enabled=TRUE AND provider_id=ANY($1::text[])
            ORDER BY provider_id""",
@@ -4472,7 +4533,8 @@ async def _internal_strategy_input_evidence_uncached(
                                   / COUNT(*) FILTER (WHERE recent) END
                           AS provider_agreement_coverage_pct
                  FROM (
-                   SELECT e.id, e.observed_at >= now()-interval '30 minutes' AS recent,
+                   SELECT e.signature,e.event_index,e.program_id,
+                          BOOL_OR(e.observed_at >= now()-interval '30 minutes') AS recent,
                           CASE WHEN EXISTS (
                             SELECT 1
                             FROM collector_decoded_events de
@@ -4482,13 +4544,14 @@ async def _internal_strategy_input_evidence_uncached(
                              AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                              AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                             WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
                             GROUP BY de.program_id
                             HAVING COUNT(DISTINCT s.provider_id)=2
                           ) THEN 2 ELSE 0 END AS provider_count
                    FROM wallet_graph_evidence e
                    JOIN wallet_graph_edges ge ON ge.id=e.edge_id
                    WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
-                   GROUP BY e.id
+                   GROUP BY e.signature,e.event_index,e.program_id
                  ) verified
                )
                SELECT graph.*,evidence.evidence_count,evidence.provider_confirmed_evidence_count,
@@ -4561,7 +4624,8 @@ async def _internal_strategy_input_evidence_uncached(
                       latest.owner_mapping_coverage_pct,latest.accounts,
                       latest.census_accounted_raw,latest.census_account_count,
                       latest.census_slot,latest.census_observed_at,
-                      latest.census_status,latest.census_reason,latest.census_provider_id
+                      latest.census_status,latest.census_reason,latest.census_provider_id,
+                      latest.census_supply_raw
                FROM unnest($2::text[]) AS wanted(provider_id)
                JOIN LATERAL (
                  SELECT provider_id,slot,observed_at,owner_program,supply_raw::text AS supply_raw,
@@ -4570,7 +4634,8 @@ async def _internal_strategy_input_evidence_uncached(
                         owner_mapping_coverage_pct::text AS owner_mapping_coverage_pct,accounts,
                         census_accounted_raw::text AS census_accounted_raw,
                         census_account_count,census_slot,census_observed_at,
-                        census_status,census_reason,census_provider_id
+                        census_status,census_reason,census_provider_id,
+                        census_supply_raw::text AS census_supply_raw
                  FROM collector_holder_sample_observations
                  WHERE mint=$1 AND provider_id=wanted.provider_id
                  ORDER BY observed_at DESC LIMIT 1
@@ -4643,7 +4708,7 @@ async def _internal_strategy_input_evidence_uncached(
             return []
     async def _sec_feeds(conn):
         return await conn.fetch(
-            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
                FROM collector_feeds
                WHERE enabled=TRUE AND provider_id=ANY($1::text[])
                ORDER BY provider_id""",
@@ -4779,11 +4844,12 @@ async def _internal_strategy_input_evidence_uncached(
 
     now = datetime.now(timezone.utc)
     now_ms = int(now.timestamp() * 1000)
+    # Healthy = fresh heartbeat (<=30 s) AND, for the pair, slot
+    # dispersion <=32 (provider_pair); count and pair verdict agree.
+    healthy_ids = set(healthy_provider_ids(
+        feed_rows, provider_ids, now=now, max_age_seconds=30))
     healthy_feeds = [
-        row for row in feed_rows
-        if bool(row["connected"]) and not bool(row["integrity_blocked"])
-        and row["last_heartbeat_at"] is not None
-        and 0 <= (now - row["last_heartbeat_at"]).total_seconds() <= 30
+        row for row in feed_rows if row["provider_id"] in healthy_ids
     ]
     feed_healthy = provider_pair_healthy(
         feed_rows, provider_ids, now=now, max_age_seconds=30
@@ -4862,16 +4928,13 @@ async def _internal_strategy_input_evidence_uncached(
                     len(_json_value(second_holder["accounts"]) or [])],
             }
             census_rows = [first_holder, second_holder]
-            census_ok = all(
-                row.get("census_status") == "available"
-                and row.get("census_accounted_raw") is not None
-                and row.get("census_observed_at") is not None
-                and 0 <= (now - row["census_observed_at"]).total_seconds() <= 120
-                for row in census_rows)
-            census_accounted = None
+            # Full revalidation (distinct witnesses, spread <=32,
+            # accounted tolerance 0.50pp, census_supply_raw = sample
+            # supply, freshness <=120 s): status alone never raises
+            # the accounted bound.
+            census_ok, census_reason, census_accounted = \
+                _census_revalidation(census_rows, now)
             if census_ok:
-                census_accounted = str(min(
-                    int(row["census_accounted_raw"]) for row in census_rows))
                 holder_data["census"] = {
                     "status": "available",
                     "accounted_raw": census_accounted,
@@ -4885,8 +4948,9 @@ async def _internal_strategy_input_evidence_uncached(
             elif any(row.get("census_status") for row in census_rows):
                 holder_data["census"] = {
                     "status": "failed",
-                    "reason": next((row.get("census_reason") for row in census_rows
-                                    if row.get("census_reason")), "census_unavailable"),
+                    "reason": census_reason or next(
+                        (row.get("census_reason") for row in census_rows
+                         if row.get("census_reason")), "census_unavailable"),
                 }
             holder_data_raw = {
                 **holder_data,
@@ -6133,6 +6197,56 @@ def _holder_accounts_digest(first, second) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def _census_revalidation(rows, now) -> tuple[bool, str | None, str | None]:
+    """Revalidate a persisted dual census before it may raise the bound.
+
+    The producer's status='available' is never trusted alone
+    (2026-12-19): both rows must carry distinct census witnesses,
+    fresh (<=120 s) observations, slot spread <=32, accounted
+    tolerance 0.50pp via census_agreement, and census_supply_raw
+    (migration 122) exactly equal to the sample supply on each row.
+    Anything else fails closed with a named reason and the top-20
+    arithmetic bound stays. Returns (ok, reason, accounted_raw).
+    """
+    rows = [dict(row) for row in rows]
+    if len(rows) != 2:
+        return False, "census_witness_count", None
+    witnesses = [row.get("census_provider_id") for row in rows]
+    if not all(isinstance(w, str) and w for w in witnesses):
+        return False, "census_witness_missing", None
+    if witnesses[0] == witnesses[1]:
+        return False, "census_witness_not_distinct", None
+    for row in rows:
+        if row.get("census_status") != "available":
+            return False, row.get("census_reason") or "census_unavailable", None
+        observed = row.get("census_observed_at")
+        if observed is None or not 0 <= (now - observed).total_seconds() <= 120:
+            return False, "census_stale", None
+        if row.get("census_accounted_raw") is None \
+                or row.get("census_slot") is None \
+                or row.get("census_supply_raw") is None:
+            return False, "census_fields_missing", None
+        if str(row["census_supply_raw"]) != str(row.get("supply_raw")):
+            return False, "census_supply_mismatch", None
+        try:
+            accounted = int(row["census_accounted_raw"])
+            supply = int(row["census_supply_raw"])
+        except (TypeError, ValueError):
+            return False, "census_fields_unparseable", None
+        if supply <= 0 or not 0 < accounted <= supply:
+            return False, "census_accounted_out_of_range", None
+    verdict = census_agreement(
+        {"slot": rows[0]["census_slot"],
+         "supply_raw": str(rows[0]["census_supply_raw"]),
+         "accounted_raw": str(rows[0]["census_accounted_raw"])},
+        {"slot": rows[1]["census_slot"],
+         "supply_raw": str(rows[1]["census_supply_raw"]),
+         "accounted_raw": str(rows[1]["census_accounted_raw"])})
+    if not verdict["agreement"]:
+        return False, verdict["reason"], None
+    return True, None, verdict["accounted_raw"]
+
+
 async def internal_candidate_queue(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -6191,7 +6305,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                         COALESCE(SUM(event_count),0) AS event_count,
                         COUNT(DISTINCT relation) AS relation_types,
                         MAX(last_seen_at) AS latest_event_at,
-                        (SELECT COUNT(*) FROM wallet_graph_evidence e
+                        (SELECT COUNT(DISTINCT (e.signature,e.event_index,e.program_id)) FROM wallet_graph_evidence e
                          JOIN wallet_graph_edges ge ON ge.id=e.edge_id
                          WHERE (ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint)
                            AND EXISTS (
@@ -6203,6 +6317,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                                  AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
                                  AND s.relation=de.relation AND s.instruction_name=de.instruction_name
                                 WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
                                 GROUP BY de.program_id
                                 HAVING COUNT(DISTINCT s.provider_id)=2
                            )) AS evidence_count

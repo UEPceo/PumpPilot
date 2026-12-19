@@ -927,6 +927,7 @@ def _quorum_feed(provider_id, *, now, blocked=False, connected=True, age_seconds
         "connected": connected,
         "integrity_blocked": blocked,
         "last_heartbeat_at": now - timedelta(seconds=age_seconds),
+        "last_slot": 1000,
     }
 
 

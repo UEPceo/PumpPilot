@@ -193,7 +193,7 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         providers = [SimpleNamespace(provider_id="chainstack"), SimpleNamespace(provider_id="publicnode")]
         failures = [HolderSampleError("holder_mapping_slot_mismatch"), TimeoutError()]
         with patch("collector.holder_samples.fetch_holder_sample", new=AsyncMock(side_effect=failures)), \
-             patch("collector.holder_samples.persist_holder_sample", new=AsyncMock()) as persist:
+             patch("collector.holder_samples.persist_holder_sample_pair", new=AsyncMock()) as persist:
             result = await observe_holder_sample_with_quorum(
                 object(), object(), providers, "mint", TOKEN_PROGRAM, "1000"
             )
@@ -228,13 +228,14 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         ])
         charge = AsyncMock(return_value=True)
         with patch("collector.holder_samples.fetch_holder_sample", new=fetch), \
-             patch("collector.holder_samples.persist_holder_sample",
-                   new=AsyncMock()):
+             patch("collector.holder_samples.persist_holder_sample_pair",
+                   new=AsyncMock()) as persist_pair:
             result = await observe_holder_sample_with_quorum(
                 object(), object(), providers, "mint", TOKEN_PROGRAM,
                 "1000000", charge_retry=charge)
         self.assertEqual(result["status"], "available")
         self.assertEqual(result["slot_spread"], 2)
+        persist_pair.assert_awaited_once()
         charge.assert_awaited_once_with(providers[0])
         self.assertEqual(fetch.await_count, 3)
 
@@ -410,9 +411,10 @@ class CensusSubstitutionPersistTests(unittest.IsolatedAsyncioTestCase):
 
         persisted = []
 
-        async def fake_persist(pool, census, status, reason):
-            persisted.append((census.get("row_provider_id"),
-                              census["provider_id"], status))
+        async def fake_persist(pool, censuses, status, reason):
+            for census in censuses:
+                persisted.append((census.get("row_provider_id"),
+                                  census["provider_id"], status))
 
         async def fake_fetch(session, provider, mint, program, supply):
             return {"mint": mint, "provider_id": provider.provider_id,
@@ -425,10 +427,11 @@ class CensusSubstitutionPersistTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(hs, "_charge_holder_budget",
                           AsyncMock(return_value=True)), \
              patch.object(hs, "fetch_holder_census", side_effect=fake_fetch), \
-             patch.object(hs, "_persist_holder_census", side_effect=fake_persist):
+             patch.object(hs, "_persist_holder_census_pair", side_effect=fake_persist):
             result = await hs._observe_holder_census(
                 object(), object(), providers, "mint", TOKEN_PROGRAM,
                 "1000000", [{"amount_raw": "100000"}])
         self.assertEqual(result["status"], "available")
         self.assertEqual(persisted, [("alchemy", "solana-public", "available"),
                                      ("orbitflare", "orbitflare", "available")])
+        # Sequential: substitution (solana-public) attempted first.

@@ -341,7 +341,20 @@ async def mark_provider_disconnected(pool: asyncpg.Pool, provider_id: str, error
         )
 
 
-async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> None:
+async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int,
+                           received_at: datetime | None = None,
+                           lowest_slot: int | None = None) -> None:
+    """Persist one (possibly coalesced) heartbeat.
+
+    ``last_heartbeat_at`` is the reception time, never the writer's
+    now() (2026-12-19): a delayed flush must age honestly against
+    the 30 s health bound instead of looking fresh. Regression /
+    latch logic is unchanged and judges ``lowest_slot`` (the lowest
+    slot seen since the last flush) so coalescing cannot hide a
+    fork step that recovered inside the flush window.
+    """
+    received = received_at or datetime.now(timezone.utc)
+    judged_slot = slot if lowest_slot is None else min(slot, lowest_slot)
     async with pool.acquire() as conn:
         async with conn.transaction():
             checkpoint = await conn.fetchrow(
@@ -350,14 +363,14 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
                 provider_id,
             )
             previous_slot = int(checkpoint["latest_seen_slot"]) if checkpoint else 0
-            regression = is_slot_regression(previous_slot, slot)
-            if not regression and previous_slot > 0 and slot < previous_slot:
+            regression = is_slot_regression(previous_slot, judged_slot)
+            if not regression and previous_slot > 0 and judged_slot < previous_slot:
                 # Benign out-of-order heartbeat: visible in logs, no alert,
                 # no latch. The high-water mark stays put (GREATEST below).
                 LOG.warning(
                     "provider_slot_regression_tolerated provider_id=%s "
                     "observed_slot=%s high_water_slot=%s tolerance_slots=%s",
-                    provider_id, slot, previous_slot,
+                    provider_id, judged_slot, previous_slot,
                     SLOT_REGRESSION_TOLERANCE_SLOTS,
                 )
             if regression:
@@ -372,10 +385,12 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
                         """INSERT INTO collector_integrity_alerts
                            (provider_id,alert_type,observed_slot,expected_min_slot)
                            VALUES($1,'provider_slot_regression',$2,$3)""",
-                        provider_id, slot, previous_slot,
+                        provider_id, judged_slot, previous_slot,
                     )
             await conn.execute(
-                """UPDATE collector_feeds SET last_heartbeat_at=now(),
+                """UPDATE collector_feeds SET
+                   last_heartbeat_at=GREATEST(
+                     COALESCE(last_heartbeat_at,$4),$4),
                    last_slot=GREATEST(COALESCE(last_slot,0),$2),
                    connected=TRUE,
                    integrity_blocked=integrity_blocked OR $3,
@@ -383,16 +398,270 @@ async def update_heartbeat(pool: asyncpg.Pool, provider_id: str, slot: int) -> N
                      WHEN integrity_blocked OR $3 THEN 'provider_integrity_blocked'
                      ELSE NULL END,
                    updated_at=now() WHERE provider_id=$1""",
-                provider_id, slot, regression,
+                provider_id, slot, regression, received,
             )
             await conn.execute(
                 """UPDATE collector_provider_checkpoints SET
                    latest_seen_slot=GREATEST(latest_seen_slot,$2),
                    last_observed_slot=$2,
-                   last_notification_at=now(), updated_at=now()
+                   last_notification_at=GREATEST(
+                     COALESCE(last_notification_at,$3),$3),
+                   updated_at=now()
                    WHERE provider_id=$1""",
-                provider_id, slot,
+                provider_id, slot, received,
             )
+
+
+# --- Feed reception/persistence separation (2026-12-19) -------------
+# Slot heartbeats and log notifications used to persist inline on
+# the websocket/gRPC reception loop: a slow DB write stalled intake,
+# slot notifications queued behind log inserts, and heartbeat age
+# measured writer time. Reception now only offers to bounded
+# in-memory structures; dedicated writers persist.
+HEARTBEAT_FLUSH_INTERVAL_SECONDS = 1.0
+LOG_PERSIST_QUEUE_SIZE = max(
+    64, int(os.getenv("COLLECTOR_LOG_PERSIST_QUEUE_SIZE", "2048")))
+LOG_PERSIST_WORKERS = max(
+    1, min(8, int(os.getenv("COLLECTOR_LOG_PERSIST_WORKERS", "4"))))
+LOG_PERSIST_BATCH_SIZE = 16
+
+
+class FeedPersistenceHub:
+    """Coalescing heartbeat cells + bounded log persistence queue.
+
+    Heartbeats: one cell per provider holding the latest slot with
+    its received_at (plus the lowest slot since the last flush for
+    regression judgement); a writer flushes at most once per
+    second per provider. Logs: a bounded queue drained by workers
+    in batches; persistence is idempotent (raw upserts), duplicate
+    in-flight items are deduped, and saturation returns False so
+    the caller disconnects the feed (not healthy) instead of
+    silently dropping evidence or blocking reception.
+    """
+
+    def __init__(self, pool, *, queue_size: int = LOG_PERSIST_QUEUE_SIZE,
+                 workers: int = LOG_PERSIST_WORKERS,
+                 flush_interval: float = HEARTBEAT_FLUSH_INTERVAL_SECONDS):
+        self.pool = pool
+        self.flush_interval = flush_interval
+        self._cells: dict[str, dict] = {}
+        self._generations: dict[str, int] = {}
+        self._last_flush: dict[str, float] = {}
+        self._log_queue: asyncio.Queue = asyncio.Queue(maxsize=queue_size)
+        self._log_pending: set = set()
+        self._workers = workers
+        self._tasks: list[asyncio.Task] = []
+        self.saturation_count = 0
+
+    # -- lifecycle ---------------------------------------------------
+    def ensure_started(self) -> None:
+        self._tasks = [task for task in self._tasks if not task.done()]
+        if any(task.get_name() == "feed-heartbeat-writer"
+               for task in self._tasks):
+            return
+        self._tasks.append(asyncio.create_task(
+            self._heartbeat_writer(), name="feed-heartbeat-writer"))
+        for index in range(self._workers):
+            self._tasks.append(asyncio.create_task(
+                self._log_worker(), name=f"feed-log-persist-{index}"))
+
+    async def aclose(self, *, drain_timeout: float = 10.0) -> None:
+        try:
+            await asyncio.wait_for(self._log_queue.join(),
+                                   timeout=drain_timeout)
+        except asyncio.TimeoutError:
+            LOG.warning("feed_log_persist_drain_timeout remaining=%s",
+                        self._log_queue.qsize())
+        await self.flush_heartbeats(force=True)
+        for task in self._tasks:
+            task.cancel()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        self._tasks = []
+
+    def invalidate(self, provider_id: str) -> None:
+        """Drop pending heartbeat state on disconnect.
+
+        A flush after disconnect must not resurrect connected=TRUE
+        with a pre-disconnect received_at.
+        """
+        self._generations[provider_id] = \
+            self._generations.get(provider_id, 0) + 1
+        self._cells.pop(provider_id, None)
+
+    # -- heartbeats --------------------------------------------------
+    def offer_heartbeat(self, provider_id: str, slot: int,
+                        received_at: datetime) -> None:
+        self.ensure_started()
+        cell = self._cells.get(provider_id)
+        generation = self._generations.get(provider_id, 0)
+        if cell is None or cell["generation"] != generation:
+            self._cells[provider_id] = {
+                "slot": slot, "lowest_slot": slot,
+                "received_at": received_at, "generation": generation,
+            }
+            return
+        cell["slot"] = slot
+        cell["lowest_slot"] = min(cell["lowest_slot"], slot)
+        if received_at > cell["received_at"]:
+            cell["received_at"] = received_at
+
+    async def flush_heartbeats(self, *, force: bool = False) -> int:
+        now = time.monotonic()
+        flushed = 0
+        for provider_id, cell in list(self._cells.items()):
+            if not force and now - self._last_flush.get(
+                    provider_id, 0.0) < self.flush_interval:
+                continue
+            if cell["generation"] != self._generations.get(provider_id, 0):
+                self._cells.pop(provider_id, None)
+                continue
+            self._cells.pop(provider_id, None)
+            self._last_flush[provider_id] = now
+            try:
+                await update_heartbeat(
+                    self.pool, provider_id, cell["slot"],
+                    received_at=cell["received_at"],
+                    lowest_slot=cell["lowest_slot"])
+                flushed += 1
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LOG.warning(
+                    "feed_heartbeat_flush_failed provider_id=%s "
+                    "error_type=%s", provider_id, type(exc).__name__)
+        return flushed
+
+    async def _heartbeat_writer(self) -> None:
+        while True:
+            await asyncio.sleep(min(0.25, self.flush_interval))
+            await self.flush_heartbeats()
+
+    # -- logs --------------------------------------------------------
+    def enqueue_log(self, item: dict) -> bool:
+        """Queue one log item; False on saturation (disconnect)."""
+        self.ensure_started()
+        key = item.get("dedup_key")
+        if key is not None and key in self._log_pending:
+            return True  # idempotent duplicate already in flight
+        try:
+            self._log_queue.put_nowait(item)
+        except asyncio.QueueFull:
+            self.saturation_count += 1
+            LOG.warning(
+                "feed_log_persist_saturated provider_id=%s queue=%s "
+                "saturations=%s feed_not_healthy=true",
+                item.get("provider_id"), self._log_queue.qsize(),
+                self.saturation_count)
+            return False
+        if key is not None:
+            self._log_pending.add(key)
+        return True
+
+    async def _log_worker(self) -> None:
+        while True:
+            first = await self._log_queue.get()
+            batch = [first]
+            try:
+                while len(batch) < LOG_PERSIST_BATCH_SIZE:
+                    batch.append(self._log_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                results = await asyncio.gather(
+                    *(self._persist_log_item(item) for item in batch),
+                    return_exceptions=True)
+                for item, result in zip(batch, results):
+                    if isinstance(result, Exception) and not isinstance(
+                            result, asyncio.CancelledError):
+                        LOG.warning(
+                            "feed_log_persist_failed provider_id=%s "
+                            "error_type=%s", item.get("provider_id"),
+                            type(result).__name__)
+            finally:
+                for item in batch:
+                    key = item.get("dedup_key")
+                    if key is not None:
+                        self._log_pending.discard(key)
+                    self._log_queue.task_done()
+
+    async def _persist_log_item(self, item: dict) -> None:
+        provider = item["provider"]
+        registry = item["registry"]
+        decode_queue = item["decode_queue"]
+        received_at = item["received_at"]
+        if item["kind"] == "yellowstone":
+            await self._persist_yellowstone_item(item)
+            return
+        # Websocket logsNotification for one program.
+        prefilter_status = classify_notification_before_hydration(
+            item["message"], item["program_id"], registry)
+        raw_id = await store_raw_notification(
+            self.pool, provider.provider_id, item["signature"],
+            item["slot"], item["program_id"], item["message"],
+            prefilter_status)
+        if raw_id is None or prefilter_status is not None:
+            return
+        enqueue_persisted_notification(
+            decode_queue,
+            (provider, raw_id, item["signature"], item["slot"],
+             received_at),
+            provider.provider_id)
+
+    async def _persist_yellowstone_item(self, item: dict) -> None:
+        provider = item["provider"]
+        registry = item["registry"]
+        decode_queue = item["decode_queue"]
+        received_at = item["received_at"]
+        persisted_rows = prefiltered_rows = queue_accepted_rows = 0
+        persist_started = time.monotonic()
+        for program_id in item["matched_programs"]:
+            prefilter_status = classify_notification_before_hydration(
+                item["notification"], program_id, registry)
+            if item["transaction"] is not None:
+                raw_id = await store_raw_yellowstone_notification(
+                    self.pool, provider.provider_id, item["signature"],
+                    item["slot"], program_id, item["notification"],
+                    item["transaction"], prefilter_status,
+                    transaction_index=item["transaction_index"])
+            else:
+                raw_id = await store_raw_notification(
+                    self.pool, provider.provider_id, item["signature"],
+                    item["slot"], program_id, item["notification"],
+                    prefilter_status,
+                    transaction_index=item["transaction_index"])
+            if raw_id is None:
+                continue
+            persisted_rows += 1
+            if prefilter_status is not None:
+                prefiltered_rows += 1
+                continue
+            if enqueue_persisted_notification(
+                    decode_queue,
+                    (provider, raw_id, item["signature"], item["slot"],
+                     received_at, item["stream_received_monotonic"]),
+                    provider.provider_id):
+                queue_accepted_rows += 1
+        metrics = YELLOWSTONE_STREAM_METRICS
+        metrics.record(
+            protobuf_bytes=item["protobuf_bytes"],
+            complete=item["payload_complete"],
+            program_match_confirmed=item["program_match_confirmed"],
+            persisted_raw_rows=persisted_rows,
+            prefiltered_raw_rows=prefiltered_rows,
+            queue_accepted_raw_rows=queue_accepted_rows,
+            receive_to_queue_ms=(
+                time.monotonic() - item["stream_received_monotonic"]) * 1000.0,
+            slot_offset=item["slot_offset"],
+            persist_ms=(time.monotonic() - persist_started) * 1000.0,
+            queue_dispatch_ms=0.0,
+        )
+        capacity = metrics.snapshot_if_due(
+            queue_depth=decode_queue.qsize(),
+            queue_capacity=decode_queue.maxsize)
+        if capacity is not None:
+            LOG.info("yellowstone_stream_capacity provider=%s metrics=%s",
+                     provider.provider_id,
+                     json.dumps(capacity, sort_keys=True))
 
 
 async def store_raw_notification(
@@ -838,46 +1107,78 @@ async def persist_decoded_event(
                    RETURNING id""",
                 actor, mint, relation, evidence_time, confidence,
             )
-            existing_evidence = await conn.fetchrow(
-                """SELECT id,edge_id FROM wallet_graph_evidence
-                   WHERE signature=$1 AND event_index=$2 FOR UPDATE""",
-                signature, event_index,
+            # Graph evidence key (2026-12-19, migration 122):
+            # (signature,event_index,program_id) per provider. The
+            # old single row per (signature,event_index) had its
+            # provider_id overwritten by the second writer, so dual
+            # A/B confirmation was unprovable from evidence and
+            # distinct programs sharing an event index collided.
+            # event_count counts events, not provider views: only
+            # the first evidence row for the key increments it.
+            existing_rows = await conn.fetch(
+                """SELECT id,edge_id,provider_id FROM wallet_graph_evidence
+                   WHERE signature=$1 AND event_index=$2 AND program_id=$3
+                   FOR UPDATE""",
+                signature, event_index, event["program_id"],
             )
-            if existing_evidence is None:
+            mine = next((row for row in existing_rows
+                         if row["provider_id"] == provider_id), None)
+            if mine is None:
                 await conn.execute(
                     """INSERT INTO wallet_graph_evidence
-                       (edge_id,provider_id,signature,slot,event_index,observed_at,confidence,note)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8)""",
+                       (edge_id,provider_id,signature,slot,event_index,program_id,
+                        observed_at,confidence,note)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+                       ON CONFLICT(signature,event_index,program_id,provider_id)
+                         WHERE program_id IS NOT NULL
+                       DO UPDATE SET edge_id=EXCLUDED.edge_id,
+                         slot=EXCLUDED.slot,observed_at=EXCLUDED.observed_at,
+                         confidence=EXCLUDED.confidence,note=EXCLUDED.note""",
                     edge["id"], provider_id, signature, slot, event_index,
+                    event["program_id"], evidence_time, confidence, note,
+                )
+                if not existing_rows:
+                    await conn.execute(
+                        """UPDATE wallet_graph_edges SET event_count=event_count+1,
+                           last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
+                        edge["id"], evidence_time,
+                    )
+            elif mine["edge_id"] != edge["id"]:
+                # Same provider view re-decoded onto a different
+                # edge: move only this provider's row; adjust counts
+                # only when it was the key's sole row on the old
+                # edge / first row on the new edge.
+                sole_on_old = not any(
+                    row["id"] != mine["id"]
+                    and row["edge_id"] == mine["edge_id"]
+                    for row in existing_rows)
+                first_on_new = not any(
+                    row["id"] != mine["id"]
+                    and row["edge_id"] == edge["id"]
+                    for row in existing_rows)
+                if sole_on_old:
+                    await conn.execute(
+                        """UPDATE wallet_graph_edges
+                           SET event_count=GREATEST(0,event_count-1)
+                           WHERE id=$1""", mine["edge_id"],
+                    )
+                await conn.execute(
+                    """UPDATE wallet_graph_evidence SET edge_id=$2,slot=$3,
+                       observed_at=$4,confidence=$5,note=$6 WHERE id=$1""",
+                    mine["id"], edge["id"], slot,
                     evidence_time, confidence, note,
                 )
-                await conn.execute(
-                    """UPDATE wallet_graph_edges SET event_count=event_count+1,
-                       last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
-                    edge["id"], evidence_time,
-                )
-            elif existing_evidence["edge_id"] != edge["id"]:
-                await conn.execute(
-                    """UPDATE wallet_graph_edges SET event_count=GREATEST(0,event_count-1)
-                       WHERE id=$1""", existing_evidence["edge_id"],
-                )
-                await conn.execute(
-                    """UPDATE wallet_graph_evidence SET edge_id=$2,provider_id=$3,slot=$4,
-                       observed_at=$5,confidence=$6,note=$7 WHERE id=$1""",
-                    existing_evidence["id"], edge["id"], provider_id, slot,
-                    evidence_time, confidence, note,
-                )
-                await conn.execute(
-                    """UPDATE wallet_graph_edges SET event_count=event_count+1,
-                       last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
-                    edge["id"], evidence_time,
-                )
+                if first_on_new:
+                    await conn.execute(
+                        """UPDATE wallet_graph_edges SET event_count=event_count+1,
+                           last_seen_at=GREATEST(last_seen_at,$2) WHERE id=$1""",
+                        edge["id"], evidence_time,
+                    )
             else:
                 await conn.execute(
-                    """UPDATE wallet_graph_evidence SET provider_id=$2,slot=$3,
-                       observed_at=$4,confidence=$5,note=$6 WHERE id=$1""",
-                    existing_evidence["id"], provider_id, slot, evidence_time,
-                    confidence, note,
+                    """UPDATE wallet_graph_evidence SET slot=$2,
+                       observed_at=$3,confidence=$4,note=$5 WHERE id=$1""",
+                    mine["id"], slot, evidence_time, confidence, note,
                 )
             if balance_delta is not None:
                 await conn.execute(
@@ -1031,12 +1332,12 @@ async def fetch_transaction_with_fallback(
     return None
 
 
-_SIGNATURE_HYDRATION_TASKS: dict[str, asyncio.Task] = {}
+_SIGNATURE_HYDRATION_TASKS: dict[tuple, asyncio.Task] = {}
 # A Solana transaction signature is immutable. Keep complete dual-provider
 # hydration results briefly so the same transaction observed by both WSS feeds
 # (or multiple subscribed programs) does not trigger another pair of HTTP calls.
 # Partial results are never cached: missing provider evidence must be retried.
-_SIGNATURE_HYDRATION_CACHE: dict[str, tuple[float, list[tuple[Provider, dict]]]] = {}
+_SIGNATURE_HYDRATION_CACHE: dict[tuple, tuple[float, list[tuple[Provider, dict]]]] = {}
 _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS = 300.0
 _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
 _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
@@ -1096,6 +1397,7 @@ async def fetch_transactions_from_providers(
     providers: dict[str, Provider] | None, signature: str,
     prehydrated: dict[str, dict] | None = None,
     slot: int | None = None, caller: str = "decode_get_transaction",
+    only_provider_ids: set[str] | None = None,
 ) -> list[tuple[Provider, dict]]:
     """Hydrate a signature once per burst and short cache window, retaining provenance.
 
@@ -1104,18 +1406,24 @@ async def fetch_transactions_from_providers(
     each raw row still independently validates slot, transaction status and
     provider agreement. Failed/missing provider responses are never cached and
     remain eligible for durable retry.
+
+    ``only_provider_ids`` (hot graph finalization, 2026-12-19):
+    RPC is spent only on those providers; every other view must
+    come from ``prehydrated`` durable evidence or stays missing.
+    Such partial hydrations are never cached/shared with full ones.
     """
     loop = asyncio.get_running_loop()
+    cache_key = (signature, tuple(sorted(only_provider_ids or ())))
     async with _SIGNATURE_HYDRATION_LOCK:
         now = loop.time()
-        cached = _SIGNATURE_HYDRATION_CACHE.get(signature)
+        cached = _SIGNATURE_HYDRATION_CACHE.get(cache_key)
         if cached is not None:
             expires_at, transactions = cached
             if expires_at > now:
                 return list(transactions)
-            _SIGNATURE_HYDRATION_CACHE.pop(signature, None)
+            _SIGNATURE_HYDRATION_CACHE.pop(cache_key, None)
 
-        task = _SIGNATURE_HYDRATION_TASKS.get(signature)
+        task = _SIGNATURE_HYDRATION_TASKS.get(cache_key)
         if task is None:
             ordered = [preferred]
             if providers:
@@ -1131,6 +1439,9 @@ async def fetch_transactions_from_providers(
                     transaction = supplied.get(item.provider_id)
                     if transaction is not None:
                         return item, transaction
+                    if only_provider_ids is not None \
+                            and item.provider_id not in only_provider_ids:
+                        return item, None
                     return item, await fetch_transaction(
                         session, item, signature, slot=slot, caller=caller,
                     )
@@ -1138,25 +1449,25 @@ async def fetch_transactions_from_providers(
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results
                             if transaction is not None]
-                if len(ordered) >= 2 and len(hydrated) == len(ordered):
+                if only_provider_ids is None and len(ordered) >= 2 and len(hydrated) == len(ordered):
                     cache_now = loop.time()
                     for key, (expiry, _) in list(_SIGNATURE_HYDRATION_CACHE.items()):
                         if expiry <= cache_now:
                             _SIGNATURE_HYDRATION_CACHE.pop(key, None)
                     if len(_SIGNATURE_HYDRATION_CACHE) >= _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES:
                         _SIGNATURE_HYDRATION_CACHE.pop(next(iter(_SIGNATURE_HYDRATION_CACHE)))
-                    _SIGNATURE_HYDRATION_CACHE[signature] = (
+                    _SIGNATURE_HYDRATION_CACHE[cache_key] = (
                         cache_now + _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS, hydrated,
                     )
                 return hydrated
 
             task = asyncio.create_task(hydrate())
-            _SIGNATURE_HYDRATION_TASKS[signature] = task
+            _SIGNATURE_HYDRATION_TASKS[cache_key] = task
 
             def forget_completed(completed: asyncio.Task) -> None:
                 # A cancelled waiter must not leave a completed task cached forever.
-                if _SIGNATURE_HYDRATION_TASKS.get(signature) is completed:
-                    _SIGNATURE_HYDRATION_TASKS.pop(signature, None)
+                if _SIGNATURE_HYDRATION_TASKS.get(cache_key) is completed:
+                    _SIGNATURE_HYDRATION_TASKS.pop(cache_key, None)
 
             task.add_done_callback(forget_completed)
 
@@ -1225,12 +1536,35 @@ def _decode_views_disputed(
     return len(raw_payloads) > 1
 
 
+def decode_pair_complete(provider_transactions, expected_provider_ids) -> bool:
+    """Completeness by provider identity, never by count (2026-12-19).
+
+    A tiebreaker-resolved pair [(A, tx), (alchemy, tx)] has count 2
+    but is NOT the A/B pair: treating it as complete marked the raw
+    row terminal, so B was never retried and graph/flow dual
+    confirmation stayed unreachable forever for that signature.
+    """
+    return {source.provider_id for source, _ in provider_transactions} \
+        == set(expected_provider_ids)
+
+
+def decode_pending_reason(provider_transactions, expected_provider_ids) -> str:
+    present = {source.provider_id for source, _ in provider_transactions}
+    missing = sorted(set(expected_provider_ids) - present)
+    extra = sorted(present - set(expected_provider_ids))
+    if extra:
+        return ("tiebreaker_without_ab_complete:missing="
+                + ",".join(missing) + ":extra=" + ",".join(extra))
+    return "ab_incomplete:missing=" + ",".join(missing)
+
+
 async def decode_and_persist(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
     registry: dict, providers: dict[str, Provider] | None = None,
     received_monotonic: float | None = None,
     caller: str = "decode_get_transaction",
+    only_provider_ids: set[str] | None = None,
 ) -> None:
     pipeline_started = time.monotonic()
     attempt_number = await mark_decode_attempt_started(pool, raw_id)
@@ -1260,10 +1594,14 @@ async def decode_and_persist(
     hydration_started = time.monotonic()
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
-        slot=slot, caller=caller,
+        slot=slot, caller=caller, only_provider_ids=only_provider_ids,
     )
     hydration_ms = (time.monotonic() - hydration_started) * 1000.0
     expected_sources = len(providers) if providers else 1
+    expected_provider_ids = (
+        set(providers) if providers else {provider.provider_id})
+    complete_ab = decode_pair_complete(
+        provider_transactions, expected_provider_ids)
     status = "transaction_unavailable"
     if provider_transactions:
         preferred_transaction = next(
@@ -1310,13 +1648,21 @@ async def decode_and_persist(
                     or transaction.get("slot") == slot
                     for _, transaction in provider_transactions
                 )
+                complete_ab = decode_pair_complete(
+                    provider_transactions, expected_provider_ids)
+        if not complete_ab:
+            LOG.info(
+                "decode_pending_incomplete_pair signature=%s reason=%s",
+                signature[:10],
+                decode_pending_reason(
+                    provider_transactions, expected_provider_ids))
         if not slots_match or len(set(failure_states)) > 1:
             status = "pending"
             LOG.warning("provider_transaction_conflict signature=%s providers=%s slot_match=%s",
                         signature[:10],
                         ",".join(source.provider_id for source, _ in provider_transactions),
                         slots_match)
-        elif all(failure_states) and len(provider_transactions) == expected_sources:
+        elif all(failure_states) and complete_ab:
             status = "failed_transaction"
         else:
             decoded_views = []
@@ -1410,9 +1756,9 @@ async def decode_and_persist(
                             enqueue_deferred_token_risk(event["mint"])
                 status = (
                     "decoded" if events else "no_matching_instruction"
-                ) if len(provider_transactions) == expected_sources else "pending"
+                ) if complete_ab else "pending"
             else:
-                status = "pending" if len(provider_transactions) < expected_sources else "failed_transaction"
+                status = "pending" if not complete_ab else "failed_transaction"
 
     async with pool.acquire() as conn:
         # Terminal decode prunes the payload (and, except for 'decoded', the
@@ -1452,7 +1798,7 @@ async def decode_and_persist(
                    WHERE id=$1 AND retry_exhausted=FALSE""",
                 raw_id,
             )
-        if len(provider_transactions) == expected_sources and status != "pending":
+        if complete_ab and status != "pending":
             # A fully cross-checked hydration covers every watched program in this
             # signature. Mark peer notification rows to avoid duplicate RPC work.
             await conn.execute(
@@ -2170,8 +2516,16 @@ async def consume_publicnode_yellowstone_processed(
 async def consume_publicnode_yellowstone(
     pool: asyncpg.Pool, provider: Provider, registry: dict,
     decode_queue: asyncio.Queue, processed_cache: ProcessedSignalCache | None = None,
+    hub: FeedPersistenceHub | None = None,
 ) -> None:
-    """Use PublicNode Yellowstone as provider A's feed; it never becomes a third vote."""
+    """Use PublicNode Yellowstone as provider A's feed; it never becomes a third vote.
+
+    Same reception/persistence separation as the websocket feed
+    (2026-12-19): slot updates coalesce in the hub, transactions
+    persist through its bounded queue. This does not activate
+    Yellowstone; config gating is unchanged.
+    """
+    hub = hub or FeedPersistenceHub(pool)
     config = load_publicnode_yellowstone_config()
     if not config.enabled or provider.provider_id != "publicnode":
         raise RuntimeError("publicnode_yellowstone_provider_binding_invalid")
@@ -2198,7 +2552,8 @@ async def consume_publicnode_yellowstone(
                     slot = int(update.slot.slot)
                     if slot > 0:
                         latest_observed_slot = max(latest_observed_slot, slot)
-                        await update_heartbeat(pool, provider.provider_id, slot)
+                        hub.offer_heartbeat(
+                            provider.provider_id, slot, stream_received_at)
                     continue
                 if kind != "transaction":
                     continue
@@ -2260,62 +2615,34 @@ async def consume_publicnode_yellowstone(
                         )
 
                 received_at = stream_received_at
-                persisted_rows = 0
-                prefiltered_rows = 0
-                queue_accepted_rows = 0
-                persist_ms = 0.0
-                queue_dispatch_ms = 0.0
-                for program_id in matched_programs:
-                    prefilter_status = classify_notification_before_hydration(
-                        notification, program_id, registry,
-                    )
-                    persist_started = time.monotonic()
-                    if transaction is not None:
-                        raw_id = await store_raw_yellowstone_notification(
-                            pool, provider.provider_id, signature, slot,
-                            program_id, notification, transaction, prefilter_status,
-                            transaction_index=transaction_index,
-                        )
-                    else:
-                        raw_id = await store_raw_notification(
-                            pool, provider.provider_id, signature, slot,
-                            program_id, notification, prefilter_status,
-                            transaction_index=transaction_index,
-                        )
-                    persist_ms += (time.monotonic() - persist_started) * 1000.0
-                    if raw_id is None:
-                        continue
-                    persisted_rows += 1
-                    if prefilter_status is not None:
-                        prefiltered_rows += 1
-                        continue
-                    dispatch_started = time.monotonic()
-                    queue_accepted = enqueue_persisted_notification(
-                        decode_queue, (provider, raw_id, signature, slot, received_at, stream_received_monotonic),
-                        provider.provider_id,
-                    )
-                    queue_dispatch_ms += (time.monotonic() - dispatch_started) * 1000.0
-                    if queue_accepted:
-                        queue_accepted_rows += 1
-                metrics.record(
-                    protobuf_bytes=int(update.transaction.ByteSize()),
-                    complete=payload_complete,
-                    program_match_confirmed=bool(transaction is not None and matched_programs),
-                    persisted_raw_rows=persisted_rows,
-                    prefiltered_raw_rows=prefiltered_rows,
-                    queue_accepted_raw_rows=queue_accepted_rows,
-                    receive_to_queue_ms=(time.monotonic() - stream_received_monotonic) * 1000.0,
-                    slot_offset=(latest_observed_slot - slot) if latest_observed_slot > slot else None,
-                    persist_ms=persist_ms,
-                    queue_dispatch_ms=queue_dispatch_ms,
-                )
-                capacity = metrics.snapshot_if_due(
-                    queue_depth=decode_queue.qsize(),
-                    queue_capacity=decode_queue.maxsize,
-                )
-                if capacity is not None:
-                    LOG.info("yellowstone_stream_capacity provider=%s metrics=%s",
-                             provider.provider_id, json.dumps(capacity, sort_keys=True))
+                if not hub.enqueue_log({
+                        "kind": "yellowstone",
+                        "provider": provider,
+                        "provider_id": provider.provider_id,
+                        "registry": registry,
+                        "decode_queue": decode_queue,
+                        "received_at": received_at,
+                        "stream_received_monotonic":
+                            stream_received_monotonic,
+                        "signature": signature, "slot": slot,
+                        "matched_programs": list(matched_programs),
+                        "notification": notification,
+                        "transaction": transaction,
+                        "transaction_index": transaction_index,
+                        "protobuf_bytes":
+                            int(update.transaction.ByteSize()),
+                        "payload_complete": payload_complete,
+                        "program_match_confirmed": bool(
+                            transaction is not None and matched_programs),
+                        "slot_offset": (
+                            (latest_observed_slot - slot)
+                            if latest_observed_slot > slot else None),
+                        "dedup_key": (provider.provider_id, signature,
+                                      "yellowstone"),
+                }):
+                    # Saturation: feed is not healthy; disconnect
+                    # and reconnect instead of dropping evidence.
+                    raise RuntimeError("feed_log_persist_saturated")
             raise ConnectionError("publicnode_yellowstone_stream_ended")
         except asyncio.CancelledError:
             raise
@@ -2336,6 +2663,7 @@ async def consume_publicnode_yellowstone(
                 "provider disconnected id=%s transport=yellowstone_grpc endpoint=%s reason=%s retry_in=%.1fs",
                 provider.provider_id, config.endpoint, reason, retry_in,
             )
+            hub.invalidate(provider.provider_id)
             await mark_provider_disconnected(pool, provider.provider_id, reason)
             await asyncio.sleep(retry_in)
             delay = min(delay * 2, config.reconnect_max_seconds)
@@ -2344,7 +2672,12 @@ async def consume_publicnode_yellowstone(
 async def consume_provider(
     pool: asyncpg.Pool, provider: Provider, registry: dict,
     http_session: aiohttp.ClientSession, decode_queue: asyncio.Queue,
+    hub: FeedPersistenceHub | None = None,
 ) -> None:
+    # Reception only: heartbeats coalesce in the hub (writer <=1/s,
+    # last_heartbeat_at=received_at) and logs persist through its
+    # bounded queue; saturation disconnects the feed (not healthy).
+    hub = hub or FeedPersistenceHub(pool)
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     delay = 1
     while True:
@@ -2388,6 +2721,7 @@ async def consume_provider(
                     raw_message = await asyncio.wait_for(
                         websocket.recv(), timeout=PROVIDER_IDLE_TIMEOUT_SECONDS,
                     )
+                    received_at = datetime.now(timezone.utc)
                     message = json.loads(raw_message)
                     method = message.get("method")
                     params = message.get("params") or {}
@@ -2416,8 +2750,9 @@ async def consume_provider(
                         raise RuntimeError("provider_log_delivery_stale")
                     if method == "slotNotification":
                         slot = result.get("slot")
-                        if isinstance(slot, int):
-                            await update_heartbeat(pool, provider.provider_id, slot)
+                        if isinstance(slot, int) and not isinstance(slot, bool):
+                            hub.offer_heartbeat(
+                                provider.provider_id, slot, received_at)
                         continue
                     if method != "logsNotification" or not program_id:
                         continue
@@ -2427,30 +2762,25 @@ async def consume_provider(
                     slot = context.get("slot")
                     if not isinstance(signature, str) or not isinstance(slot, int):
                         continue
-                    received_at = datetime.now(timezone.utc)
-                    # Do not use delayed log slots as provider heartbeats: a valid older
-                    # transaction can arrive after a newer slotNotification.
-                    # logsSubscribe "mentions" matches account keys, not only actual
-                    # program invocations. Classify obvious non-events before the
-                    # durable INSERT so raw evidence and its terminal status cost one write.
-                    prefilter_status = classify_notification_before_hydration(
-                        message, program_id, registry,
-                    )
-                    raw_id = await store_raw_notification(
-                        pool, provider.provider_id, signature, slot,
-                        program_id, message, prefilter_status,
-                    )
-                    if raw_id is None:
-                        continue
-                    if prefilter_status is not None:
-                        continue
-                    # Persist raw first. Never block websocket intake on a saturated
-                    # in-memory decoder queue: slot heartbeats must keep flowing, while
-                    # reprocess_pending recovers this durable row after its retry delay.
-                    enqueue_persisted_notification(
-                        decode_queue, (provider, raw_id, signature, slot, received_at),
-                        provider.provider_id,
-                    )
+                    # Do not use delayed log slots as provider
+                    # heartbeats: a valid older transaction can
+                    # arrive after a newer slotNotification.
+                    # Classification + durable INSERT happen in the
+                    # hub workers, never on reception.
+                    if not hub.enqueue_log({
+                            "kind": "websocket",
+                            "provider": provider,
+                            "provider_id": provider.provider_id,
+                            "registry": registry,
+                            "decode_queue": decode_queue,
+                            "received_at": received_at,
+                            "signature": signature, "slot": slot,
+                            "program_id": program_id,
+                            "message": message,
+                            "dedup_key": (provider.provider_id,
+                                          signature, program_id),
+                    }):
+                        raise RuntimeError("feed_log_persist_saturated")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -2464,6 +2794,7 @@ async def consume_provider(
                 delay = max(delay, RECONNECT_MAX_SECONDS)
             LOG.warning("provider disconnected id=%s host=%s reason=%s retry_in=%ss",
                         provider.provider_id, provider.label, reason, delay)
+            hub.invalidate(provider.provider_id)
             await mark_provider_disconnected(pool, provider.provider_id, reason)
             await asyncio.sleep(delay)
             delay = min(delay * 2, RECONNECT_MAX_SECONDS)
@@ -3489,29 +3820,194 @@ HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(1, min(
     max(1, (24 * HOT_ACTIVITY_POLL_SECONDS) // 60)))
 
 
+# Activity gates the allocation judges (unchanged thresholds):
+# organic_buyers_30s >= 8 and unique_buyers_5m >= 20.
+HOT_ACTIVITY_ORGANIC_MIN = 8
+HOT_ACTIVITY_UNIQUE_MIN = 20
+
+
+def hot_activity_meets_gate(organic_buyers_30s, unique_buyers_5m) -> bool:
+    return (isinstance(organic_buyers_30s, int)
+            and isinstance(unique_buyers_5m, int)
+            and organic_buyers_30s >= HOT_ACTIVITY_ORGANIC_MIN
+            and unique_buyers_5m >= HOT_ACTIVITY_UNIQUE_MIN)
+
+
+def hot_activity_allocation(total: int, primary_meets: bool,
+                            secondary_meets: bool | None) -> tuple[int, int]:
+    """Adaptive split of the hot decode budget (2026-12-19).
+
+    Total stays 6 signatures/15 s = 24/min cap. Primary in deficit
+    keeps the concentration that made organic>=8 reachable (4+2);
+    primary meeting the gate while the secondary does not shifts
+    the majority to the secondary (2+4, keeping primary freshness
+    instead of 0+6 starving its 30 s window); both meeting returns
+    to 4+2. A single hot mint takes the whole budget. Non-default
+    totals scale proportionally and always sum to ``total``.
+    """
+    total = max(0, int(total))
+    if secondary_meets is None:
+        return total, 0
+    if primary_meets and not secondary_meets:
+        primary_share = 2
+    else:
+        primary_share = 4
+    primary = round(total * primary_share / 6)
+    primary = max(0, min(total, primary))
+    return primary, total - primary
+
+
+def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int]]:
+    """Merge A/B getSignaturesForAddress pages, fail-closed.
+
+    Dedup by signature. A signature is excluded when any reporting
+    page marks it failed, lacks a usable blockTime (recency cannot
+    be proven), is older than the cutoff, or the pages disagree on
+    its slot. One page failing entirely is handled by the caller:
+    the surviving page still discovers, decode still requires the
+    dual A/B views.
+    """
+    merged: dict[str, tuple[int, float]] = {}
+    excluded: set[str] = set()
+    for page in pages:
+        if not isinstance(page, list):
+            continue
+        for item in page:
+            if not isinstance(item, dict):
+                continue
+            signature, slot = item.get("signature"), item.get("slot")
+            if not isinstance(signature, str) or not isinstance(slot, int) \
+                    or isinstance(slot, bool):
+                continue
+            block_time = item.get("blockTime")
+            if item.get("err") is not None \
+                    or not isinstance(block_time, (int, float)) \
+                    or isinstance(block_time, bool) \
+                    or block_time < cutoff:
+                excluded.add(signature)
+                merged.pop(signature, None)
+                continue
+            previous = merged.get(signature)
+            if previous is not None and previous[0] != slot:
+                excluded.add(signature)
+                merged.pop(signature, None)
+                continue
+            if signature not in excluded:
+                merged[signature] = (slot, float(block_time))
+    return [(sig, slot) for sig, (slot, _bt) in merged.items()
+            if sig not in excluded]
+
+
+async def _hot_graph_finalization_candidate(pool, mints, provider_ids):
+    """One recent hot-mint event missing exactly one A/B source.
+
+    Only candidates whose present view is durably prehydrated
+    (raw_transaction) qualify, so finalization spends RPC solely
+    on the missing provider. Terminal missing-provider rows are
+    excluded (they can never start a decode).
+    """
+    if not mints or len(provider_ids) != 2:
+        return None
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT de.signature,de.slot,de.program_id,de.mint,
+                      present.provider_id AS present_provider_id,
+                      missing.provider_id AS missing_provider_id
+               FROM collector_decoded_events de
+               JOIN unnest($2::text[]) AS present(provider_id)
+                 ON EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                            WHERE s.signature=de.signature
+                              AND s.event_index=de.event_index
+                              AND s.program_id=de.program_id
+                              AND s.provider_id=present.provider_id
+                              AND s.slot=de.slot AND s.mint=de.mint
+                              AND s.actor_wallet=de.actor_wallet
+                              AND s.relation=de.relation)
+               JOIN unnest($2::text[]) AS missing(provider_id)
+                 ON missing.provider_id<>present.provider_id
+                AND NOT EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                            WHERE s.signature=de.signature
+                              AND s.event_index=de.event_index
+                              AND s.program_id=de.program_id
+                              AND s.provider_id=missing.provider_id
+                              AND s.slot=de.slot AND s.mint=de.mint
+                              AND s.actor_wallet=de.actor_wallet
+                              AND s.relation=de.relation)
+               JOIN collector_raw_notifications raw_present
+                 ON raw_present.provider_id=present.provider_id
+                AND raw_present.signature=de.signature
+                AND raw_present.slot=de.slot
+                AND raw_present.raw_transaction IS NOT NULL
+               LEFT JOIN collector_raw_notifications raw_missing
+                 ON raw_missing.provider_id=missing.provider_id
+                AND raw_missing.signature=de.signature
+                AND raw_missing.program_id=de.program_id
+               WHERE de.mint=ANY($1::text[])
+                 AND COALESCE(de.observed_at,de.received_at)
+                       >= now()-interval '30 minutes'
+                 AND (raw_missing.id IS NULL
+                      OR (raw_missing.decode_status IN
+                            ('pending','transaction_unavailable')
+                          AND raw_missing.decode_attempts<20
+                          AND NOT raw_missing.retry_exhausted))
+               ORDER BY COALESCE(de.observed_at,de.received_at) DESC
+               LIMIT 1""",
+            list(mints), list(provider_ids))
+
+
+async def _hot_graph_finalize_one(pool, session, provider_map, registry,
+                                  candidate) -> bool:
+    """Decode one graph-incomplete signature via its missing provider.
+
+    Bounded by the shared limiter (caller hot_activity_decode, so
+    it counts inside the 24/min hot cap and the cycle total).
+    """
+    if candidate is None:
+        return False
+    missing_id = candidate["missing_provider_id"]
+    missing = provider_map[missing_id]
+    async with pool.acquire() as conn:
+        raw_id = await conn.fetchval(
+            """INSERT INTO collector_raw_notifications
+               (provider_id,signature,slot,program_id,raw_payload,
+                decode_status,last_decode_attempt_at)
+               VALUES($1,$2,$3,$4,$5::jsonb,'pending',now())
+               ON CONFLICT(provider_id,signature,program_id)
+               DO UPDATE SET slot=EXCLUDED.slot
+               RETURNING id""",
+            missing_id, candidate["signature"], candidate["slot"],
+            candidate["program_id"],
+            json.dumps({"source": "hot_graph_finalization",
+                        "mint": candidate["mint"]}))
+    await decode_and_persist(
+        pool, session, missing, int(raw_id), candidate["signature"],
+        int(candidate["slot"]), datetime.now(timezone.utc), registry,
+        provider_map, caller="hot_activity_decode",
+        only_provider_ids={missing_id})
+    LOG.info("hot_graph_finalization mint=%s missing_provider=%s",
+             candidate["mint"][:8], missing_id)
+    return True
+
+
 async def hot_activity_loop(pool, session, providers, registry) -> None:
-    """Decode recent trades of the primary hot mint, directed by signature.
+    """Decode recent trades of both hot mints, directed by signature.
 
     Generic decode sampling over ~850 pending signatures/min/provider
     almost never hits 20 buys of the same hot mint in 5 min, so
     unique_buyers_5m stayed 0 while buys_m5 was in the hundreds
-    (2026-12-18). Splitting 12 signatures/min across both hot mints
-    in 60 s bursts then made organic_buyers_30s>=8 unreachable by
-    construction and persisted after its 30 s blockTime window
-    expired (2026-12-19 production: cycle 37-69 s, organic=0).
-    This loop concentrates on the primary hot mint (highest proven
-    buys_m5), discovers its newest signatures via provider B every
-    15 s and decodes 6/cycle (24/min) through the normal dual
-    decode_and_persist path, reallocating generic-decode grants
-    inside the existing 40/min/provider ceiling. Evidence produced
-    is identical (dual sources, direction-consistent deltas);
-    thresholds unchanged. The secondary hot mint keeps every other
-    producer and becomes primary when its activity ranks first.
+    (2026-12-18). Concentrating all 6 signatures/15 s on the
+    primary made organic>=8 reachable but starved the secondary
+    hot mint entirely (2026-12-19): the loop now reads LIMIT 2 and
+    splits the same total adaptively (see hot_activity_allocation),
+    discovers signatures from BOTH providers' pages in parallel,
+    and reserves one slot of the same total for directed graph
+    finalization when a hot event lacks one A/B source. Cap stays
+    24/min inside the existing 40/min/provider ceiling; evidence
+    and thresholds unchanged.
     """
     if len(providers) != 2:
         raise RuntimeError("hot_activity_requires_provider_pair")
     provider_map = {p.provider_id: p for p in providers}
-    resolver = providers[1]
     LOG.info("hot_activity_started poll_seconds=%s per_cycle=%s",
              HOT_ACTIVITY_POLL_SECONDS, HOT_ACTIVITY_SIGNATURES_PER_CYCLE)
     while True:
@@ -3521,19 +4017,77 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                 # Same proven-activity definition as the router
                 # (latest snapshot window): a 10-minute-old spike
                 # must not monopolise hot decode (audit 2026-12-19).
+                # Organic uses the envelope's dual-source definition.
                 rows = await conn.fetch(
                     f"""SELECT q.mint,
-                              {ACTIVITY_BUYS_M5_SQL} AS buys_m5
+                              {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
+                              q.unique_buyers_5m,
+                              (SELECT count(DISTINCT e.actor_wallet)
+                               FROM collector_decoded_events e
+                               JOIN collector_event_balance_deltas d
+                                 ON d.signature=e.signature
+                                AND d.event_index=e.event_index
+                                AND d.program_id=e.program_id
+                                AND d.mint=e.mint
+                                AND d.actor_wallet=e.actor_wallet
+                                AND d.relation=e.relation
+                                AND d.direction_consistent=TRUE
+                                AND d.token_delta_raw>0
+                               WHERE e.mint=q.mint AND e.relation='bought'
+                                 AND COALESCE(e.observed_at,e.received_at)
+                                       >= now()-interval '30 seconds'
+                                 AND COALESCE(e.observed_at,e.received_at)
+                                       <= now()
+                                 AND (SELECT count(DISTINCT s.provider_id)
+                                      FROM collector_decoded_event_sources s
+                                      WHERE s.signature=e.signature
+                                        AND s.event_index=e.event_index
+                                        AND s.program_id=e.program_id
+                                        AND s.slot=e.slot
+                                        AND s.mint=e.mint
+                                        AND s.actor_wallet=e.actor_wallet
+                                        AND s.relation=e.relation
+                                        AND s.provider_id=ANY($1::text[])) >= 2
+                              ) AS organic_buyers_30s
                        FROM paper_candidate_queue q
                        WHERE q.candidate_state='awaiting_engine_input'
                        ORDER BY buys_m5 DESC NULLS LAST,
                                 q.unique_buyers_5m DESC,
-                                q.hot_since_at NULLS LAST, q.mint LIMIT 1""")
+                                q.hot_since_at NULLS LAST, q.mint LIMIT 2""",
+                    list(provider_map))
             if rows:
-                await _hot_activity_cycle(
-                    pool, session, resolver, provider_map, registry,
-                    rows[0]["mint"],
-                    signatures_per_cycle=HOT_ACTIVITY_SIGNATURES_PER_CYCLE)
+                mints = [row["mint"] for row in rows]
+                graph_candidate = await _hot_graph_finalization_candidate(
+                    pool, mints, list(provider_map))
+                # Graph slot inside the same total budget.
+                activity_total = HOT_ACTIVITY_SIGNATURES_PER_CYCLE - (
+                    1 if graph_candidate is not None else 0)
+                meets = [hot_activity_meets_gate(
+                    int(row["organic_buyers_30s"] or 0),
+                    int(row["unique_buyers_5m"] or 0)) for row in rows]
+                allocation = hot_activity_allocation(
+                    activity_total, meets[0],
+                    meets[1] if len(rows) > 1 else None)
+                jobs = []
+                for row, budget in zip(rows, allocation):
+                    if budget > 0:
+                        jobs.append(_hot_activity_cycle(
+                            pool, session, providers, provider_map,
+                            registry, row["mint"],
+                            signatures_per_cycle=budget))
+                if graph_candidate is not None:
+                    jobs.append(_hot_graph_finalize_one(
+                        pool, session, provider_map, registry,
+                        graph_candidate))
+                results = await asyncio.gather(
+                    *jobs, return_exceptions=True)
+                for result in results:
+                    if isinstance(result, Exception) \
+                            and not isinstance(
+                                result, asyncio.CancelledError):
+                        LOG.warning(
+                            "hot_activity_job_failed error_type=%s",
+                            type(result).__name__)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3544,62 +4098,67 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
             - (time.monotonic() - cycle_started)))
 
 
-async def _hot_activity_cycle(pool, session, resolver, provider_map,
-                              registry, mint,
-                              signatures_per_cycle=None) -> None:
-    if signatures_per_cycle is None:
-        signatures_per_cycle = HOT_ACTIVITY_SIGNATURES_PER_CYCLE
-    cycle_started = time.monotonic()
-    grant_started = time.monotonic()
+async def _hot_signature_page(session, provider, mint):
+    """One provider's signature page; None on any failure (named log)."""
     await asyncio.wait_for(
         _wait_for_provider_slot(
-            resolver.provider_id, priority="decode",
+            provider.provider_id, priority="decode",
             caller="hot_activity_signatures"),
         timeout=LAUNCH_REPAIR_SLOT_WAIT_SECONDS)
-    grant_wait_ms = int((time.monotonic() - grant_started) * 1000)
-    http_started = time.monotonic()
     headers = (
-        {"Authorization": f"Bearer {resolver.bearer_token}"}
-        if resolver.bearer_token else None)
+        {"Authorization": f"Bearer {provider.bearer_token}"}
+        if provider.bearer_token else None)
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress",
         "params": [mint, {"limit": 50, "commitment": COMMITMENT}],
     }
     async with session.post(
-            resolver.http_url, json=request, headers=headers,
+            provider.http_url, json=request, headers=headers,
             timeout=aiohttp.ClientTimeout(
                 total=LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS)) as response:
         if response.status == 429:
             _record_provider_rate_limit(
-                resolver.provider_id, response.headers.get("Retry-After"))
-            LOG.warning("hot_activity_rate_limited mint=%s", mint[:8])
-            return
+                provider.provider_id, response.headers.get("Retry-After"))
+            LOG.warning("hot_activity_rate_limited provider=%s mint=%s",
+                        provider.provider_id, mint[:8])
+            return None
         if response.status >= 400:
-            LOG.warning("hot_activity_http_%s mint=%s",
-                        response.status, mint[:8])
-            return
+            LOG.warning("hot_activity_http_%s provider=%s mint=%s",
+                        response.status, provider.provider_id, mint[:8])
+            return None
         body = await response.json(content_type=None)
-    http_ms = int((time.monotonic() - http_started) * 1000)
     page = body.get("result") if isinstance(body, dict) else None
-    if not isinstance(page, list):
+    return page if isinstance(page, list) else None
+
+
+async def _hot_activity_cycle(pool, session, providers, provider_map,
+                              registry, mint,
+                              signatures_per_cycle=None) -> None:
+    if signatures_per_cycle is None:
+        signatures_per_cycle = HOT_ACTIVITY_SIGNATURES_PER_CYCLE
+    if signatures_per_cycle <= 0:
+        return
+    cycle_started = time.monotonic()
+    resolver = providers[1]
+    grant_started = time.monotonic()
+    # Signature pages from both providers in parallel (2026-12-19):
+    # B-only discovery missed signatures B had not indexed yet and
+    # made the secondary mint's activity depend on one feed. Each
+    # page waits on its own provider's limiter grant.
+    pages = await asyncio.gather(
+        *(_hot_signature_page(session, provider, mint)
+          for provider in providers),
+        return_exceptions=True)
+    grant_wait_ms = int((time.monotonic() - grant_started) * 1000)
+    http_ms = grant_wait_ms
+    usable_pages = [page for page in pages if isinstance(page, list)]
+    if not usable_pages:
         return
     # Only signatures that can still land inside the 30 s organic
     # window (plus decode slack) are worth a grant; older ones only
     # feed the 5 m count, which generic decode already samples.
     cutoff = time.time() - 90
-    candidates = []
-    for item in page:
-        if not isinstance(item, dict) or item.get("err") is not None:
-            continue
-        signature, slot = item.get("signature"), item.get("slot")
-        block_time = item.get("blockTime")
-        if not isinstance(signature, str) or not isinstance(slot, int):
-            continue
-        # Missing blockTime cannot prove recency: skip rather than
-        # spend a grant outside the organic window.
-        if not isinstance(block_time, (int, float)) or block_time < cutoff:
-            continue
-        candidates.append((signature, slot))
+    candidates = merge_signature_pages(usable_pages, cutoff=cutoff)
     if not candidates:
         return
     async with pool.acquire() as conn:
@@ -3607,9 +4166,10 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
             row["signature"] for row in await conn.fetch(
                 """SELECT signature FROM collector_decoded_event_sources
                    WHERE signature = ANY($1::text[])
+                     AND provider_id = ANY($2::text[])
                    GROUP BY signature
                    HAVING count(DISTINCT provider_id) >= 2""",
-                [sig for sig, _ in candidates])
+                [sig for sig, _ in candidates], list(provider_map))
         }
         # Terminal provider-B raw rows can never start a decode
         # (mark_decode_attempt_started returns None): excluding
@@ -3963,6 +4523,7 @@ async def main() -> None:
         limit=max(16, MAX_HTTP_CONCURRENCY), ttl_dns_cache=300)
     semaphore = asyncio.Semaphore(MAX_HTTP_CONCURRENCY)
     decode_queue = FreshnessDecodeQueue(maxsize=MAX_PENDING_DECODE)
+    feed_hub = FeedPersistenceHub(pool)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         provider_map = {p.provider_id: p for p in providers}
         processed_signal_cache = ProcessedSignalCache()
@@ -3976,6 +4537,7 @@ async def main() -> None:
                 [("consume-publicnode-yellowstone",
                   lambda: consume_publicnode_yellowstone(
                       pool, providers[0], registry, decode_queue, processed_signal_cache,
+                      hub=feed_hub,
                   ))]
                 if yellowstone_config.enabled else []
             ),
@@ -3988,7 +4550,7 @@ async def main() -> None:
             ),
             *[
                 (f"consume-provider-{p.provider_id}",
-                 lambda p=p: consume_provider(pool, p, registry, session, decode_queue))
+                 lambda p=p: consume_provider(pool, p, registry, session, decode_queue, hub=feed_hub))
                 for p in providers
                 if not (yellowstone_config.enabled and p.provider_id == providers[0].provider_id)
             ],
@@ -4079,6 +4641,10 @@ async def main() -> None:
             for task in tasks:
                 if task not in consumer_tasks and task not in decode_tasks:
                     task.cancel()
+            # Persist queued logs/heartbeats before draining decode:
+            # reception already stopped, workers are idempotent.
+            await feed_hub.aclose(
+                drain_timeout=min(10.0, SHUTDOWN_GRACE_SECONDS))
             await drain_decode_queue(decode_queue, SHUTDOWN_GRACE_SECONDS)
             for task in decode_tasks:
                 task.cancel()

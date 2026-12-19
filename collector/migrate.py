@@ -68,6 +68,14 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("paper_positions", "calibration_mode"),
     ("paper_strategy_observations", "calibration_mode"),
     ("paper_candidate_queue", "unique_buyers_as_of"),
+    # Migration 122 (hot-evidence coherence): census supply proof,
+    # shared quote claim and graph-evidence program key. Code that
+    # writes/reads them must never start against a pre-122 schema.
+    ("collector_holder_sample_observations", "census_supply_raw"),
+    ("pump_quote_poll_state", "claim_token"),
+    ("pump_quote_poll_state", "claim_expires_at"),
+    ("pump_quote_poll_state", "last_attempt_source"),
+    ("wallet_graph_evidence", "program_id"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"
@@ -115,6 +123,8 @@ LONG_RUNNING_MIGRATIONS = frozenset({
     "077_yellowstone_transaction_index.sql",
     # Non-concurrent index build on collector_pump_trade_events.
     "078_pump_trade_event_fee_recipient.sql",
+    # Backfill + unique index build on wallet_graph_evidence.
+    "122_hot_evidence_coherence.sql",
 })
 
 

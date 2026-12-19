@@ -87,10 +87,11 @@ SELECT
 
 GRAPH_PROBE_SQL = """
 WITH recent AS MATERIALIZED (
-  SELECT signature, event_index
+  SELECT signature, event_index, program_id, MAX(observed_at) AS observed_at
   FROM wallet_graph_evidence
   WHERE observed_at >= $1
-  ORDER BY observed_at DESC
+  GROUP BY signature, event_index, program_id
+  ORDER BY MAX(observed_at) DESC
   LIMIT $4
 )
 SELECT
@@ -102,6 +103,7 @@ SELECT
        SELECT 1
        FROM collector_decoded_events de
        WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
          AND EXISTS (
            SELECT 1
            FROM collector_decoded_event_sources s
