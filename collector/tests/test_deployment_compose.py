@@ -23,7 +23,7 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
         self.assertIn("COLLECTOR_PENDING_RETRY_BATCH_SIZE=2", env)
         # P2-10: the collector drain needs longer than Docker's 10 s default
         # stop timeout, or `docker stop` SIGKILLs the worker mid-drain.
-        self.assertIn("stop_grace_period: 200s", compose)
+        self.assertIn("stop_grace_period: 45s", compose)
 
     def test_vps_collector_uses_bounded_quota_conscious_defaults(self):
         compose = COMPOSE.read_text(encoding="utf-8")
@@ -49,10 +49,10 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
             "COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS: ${COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS:-30}",
             "COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-24}",
             "COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-1000}",
-            "COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-180}",
+            "COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-25}",
             # P2-10: must stay above the 180 s shutdown grace, or `docker
             # stop` SIGKILLs the worker before the decode queue drains.
-            "stop_grace_period: 200s",
+            "stop_grace_period: 45s",
             "TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-2}",
             # Provider-B getBlock hydration stays opt-in and disabled by
             # default until staged VPS measurement.

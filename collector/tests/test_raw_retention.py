@@ -289,18 +289,18 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
     async def test_backlog_probe_counts_are_capped(self):
         policy = retention_policy_from_env({})
         conn = FakeConnection()
-        conn.scalar = 100_001
+        conn.scalar = 1_001
         backlog = await count_old_backlog(FakePool(conn), policy)
         self.assertEqual(
             backlog,
-            {"old_pending": 100_001, "old_terminal": 100_001, "old_expired": 100_001},
+            {"old_pending": 1_001, "old_terminal": 1_001, "old_expired": 1_001},
         )
         # The first status of each probe already hits the cap, so probing
         # stops there: one query per probe, each capped at cap + 1.
         self.assertEqual(len(conn.calls), 3)
         for sql, args in conn.calls:
             self.assertIn("LIMIT $3", sql)
-            self.assertEqual(args[-1], 100_001)
+            self.assertEqual(args[-1], 1_001)
 
     async def test_backlog_probe_sums_per_status_under_global_cap(self):
         # 2026-12-16 VPS: the ANY(...) probe shape scanned the received-at

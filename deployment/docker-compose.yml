@@ -227,11 +227,11 @@ services:
     command: ["python", "-m", "collector.worker"]
     restart: unless-stopped
     logging: *default-logging
-    # Must stay above COLLECTOR_SHUTDOWN_GRACE_SECONDS (default 180 s) plus
+    # Must stay above COLLECTOR_SHUTDOWN_GRACE_SECONDS (default 25 s) plus
     # the pool close, or `docker stop` SIGKILLs the worker mid-drain: the
     # SIGTERM handler in worker.py cancels main() and the finally block
     # drains the decode queue, which needs the full grace period.
-    stop_grace_period: 200s
+    stop_grace_period: 45s
     environment:
       PAPER_RUNTIME_WAKEUP_ENABLED: ${PAPER_RUNTIME_WAKEUP_ENABLED:-false}
       PAPER_RUNTIME_WAKEUP_HOST: paper-runtime
@@ -343,7 +343,7 @@ services:
       # retry claims only rows younger than 15 minutes.
       COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-24}
       COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-1000}
-      COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-180}
+      COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-25}
       # 2 mints/min x 3 background calls/provider fits the ~8/min
       # background share of the free RPC budget; score order keeps the
       # top ready candidates inside the 120 s adapter window.

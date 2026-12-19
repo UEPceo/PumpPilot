@@ -131,8 +131,11 @@ MAX_CYCLE_BUDGET_SECONDS = 300
 DEFAULT_CYCLE_BUDGET_SECONDS = 30
 # Backlog probe counts are capped so the probe itself stays cheap on a huge
 # table; hitting the cap means "at least this many old rows".
-BACKLOG_PROBE_CAP = 100_000
-BACKLOG_WARNING_ROWS = 10_000
+# 2026-12-19: cap 100k made the probe itself a multi-second index+heap
+# scan every cycle (old_expired hit the cap routinely); 1k still proves
+# "far behind" and costs a fraction of one delete batch.
+BACKLOG_PROBE_CAP = 1_000
+BACKLOG_WARNING_ROWS = 2_500
 DISK_WARNING_FREE_GIB = 10.0
 DISK_ERROR_FREE_GIB = 5.0
 # Per-query timeout for retention statements, overriding the shared worker

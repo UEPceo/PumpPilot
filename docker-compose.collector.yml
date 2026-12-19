@@ -4,11 +4,11 @@ services:
       context: .
       dockerfile: collector/Dockerfile
     restart: unless-stopped
-    # Must stay above COLLECTOR_SHUTDOWN_GRACE_SECONDS (default 180 s) plus
+    # Must stay above COLLECTOR_SHUTDOWN_GRACE_SECONDS (default 25 s) plus
     # the pool close, or `docker stop` SIGKILLs the worker mid-drain: the
     # SIGTERM handler in worker.py cancels main() and the finally block
     # drains the decode queue, which needs the full grace period.
-    stop_grace_period: 200s
+    stop_grace_period: 45s
     environment:
       DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL}
       SOLANA_PROVIDER_A_ID: ${SOLANA_PROVIDER_A_ID:-rpc-a}
@@ -43,7 +43,7 @@ services:
       COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK: ${COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK:-0.60}
       COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK: ${COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK:-0.25}
       COLLECTOR_PENDING_MAX_AGE_SECONDS: ${COLLECTOR_PENDING_MAX_AGE_SECONDS:-900}
-      COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-180}
+      COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-25}
       TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-1}
       TOKEN_RISK_REFRESH_SECONDS: ${TOKEN_RISK_REFRESH_SECONDS:-180}
       COLLECTOR_RPC_MIN_INTERVAL_SECONDS: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}
