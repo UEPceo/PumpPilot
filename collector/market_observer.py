@@ -251,7 +251,9 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
         raise ValueError("preselection_observation_limit_out_of_range")
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984211)
+            # 214, not 211: 211 is the Gecko claim lock; sharing it made
+            # this long transaction block OHLCV claims (2026-12-19).
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984214)
             account_id = await conn.fetchval(
                 """SELECT account_id FROM paper_accounts
                    WHERE account_mode='research'
@@ -457,7 +459,10 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        await mark_batch_error(pool, mints, type(exc).__name__)
+                        try:
+                            await mark_batch_error(pool, mints, type(exc).__name__)
+                        except Exception:
+                            pass
                         LOG.warning("market snapshot batch failed type=%s", type(exc).__name__)
                 await asyncio.sleep(POLL_INTERVAL_SECONDS)
     finally:

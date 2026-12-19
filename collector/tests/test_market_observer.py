@@ -230,3 +230,10 @@ class IndexPredicateAndDecouplingTests(unittest.TestCase):
             CONCURRENT_INDEX_MIGRATIONS.get("121_shadow_quality_window_index.sql"),
             "idx_shadow_outcomes_quality_window",
         )
+
+    def test_preselection_lock_does_not_collide_with_gecko_claim(self):
+        import inspect
+        from collector import market_observer
+        source = inspect.getsource(market_observer.persist_preselection_observations)
+        self.assertIn("731984214", source)
+        self.assertNotIn("731984211)", source)
