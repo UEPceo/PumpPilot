@@ -264,12 +264,36 @@ pub fn refresh_sell_quote_from_fresh_quote(
     age_ms: u64,
     sell_price_impact_pct: f64,
 ) -> bool {
+    refresh_sell_quote_tuple(snapshot, sell_output_lamports, age_ms,
+        sell_price_impact_pct, None)
+}
+
+/// Full-tuple refresh (2026-12-19): the decision quote now carries
+/// sell depth measured from the same reserves, so the rugpull depth
+/// field is re-measured instead of judged on the envelope's older
+/// quote. An invalid depth leaves the snapshot untouched.
+pub fn refresh_sell_quote_tuple(
+    snapshot: &mut RugpullSnapshot,
+    sell_output_lamports: u64,
+    age_ms: u64,
+    sell_price_impact_pct: f64,
+    sell_depth_to_position_ratio: Option<f64>,
+) -> bool {
     if sell_output_lamports == 0 || !pct_ok(sell_price_impact_pct) {
         return false;
+    }
+    if let Some(depth) = sell_depth_to_position_ratio {
+        if !nonnegative(depth) {
+            return false;
+        }
     }
     snapshot.market.sell_quote_available = Some(true);
     snapshot.market.sell_quote_age_ms = Some(age_ms);
     snapshot.market.sell_price_impact_pct = Some(sell_price_impact_pct);
+    if sell_depth_to_position_ratio.is_some() {
+        snapshot.market.sell_depth_to_position_ratio =
+            sell_depth_to_position_ratio;
+    }
     true
 }
 
@@ -289,6 +313,13 @@ pub fn fresh_sell_quote_could_unblock(snapshot: &RugpullSnapshot) -> bool {
     probe.market.sell_quote_age_ms = Some(0);
     if probe.market.sell_price_impact_pct.is_none() {
         probe.market.sell_price_impact_pct = Some(0.0);
+    }
+    // The fresh tuple re-measures sell depth from current reserves,
+    // so a missing/insufficient stored depth is suppliable exactly
+    // like a missing impact. The real depth still judges the gate.
+    if probe.market.sell_depth_to_position_ratio
+        .map(|depth| depth < 2.0).unwrap_or(true) {
+        probe.market.sell_depth_to_position_ratio = Some(2.0);
     }
     !assess_rugpull(&probe).block_new_entries
 }
@@ -406,9 +437,14 @@ mod tests {
         assert!(!fresh_sell_quote_could_unblock(&safe()));
         let mut x=safe(); x.controls.mint_authority_active=Some(true);
         assert!(!fresh_sell_quote_could_unblock(&x));
+        // Depth is re-measured by the fresh tuple, so a missing
+        // stored depth no longer blocks the spend probe.
         let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
         x.market.sell_depth_to_position_ratio=None;
-        assert!(!fresh_sell_quote_could_unblock(&x));
+        assert!(fresh_sell_quote_could_unblock(&x));
+        let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
+        x.market.sell_depth_to_position_ratio=Some(0.5);
+        assert!(fresh_sell_quote_could_unblock(&x));
         let mut x=safe(); x.market.sell_quote_age_ms=Some(45_000);
         x.market.sell_price_impact_pct=Some(25.0);
         assert!(!fresh_sell_quote_could_unblock(&x));

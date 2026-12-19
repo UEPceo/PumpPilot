@@ -2666,14 +2666,47 @@ async def observe_token_risk_for_mint(
     providers sample inside the 32-slot quorum window; background
     mints keep the background class and its budget.
     """
-    authority = await observe_mint_with_quorum(
-        pool, session, providers, mint,
-        priority="evidence" if hot else "background")
+    # Overlap authority with holders when the supply denominator is
+    # already dual-known (2026-12-19): the two reads use disjoint
+    # provider pools (A/B authority vs Alchemy/OrbitFlare holders),
+    # so serializing them only aged both evidences. Holder spend
+    # stays hot-only; Alchemy pacing is untouched inside the holder
+    # producer. Without known supply the serial order is kept.
+    holders_task = None
+    if include_holders and hot:
+        known = await _known_mint_supply(
+            pool, mint,
+            [getattr(provider, "provider_id", None)
+             for provider in providers])
+        if known is not None:
+            async with pool.acquire() as conn:
+                candidate_state = await conn.fetchval(
+                    "SELECT candidate_state FROM paper_candidate_queue "
+                    "WHERE mint=$1", mint)
+            if candidate_state == "awaiting_engine_input":
+                holders_task = asyncio.create_task(
+                    observe_holder_sample_external(
+                        pool, session, mint, known[0], known[1]))
+    try:
+        authority = await observe_mint_with_quorum(
+            pool, session, providers, mint,
+            priority="evidence" if hot else "background")
+    except BaseException:
+        if holders_task is not None:
+            holders_task.cancel()
+        raise
     if not include_holders:
         return {"mint": mint, "authority_status": authority.get("status", "partial"),
                 "holder_status": "reserved_for_token_risk_observer",
                 "holder_failure_reasons": [],
                 "authority_failure_reasons": authority.get("failure_reasons", [])}
+    if holders_task is not None:
+        # Supply and hot state were proven before the overlap; the
+        # holder read is already spent, so always collect it.
+        holders = await holders_task
+        return {"mint": mint, "authority_status": authority.get("status"),
+                "holder_status": holders.get("status", "partial"),
+                "holder_failure_reasons": holders.get("failure_reasons", [])}
     # Supply denominator: full quorum, or dual agreement on
     # owner+supply from this observation / the store. Anything else
     # blocks holders (percentages would be invented).
@@ -3433,7 +3466,7 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     Generic decode sampling over ~850 pending signatures/min/provider
     almost never hits 20 buys of the same hot mint in 5 min, so
     unique_buyers_5m stayed 0 while buys_m5 was in the hundreds
-    (2026-12-18). This loop alternates focus between hot mints,
+    (2026-12-18). This loop covers both hot mints in parallel,
     discovers their newest signatures via provider B
     (getSignaturesForAddress, background grant), and decodes up to
     HOT_ACTIVITY_SIGNATURES_PER_CYCLE of them through the normal dual
@@ -3463,11 +3496,20 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                        FROM paper_candidate_queue q
                        WHERE q.candidate_state='awaiting_engine_input'
                        ORDER BY buys_m5 DESC NULLS LAST,
-                                q.hot_since_at NULLS LAST, q.mint LIMIT 1""")
+                                q.hot_since_at NULLS LAST, q.mint LIMIT 2""")
             if rows:
-                await _hot_activity_cycle(
-                    pool, session, resolver, provider_map, registry,
-                    rows[0]["mint"])
+                # Both hot mints in parallel, splitting the same
+                # per-cycle signature budget (6+6 of 12): previously
+                # one mint monopolized the 52-73 s cycle and the
+                # other hot mint's organic window stayed empty
+                # (2026-12-19). Same grants/min/provider ceiling.
+                per_mint = max(
+                    1, HOT_ACTIVITY_SIGNATURES_PER_CYCLE // len(rows))
+                await asyncio.gather(*(
+                    _hot_activity_cycle(
+                        pool, session, resolver, provider_map, registry,
+                        row["mint"], signatures_per_cycle=per_mint)
+                    for row in rows))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3479,12 +3521,15 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
 
 
 async def _hot_activity_cycle(pool, session, resolver, provider_map,
-                              registry, mint) -> None:
+                              registry, mint,
+                              signatures_per_cycle=None) -> None:
+    if signatures_per_cycle is None:
+        signatures_per_cycle = HOT_ACTIVITY_SIGNATURES_PER_CYCLE
     cycle_started = time.monotonic()
     grant_started = time.monotonic()
     await asyncio.wait_for(
         _wait_for_provider_slot(
-            resolver.provider_id, priority="background",
+            resolver.provider_id, priority="decode",
             caller="hot_activity_signatures"),
         timeout=LAUNCH_REPAIR_SLOT_WAIT_SECONDS)
     grant_wait_ms = int((time.monotonic() - grant_started) * 1000)
@@ -3537,8 +3582,11 @@ async def _hot_activity_cycle(pool, session, resolver, provider_map,
                    HAVING count(DISTINCT provider_id) >= 2""",
                 [sig for sig, _ in candidates])
         }
-    todo = [(sig, slot) for sig, slot in candidates
-            if sig not in decoded][:HOT_ACTIVITY_SIGNATURES_PER_CYCLE]
+    # Recency first: organic_buyers_30s only counts the last 30 s,
+    # so the newest signatures must win the bounded decode budget.
+    todo = sorted(
+        ((sig, slot) for sig, slot in candidates if sig not in decoded),
+        key=lambda item: item[1], reverse=True)[:signatures_per_cycle]
     if not todo:
         return
     semaphore = asyncio.Semaphore(4)
@@ -3606,18 +3654,24 @@ async def launch_repair_loop(
         LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS,
         LAUNCH_REPAIR_SLOT_WAIT_SECONDS)
     while True:
+        cycle_started = time.monotonic()
         try:
             now = time.monotonic()
             async with pool.acquire() as conn:
                 rows = await conn.fetch(LAUNCH_REPAIR_CANDIDATE_SQL)
-            attempted = 0
+            # Batch mints in parallel (2026-12-19): attempts were
+            # sequential, so the second mint waited a full paging
+            # cycle; grants stay paced by the shared limiter.
+            selected = []
             for row in rows:
-                if attempted >= LAUNCH_REPAIR_BATCH:
+                if len(selected) >= LAUNCH_REPAIR_BATCH:
                     break
-                mint = row["mint"]
-                if cooldown_until.get(mint, 0.0) > now:
+                if cooldown_until.get(row["mint"], 0.0) > now:
                     continue
-                attempted += 1
+                selected.append(row)
+
+            async def attempt(row) -> None:
+                mint = row["mint"]
                 try:
                     await _launch_repair_attempt(
                         pool, session, resolver, provider_map,
@@ -3625,23 +3679,25 @@ async def launch_repair_loop(
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    # One mint's failure (DB timeout on persist,
-                    # unexpected shape) must not kill the cycle or
-                    # starve the rest of the batch; the same top
-                    # mint retrying forever was the production
-                    # freeze. Cool it down and move on.
                     LOG.warning(
                         "launch_repair_mint_failed mint=%s "
                         "error_type=%s", mint[:8], type(exc).__name__)
                     cooldown_until[mint] = (
                         time.monotonic()
                         + LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+
+            if selected:
+                await asyncio.gather(*(attempt(row) for row in selected))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             LOG.warning("launch_repair_cycle_failed error_type=%s",
                         type(exc).__name__)
-        await asyncio.sleep(LAUNCH_REPAIR_POLL_SECONDS)
+        # Period-bound sleep: sleeping the full poll interval after
+        # a long cycle stretched the period past the hot lease.
+        await asyncio.sleep(max(
+            5.0, LAUNCH_REPAIR_POLL_SECONDS
+            - (time.monotonic() - cycle_started)))
 
 async def rpc_capacity_diagnostics_loop() -> None:
     """Emit per-provider RPC slot pressure without changing request pacing."""

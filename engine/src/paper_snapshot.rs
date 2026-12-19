@@ -551,6 +551,11 @@ pub struct CurveRoundTripQuote {
     pub quote_size_lamports: u64,
     pub sell_output_lamports: u64,
     pub sell_price_impact_pct: f64,
+    /// Complete execution tuple from the same reserves (2026-12-19);
+    /// None when the producer could not prove the field.
+    pub buy_price_impact_pct: Option<f64>,
+    pub round_trip_cost_fraction: Option<f64>,
+    pub sell_depth_to_position_ratio: Option<f64>,
     pub network_fees_complete: bool,
     pub transfer_fee_complete: bool,
     pub quote_only: bool,
@@ -1403,6 +1408,11 @@ pub fn parse_curve_round_trip_quote(input: &str) -> Result<CurveRoundTripQuote, 
         sell_output_lamports: optional_u64(root, "sell_output_lamports")?
             .ok_or("curve_sell_output_missing")?,
         sell_price_impact_pct: number(root, "sell_price_impact_pct")?,
+        buy_price_impact_pct: optional_number(root, "buy_price_impact_pct")?,
+        round_trip_cost_fraction: optional_number(
+            root, "round_trip_cost_fraction")?,
+        sell_depth_to_position_ratio: optional_number(
+            root, "sell_depth_to_position_ratio")?,
         network_fees_complete: boolean(root, "network_fees_complete")?,
         transfer_fee_complete: boolean(root, "transfer_fee_complete")?,
         quote_only: boolean(root, "quote_only")?,
@@ -1411,6 +1421,20 @@ pub fn parse_curve_round_trip_quote(input: &str) -> Result<CurveRoundTripQuote, 
         execution_ready: boolean(root, "execution_ready")?,
         indicative_only: boolean(root, "indicative_only")?,
     };
+    // Tuple values, when present, must be in their valid ranges;
+    // an out-of-range tuple is invalid evidence, fail-closed.
+    let tuple_valid = quote.buy_price_impact_pct
+            .map(|v| v.is_finite() && (0.0..=100.0).contains(&v))
+            .unwrap_or(true)
+        && quote.round_trip_cost_fraction
+            .map(|v| v.is_finite() && (0.0..=1.0).contains(&v))
+            .unwrap_or(true)
+        && quote.sell_depth_to_position_ratio
+            .map(|v| v.is_finite() && v >= 0.0)
+            .unwrap_or(true);
+    if !tuple_valid {
+        return Err("curve_quote_tuple_invalid".into());
+    }
     // Same freshness/fee/quote-only bar as the Jupiter decision quote;
     // a curve quote that fails any of it must not refresh any gate.
     if quote.mint.len() < 32 || quote.mint.len() > 44

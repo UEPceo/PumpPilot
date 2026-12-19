@@ -319,7 +319,7 @@ services:
       # 2 mints/min x 3 background calls/provider fits the ~8/min
       # background share of the free RPC budget; score order keeps the
       # top ready candidates inside the 120 s adapter window.
-      TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-1}
+      TOKEN_RISK_BATCH_SIZE: ${TOKEN_RISK_BATCH_SIZE:-2}
       TOKEN_RISK_REFRESH_SECONDS: ${TOKEN_RISK_REFRESH_SECONDS:-40}
       COLLECTOR_HTTP_TIMEOUT_SECONDS: "8"
     depends_on:

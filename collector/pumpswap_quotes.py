@@ -252,6 +252,41 @@ def _protocol_fee_bps_for_quote(global_cfg) -> int:
     return global_cfg.protocol_fee_basis_points
 
 
+ASSOCIATED_TOKEN_PROGRAM_ID = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+
+
+def derive_associated_token_address(owner: str, mint: str,
+                                    token_program: str) -> str:
+    from solders.pubkey import Pubkey
+    return str(Pubkey.find_program_address(
+        [bytes(Pubkey.from_string(owner)),
+         bytes(Pubkey.from_string(token_program)),
+         bytes(Pubkey.from_string(mint))],
+        Pubkey.from_string(ASSOCIATED_TOKEN_PROGRAM_ID))[0])
+
+
+def pumpswap_candidate_vaults(mint: str, pool_address: str) -> dict:
+    """Candidate vault ATAs known before the pool account is read.
+
+    PumpSwap pool vaults are the pool PDA's associated token
+    accounts (verified against production vault identities
+    2026-12-19); the base mint's token program is unknown upfront,
+    so both programs are candidates and the non-existent one is
+    read as agreed-missing in the same batch. Selection after the
+    pool decode is exact: the pool's own vault fields must name a
+    present candidate, otherwise the caller falls back to the
+    two-round coherent read and identity checks stay fail-closed.
+    """
+    return {
+        "base_spl": derive_associated_token_address(
+            pool_address, mint, TOKEN_PROGRAM_ID),
+        "base_token2022": derive_associated_token_address(
+            pool_address, mint, TOKEN_2022_PROGRAM_ID),
+        "quote": derive_associated_token_address(
+            pool_address, WSOL_MINT, TOKEN_PROGRAM_ID),
+    }
+
+
 async def fetch_pumpswap_snapshot(
     session: aiohttp.ClientSession, *, mint: str,
     rpc_a: str, rpc_b: str, bearer_a: str = "", bearer_b: str = "",
@@ -270,12 +305,25 @@ async def fetch_pumpswap_snapshot(
         [b"fee_config", bytes(Pubkey.from_string(PUMPSWAP_PROGRAM_ID))],
         PUMP_FEES_PROGRAM_ID,
     )
-    addresses = (pool_address, global_address, fee_address, mint)
+    # One-round pricing batch (2026-12-19): pool, fee accounts, mint
+    # and candidate vault ATAs in a single getMultipleAccounts per
+    # provider, instead of discovery + coherent re-read (2 sequential
+    # paced grants/provider) that made the quote age at serve exceed
+    # the 1.5 s rugpull gate by construction. Same quorum bars.
+    candidates = pumpswap_candidate_vaults(mint, pool_address)
+    candidate_addresses = list(dict.fromkeys(candidates.values()))
+    addresses = [pool_address, global_address, fee_address, mint,
+                 *candidate_addresses]
     account_pairs = await fetch_dual_rpc_account_batch(
-        session, addresses=list(addresses), rpc_a=rpc_a, rpc_b=rpc_b,
+        session, addresses=addresses, rpc_a=rpc_a, rpc_b=rpc_b,
         bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
         priority=priority,
+        allow_missing=frozenset(candidate_addresses),
     )
+    # observed_at is the coherent batch reception time, not sampling
+    # start: age at serve then measures only persist+transport, the
+    # same honesty bar as the slot quorum (2026-12-19).
+    sampled_at = datetime.now(timezone.utc)
     pool_a, pool_b = account_pairs[pool_address]
     global_a, global_b = account_pairs[global_address]
     fee_a, fee_b = account_pairs[fee_address]
@@ -321,22 +369,33 @@ async def fetch_pumpswap_snapshot(
         raise PumpSwapQuoteError("pumpswap_fee_config_owner_mismatch")
     fee_cfg = decode_pump_fee_config(fee_a.data, actual_owner=fee_a.owner)
 
-    # One coherent pricing batch: batch1 only discovers the pool and
-    # rejects special modes early. Pricing state (pool, global, fee,
-    # mint, both vaults) is re-read in a single dual batch so the
-    # snapshot span is that batch's own <=max_slot_age quorum span.
-    # Composing batch1+batch2 slots made pumpswap_snapshot_stale
-    # guaranteed whenever batch1 gap plus grant latency exceeded the
-    # age bound, although each batch passed quorum (2026-12-18).
-    sampled_at = datetime.now(timezone.utc)
-    coherent = await fetch_dual_rpc_account_batch(
-        session,
-        addresses=[pool_address, global_address, fee_address, mint,
-                   pool.base_vault, pool.quote_vault],
-        rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
-        min_context_slot=max(pool_a.slot, pool_b.slot),
-        max_slot_gap=max_slot_age, priority=priority,
-    )
+    # Exact candidate selection: the pool's own vault fields must
+    # name present candidate ATAs from the same batch. On mismatch
+    # (non-ATA vault layout) fall back to the previous two-round
+    # coherent re-read with the pool's exact vaults; identity and
+    # quorum checks below are unchanged either way, fail-closed.
+    base_pair = account_pairs.get(pool.base_vault)
+    quote_pair = account_pairs.get(pool.quote_vault)
+    if (pool.base_vault in candidate_addresses
+            and pool.quote_vault == candidates["quote"]
+            and base_pair is not None and base_pair[0] is not None
+            and quote_pair is not None and quote_pair[0] is not None):
+        coherent = account_pairs
+    else:
+        LOG.warning(
+            "pumpswap_vault_candidate_mismatch mint=%s base_match=%s "
+            "quote_match=%s fallback=coherent_reread",
+            mint[:10], pool.base_vault in candidate_addresses,
+            pool.quote_vault == candidates["quote"])
+        coherent = await fetch_dual_rpc_account_batch(
+            session,
+            addresses=[pool_address, global_address, fee_address, mint,
+                       pool.base_vault, pool.quote_vault],
+            rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
+            min_context_slot=max(pool_a.slot, pool_b.slot),
+            max_slot_gap=max_slot_age, priority=priority,
+        )
+        sampled_at = datetime.now(timezone.utc)
     pool_a, pool_b = coherent[pool_address]
     global_a, global_b = coherent[global_address]
     fee_a, fee_b = coherent[fee_address]
@@ -481,6 +540,80 @@ async def fetch_pumpswap_snapshot(
     )
 
 
+async def fetch_pumpswap_snapshot_and_priority(
+    session, *, mint: str, rpc_a: str, rpc_b: str,
+    bearer_a: str = "", bearer_b: str = "", hot: bool = False,
+):
+    """Snapshot + priority fee; hot reads priority in parallel.
+
+    Priority writable accounts are known upfront (pool + candidate
+    vault ATAs; the non-existent candidate matches no transactions,
+    so the sample set is the exact-vault one). The sample-age bar is
+    judged post-hoc against the snapshot slot with the unchanged
+    20-slot bound. Non-hot keeps the sequential exact-vault read so
+    a failed snapshot never spends the priority grant. Returns
+    (snapshot, priority_dict_or_None, priority_error_or_None);
+    snapshot failures raise exactly as fetch_pumpswap_snapshot.
+    """
+    priority = "evidence" if hot else "background"
+    priority_task = None
+    writable = None
+    if hot:
+        pool_authority = derive_pump_pool_authority(mint)
+        pool_address = derive_pumpswap_pool_address(
+            index=0, creator=pool_authority, base_mint=mint,
+            quote_mint=WSOL_MINT)
+        candidates = pumpswap_candidate_vaults(mint, pool_address)
+        writable = list(dict.fromkeys(
+            [pool_address, *candidates.values()]))
+        priority_task = asyncio.create_task(
+            fetch_dual_rpc_priority_fee_quote(
+                session, rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b,
+                writable_accounts=writable,
+                reference_slot=None, priority=priority))
+    try:
+        snapshot = await fetch_pumpswap_snapshot(
+            session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
+            bearer_a=bearer_a, bearer_b=bearer_b, priority=priority)
+    except BaseException:
+        if priority_task is not None:
+            priority_task.cancel()
+        raise
+    if priority_task is None:
+        try:
+            priority_fee = await fetch_dual_rpc_priority_fee_quote(
+                session, rpc_a=rpc_a, rpc_b=rpc_b,
+                bearer_a=bearer_a, bearer_b=bearer_b,
+                writable_accounts=[
+                    snapshot.pool_address,
+                    snapshot.pool.base_vault,
+                    snapshot.pool.quote_vault,
+                ],
+                reference_slot=max(snapshot.provider_a_slot,
+                                   snapshot.provider_b_slot),
+                priority=priority)
+            return snapshot, priority_fee, None
+        except Exception as exc:
+            return snapshot, None, _safe_pumpswap_error(exc)
+    try:
+        priority_fee = await priority_task
+    except Exception as exc:
+        return snapshot, None, _safe_pumpswap_error(exc)
+    if (snapshot.pool.base_vault not in writable
+            or snapshot.pool.quote_vault not in writable):
+        # Priority was sampled for candidate vaults the pool does
+        # not use; discarding is fail-closed (quote incomplete),
+        # never re-spent in the same cycle.
+        return snapshot, None, "priority_fee_vault_candidate_mismatch"
+    reference_slot = max(snapshot.provider_a_slot,
+                         snapshot.provider_b_slot)
+    if (priority_fee["latest_common_slot"]
+            < reference_slot - PUMPSWAP_PRIORITY_FEE_MAX_SAMPLE_AGE_SLOTS):
+        return snapshot, None, "priority_fee_samples_stale"
+    return snapshot, priority_fee, None
+
+
 def estimate_priority_fee_from_samples(
     samples_a: list[dict[str, Any]], samples_b: list[dict[str, Any]], *,
     compute_unit_limit: int = PUMPSWAP_PRIORITY_FEE_CU_LIMIT,
@@ -549,7 +682,7 @@ async def fetch_dual_rpc_priority_fee_quote(
     session: aiohttp.ClientSession, *, rpc_a: str, rpc_b: str,
     bearer_a: str = "", bearer_b: str = "", writable_accounts: list[str],
     compute_unit_limit: int = PUMPSWAP_PRIORITY_FEE_CU_LIMIT,
-    reference_slot: int, priority: str = "background",
+    reference_slot: int | None = None, priority: str = "background",
 ) -> dict[str, int]:
     """Fetch account-scoped priority samples from both RPCs and require quorum."""
     _validate_rpc_pair(rpc_a, rpc_b)
@@ -994,7 +1127,10 @@ async def pumpswap_quote_loop(pool) -> None:
     validate_quote_size_config()
     timeout = aiohttp.ClientTimeout(total=15)
     connector = aiohttp.TCPConnector(limit=8, ttl_dns_cache=300)
-    semaphore = asyncio.Semaphore(1)
+    # Two mints in flight (2026-12-19): grants stay paced by the
+    # shared limiter, so this only overlaps grant waits instead of
+    # serializing the hot pair behind each other's pacing.
+    semaphore = asyncio.Semaphore(2)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         while True:
             cycle_started = time.monotonic()
@@ -1017,42 +1153,25 @@ async def pumpswap_quote_loop(pool) -> None:
                         outcome = "ok"
                         try:
                             try:
-                                snapshot = await fetch_pumpswap_snapshot(
-                                    session, mint=mint, rpc_a=rpc_a, rpc_b=rpc_b,
-                                    bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
-                                    bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
-                                    priority=("evidence" if is_hot
-                                              else "background"),
-                                )
+                                snapshot, priority, priority_error = (
+                                    await fetch_pumpswap_snapshot_and_priority(
+                                        session, mint=mint, rpc_a=rpc_a,
+                                        rpc_b=rpc_b,
+                                        bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
+                                        bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
+                                        hot=is_hot))
                             except PumpSwapVaultIdentityError as identity_exc:
                                 async with pool.acquire() as conn:
                                     await persist_pool_vault_identity(
                                         conn, identity_exc.identity)
                                 raise
+                            if priority_error is not None:
+                                raise PumpSwapQuoteError(priority_error)
                             quote_input_raw = int(
                                 (PUMPSWAP_QUOTE_SIZE_SOL * Decimal(1_000_000_000)).to_integral_value(
                                     rounding=ROUND_CEILING
                                 )
                             )
-                            # Require a same-slot dual-RPC priority-fee quorum for the
-                            # pool and both vaults. The protocol maximum CU limit is
-                            # deliberately conservative until a built transaction
-                            # can be simulated for an exact limit.
-                            priority = await fetch_dual_rpc_priority_fee_quote(
-                                session, rpc_a=rpc_a, rpc_b=rpc_b,
-                                bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
-                                bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
-                                writable_accounts=[
-                                    snapshot.pool_address,
-                                    snapshot.pool.base_vault,
-                                    snapshot.pool.quote_vault,
-                                ],
-                                reference_slot=max(snapshot.provider_a_slot, snapshot.provider_b_slot),
-                                priority=("evidence" if is_hot
-                                          else "background"),
-                            )
-                            # PAPER does not route Jito bundles. Explicit zero tips
-                            # are therefore policy-grounded, not missing estimates.
                             quote = quote_pumpswap_round_trip(
                                 snapshot, quote_input_raw,
                                 buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,

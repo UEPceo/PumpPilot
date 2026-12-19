@@ -27,6 +27,10 @@ class _Session:
 
 class SharedRpcLimiterObserverTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        # Holder tests pollute the method-cooldown globals.
+        from collector import holder_samples as hs
+        hs._HOLDER_PROVIDER_FORBIDDEN_UNTIL.clear()
+        hs._HOLDER_PROVIDER_COOLDOWN_REASON.clear()
         self.provider = SimpleNamespace(
             provider_id="helius",
             http_url="https://rpc.example",

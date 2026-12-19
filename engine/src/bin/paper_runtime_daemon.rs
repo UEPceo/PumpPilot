@@ -1394,45 +1394,191 @@ where
     results
 }
 
+/// Fresh decision-boundary quote with its complete execution tuple
+/// (depth/cost/impacts from the same reserves, 2026-12-19).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FreshDecisionQuote {
+    sell_output_lamports: u64,
+    age_ms: u64,
+    sell_price_impact_pct: f64,
+    buy_price_impact_pct: Option<f64>,
+    round_trip_cost_fraction: Option<f64>,
+    sell_depth_to_position_ratio: Option<f64>,
+}
+
+impl FreshDecisionQuote {
+    fn usable(&self) -> bool {
+        self.sell_output_lamports > 0 && self.age_ms <= 1_500
+            && self.sell_price_impact_pct.is_finite()
+            && self.sell_price_impact_pct >= 0.0
+    }
+    /// Diagnostic quote validation, decoupled from Enter: a fresh
+    /// quote whose complete tuple passes the same bars the entry
+    /// gates apply (depth >=2, cost <=0.20, impacts 3/5 pp).
+    fn tuple_validates(&self) -> bool {
+        self.usable()
+            && self.sell_depth_to_position_ratio
+                .map(|v| v.is_finite() && v >= 2.0).unwrap_or(false)
+            && self.round_trip_cost_fraction
+                .map(|v| v.is_finite() && (0.0..=0.20).contains(&v))
+                .unwrap_or(false)
+            && self.buy_price_impact_pct
+                .map(|v| v.is_finite() && (0.0..=3.0).contains(&v))
+                .unwrap_or(false)
+            && self.sell_price_impact_pct <= 5.0
+    }
+}
+
 /// A decision-boundary quote only refreshes the rugpull screen when
 /// it is inside that screen's 1,500 ms freshness gate with a real
 /// sell output and a finite impact. The api endpoints accept up to
 /// 3,000 ms, so an Ok quote can still be unusable here; the other
 /// venue must then be tried instead of keeping the stale screen
 /// (2026-12-18). Gates unchanged.
-fn fresh_quote_usable(quote: &(u64, u64, f64)) -> bool {
-    quote.0 > 0 && quote.1 <= 1_500 && quote.2.is_finite() && quote.2 >= 0.0
-}
-
 fn pick_fresh_quote(
-    first: Option<(u64, u64, f64)>,
-    second: impl FnOnce() -> Option<(u64, u64, f64)>,
-) -> Option<(u64, u64, f64)> {
+    first: Option<FreshDecisionQuote>,
+    second: impl FnOnce() -> Option<FreshDecisionQuote>,
+) -> Option<FreshDecisionQuote> {
     match first {
-        Some(quote) if fresh_quote_usable(&quote) => Some(quote),
+        Some(quote) if quote.usable() => Some(quote),
         first => match second() {
-            Some(quote) if fresh_quote_usable(&quote) => Some(quote),
-            // Neither venue produced a usable quote: keep the first
-            // venue's answer (execution refresh may still use it);
-            // the rugpull gate judges its real age, fail-closed.
+            Some(quote) if quote.usable() => Some(quote),
             _ => first,
         },
     }
 }
 
 fn decision_quote_worth_spending(
-    missing_evidence: &[&str], rugpull_could_unblock: bool,
+    missing_evidence: &[&str], rugpull_could_unblock: bool, is_hot: bool,
 ) -> bool {
-    // Spend the single throttled fetch only when the bundle is
-    // otherwise ready; fetching while launch/token/etc. block
-    // burns the 90 s window (2026-12-18).
-    missing_evidence.iter().all(|entry|
+    // Spend when the only blockers are the fresh quote itself,
+    // token control and/or the cohort (2026-12-19): previously a
+    // weak-organic rugpull screen (could_unblock=false) meant the
+    // endpoint was never spent and quote_validated stayed 0, so
+    // nobody could tell whether the quote leg itself was healthy.
+    // The diagnostic-only case (token control blocks, fresh quote
+    // not itself missing, screen cannot unblock) is hot-only and
+    // bounded by the endpoint throttle; entry stays fail-closed
+    // on every other gate exactly as before.
+    let subset = missing_evidence.iter().all(|entry|
         *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"
         || *entry == "closed_trade_strategy_cohort"
-        || (rugpull_could_unblock
-            && *entry == "complete_token_control_ownership_and_exit_risk"))
-        && (rugpull_could_unblock || missing_evidence.iter().any(|entry|
-            *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"))
+        || *entry == "complete_token_control_ownership_and_exit_risk");
+    let fresh_missing = missing_evidence.iter().any(|entry|
+        *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs");
+    let token_missing = missing_evidence.iter().any(|entry|
+        *entry == "complete_token_control_ownership_and_exit_risk");
+    subset && (fresh_missing || token_missing)
+        && (rugpull_could_unblock || fresh_missing || is_hot)
+}
+
+/// Named rugpull blockers with values, for the could_unblock=false
+/// case that previously hid which field kept the screen closed.
+fn rugpull_blocker_log(
+    mint: &str, snapshot: &pumppilot_engine::rugpull::RugpullSnapshot,
+) -> String {
+    let assessment = pumppilot_engine::rugpull::assess_rugpull(snapshot);
+    let flags = assessment.flags.iter()
+        .map(|flag| format!("{flag:?}")).collect::<Vec<_>>().join(",");
+    format!(
+        "paper_runtime_rugpull_blockers mint={} flags=[{}] coverage_pct={}          organic_buyers_30s={:?} related_wallet_supply_pct={:?}          top1={:?} top5={:?} top10={:?} creator_sold_60s={:?}          creator_sold_5m={:?} related_sold_5m={:?}          sell_quote_age_ms={:?} sell_impact_pct={:?} depth_ratio={:?}          liquidity_now={:?} liquidity_60s_ago={:?} drawdown_60s={:?}          wash={:?} feed_gap={}",
+        &mint[..mint.len().min(10)], flags, assessment.data_coverage_pct,
+        snapshot.market.organic_buyers_30s,
+        snapshot.ownership.related_wallet_supply_pct,
+        snapshot.ownership.top1_holder_pct,
+        snapshot.ownership.top5_holder_pct,
+        snapshot.ownership.top10_holder_pct,
+        snapshot.ownership.creator_sold_supply_pct_60s,
+        snapshot.ownership.creator_sold_supply_pct_5m,
+        snapshot.ownership.related_wallet_sold_supply_pct_5m,
+        snapshot.market.sell_quote_age_ms,
+        snapshot.market.sell_price_impact_pct,
+        snapshot.market.sell_depth_to_position_ratio,
+        snapshot.market.liquidity_now_quote,
+        snapshot.market.liquidity_60s_ago_quote,
+        snapshot.market.price_drawdown_60s_pct,
+        snapshot.market.wash_trading_suspected,
+        snapshot.market.feed_gap_detected,
+    )
+}
+
+/// Pre-persist non-hot WATCH records in parallel (2026-12-19).
+/// Hot candidates keep their in-loop persist so they are evaluated
+/// first; non-hot watch rows are idempotent by preselection_id and
+/// their sequential HTTP persists previously delayed the hot set.
+/// Returns the preselection ids durably persisted; failures are
+/// retried inline by the main loop, surfacing the same error.
+fn prepersist_nonhot_watch(
+    client: &PaperLedgerClient, account_id: &str, candidates: &[&str],
+    concurrency: usize,
+) -> HashSet<String> {
+    let jobs = candidates.iter()
+        .filter(|object| json_field(object, "state")
+            != Some("awaiting_engine_input"))
+        .filter_map(|object| {
+            let mint = json_field(object, "mint")?.to_owned();
+            let state = json_field(object, "state")?.to_owned();
+            let score = json_field(object, "preselection_score")?
+                .parse::<u8>().ok()?;
+            let flow = json_field(object, "dual_provider_flow_events")?
+                .parse::<u32>().ok()?;
+            let buyers = json_field(object, "unique_buyers_5m")?
+                .parse::<u32>().ok()?;
+            let sellers = json_field(object, "unique_sellers_5m")?
+                .parse::<u32>().ok()?;
+            let candles = json_field(object, "candles_1m_count")?
+                .parse::<u32>().ok()?;
+            let age = match json_field(object, "market_data_age_ms") {
+                Some("null") => None,
+                Some(value) => Some(value.parse::<u64>().ok()?),
+                None => return None,
+            };
+            let last_seen = json_field(object, "last_seen_at_ms")?
+                .parse::<u64>().ok()?;
+            let readiness = json_raw_value(object, "readiness_evidence")
+                .filter(|v| v.starts_with('{') && v.ends_with('}'))?;
+            let missing = json_raw_value(object, "missing_evidence")
+                .filter(|v| v.starts_with('[') && v.ends_with(']'))?;
+            let curve_quote = json_raw_value(object, "pumpfun_curve_quote")
+                .filter(|v| v.starts_with('{') && v.ends_with('}'))
+                .unwrap_or("null");
+            let pumpswap_quote =
+                json_raw_value(object, "pumpfun_pumpswap_quote")
+                    .filter(|v| v.starts_with('{') && v.ends_with('}'))
+                    .unwrap_or("null");
+            let readiness_evidence = format!(
+                "{{\"base\":{},\"pumpfun_pumpswap_quote\":{}}}",
+                audit_safe_collector_envelope(readiness), pumpswap_quote);
+            let preselection_id = preselection_observation_id(
+                &mint, &state, score, flow, buyers, sellers, candles,
+                age, last_seen, readiness, missing, curve_quote,
+                pumpswap_quote);
+            Some((mint, preselection_id, state, score, flow, buyers,
+                  sellers, candles, age, readiness_evidence,
+                  missing.to_owned(), curve_quote.to_owned()))
+        })
+        .collect::<Vec<_>>();
+    let mut persisted_ids = HashSet::new();
+    for batch in jobs.chunks(concurrency.clamp(1, 8)) {
+        let results = thread::scope(|scope| {
+            let handles = batch.iter().map(|job| {
+                scope.spawn(move || {
+                    client.record_candidate_preselection_watch(
+                        account_id, &job.0, &job.1, &job.2, job.3,
+                        job.4, job.5, job.6, job.7, job.8, &job.9,
+                        &job.10, &job.11, now_ms())
+                        .map(|_| job.1.clone())
+                })
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
+        });
+        for result in results {
+            if let Ok(Ok(id)) = result {
+                persisted_ids.insert(id);
+            }
+        }
+    }
+    persisted_ids
 }
 
 fn process_candidate_preselection(
@@ -1455,25 +1601,56 @@ fn process_candidate_preselection(
     if json_field(&body, "entry_authorization_supported") != Some("false") {
         return Err("candidate_queue_authorization_contract_violation".into());
     }
-    let candidates = candidate_objects(&body)?;
+    let mut candidates = candidate_objects(&body)?;
+    // Hot-first intake (2026-12-19): the hot set is evaluated and
+    // quote-spent before the other 18 candidates' persists and
+    // envelope fetches age its evidence. Stable within each class,
+    // so learner evaluation order stays deterministic.
+    candidates.sort_by_key(|object| {
+        if json_field(object, "state") == Some("awaiting_engine_input") {
+            0
+        } else {
+            1
+        }
+    });
     let strategy_input_concurrency: usize = env::var("PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY")
         .unwrap_or_else(|_| "4".into()).parse()
         .map_err(|_| "invalid_strategy_input_fetch_concurrency")?;
     if !(1..=8).contains(&strategy_input_concurrency) {
         return Err("strategy_input_fetch_concurrency_must_be_1_to_8".into());
     }
-    // Fetch immutable source envelopes concurrently, then evaluate them in the
-    // original candidate order on the single mutable learner. This shortens
-    // the serial HTTP wait without racing learner state or weakening gates.
+    // Fetch hot envelopes first, evaluate hot on the single mutable
+    // learner, then fetch the rest: prefetching all 20 first aged
+    // hot evidence by the non-hot assembly time (2026-12-19).
     let candidate_mints = candidates.iter()
         .filter_map(|object| json_field(object, "mint").map(str::to_owned))
         .collect::<Vec<_>>();
+    let hot_mints = candidates.iter()
+        .filter(|object| json_field(object, "state")
+            == Some("awaiting_engine_input"))
+        .filter_map(|object| json_field(object, "mint").map(str::to_owned))
+        .collect::<Vec<_>>();
+    let nonhot_mints = candidates.iter()
+        .filter(|object| json_field(object, "state")
+            != Some("awaiting_engine_input"))
+        .filter_map(|object| json_field(object, "mint").map(str::to_owned))
+        .collect::<Vec<_>>();
     let prefetch_started = Instant::now();
-    let source_envelopes = load_candidate_strategy_inputs(
-        &candidate_mints, strategy_input_concurrency,
+    let mut source_envelopes = load_candidate_strategy_inputs(
+        &hot_mints, strategy_input_concurrency,
         |mint| client.strategy_input_evidence(mint, account_id).map_err(|error| error.to_string()),
     );
-    let strategy_input_prefetch_ms = prefetch_started.elapsed().as_millis();
+    let hot_prefetch_ms = prefetch_started.elapsed().as_millis();
+    let mut nonhot_prefetch_ms = 0u128;
+    let mut nonhot_prefetched = false;
+    let watch_prepersist_started = Instant::now();
+    let prepersisted_watch = prepersist_nonhot_watch(
+        client, account_id, &candidates, strategy_input_concurrency);
+    let watch_prepersist_ms = watch_prepersist_started.elapsed().as_millis();
+    let deferred_decision_persists: std::cell::RefCell<Vec<(
+        String, String, String, String, u64)>> =
+        std::cell::RefCell::new(Vec::new());
+    let mut hot_processing_ms = 0u128;
     let candidate_processing_started = Instant::now();
     let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
         .unwrap_or_else(|_| "30000000".into()).parse()
@@ -1486,8 +1663,21 @@ fn process_candidate_preselection(
     // can hold simultaneously fresh evidence; funnel it separately so
     // production can tell hot blockers from the other 16 candidates.
     let mut hot_funnel = DecisionFunnel::default();
-    for object in candidates {
+    for object in &candidates {
+        let object = *object;
         let candidate_is_hot = json_field(object, "state") == Some("awaiting_engine_input");
+        if !candidate_is_hot && !nonhot_prefetched {
+            hot_processing_ms =
+                candidate_processing_started.elapsed().as_millis();
+            let nonhot_started = Instant::now();
+            source_envelopes.extend(load_candidate_strategy_inputs(
+                &nonhot_mints, strategy_input_concurrency,
+                |mint| client.strategy_input_evidence(mint, account_id)
+                    .map_err(|error| error.to_string()),
+            ));
+            nonhot_prefetch_ms = nonhot_started.elapsed().as_millis();
+            nonhot_prefetched = true;
+        }
         let mint_hint = json_field(object, "mint").unwrap_or("unknown");
         let candidate_result = (|| -> Result<DecisionFunnel, String> {
         let mint = json_field(object, "mint").ok_or("candidate_missing_mint")?;
@@ -1553,10 +1743,12 @@ fn process_candidate_preselection(
             mint, state, score, flow, buyers, sellers, candles, age, last_seen,
             readiness_evidence, missing_evidence, pumpfun_curve_quote, pumpfun_pumpswap_quote,
         );
-        client.record_candidate_preselection_watch(
-            account_id, mint, &preselection_id, state, score, flow, buyers, sellers,
-            candles, age, &candidate_readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
-        ).map_err(|e| format!("candidate_watch_observation_persist:{e}"))?;
+        if !prepersisted_watch.contains(&preselection_id) {
+            client.record_candidate_preselection_watch(
+                account_id, mint, &preselection_id, state, score, flow, buyers, sellers,
+                candles, age, &candidate_readiness_evidence, missing_evidence, pumpfun_curve_quote, now_ms(),
+            ).map_err(|e| format!("candidate_watch_observation_persist:{e}"))?;
+        }
         persisted += 1;
         // Pull the versioned source envelope and decode it through the typed Rust boundary.
         // Missing behaviour/rug/authority/exit/account data is preserved as missing.
@@ -1585,6 +1777,7 @@ fn process_candidate_preselection(
                     // Regime is inferred from validated candles; setup IDs are stable pattern buckets.
                     let indicators = analyze_indicators(&build.input.candles);
                     let mut decision_quote_usable = false;
+                    let mut decision_quote_tuple_validates = false;
                     let regime = indicators.as_ref().map(|value| value.regime as u8).unwrap_or(0);
                     let setup = adaptive_setup_bucket(&build.input.candles);
                     // The rugpull screen's sell-quote gate measures the stored Jupiter
@@ -1593,10 +1786,18 @@ fn process_candidate_preselection(
                     // remaining rugpull blocker; the refreshed screen is judged on the
                     // real quote, and every other missing-evidence entry still forces
                     // WATCH. A failed fetch keeps the stored-quote screen, fail-closed.
-                    if decision_quote_worth_spending(
-                        &build.missing_evidence,
+                    let rugpull_could_unblock =
                         pumppilot_engine::rugpull::fresh_sell_quote_could_unblock(
-                            &build.input.rugpull))
+                            &build.input.rugpull);
+                    if !rugpull_could_unblock && build.missing_evidence.iter().any(
+                        |entry| *entry
+                            == "complete_token_control_ownership_and_exit_risk") {
+                        eprintln!("{}", rugpull_blocker_log(
+                            mint, &build.input.rugpull));
+                    }
+                    if decision_quote_worth_spending(
+                        &build.missing_evidence, rugpull_could_unblock,
+                        candidate_is_hot)
                     {
                         // Venue semantics: Jupiter cannot route a
                         // pre-graduation bonding-curve mint
@@ -1616,17 +1817,27 @@ fn process_candidate_preselection(
                         let curve_quote = |client: &PaperLedgerClient| client
                             .paper_curve_round_trip_quote(mint, quote_size_lamports)
                             .ok()
-                            .map(|quote| (
-                                quote.sell_output_lamports, quote.age_ms,
-                                quote.sell_price_impact_pct,
-                            ));
+                            .map(|quote| FreshDecisionQuote {
+                                sell_output_lamports: quote.sell_output_lamports,
+                                age_ms: quote.age_ms,
+                                sell_price_impact_pct: quote.sell_price_impact_pct,
+                                buy_price_impact_pct: quote.buy_price_impact_pct,
+                                round_trip_cost_fraction:
+                                    quote.round_trip_cost_fraction,
+                                sell_depth_to_position_ratio:
+                                    quote.sell_depth_to_position_ratio,
+                            });
                         let jupiter_quote = |client: &PaperLedgerClient| client
                             .paper_round_trip_quote(mint, quote_size_lamports, 3)
                             .ok()
-                            .map(|quote| (
-                                quote.sell_output_lamports, quote.age_ms,
-                                quote.sell_price_impact_pct,
-                            ));
+                            .map(|quote| FreshDecisionQuote {
+                                sell_output_lamports: quote.sell_output_lamports,
+                                age_ms: quote.age_ms,
+                                sell_price_impact_pct: quote.sell_price_impact_pct,
+                                buy_price_impact_pct: Some(quote.buy_price_impact_pct),
+                                round_trip_cost_fraction: None,
+                                sell_depth_to_position_ratio: None,
+                            });
                         let fresh_quote = if venue_quote_first {
                             // Known curve/PumpSwap venue: Jupiter
                             // cannot route it; a throttled/failed
@@ -1636,22 +1847,32 @@ fn process_candidate_preselection(
                             pick_fresh_quote(jupiter_quote(client), || curve_quote(client))
                         };
                         match fresh_quote {
-                            Some((sell_output_lamports, quote_age_ms, sell_price_impact_pct)) => {
-                                decision_funnel.record_quote_age_ms(quote_age_ms);
+                            Some(fresh) => {
+                                let sell_output_lamports = fresh.sell_output_lamports;
+                                let sell_price_impact_pct = fresh.sell_price_impact_pct;
+                                decision_funnel.record_quote_age_ms(fresh.age_ms);
                                 let received_at = Instant::now();
-                                let age_ms = quote_age_with_elapsed_ms(quote_age_ms, received_at);
-                                decision_quote_usable = fresh_quote_usable(&(
-                                    sell_output_lamports, age_ms, sell_price_impact_pct));
-                                build.refresh_rugpull_sell_quote(
+                                let age_ms = quote_age_with_elapsed_ms(fresh.age_ms, received_at);
+                                let fresh = FreshDecisionQuote { age_ms, ..fresh };
+                                decision_quote_usable = fresh.usable();
+                                decision_quote_tuple_validates =
+                                    fresh.tuple_validates();
+                                build.refresh_rugpull_sell_quote_tuple(
                                     sell_output_lamports,
                                     age_ms,
                                     sell_price_impact_pct,
+                                    fresh.sell_depth_to_position_ratio,
                                 );
-                                // Same fresh quote refreshes execution
-                                // freshness; previously only rugpull was
-                                // refreshed and execution kept judging the
-                                // stored poller quote against 3 s.
-                                build.refresh_execution_sell_quote(age_ms);
+                                // Complete tuple refresh: depth/cost/
+                                // impacts from the same reserves, not
+                                // only the age (2026-12-19).
+                                build.refresh_execution_fresh_quote(
+                                    age_ms,
+                                    fresh.sell_depth_to_position_ratio,
+                                    fresh.round_trip_cost_fraction,
+                                    fresh.buy_price_impact_pct,
+                                    Some(sell_price_impact_pct),
+                                );
                                 // Persist the decision-boundary fresh quote
                                 // in the envelope copy that backs the
                                 // intent, so localnet import can replay
@@ -1801,6 +2022,7 @@ fn process_candidate_preselection(
                     // the mint; recorded once per candidate below.
                     let mut quote_validated = quote_assessment_json
                         .contains("\"quote_model_eligible\":true")
+                        || decision_quote_tuple_validates
                         || (decision_quote_usable && matches!(
                             decision.action,
                             pumppilot_engine::strategy::EntryAction::EnterPaper
@@ -2180,9 +2402,18 @@ fn process_candidate_preselection(
         // Strategy observations are not fills. Persist the final decision first,
         // then enqueue a separate localnet intent after exact PumpSwap economics
         // and route identity have passed. No prior paper_decisions row is needed.
-        client.record_candidate_strategy_decision(
-            account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
-        ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
+        if !candidate_is_hot && !strategy_entry_candidate {
+            // Non-hot decision rows flush in parallel after the
+            // loop; entry candidates persist inline because intent
+            // creation depends on the durable decision.
+            deferred_decision_persists.borrow_mut().push((
+                mint.to_owned(), observation_id.clone(),
+                decision_json.clone(), evidence_json.clone(), now_ms()));
+        } else {
+            client.record_candidate_strategy_decision(
+                account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
+            ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
+        }
         let mut pumpswap_intent_queued = false;
         if strategy_entry_candidate && !paper_risk_budget_allowed {
             eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=paper_balance_risk_budget_blocked evidence={}",
@@ -2251,13 +2482,58 @@ fn process_candidate_preselection(
             }
         }
     }
+    // Flush deferred non-hot decision persists in parallel;
+    // failures surface exactly like inline persist failures.
+    let deferred_started = Instant::now();
+    let deferred = deferred_decision_persists.into_inner();
+    for batch in deferred.chunks(strategy_input_concurrency.clamp(1, 8)) {
+        let results = thread::scope(|scope| {
+            let handles = batch.iter().map(|job| {
+                scope.spawn(move || {
+                    client.record_candidate_strategy_decision(
+                        account_id, &job.0, &job.1, &job.2, &job.3, job.4)
+                        .map_err(|error| format!(
+                            "candidate_decision_persist:{error}"))
+                })
+            }).collect::<Vec<_>>();
+            handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
+        });
+        for result in results {
+            match result {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "paper_runtime_candidate_persist_failed error={}",
+                        safe_heartbeat_error(&error));
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                }
+                Err(_) => {
+                    if first_error.is_none() {
+                        first_error = Some(
+                            "candidate_decision_persist_worker_panicked"
+                                .into());
+                    }
+                }
+            }
+        }
+    }
+    let deferred_persist_ms = deferred_started.elapsed().as_millis();
+    if hot_processing_ms == 0 {
+        hot_processing_ms =
+            candidate_processing_started.elapsed().as_millis();
+    }
     eprintln!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_funnel\",\"funnel\":{},\"hot_funnel\":{}}}",
         cycle_funnel.snapshot_json(), hot_funnel.snapshot_json(),
     );
     eprintln!(
-        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"intents_queued\":{},\"entry_authorized\":{}}}",
-        candidate_mints.len(), persisted, queue_fetch_ms, strategy_input_prefetch_ms,
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"hot_prefetch_ms\":{},\"nonhot_prefetch_ms\":{},\"watch_prepersist_ms\":{},\"hot_processing_ms\":{},\"deferred_persist_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"intents_queued\":{},\"entry_authorized\":{}}}",
+        candidate_mints.len(), persisted, queue_fetch_ms,
+        hot_prefetch_ms + nonhot_prefetch_ms,
+        hot_prefetch_ms, nonhot_prefetch_ms, watch_prepersist_ms,
+        hot_processing_ms, deferred_persist_ms,
         candidate_processing_started.elapsed().as_millis(), intake_started.elapsed().as_millis(),
         strategy_input_concurrency,
         cycle_funnel.stage_count(FunnelStage::EntryAuthorized),
@@ -3174,37 +3450,74 @@ mod tests {
     #[test]
     fn decision_quote_only_spent_when_bundle_ready() {
         assert!(decision_quote_worth_spending(
-            &["fresh_size_specific_exit_quote_depth_and_all_in_costs"], false));
+            &["fresh_size_specific_exit_quote_depth_and_all_in_costs"],
+            false, false));
         assert!(decision_quote_worth_spending(
             &["closed_trade_strategy_cohort",
-              "complete_token_control_ownership_and_exit_risk"], true));
+              "complete_token_control_ownership_and_exit_risk"],
+            true, false));
+        // Diagnostic spend: token control blocks and the screen
+        // cannot unblock (weak organic), but a hot mint still gets
+        // its quote leg measured; non-hot does not burn grants.
+        assert!(decision_quote_worth_spending(
+            &["complete_token_control_ownership_and_exit_risk",
+              "fresh_size_specific_exit_quote_depth_and_all_in_costs"],
+            false, true));
+        assert!(decision_quote_worth_spending(
+            &["complete_token_control_ownership_and_exit_risk",
+              "closed_trade_strategy_cohort"],
+            false, true));
+        assert!(!decision_quote_worth_spending(
+            &["complete_token_control_ownership_and_exit_risk",
+              "closed_trade_strategy_cohort"],
+            false, false));
         assert!(!decision_quote_worth_spending(
             &["complete_launch_behaviour_evidence",
-              "fresh_size_specific_exit_quote_depth_and_all_in_costs"], true));
-        assert!(!decision_quote_worth_spending(&[], false));
+              "fresh_size_specific_exit_quote_depth_and_all_in_costs"],
+            true, true));
+        assert!(!decision_quote_worth_spending(&[], false, true));
+        assert!(!decision_quote_worth_spending(
+            &["closed_trade_strategy_cohort"], false, true));
+    }
+
+    fn fresh_quote(sell: u64, age: u64, impact: f64) -> FreshDecisionQuote {
+        FreshDecisionQuote {
+            sell_output_lamports: sell, age_ms: age,
+            sell_price_impact_pct: impact, buy_price_impact_pct: None,
+            round_trip_cost_fraction: None,
+            sell_depth_to_position_ratio: None,
+        }
     }
 
     #[test]
     fn fresh_quote_fallback_when_first_venue_stale_or_invalid() {
-        // Usable first quote: second venue never asked.
         assert_eq!(
-            pick_fresh_quote(Some((100, 900, 0.1)), || panic!("must not ask")),
-            Some((100, 900, 0.1)));
-        // Age >1,500 ms (api allows 3,000) falls back to other venue.
+            pick_fresh_quote(Some(fresh_quote(100, 900, 0.1)),
+                || panic!("must not ask")),
+            Some(fresh_quote(100, 900, 0.1)));
         assert_eq!(
-            pick_fresh_quote(Some((100, 2_000, 0.1)), || Some((90, 300, 0.2))),
-            Some((90, 300, 0.2)));
-        // Invalid first quote falls back too.
+            pick_fresh_quote(Some(fresh_quote(100, 2_000, 0.1)),
+                || Some(fresh_quote(90, 300, 0.2))),
+            Some(fresh_quote(90, 300, 0.2)));
         assert_eq!(
-            pick_fresh_quote(Some((0, 100, 0.1)), || Some((90, 300, 0.2))),
-            Some((90, 300, 0.2)));
+            pick_fresh_quote(Some(fresh_quote(0, 100, 0.1)),
+                || Some(fresh_quote(90, 300, 0.2))),
+            Some(fresh_quote(90, 300, 0.2)));
         assert_eq!(
-            pick_fresh_quote(None, || Some((90, 300, f64::NAN))),
+            pick_fresh_quote(None, || Some(fresh_quote(90, 300, f64::NAN))),
             None);
-        // Neither usable: first answer kept, gates judge real age.
         assert_eq!(
-            pick_fresh_quote(Some((100, 2_000, 0.1)), || None),
-            Some((100, 2_000, 0.1)));
+            pick_fresh_quote(Some(fresh_quote(100, 2_000, 0.1)), || None),
+            Some(fresh_quote(100, 2_000, 0.1)));
+        // Tuple validation is decoupled from Enter but keeps bars.
+        let mut quote = fresh_quote(100, 900, 0.1);
+        assert!(!quote.tuple_validates());
+        quote.buy_price_impact_pct = Some(0.2);
+        quote.round_trip_cost_fraction = Some(0.05);
+        quote.sell_depth_to_position_ratio = Some(3.0);
+        assert!(quote.tuple_validates());
+        quote.sell_depth_to_position_ratio = Some(1.5);
+        assert!(!quote.tuple_validates());
     }
 
     #[test]

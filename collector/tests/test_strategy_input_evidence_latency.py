@@ -45,7 +45,7 @@ def test_market_snapshot_read_is_two_bounded_branches() -> None:
 
 
 def test_candles_best_pair_avoids_window_function() -> None:
-    handler = API.split("async def internal_strategy_input_evidence", 1)[1]
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
     handler = handler.split("\nasync def ", 1)[0]
     assert "row_number() OVER (PARTITION BY pair_address" not in handler
     assert "SELECT DISTINCT ON (pair_address)" in handler
@@ -53,7 +53,7 @@ def test_candles_best_pair_avoids_window_function() -> None:
 
 def test_latest_observations_are_lateral_probes() -> None:
     # DISTINCT ON over (mint, provider) scanned all observations of the mint.
-    handler = API.split("async def internal_strategy_input_evidence", 1)[1]
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
     handler = handler.split("\nasync def ", 1)[0]
     assert "SELECT DISTINCT ON (provider_id)" not in handler
     assert handler.count("JOIN LATERAL") >= 2
@@ -108,7 +108,7 @@ def test_evidence_handler_parallel_bounded_and_timed() -> None:
     # concurrently under a global slot cap reserving pool headroom.
     assert "EVIDENCE_DB_SLOTS = 8" in API
     assert "app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)" in API
-    handler = API.split("async def internal_strategy_input_evidence", 1)[1]
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
     handler = handler.split("\nasync def ", 1)[0]
     assert handler.count("asyncio.gather(") >= 2
     assert "_evidence_section(pool, slots, timings," in handler
@@ -246,7 +246,7 @@ def test_candles_section_is_bounded_index_probes() -> None:
     assert "(pair_address, timeframe_seconds, candle_opened_at DESC)" in candles_sql
     assert "INCLUDE (token_mint, open_usd, high_usd, low_usd, close_usd, volume_usd," in candles_sql
 
-    handler = API.split("async def internal_strategy_input_evidence", 1)[1]
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
     handler = handler.split("\nasync def ", 1)[0]
     assert "WITH recent AS MATERIALIZED" in handler
     assert "c.pair_address=(SELECT pair_address FROM best_pair)" in handler

@@ -912,6 +912,56 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     return {"status": status, "reason": reason, **verdict,
             "account_counts": [c["account_count"] for c in censuses]}
 
+_CENSUS_QUEUE: asyncio.Queue | None = None
+_CENSUS_PENDING: set = set()
+_CENSUS_WORKER: asyncio.Task | None = None
+
+
+def _enqueue_holder_census(pool, session, providers, mint, owner_program,
+                           supply_raw, sample_accounts) -> dict:
+    global _CENSUS_QUEUE, _CENSUS_WORKER
+    supply = int(supply_raw)
+    top20 = sum(int(a["amount_raw"]) for a in sample_accounts)
+    if supply <= 0 or top20 * 4 > supply * 3:
+        return {"status": "not_needed_top20_accounted_above_75"}
+    if mint in _CENSUS_PENDING:
+        return {"status": "queued_duplicate"}
+    if _CENSUS_QUEUE is None:
+        _CENSUS_QUEUE = asyncio.Queue(maxsize=8)
+    try:
+        _CENSUS_QUEUE.put_nowait(
+            (pool, session, providers, mint, owner_program,
+             supply_raw, sample_accounts))
+    except asyncio.QueueFull:
+        return {"status": "failed", "reason": "census_queue_full"}
+    _CENSUS_PENDING.add(mint)
+    if _CENSUS_WORKER is None or _CENSUS_WORKER.done():
+        _CENSUS_WORKER = asyncio.create_task(_holder_census_worker())
+    return {"status": "queued"}
+
+
+async def _holder_census_worker() -> None:
+    while True:
+        item = await _CENSUS_QUEUE.get()
+        pool, session, providers, mint, owner, supply, accounts = item
+        try:
+            census = await _observe_holder_census(
+                pool, session, providers, mint, owner, supply, accounts)
+            LOG.info("holders_census mint=%s status=%s reason=%s",
+                     mint[:10], census.get("status"),
+                     census.get("reason"))
+        except asyncio.CancelledError:
+            _CENSUS_PENDING.discard(mint)
+            _CENSUS_QUEUE.task_done()
+            raise
+        except Exception as exc:  # census must never kill token-risk
+            LOG.warning("holders_census_failed mint=%s error_type=%s",
+                        mint[:10], type(exc).__name__)
+        finally:
+            _CENSUS_PENDING.discard(mint)
+            _CENSUS_QUEUE.task_done()
+
+
 async def observe_holder_sample_external(pool, session, mint: str,
                                          owner_program: str, supply_raw: str) -> dict:
     """Hot-set holder sample from Alchemy + Helius with dual agreement.
@@ -967,16 +1017,15 @@ async def observe_holder_sample_external(pool, session, mint: str,
         charge_retry=lambda provider: _charge_holder_budget(pool, provider),
     )
     if result.get("status") == "available":
-        try:
-            result["census"] = await _observe_holder_census(
-                pool, session, providers, mint, owner_program, supply_raw,
-                result.get("accounts") or [],
-            )
-        except Exception as exc:  # census must never kill token-risk
-            LOG.warning("holders_census_failed mint=%s error_type=%s",
-                        mint[:10], type(exc).__name__)
-            result["census"] = {"status": "failed",
-                                "reason": f"census_error:{type(exc).__name__}"}
+        # Census queued, not awaited (2026-12-19): getProgramAccounts
+        # is the slowest holder read and blocking the token-risk
+        # cycle on it aged authority/holder evidence past 120 s.
+        # The queue dedups per mint and the census still only runs
+        # when top-20 accounted <=75% (checked inside), charged
+        # before calling, dual agreement unchanged.
+        result["census"] = _enqueue_holder_census(
+            pool, session, providers, mint, owner_program, supply_raw,
+            result.get("accounts") or [])
     if result.get("status") == "available":
         _HOLDER_MINT_BACKOFF_UNTIL.pop(mint, None)
         _HOLDER_MINT_BACKOFF_FAILURES.pop(mint, None)
