@@ -357,6 +357,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                    WHERE s.signature=e.signature
                      AND s.event_index=e.event_index
                      AND s.program_id=e.program_id
+                     AND s.slot=e.slot
                      AND s.mint=e.mint
                      AND s.actor_wallet=e.actor_wallet
                      AND s.relation=e.relation) >= 2
@@ -410,7 +411,11 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
              ORDER BY -- Proven organic demand at the strategy bar
                       -- (>=8 buyers/30 s) jumps reachability: buyers
                       -- cannot be manufactured inside a lease.
+                      -- Tier 4 (known-nonquotable/irrecoverable)
+                      -- never jumps: organic demand cannot make an
+                      -- unquotable mint quotable (audit 2026-12-19).
                       (CASE WHEN organic_buyers_30s >= 8
+                                 AND reachability_tier < 4
                             THEN 0 ELSE 1 END) ASC,
                       reachability_tier ASC,
                       -- Activity-reachable ahead of lease stickiness:
@@ -808,8 +813,23 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         MAX(g.last_seen_at) AS latest_event_at,
                         COUNT(DISTINCT e.id) AS evidence_count
                  FROM selected r
-                 JOIN wallet_graph_edges g
-                   ON g.from_entity_id=r.mint OR g.to_entity_id=r.mint
+                 -- Indexed branches instead of an OR join over the
+                 -- whole edge table (discovery still timed out
+                 -- every ~20 s after preselection, 2026-12-19).
+                 -- The to-branch excludes self-loops already counted
+                 -- by the from-branch, preserving counts exactly.
+                 JOIN (
+                   SELECT r2.mint,g.id,g.from_entity_id,g.to_entity_id,
+                          g.event_count,g.relation,g.last_seen_at
+                   FROM selected r2
+                   JOIN wallet_graph_edges g ON g.from_entity_id=r2.mint
+                   UNION ALL
+                   SELECT r2.mint,g.id,g.from_entity_id,g.to_entity_id,
+                          g.event_count,g.relation,g.last_seen_at
+                   FROM selected r2
+                   JOIN wallet_graph_edges g ON g.to_entity_id=r2.mint
+                    AND g.from_entity_id<>r2.mint
+                 ) g ON g.mint=r.mint
                  LEFT JOIN wallet_graph_evidence e ON e.edge_id=g.id
                    AND EXISTS (
                         SELECT 1

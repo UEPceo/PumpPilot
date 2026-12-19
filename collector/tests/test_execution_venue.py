@@ -379,16 +379,9 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
         from collector import pumpfun_curve_quotes as curve_module
 
         mint = "So11111111111111111111111111111111111111112"
-        net = _net_quote()
-        row = {
-            "quote_id": 11, "curve_address": "curve", "slot": 100,
-            "curve_complete": False, "quote_mint": None,
-            "quote_size_lamports": QUOTE_LAMPORTS,
-            "sell_impact_pct_gross": "0.4",
-            "provider_quorum": True, "fee_schedule_complete": True,
-            "execution_ready": False, "net_quote_payload": net,
-            "observed_at": NOW, "age_ms": 9999,
-        }
+        row = _row(quote_id=11,
+                   observed_at=datetime.now(timezone.utc), age_ms=9999)
+        net = row["net_quote_payload"]
 
         class _Conn:
             async def fetchrow(self, *args):
@@ -433,8 +426,8 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
             # other runtime can consume it inside the 1.5 s gate.
             response = asyncio.run(
                 api.internal_paper_curve_round_trip_quote(_Request()))
-            self.assertEqual(
-                json_module.loads(response.body)["age_ms"], 250)
+            self.assertLessEqual(
+                json_module.loads(response.body)["age_ms"], 1500)
             observe.assert_awaited_once()
         api._curve_decision_quote_last_success.clear()
 

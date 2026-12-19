@@ -1817,9 +1817,32 @@ fn process_candidate_preselection(
                         let curve_quote = |client: &PaperLedgerClient| client
                             .paper_curve_round_trip_quote(mint, quote_size_lamports)
                             .ok()
-                            .map(|quote| FreshDecisionQuote {
+                            // Mint/size contract + honest age from
+                            // observed_at_ms (audit 2026-12-19):
+                            // a mismatched or future-dated quote
+                            // never refreshes gates.
+                            .filter(|quote| quote.mint == mint
+                                && quote.quote_size_lamports
+                                    == quote_size_lamports)
+                            .and_then(|quote| {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(
+                                        std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as u64)
+                                    .unwrap_or(0);
+                                let honest_age = match quote.observed_at_ms {
+                                    Some(observed)
+                                        if observed <= now_ms + 250 =>
+                                        quote.age_ms.max(
+                                            now_ms.saturating_sub(observed)),
+                                    Some(_) => return None,
+                                    None => quote.age_ms,
+                                };
+                                Some((quote, honest_age))
+                            })
+                            .map(|(quote, honest_age)| FreshDecisionQuote {
                                 sell_output_lamports: quote.sell_output_lamports,
-                                age_ms: quote.age_ms,
+                                age_ms: honest_age,
                                 sell_price_impact_pct: quote.sell_price_impact_pct,
                                 buy_price_impact_pct: quote.buy_price_impact_pct,
                                 round_trip_cost_fraction:
@@ -1830,6 +1853,9 @@ fn process_candidate_preselection(
                         let jupiter_quote = |client: &PaperLedgerClient| client
                             .paper_round_trip_quote(mint, quote_size_lamports, 3)
                             .ok()
+                            .filter(|quote| quote.mint == mint
+                                && quote.quote_size_lamports
+                                    == quote_size_lamports)
                             .map(|quote| FreshDecisionQuote {
                                 sell_output_lamports: quote.sell_output_lamports,
                                 age_ms: quote.age_ms,

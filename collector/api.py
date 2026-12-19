@@ -2874,6 +2874,25 @@ def _decision_quote_execution_tuple(venue: str, row: dict,
     }
 
 
+def _decision_tuple_complete(tuple_: dict) -> bool:
+    """All depth/cost/impact fields proven; any None fails closed.
+
+    Persisted curve validation was weaker than PumpSwap: a quote
+    whose execution tuple recomputed to all-None was still served
+    (audit 2026-12-19)."""
+    return all(tuple_.get(key) is not None for key in (
+        "buy_price_impact_pct", "round_trip_cost_fraction",
+        "sell_depth_to_position_ratio"))
+
+
+def _honest_age_ms(row) -> int:
+    """Age at response time, not at DB-read time."""
+    observed = row["observed_at"]
+    now = datetime.now(timezone.utc)
+    return max(int(row["age_ms"]),
+               int((now - observed).total_seconds() * 1000))
+
+
 _curve_decision_quote_locks: dict[str, asyncio.Lock] = {}
 
 
@@ -2894,7 +2913,7 @@ def _evict_decision_quote_state(now_mono: float | None = None) -> None:
             _curve_decision_quote_last_success.pop(mint, None)
 
 
-async def _persisted_decision_quote(pool, mint: str):
+async def _persisted_decision_quote(pool, mint: str, expected_size: int = 30_000_000):
     """Fresh persisted curve/PumpSwap quote as decision response.
 
     Serving it costs zero RPC and lets the second runtime consume
@@ -2915,8 +2934,9 @@ async def _persisted_decision_quote(pool, mint: str):
                           net_quote_payload,observed_at,
                           GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                    FROM pumpfun_curve_quotes
-                   WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-                mint)
+                   WHERE mint=$1 AND quote_size_lamports=$2
+                   ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+                mint, expected_size)
 
     async def fetch_pool_row():
         async with pool.acquire() as conn:
@@ -2925,9 +2945,9 @@ async def _persisted_decision_quote(pool, mint: str):
                           quote_payload,fee_provenance,observed_at,
                           GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                    FROM pumpfun_pumpswap_quotes
-                   WHERE mint=$1 AND quote_input_raw=30000000
+                   WHERE mint=$1 AND quote_input_raw=$2
                    ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-                mint)
+                mint, expected_size)
 
     # Independent venue reads in parallel: sequential re-reads aged
     # the quote inside the 1.5 s gate for no ordering benefit.
@@ -2945,20 +2965,25 @@ async def _persisted_decision_quote(pool, mint: str):
                 and net.get("venue") == VENUE_PUMP_BONDING_CURVE
                 and isinstance(sell_net, int) and sell_net > 0
                 and chain.get("execution_costs_complete") is True):
-            candidates.append((row["observed_at"], {
+            tuple_ = _decision_quote_execution_tuple(
+                VENUE_PUMP_BONDING_CURVE, dict(row),
+                int(row["quote_size_lamports"]))
+            if not _decision_tuple_complete(tuple_):
+                tuple_ = None
+            if tuple_ is not None:
+              candidates.append((row["observed_at"], {
                 "venue": VENUE_PUMP_BONDING_CURVE,
                 "quote_id": int(row["quote_id"]), "mint": mint,
                 "curve_address": row["curve_address"],
                 "slot": int(row["slot"]),
                 "observed_at": row["observed_at"].isoformat(),
+                "observed_at_ms": int(row["observed_at"].timestamp() * 1000),
                 "age_ms": int(row["age_ms"]),
                 "quote_size_lamports": int(row["quote_size_lamports"]),
                 "buy_tokens_received_raw": str(net.get("tokens_received_raw")),
                 "sell_output_lamports": sell_net,
                 "sell_price_impact_pct": row["sell_impact_pct_gross"],
-                **_decision_quote_execution_tuple(
-                    VENUE_PUMP_BONDING_CURVE, dict(row),
-                    int(row["quote_size_lamports"])),
+                **tuple_,
                 "network_fees_complete": True,
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
@@ -2967,7 +2992,11 @@ async def _persisted_decision_quote(pool, mint: str):
         pool_data = pumpswap_execution_data(
             dict(pool_row), now=datetime.now(timezone.utc),
             quorum_fields={})
-        if pool_data is not None:
+        tuple_ = (_decision_quote_execution_tuple(
+            VENUE_PUMPSWAP, dict(pool_row),
+            int(pool_row["quote_input_raw"]))
+            if pool_data is not None else {})
+        if pool_data is not None and _decision_tuple_complete(tuple_):
             payload = _json_object(pool_row["quote_payload"])
             candidates.append((pool_row["observed_at"], {
                 "venue": VENUE_PUMPSWAP,
@@ -2976,14 +3005,13 @@ async def _persisted_decision_quote(pool, mint: str):
                 "pool_address": pool_row["pool_address"],
                 "slot": int(pool_row["slot"]),
                 "observed_at": pool_row["observed_at"].isoformat(),
+                "observed_at_ms": int(pool_row["observed_at"].timestamp() * 1000),
                 "age_ms": int(pool_row["age_ms"]),
                 "quote_size_lamports": int(pool_row["quote_input_raw"]),
                 "buy_tokens_received_raw": str(payload.get("base_received_raw")),
                 "sell_output_lamports": int(payload["sell_quote_net_raw"]),
                 "sell_price_impact_pct": payload.get("sell_impact_pct_gross"),
-                **_decision_quote_execution_tuple(
-                    VENUE_PUMPSWAP, dict(pool_row),
-                    int(pool_row["quote_input_raw"])),
+                **tuple_,
                 "network_fees_complete": True,
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
@@ -3072,7 +3100,7 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     fetch_started_at = None
     async with lock:
         lock_wait_ms = int((time.monotonic() - lock_wait_started) * 1000)
-        persisted = await _persisted_decision_quote(pool, mint)
+        persisted = await _persisted_decision_quote(pool, mint, producer_size)
         if persisted is not None:
             await record_acceptance_event(
                 pool, kind="quote_attempt", mint=mint,
@@ -3125,8 +3153,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                               net_quote_payload,observed_at,
                               GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                        FROM pumpfun_curve_quotes
-                       WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-                    mint,
+                       WHERE mint=$1 AND quote_size_lamports=$2
+                       ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
+                    mint, producer_size,
                 )
 
         async def fetch_latest_pool_row():
@@ -3136,9 +3165,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                               quote_payload,fee_provenance,observed_at,
                               GREATEST(0,EXTRACT(EPOCH FROM (now()-observed_at))*1000)::BIGINT AS age_ms
                        FROM pumpfun_pumpswap_quotes
-                       WHERE mint=$1 AND quote_input_raw=30000000
+                       WHERE mint=$1 AND quote_input_raw=$2
                        ORDER BY observed_at DESC,quote_id DESC LIMIT 1""",
-                    mint,
+                    mint, producer_size,
                 )
 
         # Poll-state recording and both venue re-reads are
@@ -3148,58 +3177,120 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             record_quote_poll_result(pool, mint, outcome, hot=True),
             fetch_latest_curve_row(),
             fetch_latest_pool_row())
-    if (row is None or row["curve_complete"] is not False
-            or (pool_row is not None
-                and pool_row["observed_at"] > row["observed_at"])):
-        # Graduated mint: observe_curve_mint persisted a dual-RPC
-        # PumpSwap quote instead (boost pools included, 2026-12-18).
-        # Same <=3 s freshness and complete-cost bar; validated by
-        # exact recomputation from the persisted quorum reserves.
-        if pool_row is None:
-            raise web.HTTPConflict(text="curve_quote_not_bonding_curve_venue")
-        if pool_row["age_ms"] > 3_000:
+        # Lock held through selection/throttle/response: releasing
+        # it after fetch let a concurrent request start a second
+        # fetch or misattribute this row (audit 2026-12-19).
+        if (row is None or row["curve_complete"] is not False
+                or (pool_row is not None
+                    and pool_row["observed_at"] > row["observed_at"])):
+            # Graduated mint: observe_curve_mint persisted a dual-RPC
+            # PumpSwap quote instead (boost pools included, 2026-12-18).
+            # Same <=3 s freshness and complete-cost bar; validated by
+            # exact recomputation from the persisted quorum reserves.
+            if pool_row is None:
+                raise web.HTTPConflict(text="curve_quote_not_bonding_curve_venue")
+            if pool_row["age_ms"] > 3_000:
+                await record_acceptance_event(
+                    pool, kind="quote_attempt", mint=mint, venue=VENUE_PUMPSWAP,
+                    source="decision_endpoint", outcome="stale",
+                    quote_id=pool_row["quote_id"], age_ms=pool_row["age_ms"],
+                    fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
+                    detail={"producer_outcome": str(outcome)[:64]})
+                raise web.HTTPConflict(
+                    text=f"pumpswap_quote_stale:outcome={outcome}:age_ms={pool_row['age_ms']}")
+            pool_data = pumpswap_execution_data(
+                dict(pool_row), now=datetime.now(timezone.utc),
+                quorum_fields={})
+            if pool_data is None:
+                await record_acceptance_event(
+                    pool, kind="quote_attempt", mint=mint, venue=VENUE_PUMPSWAP,
+                    source="decision_endpoint", outcome="incomplete",
+                    quote_id=pool_row["quote_id"], age_ms=pool_row["age_ms"],
+                    fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
+                    detail={"producer_outcome": str(outcome)[:64]})
+                raise web.HTTPConflict(
+                    text=f"pumpswap_quote_incomplete:outcome={outcome}")
+            payload = _json_object(pool_row["quote_payload"])
+            tuple_ = _decision_quote_execution_tuple(
+                VENUE_PUMPSWAP, dict(pool_row),
+                int(pool_row["quote_input_raw"]))
+            if not _decision_tuple_complete(tuple_):
+                raise web.HTTPConflict(
+                    text=f"pumpswap_quote_tuple_incomplete:outcome={outcome}")
+            age_ms = _honest_age_ms(pool_row)
+            _arm_decision_quote_throttle(mint, age_ms)
+            await _record_served_quote(
+                pool, mint, VENUE_PUMPSWAP, pool_row["quote_id"],
+                age_ms, fetch_ms, lock_wait_ms, fetch_started_at)
+            return web.json_response({
+                "reused_persisted_quote": False,
+                "venue": VENUE_PUMPSWAP,
+                "quote_id": int(pool_row["quote_id"]),
+                "mint": mint,
+                "curve_address": pool_row["pool_address"],
+                "pool_address": pool_row["pool_address"],
+                "slot": int(pool_row["slot"]),
+                "observed_at": pool_row["observed_at"].isoformat(),
+                "observed_at_ms": int(pool_row["observed_at"].timestamp() * 1000),
+                "age_ms": age_ms,
+                "quote_size_lamports": int(pool_row["quote_input_raw"]),
+                "buy_tokens_received_raw": str(payload.get("base_received_raw")),
+                "sell_output_lamports": int(payload["sell_quote_net_raw"]),
+                "sell_price_impact_pct": payload.get("sell_impact_pct_gross"),
+                **tuple_,
+                "network_fees_complete": True,
+                "transfer_fee_complete": True,
+                "quote_only": True,
+                "transaction_built": False,
+                "simulated": False,
+                "execution_ready": False,
+                "indicative_only": True,
+            })
+        if row["age_ms"] > 3_000:
             await record_acceptance_event(
-                pool, kind="quote_attempt", mint=mint, venue=VENUE_PUMPSWAP,
-                source="decision_endpoint", outcome="stale",
-                quote_id=pool_row["quote_id"], age_ms=pool_row["age_ms"],
+                pool, kind="quote_attempt", mint=mint,
+                venue=VENUE_PUMP_BONDING_CURVE, source="decision_endpoint",
+                outcome="stale", quote_id=row["quote_id"], age_ms=row["age_ms"],
                 fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
                 detail={"producer_outcome": str(outcome)[:64]})
             raise web.HTTPConflict(
-                text=f"pumpswap_quote_stale:outcome={outcome}:age_ms={pool_row['age_ms']}")
-        pool_data = pumpswap_execution_data(
-            dict(pool_row), now=datetime.now(timezone.utc),
-            quorum_fields={})
-        if pool_data is None:
-            await record_acceptance_event(
-                pool, kind="quote_attempt", mint=mint, venue=VENUE_PUMPSWAP,
-                source="decision_endpoint", outcome="incomplete",
-                quote_id=pool_row["quote_id"], age_ms=pool_row["age_ms"],
-                fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
-                detail={"producer_outcome": str(outcome)[:64]})
+                text=f"curve_quote_stale:outcome={outcome}:age_ms={row['age_ms']}")
+        net = _json_object(row["net_quote_payload"])
+        sell_net = net.get("sell_quote_net_lamports")
+        chain = net.get("chain_costs") if isinstance(net.get("chain_costs"), dict) else {}
+        if (row["provider_quorum"] is not True
+                or row["fee_schedule_complete"] is not True
+                or net.get("venue") != VENUE_PUMP_BONDING_CURVE
+                or not isinstance(sell_net, int) or sell_net <= 0
+                or chain.get("execution_costs_complete") is not True):
             raise web.HTTPConflict(
-                text=f"pumpswap_quote_incomplete:outcome={outcome}")
-        payload = _json_object(pool_row["quote_payload"])
-        _arm_decision_quote_throttle(mint, int(pool_row["age_ms"]))
+                text=f"curve_quote_incomplete:outcome={outcome}")
+        tuple_ = _decision_quote_execution_tuple(
+            VENUE_PUMP_BONDING_CURVE, dict(row),
+            int(row["quote_size_lamports"]))
+        if not _decision_tuple_complete(tuple_):
+            raise web.HTTPConflict(
+                text=f"curve_quote_tuple_incomplete:outcome={outcome}")
+        age_ms = _honest_age_ms(row)
+        _arm_decision_quote_throttle(mint, age_ms)
         await _record_served_quote(
-            pool, mint, VENUE_PUMPSWAP, pool_row["quote_id"],
-            pool_row["age_ms"], fetch_ms, lock_wait_ms, fetch_started_at)
+            pool, mint, VENUE_PUMP_BONDING_CURVE, row["quote_id"],
+            age_ms, fetch_ms, lock_wait_ms, fetch_started_at)
         return web.json_response({
             "reused_persisted_quote": False,
-            "venue": VENUE_PUMPSWAP,
-            "quote_id": int(pool_row["quote_id"]),
+            "venue": VENUE_PUMP_BONDING_CURVE,
+            "quote_id": int(row["quote_id"]),
             "mint": mint,
-            "curve_address": pool_row["pool_address"],
-            "pool_address": pool_row["pool_address"],
-            "slot": int(pool_row["slot"]),
-            "observed_at": pool_row["observed_at"].isoformat(),
-            "age_ms": int(pool_row["age_ms"]),
-            "quote_size_lamports": int(pool_row["quote_input_raw"]),
-            "buy_tokens_received_raw": str(payload.get("base_received_raw")),
-            "sell_output_lamports": int(payload["sell_quote_net_raw"]),
-            "sell_price_impact_pct": payload.get("sell_impact_pct_gross"),
-            **_decision_quote_execution_tuple(
-                VENUE_PUMPSWAP, dict(pool_row),
-                int(pool_row["quote_input_raw"])),
+            "curve_address": row["curve_address"],
+            "slot": int(row["slot"]),
+            "observed_at": row["observed_at"].isoformat(),
+            "observed_at_ms": int(row["observed_at"].timestamp() * 1000),
+            "age_ms": age_ms,
+            "quote_size_lamports": int(row["quote_size_lamports"]),
+            "buy_tokens_received_raw": str(net.get("tokens_received_raw")),
+            "sell_output_lamports": sell_net,
+            "sell_price_impact_pct": row["sell_impact_pct_gross"],
+            **tuple_,
             "network_fees_complete": True,
             "transfer_fee_complete": True,
             "quote_only": True,
@@ -3208,53 +3299,6 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             "execution_ready": False,
             "indicative_only": True,
         })
-    if row["age_ms"] > 3_000:
-        await record_acceptance_event(
-            pool, kind="quote_attempt", mint=mint,
-            venue=VENUE_PUMP_BONDING_CURVE, source="decision_endpoint",
-            outcome="stale", quote_id=row["quote_id"], age_ms=row["age_ms"],
-            fetch_ms=fetch_ms, lock_wait_ms=lock_wait_ms, reused=False,
-            detail={"producer_outcome": str(outcome)[:64]})
-        raise web.HTTPConflict(
-            text=f"curve_quote_stale:outcome={outcome}:age_ms={row['age_ms']}")
-    net = _json_object(row["net_quote_payload"])
-    sell_net = net.get("sell_quote_net_lamports")
-    chain = net.get("chain_costs") if isinstance(net.get("chain_costs"), dict) else {}
-    if (row["provider_quorum"] is not True
-            or row["fee_schedule_complete"] is not True
-            or net.get("venue") != VENUE_PUMP_BONDING_CURVE
-            or not isinstance(sell_net, int) or sell_net <= 0
-            or chain.get("execution_costs_complete") is not True):
-        raise web.HTTPConflict(
-            text=f"curve_quote_incomplete:outcome={outcome}")
-    _arm_decision_quote_throttle(mint, int(row["age_ms"]))
-    await _record_served_quote(
-        pool, mint, VENUE_PUMP_BONDING_CURVE, row["quote_id"],
-        row["age_ms"], fetch_ms, lock_wait_ms, fetch_started_at)
-    return web.json_response({
-        "reused_persisted_quote": False,
-        "venue": VENUE_PUMP_BONDING_CURVE,
-        "quote_id": int(row["quote_id"]),
-        "mint": mint,
-        "curve_address": row["curve_address"],
-        "slot": int(row["slot"]),
-        "observed_at": row["observed_at"].isoformat(),
-        "age_ms": int(row["age_ms"]),
-        "quote_size_lamports": int(row["quote_size_lamports"]),
-        "buy_tokens_received_raw": str(net.get("tokens_received_raw")),
-        "sell_output_lamports": sell_net,
-        "sell_price_impact_pct": row["sell_impact_pct_gross"],
-        **_decision_quote_execution_tuple(
-            VENUE_PUMP_BONDING_CURVE, dict(row),
-            int(row["quote_size_lamports"])),
-        "network_fees_complete": True,
-        "transfer_fee_complete": True,
-        "quote_only": True,
-        "transaction_built": False,
-        "simulated": False,
-        "execution_ready": False,
-        "indicative_only": True,
-    })
 
 
 async def internal_paper_entry(request: web.Request) -> web.Response:

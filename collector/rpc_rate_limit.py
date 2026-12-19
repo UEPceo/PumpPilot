@@ -88,6 +88,11 @@ HOT_ACTIVITY_CAP_PER_MINUTE = 24
 HOT_ACTIVITY_GRANTS_PER_OTHER = 3
 HOT_ACTIVITY_CALLERS = frozenset(
     {"hot_activity_decode", "hot_activity_signatures"})
+# Only decode grants count toward the 24/min hot cap: the signature
+# page (4/min on provider B) also counting throttled B to ~20 hot
+# decodes/min while A did 24, and dual completion is B-limited
+# (audit 2026-12-19). Total per-provider ceiling is unchanged.
+HOT_DECODE_CALLERS = frozenset({"hot_activity_decode"})
 DEFAULT_PRIORITY = BACKGROUND_PRIORITY
 
 # Alchemy free-tier global gate (operator notice 2026-12-18 13:05 CET:
@@ -370,16 +375,24 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
             state.hot_decode_grant_history[0] < now - 60:
         state.hot_decode_grant_history.popleft()
     hot_decode = next(
-        (w for w in decode_waiters if w.caller in HOT_ACTIVITY_CALLERS),
+        (w for w in decode_waiters if w.caller in HOT_DECODE_CALLERS),
         None)
     hot_within_cap = (
         hot_decode is not None
         and len(state.hot_decode_grant_history)
         < HOT_ACTIVITY_CAP_PER_MINUTE)
-    decode = (hot_decode if hot_within_cap
-              else next((w for w in decode_waiters
-                         if w.caller not in HOT_ACTIVITY_CALLERS), None)
-              or hot_decode)
+    nonhot_decode = next(
+        (w for w in decode_waiters
+         if w.caller not in HOT_DECODE_CALLERS), None)
+    # Hard bounds (audit 2026-12-19): when hot is cap-blocked or
+    # 3:1-blocked and anyone else waits, hot must not re-enter via
+    # the generic decode fallback. Uncontended hot still proceeds.
+    hot_blocked = hot_decode is not None and (
+        not hot_within_cap
+        or state.hot_grants_since_other >= HOT_ACTIVITY_GRANTS_PER_OTHER)
+    decode = (nonhot_decode if hot_blocked
+              else hot_decode if hot_within_cap
+              else nonhot_decode)
     evidence_waiters = [w for w in live if w.priority == EVIDENCE_PRIORITY]
     # Priority-fee evidence completes before the pricing snapshot it
     # prices (2026-12-19): sampled_at starts at snapshot reception,
@@ -427,7 +440,11 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
         return decode
     if background is not None:
         return background
-    return evidence
+    if evidence is not None:
+        return evidence
+    # Only hot waits (possibly cap/3:1-blocked): uncontended, proceed
+    # rather than idle the provider slot.
+    return hot_decode
 
 
 async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> None:
@@ -482,12 +499,12 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             state.caller_wait_seconds_max[waiter.caller] = max(
                 state.caller_wait_seconds_max.get(waiter.caller, 0.0),
                 caller_wait)
-            if waiter.caller in HOT_ACTIVITY_CALLERS:
+            if waiter.caller in HOT_DECODE_CALLERS:
                 state.hot_grants_since_other += 1
             else:
                 state.hot_grants_since_other = 0
             if waiter.priority == DECODE_PRIORITY:
-                if waiter.caller in HOT_ACTIVITY_CALLERS:
+                if waiter.caller in HOT_DECODE_CALLERS:
                     state.hot_decode_grant_history.append(granted_at)
                 state.decode_slot_grants += 1
                 state.decode_grants_since_background += 1
