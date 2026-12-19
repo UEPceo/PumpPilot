@@ -2792,7 +2792,8 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
                 THEN 0 ELSE 1 END AS maturity_tier
     FROM paper_candidate_queue q
     LEFT JOIN token_launches l ON l.mint=q.mint
-    WHERE q.last_seen_at >= now()-interval '2 hours'
+    WHERE (q.last_seen_at >= now()-interval '2 hours'
+           OR q.candidate_state='awaiting_engine_input')
       AND q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
       AND q.mint <> ALL($2::text[])
 ), recent AS (
