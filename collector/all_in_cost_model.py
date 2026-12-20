@@ -396,8 +396,9 @@ async def confirm_and_persist_not_landed_attempt(
     """Produce and persist a zero-cost manifest only after dual-RPC expiry proof.
 
     This is the single supported write path for confirmed-not-landed attempts.
-    It never submits or retries a transaction; callers must retain and supply
-    the exact lastValidBlockHeight returned with the original signed order.
+    It never submits, retries, or rebroadcasts a transaction; callers must
+    retain the exact lastValidBlockHeight returned with the original order.
+    A failed or incomplete RPC proof raises before any database write.
     """
     from .live_rpc import confirm_not_landed_on_two_rpcs
 
