@@ -576,6 +576,8 @@ async def confirm_not_landed_on_two_rpcs(
     proof = {
         "provider_a": provider_a, "provider_b": provider_b,
         "signature": signature, "status_a": None, "status_b": None,
+        "genesis_hash": MAINNET_GENESIS_HASH,
+        "commitment": "finalized", "search_transaction_history": True,
         "last_valid_block_height": last_valid_block_height,
         "finalized_block_height_a": height_a,
         "finalized_block_height_b": height_b,
