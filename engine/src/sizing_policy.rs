@@ -210,6 +210,83 @@ mod tests {
  #[test] fn rejects_fixed_cost_dominated_dust(){let mut x=good();x.gross_edge_fraction=0.045;x.fixed_round_trip_cost_sol=0.01;assert_eq!(size(x).reject,Some(SizingReject::BelowMinimumNotional));}
  #[test] fn rejects_when_fixed_cost_consumes_risk_budget(){let mut x=good();x.fixed_round_trip_cost_sol=0.11;assert_eq!(size(x).reject,Some(SizingReject::RiskBudgetZero));}
  #[test] fn rejects_nonfinite_and_excessive_risk(){let mut x=good();x.equity_sol=f64::NAN;assert_eq!(size(x).reject,Some(SizingReject::InvalidInput));let mut x=good();x.risk_fraction=0.03;assert_eq!(size(x).reject,Some(SizingReject::InvalidInput));}
+ #[test] fn exact_quote_size_is_the_only_accepted_size_at_quote_boundary() {
+    let quote_capacity = 0.03;
+    let mut x = good();
+    x.max_position_sol = quote_capacity;
+    x.minimum_notional_sol = quote_capacity;
+    let r = size(x);
+    assert!(r.allowed);
+    assert_eq!(r.notional_sol, quote_capacity);
+    let risk_used = r.notional_sol * (
+        x.stop_loss_fraction + x.variable_round_trip_cost_fraction
+    ) + x.fixed_round_trip_cost_sol;
+    assert!(risk_used <= x.equity_sol * x.risk_fraction + 1e-12);
+
+    // If the strategy's position cap is even slightly below the exact quote
+    // input, the runtime cannot reuse that quote at a different notional.
+    x.max_position_sol = quote_capacity - 0.000_000_001;
+    assert_eq!(size(x).reject, Some(SizingReject::BelowMinimumNotional));
+ }
+
+ #[test] fn sizing_grid_never_exceeds_risk_budget_or_position_caps() {
+    for equity in [0.5, 1.0, 10.0, 100.0] {
+        for risk in [0.001, 0.005, 0.01, 0.02] {
+            for stop in [0.05, 0.2, 0.5] {
+                for variable in [0.0, 0.01, 0.03, 0.08] {
+                    for fixed in [0.0, 0.00001, 0.001, 0.01] {
+                        let input = SizingInput {
+                            equity_sol: equity, risk_fraction: risk,
+                            stop_loss_fraction: stop, gross_edge_fraction: 0.5,
+                            variable_round_trip_cost_fraction: variable,
+                            fixed_round_trip_cost_sol: fixed,
+                            uncertainty_buffer_fraction: 0.01,
+                            max_position_sol: 0.03, minimum_notional_sol: 0.03,
+                        };
+                        let result = size(input);
+                        if result.allowed {
+                            assert!(result.notional_sol <= input.max_position_sol + 1e-12);
+                            assert!(result.notional_sol <= input.equity_sol + 1e-12);
+                            let risk_used = result.notional_sol * (
+                                input.stop_loss_fraction + input.variable_round_trip_cost_fraction
+                            ) + input.fixed_round_trip_cost_sol;
+                            assert!(risk_used <= input.equity_sol * input.risk_fraction + 1e-12);
+                            let expected_net = input.gross_edge_fraction
+                                - input.variable_round_trip_cost_fraction
+                                - input.uncertainty_buffer_fraction
+                                - input.fixed_round_trip_cost_sol / result.notional_sol;
+                            assert!((result.expected_net_edge_fraction - expected_net).abs() < 1e-10);
+                            assert!(result.expected_net_edge_fraction > 0.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+ }
+
+ #[test] fn research_quote_size_boundary_rejects_unquotable_risk_size() {
+    let input = ResearchSizingInput {
+        equity_sol: 10.0, risk_fraction: 0.001,
+        stop_loss_fraction: 0.2, variable_round_trip_cost_fraction: 0.02,
+        fixed_round_trip_cost_sol: 0.0005,
+        max_position_sol: 0.03, minimum_notional_sol: 0.03,
+    };
+    let result = size_research_only(input);
+    assert!(result.allowed);
+    assert_eq!(result.notional_sol, 0.03);
+    assert!(
+        result.estimated_stop_loss_sol + result.estimated_round_trip_cost_sol
+            <= input.equity_sol * input.risk_fraction + 1e-12
+    );
+
+    let mut below_quote = input;
+    below_quote.max_position_sol = 0.029999999;
+    let blocked = size_research_only(below_quote);
+    assert!(!blocked.allowed);
+    assert_eq!(blocked.reject, Some(SizingReject::BelowMinimumNotional));
+ }
+
  #[test] fn research_sizing_budgets_fixed_and_variable_costs(){
     let r=size_research_only(ResearchSizingInput{equity_sol:10.0,risk_fraction:0.001,
         stop_loss_fraction:0.2,variable_round_trip_cost_fraction:0.02,
