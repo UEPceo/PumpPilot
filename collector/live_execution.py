@@ -1170,7 +1170,29 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         return {"status": "reconciled", "execution_id": str(execution_id),
                 "signature": signature, "recovered": True, "rebroadcasted": False,
                 **closeout}
-    if not signature or status in {"planned", "failed"}:
+    if status == "planned" and not signature:
+        # A planned row without a persisted signature cannot have been
+        # broadcast by this runner. Retire it so it cannot reserve the
+        # one-active-SELL slot forever after a process crash.
+        await transition_execution(
+            conn, execution_id, "planned", "failed",
+            failure_code="live_attempt_abandoned_before_signing",
+            final_evidence={
+                "signature_persisted": False,
+                "broadcast_receipt_observed": False,
+                "network_submission_possible": False,
+            },
+        )
+        await append_execution_event(
+            conn, execution_id, "execution_failed", "recovery",
+            {"failure_code": "live_attempt_abandoned_before_signing",
+             "broadcasted": False, "signature_persisted": False},
+        )
+        return {
+            "status": "failed_before_signing", "execution_id": str(execution_id),
+            "signature": None, "rebroadcasted": False,
+        }
+    if not signature or status == "failed":
         return {"status": "not_submitted_or_not_recoverable", "execution_id": str(execution_id),
                 "stored_status": status, "rebroadcasted": False}
     own_session = session is None
