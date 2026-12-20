@@ -2391,16 +2391,23 @@ fn process_candidate_preselection(
                                 }
                             }
                         } else {
+                            let sizing_cost_components = match (
+                                pumpswap_cost_fraction,
+                                pumpswap_cost_components,
+                            ) {
+                                (Some(_), Some(parts)) => Some((
+                                    parts.variable_cost_fraction, parts.fixed_cost_sol,
+                                )),
+                                (Some(_), None) => None,
+                                (None, _) => build.input.execution.round_trip_cost_fraction
+                                    .map(|all_in_cost| (all_in_cost, 0.0)),
+                            };
                             let sizing = match (
-                                pumpswap_cost_fraction
-                                    .or(build.input.execution.round_trip_cost_fraction),
+                                sizing_cost_components,
                                 build.input.execution.expected_gross_edge_fraction,
                                 build.input.execution.minimum_net_edge_fraction,
                             ) {
-                                (Some(all_in_cost), Some(gross_edge), Some(buffer)) => {
-                                    let (variable_cost, fixed_cost_sol) = pumpswap_cost_components
-                                        .map(|parts| (parts.variable_cost_fraction, parts.fixed_cost_sol))
-                                        .unwrap_or((all_in_cost, 0.0));
+                                (Some((variable_cost, fixed_cost_sol)), Some(gross_edge), Some(buffer)) => {
                                     Some(pumppilot_engine::sizing_policy::size(
                                         pumppilot_engine::sizing_policy::SizingInput {
                                             equity_sol: build.input.account.equity_sol,
@@ -2419,6 +2426,8 @@ fn process_candidate_preselection(
                                 }
                                 _ => None,
                             };
+                            let (variable_cost, fixed_cost_sol) =
+                                sizing_cost_components.unwrap_or((0.0, 0.0));
                             match sizing {
                                 Some(result) if result.allowed => {
                                     sizing_policy_allowed = true;
