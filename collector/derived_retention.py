@@ -131,6 +131,19 @@ DERIVED_TABLES = (
         age_column="observed_at",
         age_is_epoch_ms=False,
         key_columns=("snapshot_id",),
+        # Shadow entry/exit FKs are ON DELETE SET NULL (133), but the
+        # label_source check requires them NOT NULL for dexscreener
+        # rows, so SET NULL raises CheckViolation and the whole batch
+        # rolls back (seen in production 2026-12-20). Skip snapshots
+        # a shadow row still references; they are released when the
+        # shadow row itself is pruned. Candidate-queue SET NULL has
+        # no such check and needs no guard.
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_strategy_shadow_outcomes ref "
+            "WHERE ref.entry_snapshot_id = candidate.snapshot_id)",
+            "NOT EXISTS (SELECT 1 FROM paper_strategy_shadow_outcomes ref "
+            "WHERE ref.exit_snapshot_id = candidate.snapshot_id)",
+        ),
     ),
     DerivedTable(
         name="paper_strategy_observations",
