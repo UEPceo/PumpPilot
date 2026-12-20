@@ -173,6 +173,21 @@ DERIVED_TABLES = (
         age_column="candle_opened_at",
         age_is_epoch_ms=False,
         key_columns=("pair_address", "timeframe_seconds", "candle_opened_at"),
+        # The shadow label_source check requires both candle timestamps
+        # and timeframe_seconds for GeckoTerminal labels. Composite
+        # ON DELETE SET NULL (133) would null all three FK columns and
+        # violate that check, rolling back the whole candle batch.
+        # Keep referenced candles until their shadow outcome is pruned.
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_strategy_shadow_outcomes ref "
+            "WHERE ref.pair_address = candidate.pair_address "
+            "AND ref.candle_timeframe_seconds = candidate.timeframe_seconds "
+            "AND ref.entry_candle_opened_at = candidate.candle_opened_at)",
+            "NOT EXISTS (SELECT 1 FROM paper_strategy_shadow_outcomes ref "
+            "WHERE ref.pair_address = candidate.pair_address "
+            "AND ref.candle_timeframe_seconds = candidate.timeframe_seconds "
+            "AND ref.exit_candle_opened_at = candidate.candle_opened_at)",
+        ),
     ),
     DerivedTable(
         name="collector_transfer_observations",
