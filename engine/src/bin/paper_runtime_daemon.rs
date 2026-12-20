@@ -2246,7 +2246,7 @@ fn process_candidate_preselection(
                             // PumpSwap entry is either exactly quote-sized or rejected.
                             // Never assess route impact using the strategy's smaller
                             // pre-sizing estimate while later sizing to the full quote.
-                            if quote.quote_input_raw != quote_size_lamports as u128
+                            if quote.quote_input_raw != quote_size_lamports
                                 || !quote_capacity_sol.is_finite() || quote_capacity_sol <= 0.0 {
                                 return None;
                             }
