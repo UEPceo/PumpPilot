@@ -832,6 +832,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         raise RuntimeError("live_execution_journal_record_missing")
     signature = stored.get("signature")
     attempt = None
+    expiry_bound = False
     try:
         # Bind the original blockhash expiry durably before any signing request.
         # This value is immutable and is the only expiry allowed in later
@@ -839,6 +840,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         await bind_execution_expiry(
             conn, eid, unsigned_plan["last_valid_block_height"],
         )
+        expiry_bound = True
         # Gate 1 (signing) + dynamic limits, before anything is signed.
         amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
         state = await _gate_or_deny(
@@ -1084,7 +1086,10 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                     failure_code=code,
                     final_evidence=({
                         "signature_persisted": True,
-                        "last_valid_block_height": unsigned_plan["last_valid_block_height"],
+                        "last_valid_block_height": (
+                            unsigned_plan["last_valid_block_height"]
+                            if expiry_bound else stored.get("last_valid_block_height")
+                        ),
                         "broadcast_receipt_observed": False,
                     } if signature is not None else None),
                 )
