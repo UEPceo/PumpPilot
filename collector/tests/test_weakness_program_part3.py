@@ -170,7 +170,7 @@ class ConfirmNotLandedPersistenceTests(unittest.IsolatedAsyncioTestCase):
         producer.assert_awaited_once()
         self.assertEqual(len(conn.calls), 1)
         self.assertEqual(manifest["status"], "confirmed_not_landed")
-        self.assertEqual(manifest["evidence_sha256"], conn.calls[0][4])
+        self.assertEqual(manifest["evidence_sha256"], conn.calls[0][5])
 
 
 if __name__ == "__main__":
