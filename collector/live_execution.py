@@ -1036,16 +1036,35 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     except Exception as exc:
         code = _failure(exc)
         if phase in {"planned", "signed", "simulated"}:
+            # Once a signature exists, keep the attempt recoverable until
+            # dual-RPC expiry proof or finalized metadata resolves it. A
+            # signer response is not proof that the transaction was never
+            # submitted (for example, a process may have crashed at a boundary).
+            next_status = "unknown" if signature is not None else "failed"
             try:
-                await transition_execution(conn, eid, phase, "failed", failure_code=code)
+                await transition_execution(
+                    conn, eid, phase, next_status, failure_code=code,
+                    final_evidence=({
+                        "signature_persisted": True,
+                        "last_valid_block_height": unsigned_plan["last_valid_block_height"],
+                        "broadcast_receipt_observed": False,
+                    } if signature is not None else None),
+                )
                 await append_execution_event(
                     conn, eid, "execution_failed", "runner",
-                    {"failure_code": code, "broadcasted": False},
+                    {"failure_code": code, "broadcasted": False,
+                     "signature_persisted": signature is not None,
+                     "recovery_required": signature is not None},
+                    signature=signature,
                 )
             except Exception:
                 pass
-            return {"status": "failed_before_broadcast", "execution_id": str(eid),
-                    "failure_code": code, "broadcasted": False}
+            return {
+                "status": "unknown_requires_recovery" if signature is not None else "failed_before_broadcast",
+                "execution_id": str(eid), "signature": signature,
+                "failure_code": code, "broadcasted": False,
+                "recovery_required": signature is not None,
+            }
         if phase in {"broadcast", "finalized"}:
             try:
                 stored = await load_execution(conn, eid)
@@ -1079,8 +1098,9 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     """Resume an interrupted LIVE execution from the stored journal phase.
 
     Never rebroadcasts: if the signature was never observed, the execution is
-    left alone for manual recovery. Only broadcast/finalized/unknown runs with
-    an observed signature are driven to finalized + reconciled.
+    left unmodified until finalized metadata or dual-RPC expiry proof resolves
+    it. Signed/simulated rows are also checked because a process may have
+    stopped between persisting the signature and recording broadcast.
     """
     if rpc_a is None or rpc_b is None:
         rpc_a, rpc_b = resolve_mainnet_rpc_endpoints()
