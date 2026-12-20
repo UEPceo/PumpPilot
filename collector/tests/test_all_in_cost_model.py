@@ -109,6 +109,9 @@ class AllInAttemptCostTests(unittest.TestCase):
             not_landed_proof={
                 "provider_a": "provider-a", "provider_b": "provider-b",
                 "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "last_valid_block_height": 500,
+                "finalized_block_height_a": 501, "finalized_block_height_b": 502,
+                "finalized_slot_a": 600, "finalized_slot_b": 601,
                 "checked_at": "2026-12-12T08:01:00Z",
             },
         )
@@ -166,8 +169,13 @@ class AllInAttemptCostTests(unittest.TestCase):
             not_landed_proof={
                 "provider_a": "provider-a", "provider_b": "provider-b",
                 "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "last_valid_block_height": 500,
+                "finalized_block_height_a": 501, "finalized_block_height_b": 502,
+                "finalized_slot_a": 600, "finalized_slot_b": 601,
                 "checked_at": "2026-12-12T08:01:00Z",
             },
+            signature="sig-not-landed", slot=600,
+            observed_at="2026-12-12T08:01:00Z",
         )
         raw["not_landed_proof"]["provider_b"] = "provider-c"
         with self.assertRaisesRegex(AttemptCostError, "not_landed_proof_digest_invalid"):
