@@ -451,9 +451,20 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
            -- Proven dead (2026-12-19): hot >=2 min and organic
            -- demand still <=2. Excluded from hot like tier 4;
            -- organic>=3 readmits automatically (see header).
+           -- Aggressive coincidence (2026-12-20): when snapshot
+           -- activity is KNOWN below the activity-reachable bar
+           -- (buys_m5<120), 90 s of focused decode with organic
+           -- still <=2 is proof enough and the slot rotates to
+           -- the next candidate sooner; unknown/high activity
+           -- keeps the full 2 min grace (decode may still catch
+           -- up). Ranking/rotation only, no gate changes.
            (hot_since_at IS NOT NULL
-            AND hot_since_at <= now()-interval '2 minutes'
-            AND organic_buyers_30s <= 2) AS proven_dead
+            AND organic_buyers_30s <= 2
+            AND (hot_since_at <= now()-interval '2 minutes'
+                 OR (buys_m5 IS NOT NULL AND buys_m5 < 120
+                     AND hot_since_at
+                           <= now()-interval '90 seconds')))
+             AS proven_dead
     FROM eligible
 ), ranked AS (
     SELECT mint,reachability_tier,proven_dead,ROW_NUMBER() OVER (
@@ -464,6 +475,17 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       -- never jumps: organic demand cannot make an
                       -- unquotable mint quotable (audit 2026-12-19).
                       (CASE WHEN organic_buyers_30s >= 8
+                                 AND reachability_tier < 4
+                            THEN 0 ELSE 1 END) ASC,
+                      -- Near-miss jump (2026-12-20 aggressive
+                      -- coincidence): proven demand close to the
+                      -- unchanged entry bars (organic>=5/30 s and
+                      -- unique_buyers_5m>=14) enters the hot set
+                      -- ahead of lease stickiness so focused decode
+                      -- can close the remaining gap inside the
+                      -- window. Tier 4 never jumps; ranking only.
+                      (CASE WHEN organic_buyers_30s >= 5
+                                 AND unique_buyers_5m >= 14
                                  AND reachability_tier < 4
                             THEN 0 ELSE 1 END) ASC,
                       reachability_tier ASC,

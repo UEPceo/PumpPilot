@@ -341,8 +341,8 @@ class HotActivityTests(unittest.TestCase):
             (0, 6))
         self.assertEqual(worker.hot_activity_allocation(6, True, None),
                          (6, 0))
-        # Graph finalization slot inside total: 5 activity + 1 graph;
-        # sum and 24/min cap (6 per 15 s cycle) unchanged.
+        # Graph finalization slot inside total: activity + 1 graph;
+        # sum unchanged (30/min rolling cap since 2026-12-20).
         for total in (5, 6):
             for primary_meets in (False, True):
                 for secondary_meets in (False, True, None):
@@ -353,8 +353,30 @@ class HotActivityTests(unittest.TestCase):
                                 focus_primary=focus)
                         self.assertEqual(primary + secondary, total)
                         self.assertIn(0, (primary, secondary))
-        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 6)
+        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 7)
         self.assertEqual(worker.HOT_ACTIVITY_POLL_SECONDS, 15)
+
+    def test_near_miss_sticky_focus(self):
+        # Aggressive coincidence (2026-12-20): proximity is proven
+        # fraction of the unchanged gate; unknown counts as zero.
+        self.assertEqual(worker.hot_gate_proximity(8, 20), 1.0)
+        self.assertEqual(worker.hot_gate_proximity(0, 0), 0.0)
+        self.assertEqual(worker.hot_gate_proximity(None, "x"), 0.0)
+        self.assertAlmostEqual(worker.hot_gate_proximity(6, 20), 0.875)
+        # Near-miss (organic 6, unique 20) holds focus against
+        # rotation; the far mint does not steal it.
+        near = worker.hot_gate_proximity(6, 20)
+        far = worker.hot_gate_proximity(1, 5)
+        self.assertEqual(worker.hot_focus_index([far, near], 0), 1)
+        self.assertEqual(worker.hot_focus_index([near, far], 1), 0)
+        # Both far: rotation (current) stands.
+        self.assertEqual(worker.hot_focus_index([far, far], 1), 1)
+        # Tie at near-miss: rotation stands (no coin flip).
+        self.assertEqual(worker.hot_focus_index([near, near], 1), 1)
+        # Already meeting the gate does not hold focus: allocation
+        # redirects to the deficit mint.
+        self.assertEqual(worker.hot_focus_index([1.0, far], 1), 1)
+        self.assertEqual(worker.hot_focus_index([], 0), 0)
 
     def test_merge_pages_fail_closed(self):
         cutoff = 1000.0

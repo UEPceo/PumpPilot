@@ -138,12 +138,15 @@ class HotActivityConcentrationTest(unittest.TestCase):
         from collector import worker
         from collector.rpc_rate_limit import HOT_ACTIVITY_CAP_PER_MINUTE
         self.assertEqual(worker.HOT_ACTIVITY_POLL_SECONDS, 15)
-        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 6)
-        self.assertEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 24)
-        self.assertEqual(
+        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 7)
+        self.assertEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 30)
+        self.assertLessEqual(
             worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE * 60
             // worker.HOT_ACTIVITY_POLL_SECONDS,
             HOT_ACTIVITY_CAP_PER_MINUTE)
+        # Still inside the unchanged 40/min/provider ceiling with
+        # >=10 grants/min left for evidence/background.
+        self.assertLessEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 30)
 
 
 if __name__ == "__main__":
@@ -283,19 +286,19 @@ class AuditFixes20261219Test(unittest.TestCase):
                 state.waiters.extend([hot, evidence])
                 state.other_grants_since_evidence = 2
                 if setup == "cap":
-                    state.hot_decode_grant_history.extend([now - 1] * 24)
+                    state.hot_decode_grant_history.extend([now - 1] * 30)
                 else:
                     state.hot_grants_since_other = 6
                 self.assertIs(_choose_waiter(state, now), evidence, setup)
                 hot.future.cancel(); evidence.future.cancel()
             # Interleave 6:1 (2026-12-19): below 6 hot grants since
             # the last other grant, hot still wins over non-aged
-            # evidence; the rolling 24/min cap above still binds.
+            # evidence; the rolling 30/min cap above still binds.
             from collector.rpc_rate_limit import (
                 HOT_ACTIVITY_CAP_PER_MINUTE,
                 HOT_ACTIVITY_GRANTS_PER_OTHER)
             self.assertEqual(HOT_ACTIVITY_GRANTS_PER_OTHER, 6)
-            self.assertEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 24)
+            self.assertEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 30)
             state = ProviderRateState(asyncio.Lock())
             hot = _SlotWaiter("decode", "hot_activity_decode",
                               now, loop.create_future())
@@ -322,7 +325,7 @@ class AuditFixes20261219Test(unittest.TestCase):
             hot = _SlotWaiter("decode", "hot_activity_decode",
                               now, loop.create_future())
             state.waiters.extend([sig, hot])
-            state.hot_decode_grant_history.extend([now - 1] * 24)
+            state.hot_decode_grant_history.extend([now - 1] * 30)
             self.assertIs(_choose_waiter(state, now), sig)
             sig.future.cancel(); hot.future.cancel()
         finally:
@@ -357,7 +360,8 @@ class AuditFixes20261219Test(unittest.TestCase):
         self.assertIn('"limit": 50', source)
         self.assertIn("not isinstance(block_time, (int, float))", source)
         self.assertIn("failed_transaction','decode_error'", source)
-        self.assertIn("(24 * HOT_ACTIVITY_POLL_SECONDS) // 60", source)
+        self.assertIn("(30 * HOT_ACTIVITY_POLL_SECONDS) // 60", source)
+        self.assertIn("hot_focus_index", source)
 
     def test_graph_uses_indexed_branches(self):
         from pathlib import Path

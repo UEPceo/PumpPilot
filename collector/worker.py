@@ -4318,13 +4318,16 @@ def _hot_activity_env_int(name: str, default: int) -> int:
 HOT_ACTIVITY_POLL_SECONDS = max(
     10, min(60, _hot_activity_env_int(
         "COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", 15)))
-# Combined offered rate is clamped to the 24/min hot cap whatever
+# Combined offered rate is clamped to the 30/min hot cap whatever
 # the env says (audit 2026-12-19: 10 s/8 offered 48/min, and a
-# non-integer env crashed import).
+# non-integer env crashed import). Aggressive coincidence
+# (2026-12-20): 7 signatures/15 s offered inside the same
+# 40/min/provider ceiling; the rolling 30/min cap in
+# rpc_rate_limit binds. Gates unchanged.
 HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(1, min(
     8, _hot_activity_env_int(
-        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", 6),
-    max(1, (24 * HOT_ACTIVITY_POLL_SECONDS) // 60)))
+        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", 7),
+    max(1, (30 * HOT_ACTIVITY_POLL_SECONDS) // 60)))
 
 
 # Activity gates the allocation judges (unchanged thresholds):
@@ -4340,15 +4343,61 @@ def hot_activity_meets_gate(organic_buyers_30s, unique_buyers_5m) -> bool:
             and unique_buyers_5m >= HOT_ACTIVITY_UNIQUE_MIN)
 
 
+def hot_gate_proximity(organic_buyers_30s, unique_buyers_5m) -> float:
+    """Fraction of the (unchanged) demand gate already proven.
+
+    Ranking only: 1.0 means both bars met. Unknown values count as
+    zero proven, never as demand.
+    """
+    organic = organic_buyers_30s if isinstance(
+        organic_buyers_30s, int) and not isinstance(
+            organic_buyers_30s, bool) else 0
+    unique = unique_buyers_5m if isinstance(
+        unique_buyers_5m, int) and not isinstance(
+            unique_buyers_5m, bool) else 0
+    return (min(organic, HOT_ACTIVITY_ORGANIC_MIN)
+            / HOT_ACTIVITY_ORGANIC_MIN
+            + min(unique, HOT_ACTIVITY_UNIQUE_MIN)
+            / HOT_ACTIVITY_UNIQUE_MIN) / 2.0
+
+
+# A mint this close to the gate keeps the decode focus across
+# cycles instead of yielding it to blind rotation: the 30 s organic
+# window decays while the other mint is decoded, so rotating away
+# from a near-miss (organic 6-7) threw away the coincidence the
+# budget had almost bought (2026-12-20 aggressive coincidence;
+# thresholds unchanged, allocation only).
+HOT_NEAR_MISS_PROXIMITY = 0.625
+
+
+def hot_focus_index(proximities, current_index: int) -> int:
+    """Which hot row keeps decode focus this cycle.
+
+    The closest-to-gate mint wins when it is a near-miss; ties and
+    both-far keep the caller's rotation (current_index). A mint
+    already meeting the gate (proximity 1.0) does not hold focus:
+    allocation already redirects to the deficit mint, and holding
+    would starve the only mint that can still progress.
+    """
+    if not proximities:
+        return 0
+    best = max(range(len(proximities)),
+               key=lambda i: proximities[i])
+    if (HOT_NEAR_MISS_PROXIMITY <= proximities[best] < 1.0
+            and proximities.count(proximities[best]) == 1):
+        return best
+    return current_index if 0 <= current_index < len(proximities) else 0
+
+
 def hot_activity_allocation(total: int, primary_meets: bool,
                             secondary_meets: bool | None,
                             *, focus_primary: bool = True) -> tuple[int, int]:
     """Rotating-focus split of the hot decode budget (2026-12-19).
 
-    Total stays 6 signatures/15 s = 24/min cap. The old 4+2 split
+    Total is the caller's cycle budget (7 signatures/15 s offered, 30/min rolling cap since 2026-12-20). The old 4+2 split
     made organic>=8 near-impossible for the primary (8 decodes per
     30 s window at best, before failures) and impossible for the
-    secondary (4). The whole budget now focuses on one mint (6+0)
+    secondary (4). The whole budget focuses on one mint (all-or-nothing)
     and the caller rotates the focus every cycle, so each mint in
     deficit gets a full-concentration cycle; when the focus mint
     meets the gate and the other does not, the budget goes to the
@@ -4476,7 +4525,7 @@ async def _hot_graph_finalize_one(pool, session, provider_map, registry,
     """Decode one graph-incomplete signature via its missing provider.
 
     Bounded by the shared limiter (caller hot_activity_decode, so
-    it counts inside the 24/min hot cap and the cycle total).
+    it counts inside the 30/min hot cap and the cycle total).
     """
     if candidate is None:
         return False
@@ -4511,15 +4560,15 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     Generic decode sampling over ~850 pending signatures/min/provider
     almost never hits 20 buys of the same hot mint in 5 min, so
     unique_buyers_5m stayed 0 while buys_m5 was in the hundreds
-    (2026-12-18). Concentrating all 6 signatures/15 s on the
+    (2026-12-18). Concentrating the cycle budget on the
     primary made organic>=8 reachable but starved the secondary
     hot mint entirely (2026-12-19): the loop reads LIMIT 2 and
-    focuses the same total on one mint per cycle (6+0, rotating
+    focuses the same total on one mint per cycle (all-or-nothing, rotating
     focus; see hot_activity_allocation), discovers signatures
     from BOTH providers' pages in parallel,
     and reserves one slot of the same total for directed graph
     finalization when a hot event lacks one A/B source. Cap stays
-    24/min inside the existing 40/min/provider ceiling; evidence
+    30/min inside the existing 40/min/provider ceiling; evidence
     and thresholds unchanged.
     """
     if len(providers) != 2:
@@ -4527,7 +4576,7 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     provider_map = {p.provider_id: p for p in providers}
     LOG.info("hot_activity_started poll_seconds=%s per_cycle=%s",
              HOT_ACTIVITY_POLL_SECONDS, HOT_ACTIVITY_SIGNATURES_PER_CYCLE)
-    # Rotating focus mint (6+0): alternates every cycle with two
+    # Focus mint (all-or-nothing): rotates every cycle with two
     # hot mints; a focus mint leaving the set resets to the top row.
     focus_mint = None
     while True:
@@ -4587,6 +4636,16 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     int(row["unique_buyers_5m"] or 0)) for row in rows]
                 if focus_mint not in mints:
                     focus_mint = mints[0]
+                # Near-miss sticky focus (2026-12-20): a mint close
+                # to the unchanged demand gate keeps the whole
+                # decode budget across cycles until it meets the
+                # gate or decays, instead of blind rotation letting
+                # its 30 s organic window expire.
+                proximities = [hot_gate_proximity(
+                    int(row["organic_buyers_30s"] or 0),
+                    int(row["unique_buyers_5m"] or 0)) for row in rows]
+                focus_mint = mints[hot_focus_index(
+                    proximities, mints.index(focus_mint))]
                 allocation = hot_activity_allocation(
                     activity_total, meets[0],
                     meets[1] if len(rows) > 1 else None,
@@ -4601,10 +4660,14 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                             organic_deficit=(
                                 int(row["organic_buyers_30s"] or 0)
                                 < HOT_ACTIVITY_ORGANIC_MIN)))
-                # Rotate the focus for the next cycle (when the
-                # focus already meets the gate, allocation above
-                # already gave this cycle to the deficit mint).
-                if len(mints) > 1:
+                # Rotate the focus for the next cycle unless a
+                # near-miss holds it (hot_focus_index re-decides at
+                # the top of the next cycle from fresh proximities;
+                # when the focus already meets the gate, allocation
+                # above gave this cycle to the deficit mint).
+                if len(mints) > 1 and not any(
+                        HOT_NEAR_MISS_PROXIMITY <= p < 1.0
+                        for p in proximities):
                     focus_mint = (mints[1] if focus_mint == mints[0]
                                   else mints[0])
                 if graph_candidate is not None:

@@ -387,11 +387,21 @@ class HotSetRouterTests(unittest.TestCase):
 
     def test_router_proven_dead_excluded_and_readmitted_on_organic(self):
         sql = HOT_ROUTER_SQL
-        # Definition: hot >=2 min with organic_buyers_30s<=2.
-        self.assertIn(
-            "(hot_since_at IS NOT NULL\n"
-            "            AND hot_since_at <= now()-interval '2 minutes'\n"
-            "            AND organic_buyers_30s <= 2) AS proven_dead", sql)
+        # Definition: organic<=2 after 2 min grace, or after 90 s
+        # when snapshot activity is known below buys_m5<120
+        # (2026-12-20 aggressive coincidence, rotation only).
+        self.assertIn("AND organic_buyers_30s <= 2", sql)
+        self.assertIn("hot_since_at <= now()-interval '2 minutes'", sql)
+        self.assertIn("buys_m5 IS NOT NULL AND buys_m5 < 120", sql)
+        self.assertIn("now()-interval '90 seconds'", sql)
+        self.assertIn("AS proven_dead", sql)
+        # Near-miss jump ahead of reachability/lease, tier 4 never.
+        self.assertIn("organic_buyers_30s >= 5", sql)
+        self.assertIn("unique_buyers_5m >= 14", sql)
+        self.assertLess(sql.index("organic_buyers_30s >= 8"),
+                        sql.index("organic_buyers_30s >= 5"))
+        self.assertLess(sql.index("organic_buyers_30s >= 5"),
+                        sql.index("reachability_tier ASC"))
         # Excluded from ranking (no wasted rn slot) and from the
         # hot CTE like tier 4.
         self.assertIn("WHERE NOT proven_dead", sql)
