@@ -994,3 +994,5 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - Este cambio es exclusivamente de lógica PAPER y observabilidad: no modifica los gates de entrada, límites de riesgo, política LIVE, firma, broadcast, ni migraciones. Pendiente CI completa antes de merge.
 
 - Ajuste adicional de semántica diagnóstica: el rug-pull screen bloquea tanto por riesgo observado como por evidencia incompleta. El resumen ahora clasifica High/Critical observado como FAIL y cobertura incompleta como UNKNOWN, sin alterar el bloqueo efectivo del evaluador. Tests separan creator sell crítico de holders desconocidos.
+
+- Contrato exacto de tamaño PAPER: la evaluación PumpSwap (impacto de ruta, reserva de slippage y desglose de fees fijos) usa el input exacto `PAPER_QUOTE_SIZE_LAMPORTS`. El sizing limita tanto `max_position` como `minimum_notional` a ese mismo importe, por lo que solo acepta exactamente el notional cotizado; si el límite de estrategia/riesgo/exposición queda por debajo, rechaza. Se añaden pruebas deterministas de invariantes de riesgo en una rejilla de parámetros y de rechazo cuando el cap no alcanza el tamaño cotizado.
