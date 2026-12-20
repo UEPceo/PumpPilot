@@ -92,7 +92,7 @@ class CostAdapterSealTests(unittest.TestCase):
             "rent_refund_lamports": 0,
         }, trade_id="t1", attempt_id="a-not-landed", leg="sell", wallet="w")
         self.assertEqual(validate_attempt_cost(row).cash_cost_lamports, 0)
-        row["not_landed_proof"]["finalized_block_height_b"] = 499
+        row["not_landed_proof"]["provider_b"] = "tampered.example"
         with self.assertRaisesRegex(AttemptCostError, "not_landed_proof_digest_invalid"):
             validate_attempt_cost(row)
 
