@@ -353,6 +353,43 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
                          "provider_finalized", "balances_reconciled"):
             self.assertIn(expected, event_types)
 
+    async def test_recovery_seals_not_landed_only_after_dual_rpc_expiry_proof(self):
+        journal = _MemoryJournal()
+        request = _buy_request()
+        await journal.reserve(None, request)
+        row = journal.rows[request["execution_id"]]
+        row.update({
+            "status": "unknown", "signature": "signed-attempt-signature",
+            "last_valid_block_height": 500,
+        })
+        proof_manifest = {
+            "slot": 700, "evidence_sha256": "b" * 64,
+            "not_landed_proof_sha256": "a" * 64,
+            "not_landed_proof": {"last_valid_block_height": 500},
+        }
+        with patch("collector.live_execution.load_execution", journal.load), \
+             patch("collector.live_execution.transition_execution", journal.transition), \
+             patch("collector.live_execution.append_execution_event", journal.append_event), \
+             patch("collector.live_execution.observe_signature_on_two_rpcs",
+                   new=AsyncMock(return_value={
+                       "rpc_a_observed": False, "rpc_b_observed": False,
+                   })), \
+             patch("collector.all_in_cost_model.confirm_and_persist_not_landed_attempt",
+                   new=AsyncMock(return_value=proof_manifest)) as persist:
+            result = await recover_live_execution(
+                None, uuid4(), rpc_a=RPC_A, rpc_b=RPC_B, session=object(),
+            ) if False else await recover_live_execution(
+                None, __import__("uuid").UUID(request["execution_id"]),
+                rpc_a=RPC_A, rpc_b=RPC_B, session=object(),
+            )
+        self.assertEqual(result["status"], "confirmed_not_landed")
+        self.assertFalse(result["rebroadcasted"])
+        self.assertEqual(row["status"], "failed")
+        self.assertTrue(row["final_evidence"]["all_in_cost_complete"])
+        persist.assert_awaited_once()
+        self.assertEqual(persist.await_args.kwargs["last_valid_block_height"], 500)
+        self.assertEqual(persist.await_args.kwargs["attempt_id"], request["execution_id"])
+
     async def test_unsigned_simulation_failure_blocks_before_turnkey_signing(self):
         journal = _MemoryJournal()
         request = _buy_request()
