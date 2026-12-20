@@ -12,6 +12,21 @@ CREATE INDEX IF NOT EXISTS live_executions_signed_expiry_idx
     ON live_executions(status, last_valid_block_height)
     WHERE signature IS NOT NULL AND status IN ('signed','simulated','broadcast','unknown');
 
+CREATE OR REPLACE FUNCTION reject_live_attempt_expiry_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $
+BEGIN
+    IF OLD.last_valid_block_height IS NOT NULL
+       AND NEW.last_valid_block_height IS DISTINCT FROM OLD.last_valid_block_height THEN
+        RAISE EXCEPTION 'live_attempt_expiry_is_immutable';
+    END IF;
+    RETURN NEW;
+END;
+$;
+DROP TRIGGER IF EXISTS live_attempt_expiry_immutable ON live_executions;
+CREATE TRIGGER live_attempt_expiry_immutable
+    BEFORE UPDATE OF last_valid_block_height ON live_executions
+    FOR EACH ROW EXECUTE FUNCTION reject_live_attempt_expiry_mutation();
+
 -- A closed LIVE round trip is a separate immutable outcome, not a PAPER fill
 -- and not a learner observation. It is written only after every signed attempt
 -- has a complete cost manifest. Refundable rent remains separately reported.
