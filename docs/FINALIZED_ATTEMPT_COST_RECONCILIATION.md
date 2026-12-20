@@ -6,6 +6,12 @@ A finalized Solana transaction with `meta.err != null` still pays `meta.fee`, bu
 
 Successful transactions retain attempt-level evidence alongside swap-side deltas. If swap-delta reconciliation fails after the finalized attempt itself was verified, the execution remains unknown for recovery and the verified fee evidence is retained. Recovery never rebroadcasts.
 
+## Confirmed not landed
+
+A missing signature status is not, by itself, proof that a transaction never landed. The read-only producer requires both independent Mainnet RPCs to report the expected Mainnet genesis, return a null signature status with `searchTransactionHistory=true`, and report a finalized block height strictly greater than the exact `lastValidBlockHeight` carried by the original order. If either provider sees the signature, either finalized height has not passed expiry, or any response is incomplete, the outcome remains unknown and no zero-cost manifest is written.
+
+The proof digest binds the signature, both provider host identities, both null observations, the original expiry height, both finalized block heights and slots, and the check timestamp. The attempt can then be recorded as `confirmed_not_landed` with zero chain costs because no transaction landed and therefore no network fee, committed tip or rent state change exists. This classification never authorizes rebroadcast; it only closes accounting for that exact attempt.
+
 ## Priority fee
 
 Priority-fee attribution is derived from the exact finalized message's Compute Budget instructions: SetComputeUnitPrice, the explicit SetComputeUnitLimit (or Solana's default per-instruction limit), and the finalized consumed-unit bound. The calculated fee must not exceed `meta.fee`. Priority fee is an attribution inside `meta.fee`; it must not be added a second time. If message evidence is incomplete or malformed, priority attribution remains null.
