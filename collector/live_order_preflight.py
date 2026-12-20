@@ -14,7 +14,7 @@ import os
 import re
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import aiohttp
 from solders.pubkey import Pubkey
@@ -322,14 +322,27 @@ async def _simulate_on_provider(
 async def simulate_dual_rpc(
     session: aiohttp.ClientSession, transaction: str,
 ) -> dict:
+    if (rpc_a is None) != (rpc_b is None):
+        raise LiveOrderPreflightError("two_independent_solana_rpc_providers_required")
     configs = []
-    for suffix in ("A", "B"):
-        url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
-        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
-        if not url.startswith("https://"):
-            raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
-        configs.append((url, bearer))
-    if configs[0][0] == configs[1][0]:
+    if rpc_a is not None:
+        for endpoint in (rpc_a, rpc_b):
+            url = getattr(endpoint, "url", "")
+            bearer = getattr(endpoint, "bearer", "")
+            if not isinstance(url, str) or not url.startswith("https://"):
+                raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
+            if not isinstance(bearer, str):
+                raise LiveOrderPreflightError("solana_rpc_bearer_invalid")
+            configs.append((url.strip(), bearer.strip()))
+    else:
+        for suffix in ("A", "B"):
+            url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+            bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+            if not url.startswith("https://"):
+                raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
+            configs.append((url, bearer))
+    hosts = [urlparse(config[0]).hostname for config in configs]
+    if not hosts[0] or not hosts[1] or hosts[0] == hosts[1]:
         raise LiveOrderPreflightError("independent_solana_rpc_providers_required")
     a, b = await asyncio.gather(
         _simulate_on_provider(session, url=configs[0][0], bearer=configs[0][1], transaction=transaction),
@@ -375,7 +388,8 @@ async def _get_block_height(
 
 
 async def check_dual_rpc_blockhash_expiry(
-    session: aiohttp.ClientSession, last_valid_block_height: int,
+    session: aiohttp.ClientSession, last_valid_block_height: int, *,
+    rpc_a=None, rpc_b=None,
 ) -> dict:
     """Fail closed unless two independent RPCs agree the order blockhash is fresh.
 
