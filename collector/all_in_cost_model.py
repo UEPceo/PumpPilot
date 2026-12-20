@@ -494,6 +494,9 @@ async def persist_attempt_cost(conn, manifest: dict) -> None:
     stored_manifest = stored["manifest"]
     if isinstance(stored_manifest, str):
         stored_manifest = json.loads(stored_manifest)
+    stored_parsed = validate_attempt_cost(stored_manifest)
+    if stored_parsed.evidence_sha256 != stored["evidence_sha256"]:
+        raise AttemptCostError("attempt_cost_stored_digest_mismatch")
     exact_match = (
         stored["status"] == parsed.status
         and stored["signature"] == manifest.get("signature")
