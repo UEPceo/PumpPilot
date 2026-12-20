@@ -78,20 +78,26 @@ EVIDENCE_MAX_WAIT_SECONDS = 6.0
 # valid 120 s. The old 12/min cap split 6+6 across two hot mints in
 # 60 s bursts made >=8 distinct buyers/30 s mathematically
 # unreachable and the burst persisted after the window expired
-# (production cycle 37-69 s, organic=0 sustained). Hot activity now
-# concentrates on one primary mint, 6 signatures/15 s = 24/min,
-# reallocating generic-decode grants inside the same 40/min/provider
-# ceiling. Under contention at most 6 hot grants land per other-class
-# grant (2026-12-19, was 3: the 6-signature focus cycle must land
-# inside the 30 s organic window, and 3:1 stretched it past the
-# window), so evidence/background keep a floor; aged evidence (pair
-# completion) still jumps first and the rolling 24/min cap holds.
-HOT_ACTIVITY_CAP_PER_MINUTE = 24
+# (production cycle 37-69 s, organic=0 sustained). Hot activity
+# concentrates on one focus mint, reallocating generic-decode grants
+# inside the same 40/min/provider ceiling. Aggressive coincidence
+# (2026-12-20, operator order: more entries without lowering any
+# safety filter): cap 24 -> 30/min (7 signatures/15 s offered,
+# rolling cap binds at 30), still inside the unchanged 40/min
+# ceiling, so evidence/background keep >=10 grants/min/provider
+# under contention and aged evidence (pair completion) still jumps
+# first. No threshold, quorum or freshness bar changes: this only
+# decodes more of the hot mint's real buyers inside the window the
+# gate already judges. Under contention at most 6 hot grants land
+# per other-class grant (2026-12-19, was 3: the focus cycle must
+# land inside the 30 s organic window, and 3:1 stretched it past
+# the window), so evidence/background keep a floor.
+HOT_ACTIVITY_CAP_PER_MINUTE = 30
 HOT_ACTIVITY_GRANTS_PER_OTHER = 6
 HOT_ACTIVITY_CALLERS = frozenset(
     {"hot_activity_decode", "hot_activity_signatures"})
-# Only decode grants count toward the 24/min hot cap: the signature
-# page (4/min on provider B) also counting throttled B to ~20 hot
+# Only decode grants count toward the 30/min hot cap: the signature
+# page (4/min on provider B) also counting throttled B's hot
 # decodes/min while A did 24, and dual completion is B-limited
 # (audit 2026-12-19). Total per-provider ceiling is unchanged.
 HOT_DECODE_CALLERS = frozenset({"hot_activity_decode"})
@@ -312,7 +318,7 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             "caller_wait_seconds_max": {
                 k: round(v, 3) for k, v in sorted(
                     state.caller_wait_seconds_max.items())},
-            # Hot activity share cap (24/min/provider) usage, so the
+            # Hot activity share cap (30/min/provider) usage, so the
             # cap binding is observable in rpc_capacity (audit v2).
             "hot_decode_grants_last_60s": len(state.hot_decode_grant_history),
             "hot_decode_cap_per_minute": HOT_ACTIVITY_CAP_PER_MINUTE,
