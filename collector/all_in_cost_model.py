@@ -346,31 +346,43 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
         raise AttemptCostError("observed_at_missing")
     if not reconciled.get("signature"):
         raise AttemptCostError("attempt_signature_missing")
+    status = reconciled.get("status") or reconciled.get("attempt_status")
     manifest = {
         "trade_id": trade_id, "attempt_id": attempt_id,
         "leg": leg, "wallet": wallet,
         "signature": reconciled["signature"],
-        "status": reconciled.get("status") or reconciled.get("attempt_status"),
+        "status": status,
         "slot": reconciled.get("slot") or reconciled.get("finalized_slot"),
         "observed_at": reconciled["observed_at"],
         "provider_count": reconciled.get("provider_count"),
         "provider_agreement": reconciled.get("provider_agreement"),
         "dual_rpc_reconciled": reconciled.get("dual_rpc_reconciled"),
-        "attempt_cost_evidence_complete": True,
-        "meta_fee_lamports": reconciled.get("meta_fee_lamports"),
-        "meta_fee_source": reconciled.get("meta_fee_source"),
-        "priority_fee_lamports": reconciled.get("priority_fee_lamports"),
-        "priority_fee_source": reconciled.get("priority_fee_source"),
-        "jito_tip_paid_lamports": reconciled.get("jito_tip_paid_lamports"),
-        "jito_tip_evidence_complete": reconciled.get("jito_tip_evidence_complete"),
-        "jito_tip_source": reconciled.get("jito_tip_source"),
-        "rent_deposit_lamports": reconciled.get("rent_deposit_lamports"),
-        "rent_refund_lamports": reconciled.get("rent_refund_lamports"),
-        "rent_evidence_complete": reconciled.get("rent_evidence_complete"),
-        "rent_source": reconciled.get("rent_source"),
-        "transaction_error": reconciled.get("transaction_error"),
-        "prior_rent_balance_lamports": reconciled.get("prior_rent_balance_lamports", 0),
     }
+    if status == "confirmed_not_landed":
+        manifest.update({
+            "meta_fee_lamports": 0, "priority_fee_lamports": 0,
+            "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+            "rent_refund_lamports": 0,
+            "not_landed_proof": reconciled.get("not_landed_proof"),
+            "not_landed_proof_sha256": reconciled.get("not_landed_proof_sha256"),
+        })
+    else:
+        manifest.update({
+            "attempt_cost_evidence_complete": True,
+            "meta_fee_lamports": reconciled.get("meta_fee_lamports"),
+            "meta_fee_source": reconciled.get("meta_fee_source"),
+            "priority_fee_lamports": reconciled.get("priority_fee_lamports"),
+            "priority_fee_source": reconciled.get("priority_fee_source"),
+            "jito_tip_paid_lamports": reconciled.get("jito_tip_paid_lamports"),
+            "jito_tip_evidence_complete": reconciled.get("jito_tip_evidence_complete"),
+            "jito_tip_source": reconciled.get("jito_tip_source"),
+            "rent_deposit_lamports": reconciled.get("rent_deposit_lamports"),
+            "rent_refund_lamports": reconciled.get("rent_refund_lamports"),
+            "rent_evidence_complete": reconciled.get("rent_evidence_complete"),
+            "rent_source": reconciled.get("rent_source"),
+            "transaction_error": reconciled.get("transaction_error"),
+            "prior_rent_balance_lamports": reconciled.get("prior_rent_balance_lamports", 0),
+        })
     manifest["evidence_sha256"] = _canonical_sha256(manifest)
     validate_attempt_cost(manifest)
     return manifest
