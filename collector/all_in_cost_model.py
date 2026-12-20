@@ -582,6 +582,23 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
 async def seal_live_closed_trade_outcome(
     conn, *, buy_execution_id: str, sell_execution_id: str,
 ) -> dict | None:
+    """Serialize closeout against new SELL reservations, then seal atomically."""
+    async with conn.transaction():
+        parent = await conn.fetchrow(
+            "SELECT execution_id FROM live_executions WHERE execution_id=$1 FOR UPDATE",
+            buy_execution_id,
+        )
+        if parent is None:
+            return None
+        return await _seal_live_closed_trade_outcome_locked(
+            conn, buy_execution_id=buy_execution_id,
+            sell_execution_id=sell_execution_id,
+        )
+
+
+async def _seal_live_closed_trade_outcome_locked(
+    conn, *, buy_execution_id: str, sell_execution_id: str,
+) -> dict | None:
     """Seal one fully reconciled LIVE BUY→SELL round trip.
 
     Returns None while any signed attempt is unresolved or any cost manifest
@@ -594,7 +611,7 @@ async def seal_live_closed_trade_outcome(
                   input_amount_raw,final_evidence
            FROM live_executions
            WHERE execution_id=$1 OR closes_execution_id=$1
-           ORDER BY created_at""",
+           ORDER BY created_at FOR UPDATE""",
         buy_execution_id,
     )
     executions = [dict(row) for row in rows]
