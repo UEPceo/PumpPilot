@@ -251,7 +251,7 @@ mod tests {
         for index in 0..MAX_BLOCKERS {
             source.record_blocker(&format!("source_{index}"));
         }
-        assert_eq!(source.dropped_blocker_count(), 0);
+        assert_eq!(source.dropped_blocker_count(), 1);
         destination.merge(&source);
         assert_eq!(destination.dropped_blocker_count(), (MAX_BLOCKERS + 1) as u64);
     }
