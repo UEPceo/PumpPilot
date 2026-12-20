@@ -18,6 +18,7 @@ from collector.live_rpc import (
     RpcEndpoint,
     _validate_rpc_pair,
     broadcast_idempotently,
+    confirm_not_landed_on_two_rpcs,
     reconcile_dual_finalized_attempts,
     reconcile_dual_finalized_swaps,
     reconcile_finalized_attempt,
@@ -1015,6 +1016,54 @@ class _FakeSnapshotRpcSession:
         else:
             raise AssertionError(f"unexpected method {method}")
         return _FakeRpcResponse({"jsonrpc": "2.0", "id": 1, "result": result})
+
+
+class NotLandedProofTests(unittest.IsolatedAsyncioTestCase):
+    class Session:
+        def __init__(self, *, status_a=None, status_b=None, height_a=501,
+                     height_b=502, slot_a=600, slot_b=601):
+            self.status_a, self.status_b = status_a, status_b
+            self.height_a, self.height_b = height_a, height_b
+            self.slot_a, self.slot_b = slot_a, slot_b
+
+        def post(self, url, json=None, headers=None):
+            method = (json or {}).get("method")
+            is_b = url.endswith("b.example")
+            if method == "getGenesisHash":
+                result = MAINNET_GENESIS_HASH
+            elif method == "getSignatureStatuses":
+                result = {"value": [self.status_b if is_b else self.status_a]}
+            elif method == "getBlockHeight":
+                result = {"value": self.height_b if is_b else self.height_a}
+            elif method == "getSlot":
+                result = {"value": self.slot_b if is_b else self.slot_a}
+            else:
+                raise AssertionError(f"unexpected method {method}")
+            return _FakeRpcResponse({"jsonrpc": "2.0", "id": 1, "result": result})
+
+    async def test_confirms_not_landed_only_after_both_finalized_heights_pass_expiry(self):
+        result = await confirm_not_landed_on_two_rpcs(
+            self.Session(), RPC_A, RPC_B, "sig-not-landed",
+            last_valid_block_height=500,
+        )
+        self.assertEqual(result["attempt_status"], "confirmed_not_landed")
+        self.assertEqual(result["provider_count"], 2)
+        self.assertEqual(result["slot"], 600)
+        self.assertIsNone(result["not_landed_proof"]["status_a"])
+        self.assertEqual(result["not_landed_proof"]["finalized_block_height_a"], 501)
+        self.assertFalse(result["rebroadcasted"])
+
+    async def test_rejects_status_observed_by_either_provider(self):
+        session = self.Session(status_b={"confirmationStatus": "processed", "err": None})
+        with self.assertRaisesRegex(LiveExecutionError, "not_landed_signature_observed"):
+            await confirm_not_landed_on_two_rpcs(
+                session, RPC_A, RPC_B, "sig-observed", last_valid_block_height=500)
+
+    async def test_rejects_until_both_finalized_heights_exceed_expiry(self):
+        session = self.Session(height_a=501, height_b=500)
+        with self.assertRaisesRegex(LiveExecutionError, "not_landed_blockhash_not_expired_on_both_rpcs"):
+            await confirm_not_landed_on_two_rpcs(
+                session, RPC_A, RPC_B, "sig-pending", last_valid_block_height=500)
 
 
 class LiveBroadcastTests(unittest.IsolatedAsyncioTestCase):
