@@ -536,9 +536,15 @@ async def seal_live_closed_trade_outcome(
                 if str(row["execution_id"]) == str(buy_execution_id)), None)
     sell = next((row for row in executions
                  if str(row["execution_id"]) == str(sell_execution_id)), None)
+    reconciled_sells = [
+        row for row in executions
+        if row["leg"] == "sell" and row["status"] == "reconciled"
+    ]
     if (buy is None or sell is None or buy["leg"] != "buy" or sell["leg"] != "sell"
             or str(sell.get("closes_execution_id")) != str(buy_execution_id)
             or buy["status"] != "reconciled" or sell["status"] != "reconciled"
+            or len(reconciled_sells) != 1
+            or str(reconciled_sells[0]["execution_id"]) != str(sell_execution_id)
             or str(buy["account_id"]) != str(sell["account_id"])):
         return None
     signed = [row for row in executions if row.get("signature")]
