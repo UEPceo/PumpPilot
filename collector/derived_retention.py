@@ -42,6 +42,26 @@ candles and transfer observations so every delete batch is an index
 range, never a scan. Transfer observations age by ``received_at`` (when
 we saw them), not ``observed_at`` (on-chain event time, which can be
 years old for hydrated history).
+
+Foreign keys (2026-12-20, the first night this loop ran): the windows
+above were chosen per live consumer without checking the FK graph, and
+the first delete batch timed out at 60 s and aborted every cycle, so
+nothing was ever pruned. Shadow outcomes reference snapshots, candles
+and observations; the candidate queue references snapshots. None of
+those FK columns had an index, so each deleted snapshot cost a
+sequential scan of the 2.2 M-row shadow table for the FK check, and
+even indexed, a 48 h snapshot window inside a 7 d shadow window would
+have failed on FK violations. Migrations 128-132 add the FK indexes
+and 133-134 make the nullable provenance pointers (entry/exit
+snapshot and candle, candidate latest snapshot) ``ON DELETE SET
+NULL``: the label values live on the shadow row itself, and a pointer
+to a pruned snapshot carries no evidence. Observations cannot use
+that escape -- the shadow FK is its primary key -- so the shadow
+window is capped at the observation window (default 72 h; the quality
+consumer reads 48 h) and shadow rows are pruned first each round; a
+``NOT EXISTS`` guard still skips observations referenced by shadow or
+localnet intents. One table failing a round no longer aborts the
+others: the error is recorded per table and the cycle reports it.
 """
 from __future__ import annotations
 
@@ -78,9 +98,31 @@ class DerivedTable:
     age_column: str
     age_is_epoch_ms: bool
     key_columns: tuple[str, ...]
+    # Static NOT EXISTS clauses (referencing the candidate row as
+    # ``candidate``) for rows another table still points at through a
+    # non-nullable FK; such rows are skipped until the referrer is
+    # pruned. Nullable provenance FKs use ON DELETE SET NULL instead
+    # (migrations 133-134) and need no guard.
+    reference_guards: tuple[str, ...] = ()
 
 
+# Order matters: shadow outcomes reference observations, snapshots and
+# candles, so they are pruned first each round to release the
+# observation guard below as early as possible.
 DERIVED_TABLES = (
+    DerivedTable(
+        name="paper_strategy_shadow_outcomes",
+        env_var="COLLECTOR_SHADOW_RETENTION_HOURS",
+        # Capped at the observation window by policy validation: the
+        # shadow FK to observations is its primary key, so shadow rows
+        # kept longer than observations would block their pruning.
+        # The quality consumer reads 48 h (collector/strategy_quality.py).
+        default_hours=72,
+        min_hours=72,
+        age_column="observed_at_ms",
+        age_is_epoch_ms=True,
+        key_columns=("account_id", "observation_id", "horizon_seconds"),
+    ),
     DerivedTable(
         name="collector_market_snapshots",
         env_var="COLLECTOR_SNAPSHOT_RETENTION_HOURS",
@@ -100,15 +142,14 @@ DERIVED_TABLES = (
         age_column="observed_at_ms",
         age_is_epoch_ms=True,
         key_columns=("account_id", "observation_id"),
-    ),
-    DerivedTable(
-        name="paper_strategy_shadow_outcomes",
-        env_var="COLLECTOR_SHADOW_RETENTION_HOURS",
-        default_hours=24 * 7,
-        min_hours=72,
-        age_column="observed_at_ms",
-        age_is_epoch_ms=True,
-        key_columns=("account_id", "observation_id", "horizon_seconds"),
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_strategy_shadow_outcomes ref "
+            "WHERE ref.account_id = candidate.account_id "
+            "AND ref.observation_id = candidate.observation_id)",
+            "NOT EXISTS (SELECT 1 FROM paper_localnet_candidate_intents ref "
+            "WHERE ref.account_id = candidate.account_id "
+            "AND ref.observation_id = candidate.observation_id)",
+        ),
     ),
     DerivedTable(
         name="collector_ohlcv_candles",
@@ -159,6 +200,26 @@ def derived_retention_policy_from_env(
                 f"derived_retention_hours_out_of_range:{table.name}"
             )
         windows[table.name] = hours
+    if (
+        windows["paper_strategy_shadow_outcomes"]
+        > windows["paper_strategy_observations"]
+    ):
+        # Shadow rows reference observations through their primary key;
+        # a longer shadow window would block observation pruning behind
+        # the reference guard instead of bounding either table. Clamp
+        # instead of failing: a stale COLLECTOR_SHADOW_RETENTION_HOURS
+        # in deployment/.env (the pre-2026-12-20 default was 168, and
+        # the deploy script does not rewrite .env) must not crash-loop
+        # this task and disable all derived pruning again.
+        LOG.warning(
+            "derived_retention_shadow_window_clamped shadow_hours=%s "
+            "observation_hours=%s",
+            windows["paper_strategy_shadow_outcomes"],
+            windows["paper_strategy_observations"],
+        )
+        windows["paper_strategy_shadow_outcomes"] = windows[
+            "paper_strategy_observations"
+        ]
     batch = _env_int(
         env, "COLLECTOR_DERIVED_RETENTION_BATCH", DEFAULT_BATCH_SIZE
     )
@@ -182,19 +243,27 @@ def delete_batch_sql(table: DerivedTable) -> str:
     """Oldest-first bounded delete for one table (static identifiers only)."""
     if table.age_is_epoch_ms:
         cutoff = (
-            f"{table.age_column} < "
+            f"candidate.{table.age_column} < "
             "(EXTRACT(EPOCH FROM now()) * 1000)::bigint - ($1::bigint * 3600000)"
         )
     else:
-        cutoff = f"{table.age_column} < now() - ($1::int * interval '1 hour')"
-    keys = ", ".join(table.key_columns)
+        cutoff = (
+            f"candidate.{table.age_column} < "
+            "now() - ($1::int * interval '1 hour')"
+        )
+    guards = "".join(
+        f"\n               AND {guard}" for guard in table.reference_guards
+    )
+    keys = ", ".join(
+        f"candidate.{column}" for column in table.key_columns
+    )
     join = " AND ".join(
         f"target.{column} = doomed.{column}" for column in table.key_columns
     )
     return f"""WITH doomed AS (
-             SELECT {keys} FROM {table.name}
-             WHERE {cutoff}
-             ORDER BY {table.age_column}
+             SELECT {keys} FROM {table.name} AS candidate
+             WHERE {cutoff}{guards}
+             ORDER BY candidate.{table.age_column}
              LIMIT $2
              FOR UPDATE SKIP LOCKED
            )
@@ -206,9 +275,18 @@ def delete_batch_sql(table: DerivedTable) -> str:
 
 async def _delete_round(
     pool: asyncpg.Pool, policy: DerivedRetentionPolicy
-) -> tuple[dict[str, int], bool]:
-    """Delete one batch per table. Returns (deleted per table, saturated)."""
+) -> tuple[dict[str, int], bool, dict[str, str]]:
+    """Delete one batch per table.
+
+    Returns (deleted per table, saturated, errors per table). A table
+    that fails (timeout, FK surprise) is recorded and skipped for this
+    round instead of aborting the round: on 2026-12-20 the snapshot
+    batch timed out first every cycle and no derived table was pruned
+    at all. The failed table counts as behind so the loop retries on
+    the behind cadence and the cycle log names it.
+    """
     deleted: dict[str, int] = {}
+    errors: dict[str, str] = {}
     saturated = False
     async with pool.acquire() as conn:
         for table in DERIVED_TABLES:
@@ -222,12 +300,13 @@ async def _delete_round(
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                raise RuntimeError(
-                    f"derived_retention_query_failed table={table.name}"
-                ) from exc
+                errors[table.name] = type(exc).__name__
+                deleted[table.name] = 0
+                saturated = True
+                continue
             deleted[table.name] = len(rows)
             saturated = saturated or len(rows) >= policy.batch_size
-    return deleted, saturated
+    return deleted, saturated, errors
 
 
 async def derived_retention_cycle(
@@ -240,14 +319,16 @@ async def derived_retention_cycle(
     """Repeat delete rounds until caught up or the budget is spent."""
     started = clock()
     totals: dict[str, int] = {table.name: 0 for table in DERIVED_TABLES}
+    errors: dict[str, str] = {}
     rounds = 0
     behind = False
     while True:
         rounds += 1
         round_started = clock()
-        deleted, saturated = await _delete_round(pool, policy)
+        deleted, saturated, round_errors = await _delete_round(pool, policy)
         for name, count in deleted.items():
             totals[name] += count
+        errors.update(round_errors)
         behind = saturated
         if not behind:
             break
@@ -256,7 +337,12 @@ async def derived_retention_cycle(
         await sleep(max(0.0, (clock() - round_started) * ROUND_PAUSE_RATIO))
         if clock() - started >= policy.cycle_budget_seconds:
             break
-    return {"deleted": totals, "rounds": rounds, "behind": behind}
+    return {
+        "deleted": totals,
+        "rounds": rounds,
+        "behind": behind,
+        "errors": errors,
+    }
 
 
 async def derived_retention_loop(pool: asyncpg.Pool) -> None:
@@ -272,10 +358,12 @@ async def derived_retention_loop(pool: asyncpg.Pool) -> None:
         try:
             result = await derived_retention_cycle(pool, policy)
             LOG.info(
-                "derived_retention_cycle deleted=%s rounds=%s behind=%s",
+                "derived_retention_cycle deleted=%s rounds=%s behind=%s "
+                "errors=%s",
                 result["deleted"],
                 result["rounds"],
                 result["behind"],
+                result["errors"],
             )
             await asyncio.sleep(
                 BEHIND_CYCLE_SLEEP_SECONDS
