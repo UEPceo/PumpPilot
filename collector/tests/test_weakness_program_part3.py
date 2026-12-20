@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from collector.all_in_cost_model import (
     AttemptCostError, attempt_cost_from_reconcile, confirm_and_persist_not_landed_attempt,
-    seal_trade_cost_manifest,
+    seal_trade_cost_manifest, validate_attempt_cost,
 )
 from collector.candidate_discovery import HOT_LEASE_MINUTES, HOT_SET_MAX
 from collector.jupiter_gateway import (
