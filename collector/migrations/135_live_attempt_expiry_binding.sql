@@ -11,3 +11,33 @@ ALTER TABLE live_executions
 CREATE INDEX IF NOT EXISTS live_executions_signed_expiry_idx
     ON live_executions(status, last_valid_block_height)
     WHERE signature IS NOT NULL AND status IN ('broadcast','unknown');
+
+-- A closed LIVE round trip is a separate immutable outcome, not a PAPER fill
+-- and not a learner observation. It is written only after every signed attempt
+-- has a complete cost manifest and all refundable rent is resolved.
+CREATE TABLE IF NOT EXISTS live_closed_trade_outcomes (
+    trade_id TEXT PRIMARY KEY REFERENCES trade_cost_manifests(trade_id),
+    account_id UUID NOT NULL REFERENCES paper_accounts(account_id),
+    buy_execution_id UUID NOT NULL UNIQUE REFERENCES live_executions(execution_id),
+    sell_execution_id UUID NOT NULL UNIQUE REFERENCES live_executions(execution_id),
+    manifest_digest TEXT NOT NULL UNIQUE
+        REFERENCES trade_cost_manifests(manifest_digest),
+    gross_lamports BIGINT NOT NULL,
+    net_lamports BIGINT NOT NULL,
+    entry_notional_lamports BIGINT NOT NULL CHECK (entry_notional_lamports > 0),
+    net_return_fraction DOUBLE PRECISION NOT NULL,
+    closed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (buy_execution_id <> sell_execution_id)
+);
+
+CREATE OR REPLACE FUNCTION reject_live_closed_trade_outcome_mutation()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'live_closed_trade_outcomes_are_immutable';
+END;
+$$;
+DROP TRIGGER IF EXISTS live_closed_trade_outcomes_immutable
+    ON live_closed_trade_outcomes;
+CREATE TRIGGER live_closed_trade_outcomes_immutable
+    BEFORE UPDATE OR DELETE ON live_closed_trade_outcomes
+    FOR EACH ROW EXECUTE FUNCTION reject_live_closed_trade_outcome_mutation();
