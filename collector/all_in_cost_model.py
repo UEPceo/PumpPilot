@@ -644,7 +644,7 @@ async def _seal_live_closed_trade_outcome_locked(
     """
     rows = await conn.fetch(
         """SELECT execution_id,account_id,leg,status,signature,closes_execution_id,
-                  input_amount_raw,final_evidence
+                  input_amount_raw,last_valid_block_height,recent_blockhash,final_evidence
            FROM live_executions
            WHERE execution_id=$1 OR closes_execution_id=$1
            ORDER BY created_at FOR UPDATE""",
@@ -694,6 +694,14 @@ async def _seal_live_closed_trade_outcome_locked(
     actual_ids = {str(row.get("attempt_id")) for row in attempt_rows}
     if not expected_ids or actual_ids != expected_ids:
         return None
+    manifest_by_id = {str(row["attempt_id"]): row for row in attempt_rows}
+    for execution in signed:
+        manifest = manifest_by_id.get(str(execution["execution_id"]))
+        if (manifest is None
+                or manifest.get("signature") != execution.get("signature")
+                or manifest.get("recent_blockhash") != execution.get("recent_blockhash")
+                or manifest.get("last_valid_block_height") != execution.get("last_valid_block_height")):
+            return None
     totals = aggregate_trade_attempt_costs(attempt_rows)
     if len(totals) != 1:
         return None
