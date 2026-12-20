@@ -24,6 +24,8 @@ class FakeConnection:
     async def fetch(self, sql, *args, timeout=None):
         self.calls.append((sql, args, timeout))
         count = self.rows_per_call.pop(0) if self.rows_per_call else 0
+        if isinstance(count, Exception):
+            raise count
         return [object()] * count
 
 
@@ -55,6 +57,11 @@ class DerivedRetentionPolicyTests(unittest.TestCase):
         self.assertEqual(
             policy.windows_hours["collector_market_snapshots"], 48
         )
+        # Shadow is capped at the observation window: its FK to
+        # observations is its primary key (2026-12-20).
+        self.assertEqual(
+            policy.windows_hours["paper_strategy_shadow_outcomes"], 72
+        )
         self.assertEqual(policy.batch_size, 1000)
 
     def test_observation_window_below_shadow_labeling_fails_closed(self):
@@ -62,6 +69,28 @@ class DerivedRetentionPolicyTests(unittest.TestCase):
             derived_retention_policy_from_env(
                 {"COLLECTOR_OBSERVATION_RETENTION_HOURS": "24"}
             )
+
+    def test_shadow_window_above_observations_is_clamped(self):
+        # A stale .env value (pre-2026-12-20 default 168) must not
+        # crash-loop the retention task; clamp to the observation
+        # window instead of raising.
+        with self.assertLogs("pumppilot.derived_retention", "WARNING"):
+            policy = derived_retention_policy_from_env(
+                {"COLLECTOR_SHADOW_RETENTION_HOURS": "168"}
+            )
+        self.assertEqual(
+            policy.windows_hours["paper_strategy_shadow_outcomes"], 72
+        )
+        # Raising both together is allowed.
+        policy = derived_retention_policy_from_env(
+            {
+                "COLLECTOR_SHADOW_RETENTION_HOURS": "168",
+                "COLLECTOR_OBSERVATION_RETENTION_HOURS": "168",
+            }
+        )
+        self.assertEqual(
+            policy.windows_hours["paper_strategy_shadow_outcomes"], 168
+        )
 
     def test_invalid_batch_fails_closed(self):
         with self.assertRaises(RuntimeError):
@@ -81,7 +110,24 @@ class DerivedRetentionSqlTests(unittest.TestCase):
             self.assertIn(f"DELETE FROM {table.name}", sql)
             self.assertIn("LIMIT $2", sql)
             self.assertIn("FOR UPDATE SKIP LOCKED", sql)
-            self.assertIn(f"ORDER BY {table.age_column}", sql)
+            self.assertIn(f"ORDER BY candidate.{table.age_column}", sql)
+
+    def test_observations_skip_still_referenced_rows(self):
+        table = next(
+            t for t in DERIVED_TABLES
+            if t.name == "paper_strategy_observations"
+        )
+        sql = delete_batch_sql(table)
+        self.assertIn("paper_strategy_shadow_outcomes", sql)
+        self.assertIn("paper_localnet_candidate_intents", sql)
+        self.assertEqual(sql.count("NOT EXISTS"), 2)
+
+    def test_shadow_prunes_before_observations(self):
+        names = [t.name for t in DERIVED_TABLES]
+        self.assertLess(
+            names.index("paper_strategy_shadow_outcomes"),
+            names.index("paper_strategy_observations"),
+        )
 
     def test_transfer_ages_by_received_not_event_time(self):
         table = next(
@@ -115,8 +161,9 @@ class DerivedRetentionCycleTests(unittest.TestCase):
         self.assertEqual(result["rounds"], 2)
         self.assertFalse(result["behind"])
         self.assertEqual(
-            result["deleted"]["collector_market_snapshots"], 3
+            result["deleted"]["paper_strategy_shadow_outcomes"], 3
         )
+        self.assertEqual(result["errors"], {})
         self.assertEqual(len(sleeps), 1)
 
     def test_cycle_stops_at_budget_when_behind(self):
@@ -137,6 +184,36 @@ class DerivedRetentionCycleTests(unittest.TestCase):
             )
         )
         self.assertEqual(result["rounds"], 1)
+        self.assertTrue(result["behind"])
+
+    def test_one_table_failing_does_not_abort_the_round(self):
+        # 2026-12-20: the snapshot batch timed out first every cycle
+        # and no derived table was pruned at all.
+        policy = derived_retention_policy_from_env(
+            {
+                "COLLECTOR_DERIVED_RETENTION_BATCH": "2",
+                "COLLECTOR_DERIVED_RETENTION_CYCLE_BUDGET_SECONDS": "5",
+            }
+        )
+        conn = FakeConnection(
+            [TimeoutError(), 1, 1, 1, 1]
+        )
+        ticks = iter([0.0, 0.0, 10.0])
+        result = asyncio.run(
+            derived_retention_cycle(
+                FakePool(conn),
+                policy,
+                clock=lambda: next(ticks),
+                sleep=lambda seconds: asyncio.sleep(0),
+            )
+        )
+        self.assertEqual(
+            result["errors"],
+            {"paper_strategy_shadow_outcomes": "TimeoutError"},
+        )
+        self.assertEqual(
+            result["deleted"]["collector_market_snapshots"], 1
+        )
         self.assertTrue(result["behind"])
 
 

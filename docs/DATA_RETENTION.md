@@ -147,11 +147,12 @@ dropping six zero-scan indexes, migration 124).
 `collector/derived_retention.py` now bounds each table by an age window
 whose floor protects its live consumer: snapshots 48 h (live evidence
 <= 1 h), observations 72 h (shadow labeling reads 72 h back; floor is
-72 h), shadow outcomes 7 d (quality window 48 h), OHLCV 14 d (72 h
-labeling plus exit horizon), transfer observations 7 d by `received_at`
-(funding-graph evidence; `observed_at` is on-chain event time and can be
-years old). Batches are bounded `SKIP LOCKED` deletes, oldest first,
-repeated within a cycle budget with the same ~50% IO duty pacing as raw
+72 h), shadow outcomes 72 h (quality window 48 h; capped at the
+observation window, see below), OHLCV 14 d (72 h labeling plus exit
+horizon), transfer observations 7 d by `received_at` (funding-graph
+evidence; `observed_at` is on-chain event time and can be years old).
+Batches are bounded `SKIP LOCKED` deletes, oldest first, repeated
+within a cycle budget with the same ~50% IO duty pacing as raw
 retention. Age indexes: 087/120 already existed; migrations 125-127 add
 shadow/OHLCV/transfer. Research replay beyond these windows is
 truncated -- that is the accepted cost, recorded here; raise a window
@@ -159,6 +160,29 @@ via env (max 30 d) before it matters, knowing steady-state disk rises
 linearly. The PAPER ledger (including decisions), decoded
 events/sources, quotes and wallet-graph evidence are still never purged
 by retention.
+
+First night in production (2026-12-20) this loop pruned nothing: the
+windows had been chosen per live consumer without checking the FK
+graph. Shadow outcomes reference snapshots, candles and observations
+and the candidate queue references snapshots, with no index on any of
+those FK columns, so deleting one snapshot seq-scanned the 2.2 M-row
+shadow table for the FK check and the first batch timed out at 60 s,
+aborting every cycle. Fixes: migrations 128-132 add the FK indexes;
+133-134 make the nullable provenance pointers (entry/exit snapshot and
+candle, candidate latest snapshot) `ON DELETE SET NULL` so each table
+keeps its own window (label values live on the shadow row; a pointer
+to a pruned snapshot is not evidence); the shadow window defaults to
+72 h and policy validation clamps a shadow window longer than the
+observation window (with a warning, so a stale `.env` value cannot
+crash-loop the retention task), because that FK is the shadow
+primary key and a longer shadow window would block observation
+pruning (a `NOT EXISTS`
+guard still skips referenced observations); shadow rows prune first
+each round; and one table failing a round is recorded per table
+instead of aborting the others. The same deploy also recreated
+`idx_collector_raw_retry_fair` by hand because `apply_vps_update.sh`
+still required the index migration 124 had dropped; the script now
+requires its absence and migration 135 drops it again.
 
 The pre-deploy backup changed with the same incident:
 `deployment/apply_vps_update.sh` now dumps with
@@ -193,7 +217,7 @@ then.
 | `COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS` | 30 | 5–300 |
 | `COLLECTOR_SNAPSHOT_RETENTION_HOURS` | 48 | 24–720 |
 | `COLLECTOR_OBSERVATION_RETENTION_HOURS` | 72 | 72–720 |
-| `COLLECTOR_SHADOW_RETENTION_HOURS` | 168 | 72–720 |
+| `COLLECTOR_SHADOW_RETENTION_HOURS` | 72 | 72–720, clamped to observation window |
 | `COLLECTOR_OHLCV_RETENTION_HOURS` | 336 | 96–720 |
 | `COLLECTOR_TRANSFER_RETENTION_HOURS` | 168 | 48–720 |
 | `COLLECTOR_DERIVED_RETENTION_BATCH` | 1000 | 1–5000 |

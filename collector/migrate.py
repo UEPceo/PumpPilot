@@ -44,6 +44,14 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "125_shadow_outcomes_observed_index.sql": "idx_shadow_outcomes_observed_ms",
     "126_ohlcv_candle_opened_index.sql": "idx_ohlcv_candles_candle_opened",
     "127_transfer_received_index.sql": "idx_transfer_observations_received",
+    # FK-check indexes for derived-retention deletes (2026-12-20: the
+    # unindexed FK checks seq-scanned shadow outcomes per deleted
+    # snapshot and every retention cycle timed out).
+    "128_shadow_entry_snapshot_index.sql": "idx_shadow_outcomes_entry_snapshot",
+    "129_shadow_exit_snapshot_index.sql": "idx_shadow_outcomes_exit_snapshot",
+    "130_candidate_latest_snapshot_index.sql": "idx_candidate_queue_latest_snapshot",
+    "131_shadow_entry_candle_index.sql": "idx_shadow_outcomes_entry_candle",
+    "132_shadow_exit_candle_index.sql": "idx_shadow_outcomes_exit_candle",
 }
 # DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
 # holding several drops cannot run as one multi-statement string either
@@ -78,6 +86,12 @@ CONCURRENT_DROP_INDEX_MIGRATIONS = {
         "collector_transfer_observations_wallet_time_idx",
         "collector_event_sources_signature_idx",
         "paper_decisions_mint_time_idx",
+    ),
+    # 124 dropped it, but apply_vps_update.sh still required it, so it
+    # was recreated by hand during the 2026-12-20 deploy. The script
+    # no longer requires it; drop it again.
+    "135_raw_retry_fair_index_drop_again.sql": (
+        "idx_collector_raw_retry_fair",
     ),
 }
 REQUIRED_SCHEMA_COLUMNS = (
@@ -145,6 +159,8 @@ LONG_RUNNING_MIGRATIONS = frozenset({
     "078_pump_trade_event_fee_recipient.sql",
     # Backfill + unique index build on wallet_graph_evidence.
     "122_hot_evidence_coherence.sql",
+    # FK validation scans over shadow outcomes (millions of rows).
+    "134_provenance_fk_validate.sql",
 })
 
 
