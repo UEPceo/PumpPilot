@@ -661,6 +661,19 @@ class LiveBlockhashExpiryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["provider_delta"], 1)
         self.assertFalse(result["signing_permitted"])
 
+    async def test_execution_can_pin_expiry_check_to_its_exact_rpc_pair(self):
+        height = AsyncMock(side_effect=[1000, 1001])
+        rpc_a = RpcEndpoint(url="https://execution-a.example", bearer="bearer-a")
+        rpc_b = RpcEndpoint(url="https://execution-b.example", bearer="bearer-b")
+        with patch("collector.live_order_preflight._get_block_height", new=height):
+            await check_dual_rpc_blockhash_expiry(
+                object(), 1010, rpc_a=rpc_a, rpc_b=rpc_b,
+            )
+        self.assertEqual(height.await_args_list[0].kwargs,
+                         {"url": rpc_a.url, "bearer": rpc_a.bearer})
+        self.assertEqual(height.await_args_list[1].kwargs,
+                         {"url": rpc_b.url, "bearer": rpc_b.bearer})
+
     async def test_rejects_expired_blockhash(self):
         with patch(
             "collector.live_order_preflight._get_block_height",
