@@ -64,6 +64,35 @@ class CostAdapterSealTests(unittest.TestCase):
         self.assertEqual(sealed["net_lamports"], 1_000_000 - 31000)
         self.assertEqual(len(sealed["manifest_digest"]), 64)
 
+    def test_confirmed_not_landed_adapter_requires_dual_rpc_expiry_proof(self):
+        import hashlib, json
+        proof = {
+            "provider_a": "a.example", "provider_b": "b.example",
+            "signature": "sig-not-landed", "status_a": None, "status_b": None,
+            "last_valid_block_height": 500,
+            "finalized_block_height_a": 501, "finalized_block_height_b": 502,
+            "finalized_slot_a": 600, "finalized_slot_b": 601,
+            "checked_at": "2026-12-20T12:00:00Z",
+        }
+        proof_digest = hashlib.sha256(json.dumps(
+            proof, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+        row = attempt_cost_from_reconcile({
+            "attempt_status": "confirmed_not_landed", "signature": "sig-not-landed",
+            "slot": 600, "observed_at": proof["checked_at"],
+            "provider_count": 2, "provider_agreement": True,
+            "dual_rpc_reconciled": True, "not_landed_proof": proof,
+            "not_landed_proof_sha256": proof_digest,
+            "meta_fee_lamports": 0, "priority_fee_lamports": 0,
+            "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+            "rent_refund_lamports": 0,
+        }, trade_id="t1", attempt_id="a-not-landed", leg="sell", wallet="w")
+        self.assertEqual(validate_attempt_cost(row).cash_cost_lamports, 0)
+        row["not_landed_proof"]["finalized_block_height_b"] = 499
+        with self.assertRaisesRegex(AttemptCostError, "not_landed_proof_digest_invalid"):
+            validate_attempt_cost(row)
+
     def test_adapter_rejects_incomplete_and_seal_rejects_subset(self):
         with self.assertRaises(AttemptCostError):
             attempt_cost_from_reconcile(
