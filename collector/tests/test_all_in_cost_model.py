@@ -1,6 +1,7 @@
 import hashlib
 import json
 import unittest
+from uuid import uuid4
 
 from collector.all_in_cost_model import (
     AttemptCostError, aggregate_trade_attempt_costs,
