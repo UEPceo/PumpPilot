@@ -159,6 +159,28 @@ async def _persist_attempt_cost(conn, attempt, *, execution_id, trade_id=None, l
     return True
 
 
+async def _try_seal_live_trade(conn, *, buy_execution_id, sell_execution_id) -> dict[str, Any]:
+    """Seal after execution reconciliation without rewriting its terminal status."""
+    from .all_in_cost_model import seal_live_closed_trade_outcome
+    try:
+        sealed = await seal_live_closed_trade_outcome(
+            conn, buy_execution_id=str(buy_execution_id),
+            sell_execution_id=str(sell_execution_id),
+        )
+        return {
+            "closed_trade_outcome_sealed": sealed is not None,
+            "closed_trade_manifest_digest": sealed.get("manifest_digest") if sealed else None,
+            "closed_trade_outcome_pending": sealed is None,
+        }
+    except Exception as exc:
+        return {
+            "closed_trade_outcome_sealed": False,
+            "closed_trade_manifest_digest": None,
+            "closed_trade_outcome_pending": True,
+            "closed_trade_outcome_error": _failure(exc),
+        }
+
+
 async def _broadcast_live(session, rpc_a, rpc_b, signed_b64, signature, *,
                           wallet, simulation, permit: LiveSubmissionPermit):
     from solders.transaction import VersionedTransaction
@@ -1021,17 +1043,18 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             signature=signature, slot=reconciled["finalized_slot"],
         )
         await transition_execution(conn, eid, "finalized", "reconciled", final_evidence=evidence)
-        sealed = None
-        if request["leg"] == "sell" and request.get("closes_execution_id"):
-            from .all_in_cost_model import seal_live_closed_trade_outcome
-            sealed = await seal_live_closed_trade_outcome(
+        closeout = (
+            await _try_seal_live_trade(
                 conn, buy_execution_id=str(request["closes_execution_id"]),
                 sell_execution_id=str(eid),
             )
+            if request["leg"] == "sell" and request.get("closes_execution_id")
+            else {"closed_trade_outcome_sealed": False,
+                  "closed_trade_manifest_digest": None,
+                  "closed_trade_outcome_pending": False}
+        )
         return {"status": "reconciled", "execution_id": str(eid), "signature": signature,
-                "broadcasted": True, **reconciled,
-                "closed_trade_outcome_sealed": sealed is not None,
-                "closed_trade_manifest_digest": sealed.get("manifest_digest") if sealed else None,
+                "broadcasted": True, **reconciled, **closeout,
                 "paper_fill_created": False, "live_enabled": False}
     except Exception as exc:
         code = _failure(exc)
@@ -1116,17 +1139,19 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     status = execution["status"]
     signature = execution.get("signature")
     if status == "reconciled":
-        sealed = None
-        if execution.get("leg") == "sell" and execution.get("closes_execution_id"):
-            from .all_in_cost_model import seal_live_closed_trade_outcome
-            sealed = await seal_live_closed_trade_outcome(
+        closeout = (
+            await _try_seal_live_trade(
                 conn, buy_execution_id=execution["closes_execution_id"],
                 sell_execution_id=str(execution_id),
             )
+            if execution.get("leg") == "sell" and execution.get("closes_execution_id")
+            else {"closed_trade_outcome_sealed": False,
+                  "closed_trade_manifest_digest": None,
+                  "closed_trade_outcome_pending": False}
+        )
         return {"status": "reconciled", "execution_id": str(execution_id),
                 "signature": signature, "recovered": True, "rebroadcasted": False,
-                "closed_trade_outcome_sealed": sealed is not None,
-                "closed_trade_manifest_digest": sealed.get("manifest_digest") if sealed else None}
+                **closeout}
     if not signature or status in {"planned", "failed"}:
         return {"status": "not_submitted_or_not_recoverable", "execution_id": str(execution_id),
                 "stored_status": status, "rebroadcasted": False}
@@ -1287,15 +1312,16 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         signature=signature, slot=reconciled["finalized_slot"],
     )
     await transition_execution(conn, execution_id, "finalized", "reconciled", final_evidence=evidence)
-    sealed = None
-    if execution.get("leg") == "sell" and execution.get("closes_execution_id"):
-        from .all_in_cost_model import seal_live_closed_trade_outcome
-        sealed = await seal_live_closed_trade_outcome(
+    closeout = (
+        await _try_seal_live_trade(
             conn, buy_execution_id=execution["closes_execution_id"],
             sell_execution_id=str(execution_id),
         )
+        if execution.get("leg") == "sell" and execution.get("closes_execution_id")
+        else {"closed_trade_outcome_sealed": False,
+              "closed_trade_manifest_digest": None,
+              "closed_trade_outcome_pending": False}
+    )
     return {"status": "reconciled", "execution_id": str(execution_id), "signature": signature,
-            "recovered": True, "rebroadcasted": False, **reconciled,
-            "closed_trade_outcome_sealed": sealed is not None,
-            "closed_trade_manifest_digest": sealed.get("manifest_digest") if sealed else None,
+            "recovered": True, "rebroadcasted": False, **reconciled, **closeout,
             "paper_fill_created": False, "live_enabled": False}
