@@ -112,6 +112,7 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("wallet_graph_evidence", "program_id"),
     # Durable LIVE attempt expiry and immutable closed round-trip outcomes.
     ("live_executions", "last_valid_block_height"),
+    ("live_executions", "recent_blockhash"),
     ("live_closed_trade_outcomes", "rent_still_locked_lamports"),
 )
 
