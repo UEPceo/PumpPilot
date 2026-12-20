@@ -437,11 +437,20 @@ pub fn diagnose_entry_gates(x: &StrategyInput) -> Vec<EntryGateDiagnostic> {
         && x.snapshot.top10_holder_pct.is_some()
         && x.snapshot.creator_rug_rate.is_some();
     let launch_evidence_complete = combined.behaviour.data_coverage_pct == 100;
-    let risk_state = if rug.block_new_entries {
+    // The rug-pull screen blocks both observed adverse risk and incomplete
+    // evidence. Diagnostics must preserve that distinction: High/Critical is
+    // FAIL; incomplete coverage is UNKNOWN (the evaluator still blocks both).
+    let rug_adverse = matches!(
+        rug.severity,
+        crate::rugpull::RugpullSeverity::High | crate::rugpull::RugpullSeverity::Critical
+    ) || x.rugpull.market.feed_gap_detected;
+    let risk_state = if rug_adverse {
         GateState::Fail
-    } else if !market_evidence_complete || !launch_evidence_complete {
+    } else if !market_evidence_complete || !launch_evidence_complete
+        || rug.data_coverage_pct < 100 {
         GateState::Unknown
-    } else if !combined.market.accepted || !combined.behaviour.eligible_for_paper_review {
+    } else if rug.block_new_entries || !combined.market.accepted
+        || !combined.behaviour.eligible_for_paper_review {
         GateState::Fail
     } else { GateState::Pass };
     push("token_and_launch_risk", risk_state, "controls_concentration_creator_and_exit_risk");
@@ -751,6 +760,26 @@ mod tests {
         assert!(!d.calibration_mode);
         assert!(!d.reasons.contains(&"calibration_mode_edge_uncalibrated"));
     }
+    #[test]
+    fn incomplete_rugpull_evidence_is_unknown_not_an_observed_failure() {
+        let mut input = fixture();
+        input.rugpull.ownership.top10_holder_pct = None;
+        let gate = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "token_and_launch_risk").unwrap();
+        assert_eq!(gate.state, GateState::Unknown);
+        // The actual strategy boundary remains fail-closed through the builder's
+        // missing-evidence list; this diagnostic never authorizes an entry.
+    }
+
+    #[test]
+    fn observed_critical_creator_sell_is_a_risk_failure() {
+        let mut input = fixture();
+        input.rugpull.ownership.creator_sold_supply_pct_60s = Some(12.0);
+        let gate = diagnose_entry_gates(&input).into_iter()
+            .find(|gate| gate.gate == "token_and_launch_risk").unwrap();
+        assert_eq!(gate.state, GateState::Fail);
+    }
+
     #[test]
     fn gate_diagnostics_distinguish_unknown_from_observed_failure() {
         let mut missing = fixture();
