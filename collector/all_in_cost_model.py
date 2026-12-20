@@ -388,6 +388,31 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
     return manifest
 
 
+async def confirm_and_persist_not_landed_attempt(
+    conn, *, session, rpc_a, rpc_b, signature: str,
+    last_valid_block_height: int, trade_id: str, attempt_id: str,
+    leg: str, wallet: str,
+) -> dict:
+    """Produce and persist a zero-cost manifest only after dual-RPC expiry proof.
+
+    This is the single supported write path for confirmed-not-landed attempts.
+    It never submits or retries a transaction; callers must retain and supply
+    the exact lastValidBlockHeight returned with the original signed order.
+    """
+    from .live_rpc import confirm_not_landed_on_two_rpcs
+
+    reconciled = await confirm_not_landed_on_two_rpcs(
+        session, rpc_a, rpc_b, signature,
+        last_valid_block_height=last_valid_block_height,
+    )
+    manifest = attempt_cost_from_reconcile(
+        reconciled, trade_id=trade_id, attempt_id=attempt_id,
+        leg=leg, wallet=wallet,
+    )
+    await persist_attempt_cost(conn, manifest)
+    return manifest
+
+
 async def persist_attempt_cost(conn, manifest: dict) -> None:
     """Persist one validated attempt manifest; immutable once stored."""
     parsed = validate_attempt_cost(manifest)
