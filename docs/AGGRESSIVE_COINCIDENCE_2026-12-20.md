@@ -67,3 +67,5 @@ La quote debe tener ≤1,5 s al decidir y un gasto usable arma un
 throttle de 90 s; pre-gastar quemaría la ventana del ciclo
 coherente (lección del 19 dic). La agresividad está en llegar al
 ciclo coherente con la demanda probada, no en gastar antes.
+
+CI note: Android job flaked on first run (no Android changes); re-triggered.
