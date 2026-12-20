@@ -1080,14 +1080,13 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                     conn, eid, phase, next_status,
                     signature=signature,
                     unsigned_hash=(
-                        stored.get("unsigned_transaction_sha256")
-                        or (_sha(unsigned_plan["unsigned_transaction_base64"])
-                            if signature is not None else None)
+                        _sha(unsigned_plan["unsigned_transaction_base64"])
+                        if expiry_bound else stored.get("unsigned_transaction_sha256")
                     ),
                     signed_hash=(
-                        stored.get("signed_transaction_sha256")
-                        or (_sha(signed_b64)
-                            if signature is not None and "signed_b64" in locals() else None)
+                        _sha(signed_b64)
+                        if expiry_bound and signature is not None and "signed_b64" in locals()
+                        else stored.get("signed_transaction_sha256")
                     ),
                     failure_code=code,
                     final_evidence=({
