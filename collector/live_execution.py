@@ -841,8 +841,10 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         # Bind the original blockhash expiry durably before any signing request.
         # This value is immutable and is the only expiry allowed in later
         # dual-RPC confirmed-not-landed recovery.
+        unsigned_hash = _sha(unsigned_plan["unsigned_transaction_base64"])
         await bind_execution_expiry(
             conn, eid, unsigned_plan["last_valid_block_height"],
+            unsigned_plan["recent_blockhash"], unsigned_hash,
         )
         expiry_bound = True
         # Gate 1 (signing) + dynamic limits, before anything is signed.
@@ -1093,6 +1095,14 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                         "last_valid_block_height": (
                             unsigned_plan["last_valid_block_height"]
                             if expiry_bound else stored.get("last_valid_block_height")
+                        ),
+                        "recent_blockhash": (
+                            unsigned_plan["recent_blockhash"]
+                            if expiry_bound else stored.get("recent_blockhash")
+                        ),
+                        "unsigned_transaction_sha256": (
+                            unsigned_hash if expiry_bound
+                            else stored.get("unsigned_transaction_sha256")
                         ),
                         "broadcast_receipt_observed": False,
                     } if signature is not None else None),
