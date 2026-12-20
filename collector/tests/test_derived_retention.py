@@ -62,6 +62,29 @@ class SnapshotGuardTests(unittest.TestCase):
         self.assertIn("ref.exit_snapshot_id = candidate.snapshot_id", sql)
 
 
+class CandleGuardTests(unittest.TestCase):
+    def test_candles_skip_shadow_referenced_rows(self):
+        # Composite SET NULL would null the label-required candle
+        # provenance columns for GeckoTerminal shadow labels.
+        table = next(
+            t for t in DERIVED_TABLES
+            if t.name == "collector_ohlcv_candles"
+        )
+        sql = delete_batch_sql(table)
+        self.assertIn(
+            "ref.entry_candle_opened_at = candidate.candle_opened_at",
+            sql,
+        )
+        self.assertIn(
+            "ref.exit_candle_opened_at = candidate.candle_opened_at",
+            sql,
+        )
+        self.assertIn(
+            "ref.candle_timeframe_seconds = candidate.timeframe_seconds",
+            sql,
+        )
+
+
 class DerivedRetentionPolicyTests(unittest.TestCase):
     def test_defaults_protect_live_windows(self):
         policy = derived_retention_policy_from_env({})
