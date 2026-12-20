@@ -112,7 +112,9 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
         if _amount(raw["last_valid_block_height"], "last_valid_block_height") <= 0:
             raise AttemptCostError("last_valid_block_height_invalid")
         recent = raw.get("recent_blockhash")
-        if not isinstance(recent, str) or not 32 <= len(recent) <= 44:
+        base58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        if (not isinstance(recent, str) or not 32 <= len(recent) <= 44
+                or any(char not in base58 for char in recent)):
             raise AttemptCostError("attempt_recent_blockhash_binding_missing")
 
     if status in _LANDED:
@@ -186,8 +188,12 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
             _amount(proof.get("finalized_slot_a"), "finalized_slot_a"),
             _amount(proof.get("finalized_slot_b"), "finalized_slot_b"),
         )
+        recent = proof.get("recent_blockhash")
+        base58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
         if (proof.get("signature") != raw.get("signature")
                 or proof.get("recent_blockhash") != raw.get("recent_blockhash")
+                or not isinstance(recent, str) or not 32 <= len(recent) <= 44
+                or any(char not in base58 for char in recent)
                 or expiry <= 0
                 or any(height <= expiry for height in finalized_heights)
                 or any(value <= 0 for value in finalized_slots)
