@@ -533,6 +533,7 @@ async def confirm_not_landed_on_two_rpcs(
     signature: str,
     *,
     last_valid_block_height: int,
+    recent_blockhash: str,
 ) -> dict[str, Any]:
     """Prove non-landing only after expiry and dual finalized history checks."""
     _validate_rpc_pair(rpc_a.url, rpc_b.url)
@@ -542,6 +543,9 @@ async def confirm_not_landed_on_two_rpcs(
             or not isinstance(last_valid_block_height, int)
             or last_valid_block_height <= 0):
         raise LiveExecutionError("not_landed_blockhash_expiry_invalid")
+    if (not isinstance(recent_blockhash, str)
+            or not 32 <= len(recent_blockhash) <= 44):
+        raise LiveExecutionError("not_landed_recent_blockhash_invalid")
     await _genesis_pair(session, rpc_a, rpc_b)
 
     async def observe(rpc: RpcEndpoint) -> tuple[dict[str, Any] | None, int, int]:
@@ -579,6 +583,7 @@ async def confirm_not_landed_on_two_rpcs(
         "genesis_hash": MAINNET_GENESIS_HASH,
         "commitment": "finalized", "search_transaction_history": True,
         "last_valid_block_height": last_valid_block_height,
+        "recent_blockhash": recent_blockhash,
         "finalized_block_height_a": height_a,
         "finalized_block_height_b": height_b,
         "finalized_slot_a": slot_a, "finalized_slot_b": slot_b,
@@ -590,7 +595,8 @@ async def confirm_not_landed_on_two_rpcs(
     ).encode("utf-8")).hexdigest()
     return {
         "attempt_status": "confirmed_not_landed", "status": "confirmed_not_landed",
-        "signature": signature, "slot": min(slot_a, slot_b), "observed_at": checked_at,
+        "signature": signature, "recent_blockhash": recent_blockhash,
+        "slot": min(slot_a, slot_b), "observed_at": checked_at,
         "provider_count": 2, "provider_agreement": True, "dual_rpc_reconciled": True,
         "attempt_cost_evidence_complete": True,
         "meta_fee_lamports": 0, "priority_fee_lamports": 0,
