@@ -835,6 +835,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         )
         await check_dual_rpc_blockhash_expiry(
             session, unsigned_plan["last_valid_block_height"],
+            rpc_a=rpc_a, rpc_b=rpc_b,
         )
         # Gate 1 (signing) + dynamic limits, before anything is signed.
         amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
