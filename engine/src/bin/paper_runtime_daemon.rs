@@ -2339,6 +2339,11 @@ fn process_candidate_preselection(
                             match pumpswap_cost_fraction
                                 .or(build.input.execution.round_trip_cost_fraction) {
                                 Some(all_in_cost) if all_in_cost.is_finite() && all_in_cost >= 0.0 => {
+                                    // Split exact PumpSwap fixed fees from variable route/venue
+                                    // costs. For Jupiter fallback, retain the all-in fraction.
+                                    let (variable_cost, fixed_cost_sol) = pumpswap_cost_components
+                                        .map(|parts| (parts.variable_cost_fraction, parts.fixed_cost_sol))
+                                        .unwrap_or((all_in_cost, 0.0));
                                     let result = pumppilot_engine::sizing_policy::size_research_only(
                                         pumppilot_engine::sizing_policy::ResearchSizingInput {
                                             equity_sol: build.input.account.equity_sol,
@@ -2347,6 +2352,8 @@ fn process_candidate_preselection(
                                             // size_research_only input validation.
                                             risk_fraction: build.input.account.risk_fraction.min(0.001),
                                             stop_loss_fraction: build.input.account.stop_distance_fraction,
+                                            variable_round_trip_cost_fraction: variable_cost,
+                                            fixed_round_trip_cost_sol: fixed_cost_sol,
                                             max_position_sol,
                                             minimum_notional_sol: quote_capacity_sol,
                                         }
@@ -2389,17 +2396,19 @@ fn process_candidate_preselection(
                                 build.input.execution.minimum_net_edge_fraction,
                             ) {
                                 (Some(all_in_cost), Some(gross_edge), Some(buffer)) => {
+                                    let (variable_cost, fixed_cost_sol) = pumpswap_cost_components
+                                        .map(|parts| (parts.variable_cost_fraction, parts.fixed_cost_sol))
+                                        .unwrap_or((all_in_cost, 0.0));
                                     Some(pumppilot_engine::sizing_policy::size(
                                         pumppilot_engine::sizing_policy::SizingInput {
                                             equity_sol: build.input.account.equity_sol,
                                             risk_fraction: build.input.account.risk_fraction,
                                             stop_loss_fraction: build.input.account.stop_distance_fraction,
                                             gross_edge_fraction: gross_edge,
-                                            // This assessment already includes route loss,
-                                            // protocol/creator/network/priority costs and
-                                            // slippage at the exact quote size; do not double count.
-                                            variable_round_trip_cost_fraction: all_in_cost,
-                                            fixed_round_trip_cost_sol: 0.0,
+                                            // Route/venue/transfer loss and slippage remain
+                                            // variable; network/priority/Jito fees are fixed.
+                                            variable_round_trip_cost_fraction: variable_cost,
+                                            fixed_round_trip_cost_sol: fixed_cost_sol,
                                             uncertainty_buffer_fraction: buffer,
                                             max_position_sol,
                                             minimum_notional_sol: quote_capacity_sol,
