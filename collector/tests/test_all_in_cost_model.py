@@ -67,7 +67,7 @@ class _MemoryAttemptCostConn:
         return "INSERT 0 1"
 
 
-class AllInAttemptCostTests(unittest.TestCase):
+class AllInAttemptCostTests(unittest.IsolatedAsyncioTestCase):
     async def test_attempt_persistence_reuses_identical_landed_facts_after_restart(self):
         conn = _MemoryAttemptCostConn()
         first = attempt(signature="sig-1", leg="buy")
@@ -176,6 +176,8 @@ class AllInAttemptCostTests(unittest.TestCase):
             not_landed_proof={
                 "provider_a": "provider-a", "provider_b": "provider-b",
                 "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+                "commitment": "finalized", "search_transaction_history": True,
                 "last_valid_block_height": 500,
                 "finalized_block_height_a": 501, "finalized_block_height_b": 502,
                 "finalized_slot_a": 600, "finalized_slot_b": 601,
