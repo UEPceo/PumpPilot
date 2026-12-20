@@ -479,8 +479,11 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
     if len(set(signatures)) != len(signatures) or None in signatures:
         raise AttemptCostError("sealed_manifest_duplicate_signature")
     total = totals[0]
-    if rent_loss_lamports != total.rent_still_locked_lamports:
-        raise AttemptCostError("sealed_manifest_rent_unresolved")
+    if isinstance(rent_loss_lamports, bool) or not isinstance(rent_loss_lamports, int) or rent_loss_lamports != 0:
+        # Locked ATA rent is a cash requirement, not an economic loss. Until
+        # an explicit irreversible-loss proof exists, it must never be
+        # deducted from realized net PnL.
+        raise AttemptCostError("sealed_manifest_rent_loss_requires_explicit_proof")
     if entry_notional_lamports <= 0:
         raise AttemptCostError("sealed_manifest_notional_invalid")
     net = (gross_pnl_lamports - total.success_cost_lamports
@@ -496,6 +499,7 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
         "failed_cost_lamports": total.failed_cost_lamports,
         "rent_deposit_lamports": total.rent_deposit_lamports,
         "rent_refund_lamports": total.rent_refund_lamports,
+        "rent_still_locked_lamports": total.rent_still_locked_lamports,
         "rent_loss_lamports": rent_loss_lamports,
         "net_lamports": net,
         "entry_notional_lamports": entry_notional_lamports,
@@ -564,7 +568,7 @@ async def seal_live_closed_trade_outcome(
     if not expected_ids or actual_ids != expected_ids:
         return None
     totals = aggregate_trade_attempt_costs(attempt_rows)
-    if len(totals) != 1 or totals[0].rent_still_locked_lamports != 0:
+    if len(totals) != 1:
         return None
     buy_evidence, sell_evidence = buy["final_evidence"], sell["final_evidence"]
     if isinstance(buy_evidence, str):
@@ -613,16 +617,17 @@ async def seal_live_closed_trade_outcome(
         """INSERT INTO live_closed_trade_outcomes
              (trade_id,account_id,buy_execution_id,sell_execution_id,
               manifest_digest,gross_lamports,net_lamports,
-              entry_notional_lamports,net_return_fraction)
-           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+              entry_notional_lamports,net_return_fraction,rent_still_locked_lamports)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
            ON CONFLICT(trade_id) DO NOTHING""",
         str(buy_execution_id), buy["account_id"], buy_execution_id,
         sell_execution_id, sealed["manifest_digest"], sealed["gross_lamports"],
         sealed["net_lamports"], entry_notional, sealed["net_return_fraction"],
+        totals[0].rent_still_locked_lamports,
     )
     outcome = await conn.fetchrow(
         """SELECT manifest_digest,gross_lamports,net_lamports,
-                  entry_notional_lamports,sell_execution_id
+                  entry_notional_lamports,sell_execution_id,rent_still_locked_lamports
            FROM live_closed_trade_outcomes WHERE trade_id=$1""",
         str(buy_execution_id),
     )
@@ -631,6 +636,7 @@ async def seal_live_closed_trade_outcome(
             or int(outcome["gross_lamports"]) != sealed["gross_lamports"]
             or int(outcome["net_lamports"]) != sealed["net_lamports"]
             or int(outcome["entry_notional_lamports"]) != entry_notional
-            or str(outcome["sell_execution_id"]) != str(sell_execution_id)):
+            or str(outcome["sell_execution_id"]) != str(sell_execution_id)
+            or int(outcome["rent_still_locked_lamports"]) != totals[0].rent_still_locked_lamports):
         raise AttemptCostError("live_closed_trade_outcome_idempotency_conflict")
     return sealed
