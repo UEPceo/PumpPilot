@@ -1226,6 +1226,7 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                     manifest = await confirm_and_persist_not_landed_attempt(
                         conn, session=session, rpc_a=rpc_a, rpc_b=rpc_b,
                         signature=signature, last_valid_block_height=int(expiry),
+                        recent_blockhash=execution["recent_blockhash"],
                         trade_id=str(trade_id), attempt_id=str(execution_id),
                         leg=execution.get("leg") or "unknown",
                         wallet=execution["wallet"],
@@ -1241,6 +1242,7 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                 evidence = {
                     "attempt_status": "confirmed_not_landed", "signature": signature,
                     "last_valid_block_height": int(expiry),
+                    "recent_blockhash": execution["recent_blockhash"],
                     "not_landed_proof": manifest["not_landed_proof"],
                     "not_landed_proof_sha256": manifest["not_landed_proof_sha256"],
                     "attempt_cost_manifest_sha256": manifest["evidence_sha256"],
@@ -1262,6 +1264,7 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                     "status": "confirmed_not_landed",
                     "execution_id": str(execution_id), "signature": signature,
                     "last_valid_block_height": int(expiry),
+                    "recent_blockhash": execution["recent_blockhash"],
                     "all_in_cost_complete": True, "rebroadcasted": False,
                 }
             return {"status": "not_observed_no_rebroadcast", "execution_id": str(execution_id),
