@@ -18,6 +18,7 @@ from collector.live_rpc import (
     RpcEndpoint,
     _validate_rpc_pair,
     broadcast_idempotently,
+    confirm_not_landed_on_two_rpcs,
     reconcile_dual_finalized_attempts,
     reconcile_dual_finalized_swaps,
     reconcile_finalized_attempt,
@@ -90,6 +91,33 @@ class LiveRpcPairTests(unittest.TestCase):
         self.assertEqual(
             MAINNET_GENESIS_HASH, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
         )
+
+
+class ConfirmNotLandedProofTests(unittest.IsolatedAsyncioTestCase):
+    async def test_requires_dual_history_null_and_expiry_on_both_rpcs(self):
+        session = _FakeRpcSession(signature="not-landed-signature")
+        proof = await confirm_not_landed_on_two_rpcs(
+            session, RPC_A, RPC_B, "not-landed-signature",
+            last_valid_block_height=999,
+        )
+        self.assertEqual(proof["attempt_status"], "confirmed_not_landed")
+        self.assertEqual(proof["not_landed_proof"]["last_valid_block_height"], 999)
+        self.assertEqual(proof["slot"], 1200)
+        self.assertFalse(proof["rebroadcasted"])
+
+    async def test_refuses_boundary_or_observed_signature(self):
+        session = _FakeRpcSession(signature="not-landed-signature")
+        with self.assertRaisesRegex(LiveExecutionError, "blockhash_not_expired"):
+            await confirm_not_landed_on_two_rpcs(
+                session, RPC_A, RPC_B, "not-landed-signature",
+                last_valid_block_height=1000,
+            )
+        session.sent = True
+        with self.assertRaisesRegex(LiveExecutionError, "signature_observed"):
+            await confirm_not_landed_on_two_rpcs(
+                session, RPC_A, RPC_B, "not-landed-signature",
+                last_valid_block_height=999,
+            )
 
 
 class LiveSignedTransactionTests(unittest.TestCase):
@@ -936,6 +964,10 @@ class _FakeRpcSession:
                 result = {"value": [{"confirmationStatus": "finalized", "slot": 123, "err": None}]}
             else:
                 result = {"value": [None]}
+        elif method == "getBlockHeight":
+            result = 1000
+        elif method == "getSlot":
+            result = 1200
         elif method == "sendTransaction":
             if self.fail_send:
                 raise RuntimeError("transport down")
