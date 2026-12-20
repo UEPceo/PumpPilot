@@ -772,10 +772,6 @@ async def _sign_live_plan(
     tables; plan-time freshness evidence is never trusted across the sign boundary.
     """
     venue = unsigned_plan["venue"]
-    await check_dual_rpc_blockhash_expiry(
-        session, unsigned_plan["last_valid_block_height"],
-        rpc_a=rpc_a, rpc_b=rpc_b,
-    )
     if venue == "jupiter":
         from solders.transaction import VersionedTransaction
         raw = base64.b64decode(unsigned_plan["unsigned_transaction_base64"], validate=True)
@@ -784,6 +780,10 @@ async def _sign_live_plan(
         resolved, _ = await resolve_jupiter_lookup_tables(
             session, getattr(tx.message, "address_table_lookups", ()),
         )
+        await check_dual_rpc_blockhash_expiry(
+            session, unsigned_plan["last_valid_block_height"],
+            rpc_a=rpc_a, rpc_b=rpc_b,
+        )
         from .turnkey_signer import sign_mainnet_jupiter_transaction
         return await sign_mainnet_jupiter_transaction(
             unsigned_plan["unsigned_transaction_base64"],
@@ -791,6 +791,10 @@ async def _sign_live_plan(
             expected_public_key=unsigned_plan["wallet"],
             resolved_lookup_tables=resolved,
         )
+    await check_dual_rpc_blockhash_expiry(
+        session, unsigned_plan["last_valid_block_height"],
+        rpc_a=rpc_a, rpc_b=rpc_b,
+    )
     from .turnkey_signer import sign_mainnet_pump_transaction
     return await sign_mainnet_pump_transaction(
         unsigned_plan["unsigned_transaction_base64"],
