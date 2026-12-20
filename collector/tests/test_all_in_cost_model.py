@@ -131,17 +131,22 @@ class AllInAttemptCostTests(unittest.IsolatedAsyncioTestCase):
         buy_manifest = attempt(
             trade_id=buy_id, attempt_id=buy_id, signature="buy-signature",
             leg="buy", wallet="wallet", rent_refund_lamports=2_039_280,
+            last_valid_block_height=500,
+            recent_blockhash="11111111111111111111111111111111",
         )
         sell_manifest = attempt(
             trade_id=buy_id, attempt_id=sell_id, signature="sell-signature",
             leg="sell", wallet="wallet", rent_deposit_lamports=0,
-            rent_refund_lamports=0,
+            rent_refund_lamports=0, last_valid_block_height=501,
+            recent_blockhash="11111111111111111111111111111111",
         )
         executions = [
             {
                 "execution_id": buy_id, "account_id": account_id, "leg": "buy",
                 "status": "reconciled", "signature": "buy-signature",
                 "closes_execution_id": None, "input_amount_raw": "100000000",
+                "last_valid_block_height": 500,
+                "recent_blockhash": "11111111111111111111111111111111",
                 "final_evidence": {
                     "all_in_cost_complete": True, "attempt_status": "confirmed_success",
                     "input_amount_raw": "100000000",
@@ -152,6 +157,8 @@ class AllInAttemptCostTests(unittest.IsolatedAsyncioTestCase):
                 "execution_id": sell_id, "account_id": account_id, "leg": "sell",
                 "status": "reconciled", "signature": "sell-signature",
                 "closes_execution_id": buy_id, "input_amount_raw": "5000000",
+                "last_valid_block_height": 501,
+                "recent_blockhash": "11111111111111111111111111111111",
                 "final_evidence": {
                     "all_in_cost_complete": True, "attempt_status": "confirmed_success",
                     "actual_output_amount_raw": "110000000",
