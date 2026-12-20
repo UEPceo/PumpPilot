@@ -14,7 +14,7 @@ CREATE INDEX IF NOT EXISTS live_executions_signed_expiry_idx
 
 -- A closed LIVE round trip is a separate immutable outcome, not a PAPER fill
 -- and not a learner observation. It is written only after every signed attempt
--- has a complete cost manifest and all refundable rent is resolved.
+-- has a complete cost manifest. Refundable rent remains separately reported.
 CREATE TABLE IF NOT EXISTS live_closed_trade_outcomes (
     trade_id TEXT PRIMARY KEY REFERENCES trade_cost_manifests(trade_id),
     account_id UUID NOT NULL REFERENCES paper_accounts(account_id),
