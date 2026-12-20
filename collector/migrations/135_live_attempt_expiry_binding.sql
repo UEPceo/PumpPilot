@@ -12,6 +12,13 @@ CREATE INDEX IF NOT EXISTS live_executions_signed_expiry_idx
     ON live_executions(status, last_valid_block_height)
     WHERE signature IS NOT NULL AND status IN ('signed','simulated','broadcast','unknown');
 
+-- Serialize active SELL attempts per BUY. A second exit cannot pass the
+-- reservation boundary while the first signed attempt is unresolved.
+CREATE UNIQUE INDEX IF NOT EXISTS live_one_active_sell_per_buy_idx
+    ON live_executions(closes_execution_id)
+    WHERE leg='sell'
+      AND status IN ('planned','signed','simulated','broadcast','finalized','unknown');
+
 CREATE OR REPLACE FUNCTION reject_live_attempt_expiry_mutation()
 RETURNS trigger LANGUAGE plpgsql AS $
 BEGIN
