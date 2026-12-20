@@ -10,7 +10,7 @@ ALTER TABLE live_executions
 
 CREATE INDEX IF NOT EXISTS live_executions_signed_expiry_idx
     ON live_executions(status, last_valid_block_height)
-    WHERE signature IS NOT NULL AND status IN ('broadcast','unknown');
+    WHERE signature IS NOT NULL AND status IN ('signed','simulated','broadcast','unknown');
 
 -- A closed LIVE round trip is a separate immutable outcome, not a PAPER fill
 -- and not a learner observation. It is written only after every signed attempt
