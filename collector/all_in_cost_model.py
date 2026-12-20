@@ -167,6 +167,22 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
                 or proof.get("status_b") is not None):
             raise AttemptCostError("not_landed_proof_invalid")
         _timestamp(proof.get("checked_at"))
+        expiry = _amount(proof.get("last_valid_block_height"), "last_valid_block_height")
+        finalized_heights = (
+            _amount(proof.get("finalized_block_height_a"), "finalized_block_height_a"),
+            _amount(proof.get("finalized_block_height_b"), "finalized_block_height_b"),
+        )
+        finalized_slots = (
+            _amount(proof.get("finalized_slot_a"), "finalized_slot_a"),
+            _amount(proof.get("finalized_slot_b"), "finalized_slot_b"),
+        )
+        if (proof.get("signature") != raw.get("signature")
+                or expiry <= 0
+                or any(height <= expiry for height in finalized_heights)
+                or any(slot <= 0 for slot in finalized_slots)
+                or raw.get("observed_at") != proof.get("checked_at")
+                or slot != min(finalized_slots)):
+            raise AttemptCostError("not_landed_proof_expiry_or_binding_invalid")
         proof_digest = raw.get("not_landed_proof_sha256")
         if (not isinstance(proof_digest, str) or not _SHA256.fullmatch(proof_digest)
                 or proof_digest != _canonical_sha256(proof)):
