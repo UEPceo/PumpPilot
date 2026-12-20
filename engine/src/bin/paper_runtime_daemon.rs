@@ -2240,9 +2240,17 @@ fn process_candidate_preselection(
                                 return None;
                             }
                             let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
-                            let modeled_size_sol = decision.estimated_position_sol.min(quote_capacity_sol);
-                            if !modeled_size_sol.is_finite() || modeled_size_sol <= 0.0 { return None; }
-                            let modeled_notional_lamports = modeled_size_sol * 1_000_000_000.0;
+                            // The collector quote is for the exact configured input amount.
+                            // The sizing boundary below also caps the final position at this
+                            // amount and requires this quote minimum, so every accepted
+                            // PumpSwap entry is either exactly quote-sized or rejected.
+                            // Never assess route impact using the strategy's smaller
+                            // pre-sizing estimate while later sizing to the full quote.
+                            if quote.quote_input_raw != quote_size_lamports as u128
+                                || !quote_capacity_sol.is_finite() || quote_capacity_sol <= 0.0 {
+                                return None;
+                            }
+                            let modeled_notional_lamports = quote.quote_input_raw as f64;
                             let assessment = assess_pumpswap_round_trip_quote_model(
                                 &quote, modeled_notional_lamports,
                                 build.input.execution.expected_gross_edge_fraction,
