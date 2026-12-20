@@ -4,7 +4,7 @@ import unittest
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from solders.hash import Hash
 from solders.instruction import Instruction
@@ -377,9 +377,7 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
              patch("collector.all_in_cost_model.confirm_and_persist_not_landed_attempt",
                    new=AsyncMock(return_value=proof_manifest)) as persist:
             result = await recover_live_execution(
-                None, uuid4(), rpc_a=RPC_A, rpc_b=RPC_B, session=object(),
-            ) if False else await recover_live_execution(
-                None, __import__("uuid").UUID(request["execution_id"]),
+                None, UUID(request["execution_id"]),
                 rpc_a=RPC_A, rpc_b=RPC_B, session=object(),
             )
         self.assertEqual(result["status"], "confirmed_not_landed")
