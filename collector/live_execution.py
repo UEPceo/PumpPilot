@@ -1043,7 +1043,13 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             next_status = "unknown" if signature is not None else "failed"
             try:
                 await transition_execution(
-                    conn, eid, phase, next_status, failure_code=code,
+                    conn, eid, phase, next_status,
+                    signature=signature,
+                    unsigned_hash=(_sha(unsigned_plan["unsigned_transaction_base64"])
+                                   if signature is not None else None),
+                    signed_hash=(_sha(signed_b64)
+                                 if signature is not None and "signed_b64" in locals() else None),
+                    failure_code=code,
                     final_evidence=({
                         "signature_persisted": True,
                         "last_valid_block_height": unsigned_plan["last_valid_block_height"],
