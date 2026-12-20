@@ -1080,9 +1080,18 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     status = execution["status"]
     signature = execution.get("signature")
     if status == "reconciled":
+        sealed = None
+        if execution.get("leg") == "sell" and execution.get("closes_execution_id"):
+            from .all_in_cost_model import seal_live_closed_trade_outcome
+            sealed = await seal_live_closed_trade_outcome(
+                conn, buy_execution_id=execution["closes_execution_id"],
+                sell_execution_id=str(execution_id),
+            )
         return {"status": "reconciled", "execution_id": str(execution_id),
-                "signature": signature, "recovered": True, "rebroadcasted": False}
-    if not signature or status in {"planned", "signed", "simulated", "failed"}:
+                "signature": signature, "recovered": True, "rebroadcasted": False,
+                "closed_trade_outcome_sealed": sealed is not None,
+                "closed_trade_manifest_digest": sealed.get("manifest_digest") if sealed else None}
+    if not signature or status in {"planned", "failed"}:
         return {"status": "not_submitted_or_not_recoverable", "execution_id": str(execution_id),
                 "stored_status": status, "rebroadcasted": False}
     own_session = session is None
@@ -1091,8 +1100,55 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     try:
         observed = await observe_signature_on_two_rpcs(session, rpc_a, rpc_b, signature)
         if not observed["rpc_a_observed"] and not observed["rpc_b_observed"]:
+            expiry = execution.get("last_valid_block_height")
+            if expiry is not None:
+                from .all_in_cost_model import confirm_and_persist_not_landed_attempt
+                trade_id = execution.get("closes_execution_id") or execution_id
+                try:
+                    manifest = await confirm_and_persist_not_landed_attempt(
+                        conn, session=session, rpc_a=rpc_a, rpc_b=rpc_b,
+                        signature=signature, last_valid_block_height=int(expiry),
+                        trade_id=str(trade_id), attempt_id=str(execution_id),
+                        leg=execution.get("leg") or "unknown",
+                        wallet=execution["wallet"],
+                    )
+                except Exception as proof_error:
+                    return {
+                        "status": "not_observed_no_rebroadcast",
+                        "execution_id": str(execution_id), "signature": signature,
+                        "last_valid_block_height": int(expiry),
+                        "confirmed_not_landed": False, "proof_error": _failure(proof_error),
+                        "rebroadcasted": False,
+                    }
+                evidence = {
+                    "attempt_status": "confirmed_not_landed", "signature": signature,
+                    "last_valid_block_height": int(expiry),
+                    "not_landed_proof": manifest["not_landed_proof"],
+                    "not_landed_proof_sha256": manifest["not_landed_proof_sha256"],
+                    "attempt_cost_manifest_sha256": manifest["evidence_sha256"],
+                    "network_fee_lamports": 0, "priority_fee_lamports": 0,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                    "rebroadcasted": False,
+                }
+                await append_execution_event(
+                    conn, execution_id, "recovery_observed", "dual_rpc",
+                    {"status": "confirmed_not_landed", **evidence},
+                    signature=signature, slot=manifest["slot"],
+                )
+                await transition_execution(
+                    conn, execution_id, status, "failed", final_evidence=evidence,
+                    failure_code="live_confirmed_not_landed",
+                )
+                return {
+                    "status": "confirmed_not_landed",
+                    "execution_id": str(execution_id), "signature": signature,
+                    "last_valid_block_height": int(expiry),
+                    "all_in_cost_complete": True, "rebroadcasted": False,
+                }
             return {"status": "not_observed_no_rebroadcast", "execution_id": str(execution_id),
-                    "signature": signature, "rebroadcasted": False}
+                    "signature": signature, "rebroadcasted": False,
+                    "confirmed_not_landed": False, "reason": "expiry_evidence_missing"}
         await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature, timeout_seconds=timeout_seconds)
         tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
         attempt = reconcile_dual_finalized_attempts(
