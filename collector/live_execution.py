@@ -121,6 +121,16 @@ def _sha(value: str) -> str:
     return hashlib.sha256(base64.b64decode(value, validate=True)).hexdigest()
 
 
+def _recent_blockhash_from_transaction(transaction_b64: str) -> str:
+    from solders.transaction import VersionedTransaction
+    try:
+        raw = base64.b64decode(transaction_b64, validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+        return str(tx.message.recent_blockhash)
+    except Exception:
+        raise LiveExecutionError("live_transaction_blockhash_unreadable") from None
+
+
 def _require_live_broadcast_approval(confirm: bool) -> None:
     if confirm is not True:
         raise LiveExecutionError("live_explicit_confirmation_required")
@@ -228,6 +238,7 @@ async def build_unsigned_live_jupiter_plan(
         "jupiter_min_out_amount": str(order["min_out_amount"]),
         "jupiter_price_impact": order["price_impact"],
         "last_valid_block_height": order["last_valid_block_height"],
+        "recent_blockhash": _recent_blockhash_from_transaction(order["transaction"]),
         "lookup_table_evidence": order["lookup_table_evidence"],
         "transaction_integrity": order["transaction_integrity"],
     }
@@ -286,6 +297,7 @@ def build_unsigned_live_pump_plan(*, request: dict[str, Any], accounts: dict[str
         "input_mint": request["input_mint"], "output_mint": request["output_mint"],
         "input_amount_raw": str(input_amount), "minimum_output_raw": str(minimum_output),
         "last_valid_block_height": last_valid_block_height,
+        "recent_blockhash": recent_blockhash,
         "base_token_program": accounts["base_token_program"],
         "quote_token_program": accounts["quote_token_program"],
         "pool_base_vault": accounts.get("pool_base_token_account"),
@@ -594,12 +606,17 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
                 "paper_fill_created", "unsigned_transaction_base64", "wallet", "mint",
                 "quote_mint", "curve_or_pool", "venue", "leg",
                 "input_mint", "output_mint", "input_amount_raw", "minimum_output_raw"}
-    required.add("last_valid_block_height")
+    required.update({"last_valid_block_height", "recent_blockhash"})
     if not isinstance(plan, dict) or not required.issubset(plan):
         raise LiveExecutionError("live_unsigned_plan_incomplete")
     expiry = plan.get("last_valid_block_height")
     if (isinstance(expiry, bool) or not isinstance(expiry, int) or expiry <= 0):
         raise LiveExecutionError("live_last_valid_block_height_invalid")
+    if (not isinstance(plan.get("recent_blockhash"), str)
+            or not plan["recent_blockhash"]
+            or _recent_blockhash_from_transaction(plan["unsigned_transaction_base64"])
+               != plan["recent_blockhash"]):
+        raise LiveExecutionError("live_plan_blockhash_expiry_binding_invalid")
     if (plan["cluster"] != "mainnet-beta" or plan["status"] != "unsigned_live_plan"
             or plan["signed"] is not False or plan["simulated"] is not False
             or plan["broadcast"] is not False or plan["execution_ready"] is not False
@@ -793,6 +810,9 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         # dual-RPC confirmed-not-landed recovery.
         await bind_execution_expiry(
             conn, eid, unsigned_plan["last_valid_block_height"],
+        )
+        await check_dual_rpc_blockhash_expiry(
+            session, unsigned_plan["last_valid_block_height"],
         )
         # Gate 1 (signing) + dynamic limits, before anything is signed.
         amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
