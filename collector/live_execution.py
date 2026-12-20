@@ -830,7 +830,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     stored = await load_execution(conn, eid)
     if stored is None:
         raise RuntimeError("live_execution_journal_record_missing")
-    signature = None
+    signature = stored.get("signature")
     attempt = None
     try:
         # Bind the original blockhash expiry durably before any signing request.
@@ -1071,10 +1071,16 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 await transition_execution(
                     conn, eid, phase, next_status,
                     signature=signature,
-                    unsigned_hash=(_sha(unsigned_plan["unsigned_transaction_base64"])
-                                   if signature is not None else None),
-                    signed_hash=(_sha(signed_b64)
-                                 if signature is not None and "signed_b64" in locals() else None),
+                    unsigned_hash=(
+                        stored.get("unsigned_transaction_sha256")
+                        or (_sha(unsigned_plan["unsigned_transaction_base64"])
+                            if signature is not None else None)
+                    ),
+                    signed_hash=(
+                        stored.get("signed_transaction_sha256")
+                        or (_sha(signed_b64)
+                            if signature is not None and "signed_b64" in locals() else None)
+                    ),
                     failure_code=code,
                     final_evidence=({
                         "signature_persisted": True,
