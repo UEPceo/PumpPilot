@@ -192,6 +192,8 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
         base58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
         if (proof.get("signature") != raw.get("signature")
                 or proof.get("recent_blockhash") != raw.get("recent_blockhash")
+                or (raw.get("last_valid_block_height") is not None
+                    and expiry != _amount(raw["last_valid_block_height"], "last_valid_block_height"))
                 or not isinstance(recent, str) or not 32 <= len(recent) <= 44
                 or any(char not in base58 for char in recent)
                 or expiry <= 0
@@ -392,6 +394,9 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
     bound_recent_blockhash = recent_blockhash or reconciled.get("recent_blockhash")
     if bound_recent_blockhash is not None:
         manifest["recent_blockhash"] = bound_recent_blockhash
+    bound_expiry = last_valid_block_height or reconciled.get("last_valid_block_height")
+    if bound_expiry is not None:
+        manifest["last_valid_block_height"] = bound_expiry
     if status == "confirmed_not_landed":
         manifest.update({
             "meta_fee_lamports": 0, "priority_fee_lamports": 0,
@@ -467,7 +472,8 @@ async def confirm_and_persist_not_landed_attempt(
     )
     manifest = attempt_cost_from_reconcile(
         reconciled, trade_id=trade_id, attempt_id=attempt_id,
-        leg=leg, wallet=wallet, recent_blockhash=recent_blockhash,
+        leg=leg, wallet=wallet, last_valid_block_height=last_valid_block_height,
+        recent_blockhash=recent_blockhash,
     )
     await persist_attempt_cost(conn, manifest)
     return manifest
