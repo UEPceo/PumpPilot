@@ -10,7 +10,7 @@ use pumppilot_engine::curve_mirror::{CurveEvent, CurveMirror};
 use pumppilot_engine::pump_trade_event::PumpTradeEvent;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, pumpswap_round_trip_cost_components, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, UdpSocket};
@@ -2226,12 +2226,13 @@ fn process_candidate_preselection(
                     let mut pumpswap_assessment_json =
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                     let mut pumpswap_cost_fraction = None;
+                    let mut pumpswap_cost_components = None;
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) {
-                        let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment)> {
+                        let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment, pumppilot_engine::paper_snapshot::PumpswapRoundTripCostComponents)> {
                             let quote = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())?;
                             if !pumpswap_quote_matches_entry_size(&quote, quote_size_lamports)
                                 || !decision.estimated_position_sol.is_finite()
@@ -2241,16 +2242,21 @@ fn process_candidate_preselection(
                             let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
                             let modeled_size_sol = decision.estimated_position_sol.min(quote_capacity_sol);
                             if !modeled_size_sol.is_finite() || modeled_size_sol <= 0.0 { return None; }
+                            let modeled_notional_lamports = modeled_size_sol * 1_000_000_000.0;
                             let assessment = assess_pumpswap_round_trip_quote_model(
-                                &quote, modeled_size_sol * 1_000_000_000.0,
+                                &quote, modeled_notional_lamports,
                                 build.input.execution.expected_gross_edge_fraction,
                                 build.input.execution.minimum_net_edge_fraction,
                                 build.input.calibration_mode_allowed,
                             ).ok()?;
-                            Some((quote, assessment))
+                            let cost_components = pumpswap_round_trip_cost_components(
+                                &quote, modeled_notional_lamports,
+                            )?;
+                            Some((quote, assessment, cost_components))
                         })();
                         match pumpswap_result {
-                            Some((quote, assessment)) if assessment.paper_model_eligible => {
+                            Some((quote, assessment, cost_components)) if assessment.paper_model_eligible => {
+                                pumpswap_cost_components = Some(cost_components);
                                 let route_binding = verify_pumpswap_route_binding(
                                     pumpfun_pumpswap_quote, now_ms(), true,
                                 );
