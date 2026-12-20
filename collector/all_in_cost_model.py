@@ -464,8 +464,10 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
     success_cost is meta fee + tip on confirmed successes and
     failed_cost is meta fee on landed failures (not-landed = 0).
     Sealing requires the attempt set to be exactly the expected set
-    (completeness proof) and rent resolved: still-locked rent must be
-    declared as proven rent_loss, never silently deducted or ignored.
+    (completeness proof). Refundable rent still locked is reported separately
+    as a cash requirement; it is not realized loss and is never deducted.
+    Non-zero rent_loss is rejected until an explicit irreversible-loss proof
+    contract is added.
     """
     attempts = list(attempt_manifest)
     totals = aggregate_trade_attempt_costs(attempts)
@@ -516,10 +518,10 @@ async def seal_live_closed_trade_outcome(
 ) -> dict | None:
     """Seal one fully reconciled LIVE BUY→SELL round trip.
 
-    Returns None while any signed attempt is unresolved, any cost manifest is
-    missing, or refundable rent remains locked. It never substitutes a zero
-    for missing attempts or rent evidence. The result is immutable and is not
-    inserted into PAPER learner/outcome tables.
+    Returns None while any signed attempt is unresolved or any cost manifest
+    is missing. Refundable rent remains visible as a cash requirement, not a
+    realized loss. It never substitutes zero for missing attempts or evidence.
+    The result is immutable and is not inserted into PAPER learner tables.
     """
     rows = await conn.fetch(
         """SELECT execution_id,account_id,leg,status,signature,closes_execution_id,
