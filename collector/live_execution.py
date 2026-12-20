@@ -911,7 +911,10 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             raise RuntimeError("live_resumed_signature_conflict")
         await append_execution_event(
             conn, eid, "turnkey_signed", "turnkey",
-            {"cluster": "mainnet-beta", "signed_hash": signed_hash, "broadcasted": False,
+            {"cluster": "mainnet-beta", "signed_hash": signed_hash,
+             "unsigned_transaction_sha256": unsigned_hash,
+             "recent_blockhash": unsigned_plan["recent_blockhash"],
+             "broadcasted": False,
              "last_valid_block_height": unsigned_plan["last_valid_block_height"]},
             signature=signature,
         )
