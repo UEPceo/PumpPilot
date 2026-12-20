@@ -81,20 +81,21 @@ class CostAdapterSealTests(unittest.TestCase):
                 expected_attempt_ids=["a1", "a2"], rent_loss_lamports=0,
                 entry_notional_lamports=30_000_000)
 
-    def test_seal_rejects_unresolved_rent(self):
+    def test_locked_refundable_rent_is_not_deducted_as_realized_loss(self):
         buy = attempt_cost_from_reconcile(
             reconciled(rent_refund_lamports=0),
             trade_id="t1", attempt_id="a1", leg="buy", wallet="w")
-        with self.assertRaises(AttemptCostError):
-            seal_trade_cost_manifest(
-                trade_id="t1", gross_pnl_lamports=0, attempt_manifest=[buy],
-                expected_attempt_ids=["a1"], rent_loss_lamports=0,
-                entry_notional_lamports=30_000_000)
         sealed = seal_trade_cost_manifest(
             trade_id="t1", gross_pnl_lamports=0, attempt_manifest=[buy],
-            expected_attempt_ids=["a1"], rent_loss_lamports=2039280,
+            expected_attempt_ids=["a1"], rent_loss_lamports=0,
             entry_notional_lamports=30_000_000)
-        self.assertEqual(sealed["rent_loss_lamports"], 2039280)
+        self.assertEqual(sealed["rent_loss_lamports"], 0)
+        self.assertEqual(sealed["rent_still_locked_lamports"], 2039280)
+        with self.assertRaisesRegex(AttemptCostError, "rent_loss_requires_explicit_proof"):
+            seal_trade_cost_manifest(
+                trade_id="t1", gross_pnl_lamports=0, attempt_manifest=[buy],
+                expected_attempt_ids=["a1"], rent_loss_lamports=2039280,
+                entry_notional_lamports=30_000_000)
 
 
 if __name__ == "__main__":
