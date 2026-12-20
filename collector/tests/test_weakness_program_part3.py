@@ -62,6 +62,12 @@ class CostAdapterSealTests(unittest.TestCase):
             rent_loss_lamports=0, entry_notional_lamports=30_000_000)
         self.assertEqual(sealed["success_cost_lamports"], 16000)
         self.assertEqual(sealed["failed_cost_lamports"], 15000)
+        self.assertEqual(sealed["base_fee_lamports"], 10000)
+        self.assertEqual(sealed["priority_fee_lamports"], 20000)
+        self.assertEqual(sealed["network_fee_lamports"], 30000)
+        self.assertEqual(sealed["jito_tip_paid_lamports"], 1000)
+        self.assertEqual(sealed["realized_attempt_cost_lamports"], 31000)
+        self.assertEqual(sealed["all_in_attempt_cash_requirement_lamports"], 31000)
         self.assertEqual(sealed["net_lamports"], 1_000_000 - 31000)
         self.assertEqual(len(sealed["manifest_digest"]), 64)
 
