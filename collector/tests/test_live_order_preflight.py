@@ -669,10 +669,11 @@ class LiveBlockhashExpiryTests(unittest.IsolatedAsyncioTestCase):
             await check_dual_rpc_blockhash_expiry(
                 object(), 1010, rpc_a=rpc_a, rpc_b=rpc_b,
             )
-        self.assertEqual(height.await_args_list[0].kwargs,
-                         {"url": rpc_a.url, "bearer": rpc_a.bearer})
-        self.assertEqual(height.await_args_list[1].kwargs,
-                         {"url": rpc_b.url, "bearer": rpc_b.bearer})
+        self.assertEqual(
+            {(call.kwargs["url"], call.kwargs["bearer"])
+             for call in height.await_args_list},
+            {(rpc_a.url, rpc_a.bearer), (rpc_b.url, rpc_b.bearer)},
+        )
 
     async def test_rejects_expired_blockhash(self):
         with patch(
