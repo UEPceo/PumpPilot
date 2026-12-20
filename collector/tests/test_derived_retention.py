@@ -48,6 +48,20 @@ class FakePool:
         return FakeAcquire(self.conn)
 
 
+class SnapshotGuardTests(unittest.TestCase):
+    def test_snapshots_skip_shadow_referenced_rows(self):
+        # SET NULL on shadow entry/exit violates the label_source
+        # check for dexscreener rows; the batch must skip referenced
+        # snapshots instead of rolling back (2026-12-20 production).
+        table = next(
+            t for t in DERIVED_TABLES
+            if t.name == "collector_market_snapshots"
+        )
+        sql = delete_batch_sql(table)
+        self.assertIn("ref.entry_snapshot_id = candidate.snapshot_id", sql)
+        self.assertIn("ref.exit_snapshot_id = candidate.snapshot_id", sql)
+
+
 class DerivedRetentionPolicyTests(unittest.TestCase):
     def test_defaults_protect_live_windows(self):
         policy = derived_retention_policy_from_env({})
