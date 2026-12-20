@@ -433,6 +433,8 @@ async def confirm_and_persist_not_landed_attempt(
         if isinstance(stored, str):
             stored = json.loads(stored)
         stored_parsed = validate_attempt_cost(stored)
+        if (stored_parsed.trade_id != trade_id or stored_parsed.attempt_id != attempt_id):
+            raise AttemptCostError("attempt_cost_idempotency_conflict")
         if existing["evidence_sha256"] != stored_parsed.evidence_sha256:
             raise AttemptCostError("attempt_cost_stored_digest_mismatch")
         proof = stored.get("not_landed_proof") or {}
@@ -501,6 +503,9 @@ async def persist_attempt_cost(conn, manifest: dict) -> None:
     if isinstance(stored_manifest, str):
         stored_manifest = json.loads(stored_manifest)
     stored_parsed = validate_attempt_cost(stored_manifest)
+    if (stored_parsed.trade_id != parsed.trade_id
+            or stored_parsed.attempt_id != parsed.attempt_id):
+        raise AttemptCostError("attempt_cost_idempotency_conflict")
     if stored_parsed.evidence_sha256 != stored["evidence_sha256"]:
         raise AttemptCostError("attempt_cost_stored_digest_mismatch")
     exact_match = (
