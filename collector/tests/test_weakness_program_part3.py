@@ -1,8 +1,10 @@
 import unittest
 from decimal import Decimal
+from unittest.mock import AsyncMock, patch
 
 from collector.all_in_cost_model import (
-    AttemptCostError, attempt_cost_from_reconcile, seal_trade_cost_manifest,
+    AttemptCostError, attempt_cost_from_reconcile, confirm_and_persist_not_landed_attempt,
+    seal_trade_cost_manifest,
 )
 from collector.candidate_discovery import HOT_LEASE_MINUTES, HOT_SET_MAX
 from collector.jupiter_gateway import (
@@ -125,6 +127,50 @@ class CostAdapterSealTests(unittest.TestCase):
             expected_attempt_ids=["a1"], rent_loss_lamports=2039280,
             entry_notional_lamports=30_000_000)
         self.assertEqual(sealed["rent_loss_lamports"], 2039280)
+
+
+class ConfirmNotLandedPersistenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_persists_manifest_only_after_dual_rpc_proof(self):
+        proof = {
+            "provider_a": "a.example", "provider_b": "b.example",
+            "signature": "sig-not-landed", "status_a": None, "status_b": None,
+            "last_valid_block_height": 500,
+            "finalized_block_height_a": 501, "finalized_block_height_b": 502,
+            "finalized_slot_a": 600, "finalized_slot_b": 601,
+            "checked_at": "2026-12-20T12:00:00Z",
+        }
+        import hashlib, json
+        proof_digest = hashlib.sha256(json.dumps(
+            proof, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")).hexdigest()
+        reconciled = {
+            "attempt_status": "confirmed_not_landed", "signature": "sig-not-landed",
+            "slot": 600, "observed_at": proof["checked_at"],
+            "provider_count": 2, "provider_agreement": True,
+            "dual_rpc_reconciled": True, "attempt_cost_evidence_complete": True,
+            "not_landed_proof": proof, "not_landed_proof_sha256": proof_digest,
+            "meta_fee_lamports": 0, "priority_fee_lamports": 0,
+            "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+            "rent_refund_lamports": 0,
+        }
+        class Conn:
+            def __init__(self):
+                self.calls = []
+            async def execute(self, *args):
+                self.calls.append(args)
+        conn = Conn()
+        with patch("collector.live_rpc.confirm_not_landed_on_two_rpcs",
+                   new=AsyncMock(return_value=reconciled)) as producer:
+            manifest = await confirm_and_persist_not_landed_attempt(
+                conn, session=object(), rpc_a=object(), rpc_b=object(),
+                signature="sig-not-landed", last_valid_block_height=500,
+                trade_id="t1", attempt_id="a1", leg="sell", wallet="w",
+            )
+        producer.assert_awaited_once()
+        self.assertEqual(len(conn.calls), 1)
+        self.assertEqual(manifest["status"], "confirmed_not_landed")
+        self.assertEqual(manifest["evidence_sha256"], conn.calls[0][4])
 
 
 if __name__ == "__main__":
