@@ -35,3 +35,15 @@ SELL exits remain available under the existing policy; incomplete cost evidence 
 ## Scope
 
 Read-only finalized transaction reconciliation and accounting. No VPS changes, service restarts, wallet signing, broadcast approval, funds movement, or LIVE activation.
+
+## Durable attempt identity and closed LIVE outcomes
+
+Each LIVE execution_id is the stable attempt_id for its one signed transaction. Before signing, the journal stores the exact last_valid_block_height and validates that the unsigned transaction's recent blockhash matches the plan. The binding is write-once; legacy signed rows without it cannot be classified as not-landed.
+
+A finalized landed attempt is reconciled from two independent Mainnet RPCs and persisted in paper_attempt_costs. SELL attempts use the parent BUY execution as trade_id while retaining their own execution UUID as attempt_id. This makes the BUY and every subsequent SELL attempt part of one round-trip cost set. Persistence is idempotent only when the stored manifest, signature, status and digest exactly match the retry.
+
+A signature absent from both RPC histories is still UNKNOWN until both providers report finalized block heights strictly beyond the stored last_valid_block_height and both history-enabled signature lookups remain null. Only then can the read-only confirmed_not_landed proof be persisted as a zero-chain-cost attempt. Any provider disagreement, observed signature, missing expiry, or incomplete response leaves the attempt unresolved. Recovery never rebroadcasts.
+
+After a reconciled SELL, the LIVE closeout sealer checks that there is exactly one reconciled close, every signed attempt in the round trip is terminal and cost-complete, and the persisted attempt-id set exactly matches the journal. It then writes an immutable trade_cost_manifests row and a separate live_closed_trade_outcomes row. These LIVE outcomes are not PAPER fills and are not automatically fed into PAPER learners.
+
+Refundable ATA rent still locked is exposed separately as a cash requirement. It is not deducted from realized economic PnL. The current sealer rejects non-zero rent loss because an irreversible rent-loss proof contract is not yet implemented; missing evidence is never converted into zero.

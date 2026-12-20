@@ -1,10 +1,11 @@
 import base64
+import hashlib
 import os
 import unittest
 from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from solders.hash import Hash
 from solders.instruction import Instruction
@@ -68,11 +69,15 @@ def _buy_request(**overrides):
 
 
 def _jupiter_plan(request, *, unsigned_b64=None):
+    unsigned_b64 = unsigned_b64 or _unsigned_memo_b64()
+    recent_blockhash = str(VersionedTransaction.from_bytes(
+        base64.b64decode(unsigned_b64, validate=True)
+    ).message.recent_blockhash)
     return {
         "status": "unsigned_live_plan", "cluster": "mainnet-beta",
         "signed": False, "simulated": False, "broadcast": False,
         "execution_ready": False, "paper_fill_created": False,
-        "unsigned_transaction_base64": unsigned_b64 or _unsigned_memo_b64(),
+        "unsigned_transaction_base64": unsigned_b64,
         "wallet": WALLET, "mint": MINT, "quote_mint": SOL,
         "curve_or_pool": JUPITER_AGGREGATOR_PROGRAM_ID, "venue": "jupiter", "leg": "buy",
         "input_mint": SOL, "output_mint": MINT,
@@ -81,6 +86,7 @@ def _jupiter_plan(request, *, unsigned_b64=None):
         "jupiter_route_labels": ["Jupiter"],
         "jupiter_out_amount": "950000", "jupiter_min_out_amount": "900000",
         "jupiter_price_impact": "0.1", "last_valid_block_height": 1000,
+        "recent_blockhash": recent_blockhash,
         "lookup_table_evidence": [], "transaction_integrity": {},
     }
 
@@ -116,14 +122,29 @@ class _MemoryJournal:
             "input_amount_raw": str(request["input_amount_raw"]),
             "minimum_output_raw": str(request["minimum_output_raw"]),
             "closes_execution_id": request.get("closes_execution_id"),
-            "status": "planned", "signature": None,
-            "unsigned_transaction_sha256": None, "signed_transaction_sha256": None,
+            "status": "planned", "signature": None, "last_valid_block_height": None,
+            "recent_blockhash": None, "unsigned_transaction_sha256": None, "signed_transaction_sha256": None,
             "request_evidence": request["request_evidence"], "final_evidence": {},
             "failure_code": None,
         }
         self.rows[row["execution_id"]] = row
         return {"execution_id": row["execution_id"], "status": "planned",
                 "idempotent_replay": False}
+
+    async def bind_expiry(self, conn, execution_id, height, recent_blockhash, unsigned_hash):
+        row = self.rows[str(execution_id)]
+        requested = (height, recent_blockhash, unsigned_hash)
+        existing = (
+            row["last_valid_block_height"], row["recent_blockhash"],
+            row["unsigned_transaction_sha256"],
+        )
+        if any(value is not None and value != wanted
+               for value, wanted in zip(existing, requested)):
+            raise RuntimeError("live_execution_transaction_binding_conflict")
+        row["last_valid_block_height"] = height
+        row["recent_blockhash"] = recent_blockhash
+        row["unsigned_transaction_sha256"] = unsigned_hash
+        return height
 
     async def load(self, conn, execution_id):
         row = self.rows.get(str(execution_id))
@@ -289,6 +310,9 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         patches = [
             patch("collector.live_execution.reserve_execution", journal.reserve),
             patch("collector.live_execution.load_execution", journal.load),
+            patch("collector.live_execution.bind_execution_expiry", journal.bind_expiry),
+            patch("collector.live_execution.check_dual_rpc_blockhash_expiry",
+                  new=AsyncMock(return_value={"checked": True, "remaining_blocks": 100})),
             patch("collector.live_execution.transition_execution", journal.transition),
             patch("collector.live_execution.append_execution_event", journal.append_event),
             patch("collector.live_execution.count_live_open_positions",
@@ -331,11 +355,79 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["signature"], signature)
         self.assertEqual(result["actual_output_amount_raw"], 950000)
         self.assertEqual(journal.rows[request["execution_id"]]["status"], "reconciled")
+        self.assertEqual(journal.rows[request["execution_id"]]["last_valid_block_height"], 1000)
+        self.assertEqual(
+            journal.rows[request["execution_id"]]["recent_blockhash"],
+            _jupiter_plan(request)["recent_blockhash"],
+        )
+        self.assertEqual(
+            journal.rows[request["execution_id"]]["unsigned_transaction_sha256"],
+            hashlib.sha256(base64.b64decode(
+                _jupiter_plan(request)["unsigned_transaction_base64"], validate=True,
+            )).hexdigest(),
+        )
         event_types = [e["event_type"] for e in journal.events]
         for expected in ("gate_passed", "unsigned_dual_simulation_passed", "turnkey_signed",
                          "dual_simulation_passed", "broadcast_accepted",
                          "provider_finalized", "balances_reconciled"):
             self.assertIn(expected, event_types)
+
+    async def test_recovery_retires_planned_unsigned_reservation(self):
+        journal = _MemoryJournal()
+        request = _buy_request()
+        await journal.reserve(None, request)
+        row = journal.rows[request["execution_id"]]
+        with patch("collector.live_execution.load_execution", journal.load), \
+             patch("collector.live_execution.transition_execution", journal.transition), \
+             patch("collector.live_execution.append_execution_event", journal.append_event):
+            result = await recover_live_execution(
+                None, UUID(request["execution_id"]),
+                rpc_a=RPC_A, rpc_b=RPC_B,
+            )
+        self.assertEqual(result["status"], "failed_before_signing")
+        self.assertEqual(row["status"], "failed")
+        self.assertFalse(row["final_evidence"]["signature_persisted"])
+
+    async def test_recovery_seals_not_landed_only_after_dual_rpc_expiry_proof(self):
+        journal = _MemoryJournal()
+        request = _buy_request()
+        await journal.reserve(None, request)
+        row = journal.rows[request["execution_id"]]
+        row.update({
+            "status": "unknown", "signature": "signed-attempt-signature",
+            "last_valid_block_height": 500,
+            "recent_blockhash": "11111111111111111111111111111111",
+        })
+        proof_manifest = {
+            "slot": 700, "evidence_sha256": "b" * 64,
+            "not_landed_proof_sha256": "a" * 64,
+            "not_landed_proof": {
+                "last_valid_block_height": 500,
+                "recent_blockhash": "11111111111111111111111111111111",
+            },
+        }
+        with patch("collector.live_execution.load_execution", journal.load), \
+             patch("collector.live_execution.transition_execution", journal.transition), \
+             patch("collector.live_execution.append_execution_event", journal.append_event), \
+             patch("collector.live_execution.observe_signature_on_two_rpcs",
+                   new=AsyncMock(return_value={
+                       "rpc_a_observed": False, "rpc_b_observed": False,
+                   })), \
+             patch("collector.all_in_cost_model.confirm_and_persist_not_landed_attempt",
+                   new=AsyncMock(return_value=proof_manifest)) as persist:
+            result = await recover_live_execution(
+                None, UUID(request["execution_id"]),
+                rpc_a=RPC_A, rpc_b=RPC_B, session=object(),
+            )
+        self.assertEqual(result["status"], "confirmed_not_landed")
+        self.assertFalse(result["rebroadcasted"])
+        self.assertEqual(row["status"], "failed")
+        self.assertTrue(row["final_evidence"]["all_in_cost_complete"])
+        persist.assert_awaited_once()
+        self.assertEqual(persist.await_args.kwargs["last_valid_block_height"], 500)
+        self.assertEqual(persist.await_args.kwargs["recent_blockhash"],
+                         "11111111111111111111111111111111")
+        self.assertEqual(persist.await_args.kwargs["attempt_id"], request["execution_id"])
 
     async def test_unsigned_simulation_failure_blocks_before_turnkey_signing(self):
         journal = _MemoryJournal()

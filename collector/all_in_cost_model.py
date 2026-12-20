@@ -108,6 +108,14 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
         raise AttemptCostError("slot_invalid")
     if raw.get("provider_count") != 2 or raw.get("provider_agreement") is not True:
         raise AttemptCostError("attempt_dual_rpc_proof_missing")
+    if raw.get("last_valid_block_height") is not None:
+        if _amount(raw["last_valid_block_height"], "last_valid_block_height") <= 0:
+            raise AttemptCostError("last_valid_block_height_invalid")
+        recent = raw.get("recent_blockhash")
+        base58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        if (not isinstance(recent, str) or not 32 <= len(recent) <= 44
+                or any(char not in base58 for char in recent)):
+            raise AttemptCostError("attempt_recent_blockhash_binding_missing")
 
     if status in _LANDED:
         if raw.get("dual_rpc_reconciled") is not True:
@@ -167,6 +175,33 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
                 or proof.get("status_b") is not None):
             raise AttemptCostError("not_landed_proof_invalid")
         _timestamp(proof.get("checked_at"))
+        if (proof.get("genesis_hash") != "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+                or proof.get("commitment") != "finalized"
+                or proof.get("search_transaction_history") is not True):
+            raise AttemptCostError("not_landed_proof_mainnet_policy_invalid")
+        expiry = _amount(proof.get("last_valid_block_height"), "last_valid_block_height")
+        finalized_heights = (
+            _amount(proof.get("finalized_block_height_a"), "finalized_block_height_a"),
+            _amount(proof.get("finalized_block_height_b"), "finalized_block_height_b"),
+        )
+        finalized_slots = (
+            _amount(proof.get("finalized_slot_a"), "finalized_slot_a"),
+            _amount(proof.get("finalized_slot_b"), "finalized_slot_b"),
+        )
+        recent = proof.get("recent_blockhash")
+        base58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        if (proof.get("signature") != raw.get("signature")
+                or proof.get("recent_blockhash") != raw.get("recent_blockhash")
+                or (raw.get("last_valid_block_height") is not None
+                    and expiry != _amount(raw["last_valid_block_height"], "last_valid_block_height"))
+                or not isinstance(recent, str) or not 32 <= len(recent) <= 44
+                or any(char not in base58 for char in recent)
+                or expiry <= 0
+                or any(height <= expiry for height in finalized_heights)
+                or any(value <= 0 for value in finalized_slots)
+                or raw.get("observed_at") != proof.get("checked_at")
+                or slot != min(finalized_slots)):
+            raise AttemptCostError("not_landed_proof_expiry_or_binding_invalid")
         proof_digest = raw.get("not_landed_proof_sha256")
         if (not isinstance(proof_digest, str) or not _SHA256.fullmatch(proof_digest)
                 or proof_digest != _canonical_sha256(proof)):
@@ -330,14 +365,10 @@ def reconcile_closed_outcome(
 
 def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
                                 attempt_id: str, leg: str,
-                                wallet: str) -> dict:
-    """Adapt reconcile_dual_finalized_attempts output to a manifest row.
-
-    Binds trade/attempt/leg/wallet/signature, requires complete
-    dual-RPC evidence and a non-null observation time, seals with the
-    canonical digest and round-trips through validate_attempt_cost.
-    Incomplete evidence raises; it is never stored as zero cost.
-    """
+                                wallet: str,
+                                last_valid_block_height: int | None = None,
+                                recent_blockhash: str | None = None) -> dict:
+    """Adapt finalized or expiry-proven attempt evidence into a sealed row."""
     if not isinstance(reconciled, dict):
         raise AttemptCostError("reconciled_attempt_missing")
     if reconciled.get("attempt_cost_evidence_complete") is not True:
@@ -346,49 +377,176 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
         raise AttemptCostError("observed_at_missing")
     if not reconciled.get("signature"):
         raise AttemptCostError("attempt_signature_missing")
+    if leg not in {"buy", "sell"} or not isinstance(wallet, str) or not wallet.strip():
+        raise AttemptCostError("attempt_leg_or_wallet_invalid")
+    status = reconciled.get("status") or reconciled.get("attempt_status")
     manifest = {
         "trade_id": trade_id, "attempt_id": attempt_id,
         "leg": leg, "wallet": wallet,
         "signature": reconciled["signature"],
-        "status": reconciled.get("status") or reconciled.get("attempt_status"),
+        "status": status,
         "slot": reconciled.get("slot") or reconciled.get("finalized_slot"),
         "observed_at": reconciled["observed_at"],
         "provider_count": reconciled.get("provider_count"),
         "provider_agreement": reconciled.get("provider_agreement"),
         "dual_rpc_reconciled": reconciled.get("dual_rpc_reconciled"),
-        "attempt_cost_evidence_complete": True,
-        "meta_fee_lamports": reconciled.get("meta_fee_lamports"),
-        "meta_fee_source": reconciled.get("meta_fee_source"),
-        "priority_fee_lamports": reconciled.get("priority_fee_lamports"),
-        "priority_fee_source": reconciled.get("priority_fee_source"),
-        "jito_tip_paid_lamports": reconciled.get("jito_tip_paid_lamports"),
-        "jito_tip_evidence_complete": reconciled.get("jito_tip_evidence_complete"),
-        "jito_tip_source": reconciled.get("jito_tip_source"),
-        "rent_deposit_lamports": reconciled.get("rent_deposit_lamports"),
-        "rent_refund_lamports": reconciled.get("rent_refund_lamports"),
-        "rent_evidence_complete": reconciled.get("rent_evidence_complete"),
-        "rent_source": reconciled.get("rent_source"),
-        "transaction_error": reconciled.get("transaction_error"),
-        "prior_rent_balance_lamports": reconciled.get("prior_rent_balance_lamports", 0),
     }
+    bound_recent_blockhash = recent_blockhash or reconciled.get("recent_blockhash")
+    if bound_recent_blockhash is not None:
+        manifest["recent_blockhash"] = bound_recent_blockhash
+    bound_expiry = last_valid_block_height or reconciled.get("last_valid_block_height")
+    if bound_expiry is not None:
+        manifest["last_valid_block_height"] = bound_expiry
+    if status == "confirmed_not_landed":
+        manifest.update({
+            "meta_fee_lamports": 0, "priority_fee_lamports": 0,
+            "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+            "rent_refund_lamports": 0,
+            "not_landed_proof": reconciled.get("not_landed_proof"),
+            "not_landed_proof_sha256": reconciled.get("not_landed_proof_sha256"),
+        })
+    else:
+        manifest.update({
+            "attempt_cost_evidence_complete": True,
+            "meta_fee_lamports": reconciled.get("meta_fee_lamports"),
+            "meta_fee_source": reconciled.get("meta_fee_source"),
+            "priority_fee_lamports": reconciled.get("priority_fee_lamports"),
+            "priority_fee_source": reconciled.get("priority_fee_source"),
+            "jito_tip_paid_lamports": reconciled.get("jito_tip_paid_lamports"),
+            "jito_tip_evidence_complete": reconciled.get("jito_tip_evidence_complete"),
+            "jito_tip_source": reconciled.get("jito_tip_source"),
+            "rent_deposit_lamports": reconciled.get("rent_deposit_lamports"),
+            "rent_refund_lamports": reconciled.get("rent_refund_lamports"),
+            "rent_evidence_complete": reconciled.get("rent_evidence_complete"),
+            "rent_source": reconciled.get("rent_source"),
+            "transaction_error": reconciled.get("transaction_error"),
+            "prior_rent_balance_lamports": reconciled.get("prior_rent_balance_lamports", 0),
+        })
+        if last_valid_block_height is not None:
+            manifest["last_valid_block_height"] = _amount(
+                last_valid_block_height, "last_valid_block_height")
+            if manifest["last_valid_block_height"] <= 0:
+                raise AttemptCostError("last_valid_block_height_invalid")
     manifest["evidence_sha256"] = _canonical_sha256(manifest)
     validate_attempt_cost(manifest)
     return manifest
 
 
+async def confirm_and_persist_not_landed_attempt(
+    conn, *, session, rpc_a, rpc_b, signature: str,
+    last_valid_block_height: int, recent_blockhash: str,
+    trade_id: str, attempt_id: str, leg: str, wallet: str,
+) -> dict:
+    """Persist zero cost only after dual-RPC finalized expiry proof.
+
+    If an earlier recovery already persisted the proof, reuse that immutable
+    observation instead of generating a new timestamp/digest on every retry.
+    """
+    existing = await conn.fetchrow(
+        """SELECT manifest,evidence_sha256 FROM paper_attempt_costs
+           WHERE trade_id=$1 AND attempt_id=$2""",
+        trade_id, attempt_id,
+    )
+    if existing is not None:
+        stored = existing["manifest"]
+        if isinstance(stored, str):
+            stored = json.loads(stored)
+        stored_parsed = validate_attempt_cost(stored)
+        if (stored_parsed.trade_id != trade_id or stored_parsed.attempt_id != attempt_id):
+            raise AttemptCostError("attempt_cost_idempotency_conflict")
+        if existing["evidence_sha256"] != stored_parsed.evidence_sha256:
+            raise AttemptCostError("attempt_cost_stored_digest_mismatch")
+        proof = stored.get("not_landed_proof") or {}
+        if (stored.get("status") != "confirmed_not_landed"
+                or stored.get("signature") != signature
+                or stored.get("leg") != leg or stored.get("wallet") != wallet
+                or proof.get("last_valid_block_height") != last_valid_block_height
+                or proof.get("recent_blockhash") != recent_blockhash):
+            raise AttemptCostError("attempt_cost_idempotency_conflict")
+        return stored
+    from .live_rpc import confirm_not_landed_on_two_rpcs
+    reconciled = await confirm_not_landed_on_two_rpcs(
+        session, rpc_a, rpc_b, signature,
+        last_valid_block_height=last_valid_block_height,
+        recent_blockhash=recent_blockhash,
+    )
+    manifest = attempt_cost_from_reconcile(
+        reconciled, trade_id=trade_id, attempt_id=attempt_id,
+        leg=leg, wallet=wallet, last_valid_block_height=last_valid_block_height,
+        recent_blockhash=recent_blockhash,
+    )
+    await persist_attempt_cost(conn, manifest)
+    return manifest
+
+
 async def persist_attempt_cost(conn, manifest: dict) -> None:
-    """Persist one validated attempt manifest; immutable once stored."""
+    """Persist one validated attempt manifest; restart retries retain evidence.
+
+    For landed transactions, observed_at is only the collector's observation
+    time. If recovery repeats the same finalized transaction, all
+    transaction-bound fields must match and the first immutable timestamp and
+    digest are retained. A not-landed proof includes checked_at inside its
+    proof digest and therefore must match exactly.
+    """
     parsed = validate_attempt_cost(manifest)
-    await conn.execute(
-        """INSERT INTO paper_attempt_costs
-             (trade_id,attempt_id,status,manifest,evidence_sha256,
-              realized_cost_lamports,signature,leg)
-           VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8)
-           ON CONFLICT(trade_id,attempt_id) DO NOTHING""",
-        parsed.trade_id, parsed.attempt_id, parsed.status,
-        json.dumps(manifest, sort_keys=True), parsed.evidence_sha256,
-        parsed.total_network_fee_lamports + parsed.jito_tip_paid_lamports,
-        manifest.get("signature"), manifest.get("leg"))
+
+    def same_transaction_evidence(left: dict, right: dict) -> bool:
+        left_core = {k: v for k, v in left.items()
+                     if k not in {"observed_at", "evidence_sha256"}}
+        right_core = {k: v for k, v in right.items()
+                      if k not in {"observed_at", "evidence_sha256"}}
+        return left_core == right_core
+
+    stored = await conn.fetchrow(
+        """SELECT status,manifest,evidence_sha256,signature,leg
+           FROM paper_attempt_costs WHERE trade_id=$1 AND attempt_id=$2""",
+        parsed.trade_id, parsed.attempt_id,
+    )
+    if stored is None:
+        await conn.execute(
+            """INSERT INTO paper_attempt_costs
+                 (trade_id,attempt_id,status,manifest,evidence_sha256,
+                  realized_cost_lamports,signature,leg)
+               VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8)
+               ON CONFLICT(trade_id,attempt_id) DO NOTHING""",
+            parsed.trade_id, parsed.attempt_id, parsed.status,
+            json.dumps(manifest, sort_keys=True), parsed.evidence_sha256,
+            parsed.total_network_fee_lamports + parsed.jito_tip_paid_lamports,
+            manifest.get("signature"), manifest.get("leg"),
+        )
+        stored = await conn.fetchrow(
+            """SELECT status,manifest,evidence_sha256,signature,leg
+               FROM paper_attempt_costs WHERE trade_id=$1 AND attempt_id=$2""",
+            parsed.trade_id, parsed.attempt_id,
+        )
+    if stored is None:
+        raise AttemptCostError("attempt_cost_persist_missing")
+    stored_manifest = stored["manifest"]
+    if isinstance(stored_manifest, str):
+        stored_manifest = json.loads(stored_manifest)
+    stored_parsed = validate_attempt_cost(stored_manifest)
+    if (stored_parsed.trade_id != parsed.trade_id
+            or stored_parsed.attempt_id != parsed.attempt_id):
+        raise AttemptCostError("attempt_cost_idempotency_conflict")
+    if stored_parsed.evidence_sha256 != stored["evidence_sha256"]:
+        raise AttemptCostError("attempt_cost_stored_digest_mismatch")
+    exact_match = (
+        stored["status"] == parsed.status
+        and stored["signature"] == manifest.get("signature")
+        and stored["leg"] == manifest.get("leg")
+        and stored_manifest == manifest
+        and stored["evidence_sha256"] == parsed.evidence_sha256
+    )
+    retry_match = (
+        parsed.status in _LANDED
+        and stored["status"] == parsed.status
+        and stored["signature"] == manifest.get("signature")
+        and stored["leg"] == manifest.get("leg")
+        and isinstance(stored_manifest, dict)
+        and same_transaction_evidence(stored_manifest, manifest)
+    )
+    if not exact_match and not retry_match:
+        raise AttemptCostError("attempt_cost_idempotency_conflict")
 
 
 def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
@@ -402,8 +560,10 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
     success_cost is meta fee + tip on confirmed successes and
     failed_cost is meta fee on landed failures (not-landed = 0).
     Sealing requires the attempt set to be exactly the expected set
-    (completeness proof) and rent resolved: still-locked rent must be
-    declared as proven rent_loss, never silently deducted or ignored.
+    (completeness proof). Refundable rent still locked is reported separately
+    as a cash requirement; it is not realized loss and is never deducted.
+    Non-zero rent_loss is rejected until an explicit irreversible-loss proof
+    contract is added.
     """
     attempts = list(attempt_manifest)
     totals = aggregate_trade_attempt_costs(attempts)
@@ -417,8 +577,11 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
     if len(set(signatures)) != len(signatures) or None in signatures:
         raise AttemptCostError("sealed_manifest_duplicate_signature")
     total = totals[0]
-    if rent_loss_lamports != total.rent_still_locked_lamports:
-        raise AttemptCostError("sealed_manifest_rent_unresolved")
+    if isinstance(rent_loss_lamports, bool) or not isinstance(rent_loss_lamports, int) or rent_loss_lamports != 0:
+        # Locked ATA rent is a cash requirement, not an economic loss. Until
+        # an explicit irreversible-loss proof exists, it must never be
+        # deducted from realized net PnL.
+        raise AttemptCostError("sealed_manifest_rent_loss_requires_explicit_proof")
     if entry_notional_lamports <= 0:
         raise AttemptCostError("sealed_manifest_notional_invalid")
     net = (gross_pnl_lamports - total.success_cost_lamports
@@ -432,8 +595,15 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
         "gross_lamports": gross_pnl_lamports,
         "success_cost_lamports": total.success_cost_lamports,
         "failed_cost_lamports": total.failed_cost_lamports,
+        "base_fee_lamports": total.base_fee_lamports,
+        "priority_fee_lamports": total.priority_fee_lamports,
+        "network_fee_lamports": total.total_network_fee_lamports,
+        "jito_tip_paid_lamports": total.jito_tip_paid_lamports,
+        "realized_attempt_cost_lamports": total.realized_attempt_cost_lamports,
+        "all_in_attempt_cash_requirement_lamports": total.all_in_cash_cost_lamports,
         "rent_deposit_lamports": total.rent_deposit_lamports,
         "rent_refund_lamports": total.rent_refund_lamports,
+        "rent_still_locked_lamports": total.rent_still_locked_lamports,
         "rent_loss_lamports": rent_loss_lamports,
         "net_lamports": net,
         "entry_notional_lamports": entry_notional_lamports,
@@ -442,4 +612,166 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
             a["evidence_sha256"] for a in attempts),
     }
     sealed["manifest_digest"] = _canonical_sha256(sealed)
+    return sealed
+
+
+async def seal_live_closed_trade_outcome(
+    conn, *, buy_execution_id: str, sell_execution_id: str,
+) -> dict | None:
+    """Serialize closeout against new SELL reservations, then seal atomically."""
+    async with conn.transaction():
+        parent = await conn.fetchrow(
+            "SELECT execution_id FROM live_executions WHERE execution_id=$1 FOR UPDATE",
+            buy_execution_id,
+        )
+        if parent is None:
+            return None
+        return await _seal_live_closed_trade_outcome_locked(
+            conn, buy_execution_id=buy_execution_id,
+            sell_execution_id=sell_execution_id,
+        )
+
+
+async def _seal_live_closed_trade_outcome_locked(
+    conn, *, buy_execution_id: str, sell_execution_id: str,
+) -> dict | None:
+    """Seal one fully reconciled LIVE BUY→SELL round trip.
+
+    Returns None while any signed attempt is unresolved or any cost manifest
+    is missing. Refundable rent remains visible as a cash requirement, not a
+    realized loss. It never substitutes zero for missing attempts or evidence.
+    The result is immutable and is not inserted into PAPER learner tables.
+    """
+    rows = await conn.fetch(
+        """SELECT execution_id,account_id,leg,status,signature,closes_execution_id,
+                  input_amount_raw,last_valid_block_height,recent_blockhash,final_evidence
+           FROM live_executions
+           WHERE execution_id=$1 OR closes_execution_id=$1
+           ORDER BY created_at FOR UPDATE""",
+        buy_execution_id,
+    )
+    executions = [dict(row) for row in rows]
+    buy = next((row for row in executions
+                if str(row["execution_id"]) == str(buy_execution_id)), None)
+    sell = next((row for row in executions
+                 if str(row["execution_id"]) == str(sell_execution_id)), None)
+    reconciled_sells = [
+        row for row in executions
+        if row["leg"] == "sell" and row["status"] == "reconciled"
+    ]
+    if (buy is None or sell is None or buy["leg"] != "buy" or sell["leg"] != "sell"
+            or str(sell.get("closes_execution_id")) != str(buy_execution_id)
+            or buy["status"] != "reconciled" or sell["status"] != "reconciled"
+            or len(reconciled_sells) != 1
+            or str(reconciled_sells[0]["execution_id"]) != str(sell_execution_id)
+            or str(buy["account_id"]) != str(sell["account_id"])):
+        return None
+    signed = [row for row in executions if row.get("signature")]
+    if not signed or any(row["status"] not in {"reconciled", "failed"} for row in signed):
+        return None
+    for row in signed:
+        evidence = row.get("final_evidence") or {}
+        if isinstance(evidence, str):
+            evidence = json.loads(evidence)
+        if evidence.get("all_in_cost_complete") is not True:
+            return None
+        if row["status"] == "failed" and evidence.get("attempt_status") not in {
+            "confirmed_failure", "confirmed_not_landed",
+        }:
+            return None
+    manifests = await conn.fetch(
+        """SELECT attempt_id,manifest FROM paper_attempt_costs
+           WHERE trade_id=$1 ORDER BY attempt_id""",
+        str(buy_execution_id),
+    )
+    attempt_rows = []
+    for row in manifests:
+        manifest = row["manifest"]
+        if isinstance(manifest, str):
+            manifest = json.loads(manifest)
+        attempt_rows.append(manifest)
+    expected_ids = {str(row["execution_id"]) for row in signed}
+    actual_ids = {str(row.get("attempt_id")) for row in attempt_rows}
+    if not expected_ids or actual_ids != expected_ids:
+        return None
+    manifest_by_id = {str(row["attempt_id"]): row for row in attempt_rows}
+    for execution in signed:
+        manifest = manifest_by_id.get(str(execution["execution_id"]))
+        if (manifest is None
+                or manifest.get("signature") != execution.get("signature")
+                or manifest.get("recent_blockhash") != execution.get("recent_blockhash")
+                or manifest.get("last_valid_block_height") != execution.get("last_valid_block_height")):
+            return None
+    totals = aggregate_trade_attempt_costs(attempt_rows)
+    if len(totals) != 1:
+        return None
+    buy_evidence, sell_evidence = buy["final_evidence"], sell["final_evidence"]
+    if isinstance(buy_evidence, str):
+        buy_evidence = json.loads(buy_evidence)
+    if isinstance(sell_evidence, str):
+        sell_evidence = json.loads(sell_evidence)
+    try:
+        gross = int(sell_evidence["actual_output_amount_raw"]) - int(
+            buy_evidence["input_amount_raw"])
+        entry_notional = int(buy["input_amount_raw"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if entry_notional <= 0:
+        return None
+    sealed = seal_trade_cost_manifest(
+        trade_id=str(buy_execution_id), gross_pnl_lamports=gross,
+        attempt_manifest=attempt_rows, expected_attempt_ids=expected_ids,
+        rent_loss_lamports=0, entry_notional_lamports=entry_notional,
+    )
+    await conn.execute(
+        """INSERT INTO trade_cost_manifests
+             (trade_id,account_id,manifest_digest,manifest,attempt_count,
+              gross_lamports,success_cost_lamports,failed_cost_lamports,
+              rent_loss_lamports,net_lamports,entry_notional_lamports)
+           VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,0,$9,$10)
+           ON CONFLICT(trade_id) DO NOTHING""",
+        str(buy_execution_id), buy["account_id"], sealed["manifest_digest"],
+        json.dumps(sealed, sort_keys=True), sealed["attempt_count"],
+        sealed["gross_lamports"], sealed["success_cost_lamports"],
+        sealed["failed_cost_lamports"], sealed["net_lamports"], entry_notional,
+    )
+    stored = await conn.fetchrow(
+        """SELECT manifest_digest,manifest FROM trade_cost_manifests
+           WHERE trade_id=$1""",
+        str(buy_execution_id),
+    )
+    if stored is None:
+        raise AttemptCostError("live_trade_cost_manifest_persist_missing")
+    stored_manifest = stored["manifest"]
+    if isinstance(stored_manifest, str):
+        stored_manifest = json.loads(stored_manifest)
+    if (stored["manifest_digest"] != sealed["manifest_digest"]
+            or stored_manifest != sealed):
+        raise AttemptCostError("live_trade_cost_manifest_idempotency_conflict")
+    await conn.execute(
+        """INSERT INTO live_closed_trade_outcomes
+             (trade_id,account_id,buy_execution_id,sell_execution_id,
+              manifest_digest,gross_lamports,net_lamports,
+              entry_notional_lamports,net_return_fraction,rent_still_locked_lamports)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+           ON CONFLICT(trade_id) DO NOTHING""",
+        str(buy_execution_id), buy["account_id"], buy_execution_id,
+        sell_execution_id, sealed["manifest_digest"], sealed["gross_lamports"],
+        sealed["net_lamports"], entry_notional, sealed["net_return_fraction"],
+        totals[0].rent_still_locked_lamports,
+    )
+    outcome = await conn.fetchrow(
+        """SELECT manifest_digest,gross_lamports,net_lamports,
+                  entry_notional_lamports,sell_execution_id,rent_still_locked_lamports
+           FROM live_closed_trade_outcomes WHERE trade_id=$1""",
+        str(buy_execution_id),
+    )
+    if (outcome is None
+            or outcome["manifest_digest"] != sealed["manifest_digest"]
+            or int(outcome["gross_lamports"]) != sealed["gross_lamports"]
+            or int(outcome["net_lamports"]) != sealed["net_lamports"]
+            or int(outcome["entry_notional_lamports"]) != entry_notional
+            or str(outcome["sell_execution_id"]) != str(sell_execution_id)
+            or int(outcome["rent_still_locked_lamports"]) != totals[0].rent_still_locked_lamports):
+        raise AttemptCostError("live_closed_trade_outcome_idempotency_conflict")
     return sealed

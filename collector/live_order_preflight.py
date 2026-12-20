@@ -14,7 +14,7 @@ import os
 import re
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import aiohttp
 from solders.pubkey import Pubkey
@@ -375,7 +375,8 @@ async def _get_block_height(
 
 
 async def check_dual_rpc_blockhash_expiry(
-    session: aiohttp.ClientSession, last_valid_block_height: int,
+    session: aiohttp.ClientSession, last_valid_block_height: int, *,
+    rpc_a=None, rpc_b=None,
 ) -> dict:
     """Fail closed unless two independent RPCs agree the order blockhash is fresh.
 
@@ -393,14 +394,27 @@ async def check_dual_rpc_blockhash_expiry(
     if min_remaining < 1 or min_remaining > 32:
         raise LiveOrderPreflightError("block_height_safety_margin_invalid")
 
+    if (rpc_a is None) != (rpc_b is None):
+        raise LiveOrderPreflightError("two_independent_solana_rpc_providers_required")
     configs = []
-    for suffix in ("A", "B"):
-        url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
-        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
-        if not url.startswith("https://"):
-            raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
-        configs.append((url, bearer))
-    if configs[0][0] == configs[1][0]:
+    if rpc_a is not None:
+        for endpoint in (rpc_a, rpc_b):
+            url = getattr(endpoint, "url", "")
+            bearer = getattr(endpoint, "bearer", "")
+            if not isinstance(url, str) or not url.startswith("https://"):
+                raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
+            if not isinstance(bearer, str):
+                raise LiveOrderPreflightError("solana_rpc_bearer_invalid")
+            configs.append((url.strip(), bearer.strip()))
+    else:
+        for suffix in ("A", "B"):
+            url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+            bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip()
+            if not url.startswith("https://"):
+                raise LiveOrderPreflightError("two_https_solana_rpc_providers_required")
+            configs.append((url, bearer))
+    hosts = [urlparse(config[0]).hostname for config in configs]
+    if not hosts[0] or not hosts[1] or hosts[0] == hosts[1]:
         raise LiveOrderPreflightError("independent_solana_rpc_providers_required")
 
     height_a, height_b = await asyncio.gather(

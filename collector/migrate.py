@@ -110,6 +110,10 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("pump_quote_poll_state", "claim_expires_at"),
     ("pump_quote_poll_state", "last_attempt_source"),
     ("wallet_graph_evidence", "program_id"),
+    # Durable LIVE attempt expiry and immutable closed round-trip outcomes.
+    ("live_executions", "last_valid_block_height"),
+    ("live_executions", "recent_blockhash"),
+    ("live_closed_trade_outcomes", "rent_still_locked_lamports"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"

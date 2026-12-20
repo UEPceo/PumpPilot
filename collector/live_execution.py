@@ -28,6 +28,7 @@ import aiohttp
 from .live_execution_journal import (
     LiveExecutionJournalConflict,
     append_execution_event,
+    bind_execution_expiry,
     count_live_open_positions,
     live_daily_realized_pnl_lamports,
     load_execution,
@@ -120,6 +121,16 @@ def _sha(value: str) -> str:
     return hashlib.sha256(base64.b64decode(value, validate=True)).hexdigest()
 
 
+def _recent_blockhash_from_transaction(transaction_b64: str) -> str:
+    from solders.transaction import VersionedTransaction
+    try:
+        raw = base64.b64decode(transaction_b64, validate=True)
+        tx = VersionedTransaction.from_bytes(raw)
+        return str(tx.message.recent_blockhash)
+    except Exception:
+        raise LiveExecutionError("live_transaction_blockhash_unreadable") from None
+
+
 def _require_live_broadcast_approval(confirm: bool) -> None:
     if confirm is not True:
         raise LiveExecutionError("live_explicit_confirmation_required")
@@ -127,7 +138,9 @@ def _require_live_broadcast_approval(confirm: bool) -> None:
         raise LiveExecutionError("live_broadcast_not_approved")
 
 
-async def _persist_attempt_cost(conn, attempt, *, execution_id, leg, wallet) -> bool:
+async def _persist_attempt_cost(conn, attempt, *, execution_id, trade_id=None, leg, wallet,
+                                last_valid_block_height=None,
+                                recent_blockhash=None) -> bool:
     """Adapt + persist the attempt-cost manifest; True iff complete.
 
     Incomplete evidence stays all_in_cost_complete=False and nothing
@@ -138,12 +151,36 @@ async def _persist_attempt_cost(conn, attempt, *, execution_id, leg, wallet) -> 
     )
     try:
         manifest = attempt_cost_from_reconcile(
-            attempt, trade_id=str(execution_id), attempt_id=str(execution_id),
-            leg=leg or "unknown", wallet=wallet)
+            attempt, trade_id=str(trade_id or execution_id), attempt_id=str(execution_id),
+            leg=leg or "unknown", wallet=wallet,
+            last_valid_block_height=last_valid_block_height,
+            recent_blockhash=recent_blockhash)
     except AttemptCostError:
         return False
     await persist_attempt_cost(conn, manifest)
     return True
+
+
+async def _try_seal_live_trade(conn, *, buy_execution_id, sell_execution_id) -> dict[str, Any]:
+    """Seal after execution reconciliation without rewriting its terminal status."""
+    from .all_in_cost_model import seal_live_closed_trade_outcome
+    try:
+        sealed = await seal_live_closed_trade_outcome(
+            conn, buy_execution_id=str(buy_execution_id),
+            sell_execution_id=str(sell_execution_id),
+        )
+        return {
+            "closed_trade_outcome_sealed": sealed is not None,
+            "closed_trade_manifest_digest": sealed.get("manifest_digest") if sealed else None,
+            "closed_trade_outcome_pending": sealed is None,
+        }
+    except Exception as exc:
+        return {
+            "closed_trade_outcome_sealed": False,
+            "closed_trade_manifest_digest": None,
+            "closed_trade_outcome_pending": True,
+            "closed_trade_outcome_error": _failure(exc),
+        }
 
 
 async def _broadcast_live(session, rpc_a, rpc_b, signed_b64, signature, *,
@@ -225,6 +262,7 @@ async def build_unsigned_live_jupiter_plan(
         "jupiter_min_out_amount": str(order["min_out_amount"]),
         "jupiter_price_impact": order["price_impact"],
         "last_valid_block_height": order["last_valid_block_height"],
+        "recent_blockhash": _recent_blockhash_from_transaction(order["transaction"]),
         "lookup_table_evidence": order["lookup_table_evidence"],
         "transaction_integrity": order["transaction_integrity"],
     }
@@ -232,7 +270,8 @@ async def build_unsigned_live_jupiter_plan(
 
 def build_unsigned_live_pump_plan(*, request: dict[str, Any], accounts: dict[str, str],
                                   account_evidence: dict[str, Any], venue: str, leg: str,
-                                  recent_blockhash: str) -> dict[str, Any]:
+                                  recent_blockhash: str,
+                                  last_valid_block_height: int) -> dict[str, Any]:
     """Compile one exact unsigned Pump/PumpSwap transaction; never signs or simulates."""
     from .pump_instruction_builder import build_unsigned_swap_transaction
     if not isinstance(request, dict) or request.get("cluster") != "mainnet-beta":
@@ -281,6 +320,8 @@ def build_unsigned_live_pump_plan(*, request: dict[str, Any], accounts: dict[str
         "amount_raw": str(amount_raw), "limit_amount_raw": str(limit_amount_raw),
         "input_mint": request["input_mint"], "output_mint": request["output_mint"],
         "input_amount_raw": str(input_amount), "minimum_output_raw": str(minimum_output),
+        "last_valid_block_height": last_valid_block_height,
+        "recent_blockhash": recent_blockhash,
         "base_token_program": accounts["base_token_program"],
         "quote_token_program": accounts["quote_token_program"],
         "pool_base_vault": accounts.get("pool_base_token_account"),
@@ -589,8 +630,17 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
                 "paper_fill_created", "unsigned_transaction_base64", "wallet", "mint",
                 "quote_mint", "curve_or_pool", "venue", "leg",
                 "input_mint", "output_mint", "input_amount_raw", "minimum_output_raw"}
+    required.update({"last_valid_block_height", "recent_blockhash"})
     if not isinstance(plan, dict) or not required.issubset(plan):
         raise LiveExecutionError("live_unsigned_plan_incomplete")
+    expiry = plan.get("last_valid_block_height")
+    if (isinstance(expiry, bool) or not isinstance(expiry, int) or expiry <= 0):
+        raise LiveExecutionError("live_last_valid_block_height_invalid")
+    if (not isinstance(plan.get("recent_blockhash"), str)
+            or not plan["recent_blockhash"]
+            or _recent_blockhash_from_transaction(plan["unsigned_transaction_base64"])
+               != plan["recent_blockhash"]):
+        raise LiveExecutionError("live_plan_blockhash_expiry_binding_invalid")
     if (plan["cluster"] != "mainnet-beta" or plan["status"] != "unsigned_live_plan"
             or plan["signed"] is not False or plan["simulated"] is not False
             or plan["broadcast"] is not False or plan["execution_ready"] is not False
@@ -628,7 +678,7 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
             raise LiveExecutionError("live_jupiter_output_amount_invalid")
     else:
         for field in ("amount_raw", "limit_amount_raw", "base_token_program",
-                      "quote_token_program", "account_evidence"):
+                      "quote_token_program", "account_evidence", "last_valid_block_height"):
             if field not in plan:
                 raise LiveExecutionError("live_pump_plan_incomplete")
         if leg == "buy":
@@ -713,22 +763,28 @@ async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> No
         raise LiveExecutionError("live_buy_already_closed")
 
 
-async def _sign_live_plan(session, *, unsigned_plan: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
+async def _sign_live_plan(
+    session, *, unsigned_plan: dict[str, Any], request: dict[str, Any],
+    rpc_a=None, rpc_b=None,
+) -> dict[str, Any]:
     """Sign the exact validated plan with Turnkey Mainnet.
 
-    Jupiter plans re-resolve lookup tables and re-check blockhash expiry
-    immediately before signing; the plan-time evidence is never trusted
-    across the sign boundary.
+    Every plan re-checks blockhash expiry against the exact runner RPC pair
+    immediately before signing. Jupiter plans additionally re-resolve lookup
+    tables; plan-time freshness evidence is never trusted across the sign boundary.
     """
     venue = unsigned_plan["venue"]
     if venue == "jupiter":
-        await check_dual_rpc_blockhash_expiry(session, unsigned_plan["last_valid_block_height"])
         from solders.transaction import VersionedTransaction
         raw = base64.b64decode(unsigned_plan["unsigned_transaction_base64"], validate=True)
         tx = VersionedTransaction.from_bytes(raw)
         from .live_jupiter_alt_resolver import resolve_jupiter_lookup_tables
         resolved, _ = await resolve_jupiter_lookup_tables(
             session, getattr(tx.message, "address_table_lookups", ()),
+        )
+        await check_dual_rpc_blockhash_expiry(
+            session, unsigned_plan["last_valid_block_height"],
+            rpc_a=rpc_a, rpc_b=rpc_b,
         )
         from .turnkey_signer import sign_mainnet_jupiter_transaction
         return await sign_mainnet_jupiter_transaction(
@@ -737,6 +793,10 @@ async def _sign_live_plan(session, *, unsigned_plan: dict[str, Any], request: di
             expected_public_key=unsigned_plan["wallet"],
             resolved_lookup_tables=resolved,
         )
+    await check_dual_rpc_blockhash_expiry(
+        session, unsigned_plan["last_valid_block_height"],
+        rpc_a=rpc_a, rpc_b=rpc_b,
+    )
     from .turnkey_signer import sign_mainnet_pump_transaction
     return await sign_mainnet_pump_transaction(
         unsigned_plan["unsigned_transaction_base64"],
@@ -776,9 +836,19 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     stored = await load_execution(conn, eid)
     if stored is None:
         raise RuntimeError("live_execution_journal_record_missing")
-    signature = None
+    signature = stored.get("signature")
     attempt = None
+    expiry_bound = False
     try:
+        # Bind the original blockhash expiry durably before any signing request.
+        # This value is immutable and is the only expiry allowed in later
+        # dual-RPC confirmed-not-landed recovery.
+        unsigned_hash = _sha(unsigned_plan["unsigned_transaction_base64"])
+        await bind_execution_expiry(
+            conn, eid, unsigned_plan["last_valid_block_height"],
+            unsigned_plan["recent_blockhash"], unsigned_hash,
+        )
+        expiry_bound = True
         # Gate 1 (signing) + dynamic limits, before anything is signed.
         amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
         state = await _gate_or_deny(
@@ -843,7 +913,11 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             raise RuntimeError("live_resumed_signature_conflict")
         await append_execution_event(
             conn, eid, "turnkey_signed", "turnkey",
-            {"cluster": "mainnet-beta", "signed_hash": signed_hash, "broadcasted": False},
+            {"cluster": "mainnet-beta", "signed_hash": signed_hash,
+             "unsigned_transaction_sha256": unsigned_hash,
+             "recent_blockhash": unsigned_plan["recent_blockhash"],
+             "broadcasted": False,
+             "last_valid_block_height": unsigned_plan["last_valid_block_height"]},
             signature=signature,
         )
         simulation = await simulate_signed_on_two_rpcs(session, rpc_a, rpc_b, signed_b64)
@@ -912,8 +986,11 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         )
         if attempt["attempt_status"] == "confirmed_failure":
             cost_complete = await _persist_attempt_cost(
-                conn, attempt, execution_id=eid, leg=unsigned_plan["leg"],
-                wallet=unsigned_plan["wallet"])
+                conn, attempt, execution_id=eid,
+                trade_id=request.get("closes_execution_id") or eid,
+                leg=unsigned_plan["leg"], wallet=unsigned_plan["wallet"],
+                last_valid_block_height=unsigned_plan["last_valid_block_height"],
+                recent_blockhash=unsigned_plan["recent_blockhash"])
             failure_evidence = {
                 **attempt, "venue": unsigned_plan["venue"], "leg": unsigned_plan["leg"],
                 "all_in_cost_complete": cost_complete,
@@ -946,8 +1023,11 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 "live_enabled": False,
             }
         cost_complete = await _persist_attempt_cost(
-            conn, attempt, execution_id=eid, leg=unsigned_plan["leg"],
-            wallet=unsigned_plan["wallet"])
+            conn, attempt, execution_id=eid,
+            trade_id=request.get("closes_execution_id") or eid,
+            leg=unsigned_plan["leg"], wallet=unsigned_plan["wallet"],
+            last_valid_block_height=unsigned_plan["last_valid_block_height"],
+            recent_blockhash=unsigned_plan["recent_blockhash"])
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
             input_mint=unsigned_plan["input_mint"], output_mint=unsigned_plan["output_mint"],
@@ -981,21 +1061,73 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             signature=signature, slot=reconciled["finalized_slot"],
         )
         await transition_execution(conn, eid, "finalized", "reconciled", final_evidence=evidence)
+        closeout = (
+            await _try_seal_live_trade(
+                conn, buy_execution_id=str(request["closes_execution_id"]),
+                sell_execution_id=str(eid),
+            )
+            if request["leg"] == "sell" and request.get("closes_execution_id")
+            else {"closed_trade_outcome_sealed": False,
+                  "closed_trade_manifest_digest": None,
+                  "closed_trade_outcome_pending": False}
+        )
         return {"status": "reconciled", "execution_id": str(eid), "signature": signature,
-                "broadcasted": True, **reconciled, "paper_fill_created": False, "live_enabled": False}
+                "broadcasted": True, **reconciled, **closeout,
+                "paper_fill_created": False, "live_enabled": False}
     except Exception as exc:
         code = _failure(exc)
         if phase in {"planned", "signed", "simulated"}:
+            # Once a signature exists, keep the attempt recoverable until
+            # dual-RPC expiry proof or finalized metadata resolves it. A
+            # signer response is not proof that the transaction was never
+            # submitted (for example, a process may have crashed at a boundary).
+            next_status = "unknown" if signature is not None else "failed"
             try:
-                await transition_execution(conn, eid, phase, "failed", failure_code=code)
+                await transition_execution(
+                    conn, eid, phase, next_status,
+                    signature=signature,
+                    unsigned_hash=(
+                        _sha(unsigned_plan["unsigned_transaction_base64"])
+                        if expiry_bound else stored.get("unsigned_transaction_sha256")
+                    ),
+                    signed_hash=(
+                        _sha(signed_b64)
+                        if expiry_bound and signature is not None and "signed_b64" in locals()
+                        else stored.get("signed_transaction_sha256")
+                    ),
+                    failure_code=code,
+                    final_evidence=({
+                        "signature_persisted": True,
+                        "last_valid_block_height": (
+                            unsigned_plan["last_valid_block_height"]
+                            if expiry_bound else stored.get("last_valid_block_height")
+                        ),
+                        "recent_blockhash": (
+                            unsigned_plan["recent_blockhash"]
+                            if expiry_bound else stored.get("recent_blockhash")
+                        ),
+                        "unsigned_transaction_sha256": (
+                            unsigned_hash if expiry_bound
+                            else stored.get("unsigned_transaction_sha256")
+                        ),
+                        "broadcast_receipt_observed": False,
+                    } if signature is not None else None),
+                )
                 await append_execution_event(
                     conn, eid, "execution_failed", "runner",
-                    {"failure_code": code, "broadcasted": False},
+                    {"failure_code": code, "broadcasted": False,
+                     "signature_persisted": signature is not None,
+                     "recovery_required": signature is not None},
+                    signature=signature,
                 )
             except Exception:
                 pass
-            return {"status": "failed_before_broadcast", "execution_id": str(eid),
-                    "failure_code": code, "broadcasted": False}
+            return {
+                "status": "unknown_requires_recovery" if signature is not None else "failed_before_broadcast",
+                "execution_id": str(eid), "signature": signature,
+                "failure_code": code, "broadcasted": False,
+                "recovery_required": signature is not None,
+            }
         if phase in {"broadcast", "finalized"}:
             try:
                 stored = await load_execution(conn, eid)
@@ -1029,8 +1161,9 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     """Resume an interrupted LIVE execution from the stored journal phase.
 
     Never rebroadcasts: if the signature was never observed, the execution is
-    left alone for manual recovery. Only broadcast/finalized/unknown runs with
-    an observed signature are driven to finalized + reconciled.
+    left unmodified until finalized metadata or dual-RPC expiry proof resolves
+    it. Signed/simulated rows are also checked because a process may have
+    stopped between persisting the signature and recording broadcast.
     """
     if rpc_a is None or rpc_b is None:
         rpc_a, rpc_b = resolve_mainnet_rpc_endpoints()
@@ -1040,9 +1173,42 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     status = execution["status"]
     signature = execution.get("signature")
     if status == "reconciled":
+        closeout = (
+            await _try_seal_live_trade(
+                conn, buy_execution_id=execution["closes_execution_id"],
+                sell_execution_id=str(execution_id),
+            )
+            if execution.get("leg") == "sell" and execution.get("closes_execution_id")
+            else {"closed_trade_outcome_sealed": False,
+                  "closed_trade_manifest_digest": None,
+                  "closed_trade_outcome_pending": False}
+        )
         return {"status": "reconciled", "execution_id": str(execution_id),
-                "signature": signature, "recovered": True, "rebroadcasted": False}
-    if not signature or status in {"planned", "signed", "simulated", "failed"}:
+                "signature": signature, "recovered": True, "rebroadcasted": False,
+                **closeout}
+    if status == "planned" and not signature:
+        # A planned row without a persisted signature cannot have been
+        # broadcast by this runner. Retire it so it cannot reserve the
+        # one-active-SELL slot forever after a process crash.
+        await transition_execution(
+            conn, execution_id, "planned", "failed",
+            failure_code="live_attempt_abandoned_before_signing",
+            final_evidence={
+                "signature_persisted": False,
+                "broadcast_receipt_observed": False,
+                "network_submission_possible": False,
+            },
+        )
+        await append_execution_event(
+            conn, execution_id, "execution_failed", "recovery",
+            {"failure_code": "live_attempt_abandoned_before_signing",
+             "broadcasted": False, "signature_persisted": False},
+        )
+        return {
+            "status": "failed_before_signing", "execution_id": str(execution_id),
+            "signature": None, "rebroadcasted": False,
+        }
+    if not signature or status == "failed":
         return {"status": "not_submitted_or_not_recoverable", "execution_id": str(execution_id),
                 "stored_status": status, "rebroadcasted": False}
     own_session = session is None
@@ -1051,8 +1217,71 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     try:
         observed = await observe_signature_on_two_rpcs(session, rpc_a, rpc_b, signature)
         if not observed["rpc_a_observed"] and not observed["rpc_b_observed"]:
+            expiry = execution.get("last_valid_block_height")
+            if (expiry is not None and execution.get("recent_blockhash")
+                    and status != "finalized"):
+                from .all_in_cost_model import confirm_and_persist_not_landed_attempt
+                trade_id = execution.get("closes_execution_id") or execution_id
+                try:
+                    manifest = await confirm_and_persist_not_landed_attempt(
+                        conn, session=session, rpc_a=rpc_a, rpc_b=rpc_b,
+                        signature=signature, last_valid_block_height=int(expiry),
+                        recent_blockhash=execution["recent_blockhash"],
+                        trade_id=str(trade_id), attempt_id=str(execution_id),
+                        leg=execution.get("leg") or "unknown",
+                        wallet=execution["wallet"],
+                    )
+                except Exception as proof_error:
+                    return {
+                        "status": "not_observed_no_rebroadcast",
+                        "execution_id": str(execution_id), "signature": signature,
+                        "last_valid_block_height": int(expiry),
+                        "confirmed_not_landed": False, "proof_error": _failure(proof_error),
+                        "rebroadcasted": False,
+                    }
+                evidence = {
+                    "attempt_status": "confirmed_not_landed", "signature": signature,
+                    "last_valid_block_height": int(expiry),
+                    "recent_blockhash": execution["recent_blockhash"],
+                    "not_landed_proof": manifest["not_landed_proof"],
+                    "not_landed_proof_sha256": manifest["not_landed_proof_sha256"],
+                    "attempt_cost_manifest_sha256": manifest["evidence_sha256"],
+                    "network_fee_lamports": 0, "priority_fee_lamports": 0,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                    "rebroadcasted": False,
+                }
+                await append_execution_event(
+                    conn, execution_id, "recovery_observed", "dual_rpc",
+                    {"status": "confirmed_not_landed", **evidence},
+                    signature=signature, slot=manifest["slot"],
+                )
+                await transition_execution(
+                    conn, execution_id, status, "failed", final_evidence=evidence,
+                    failure_code="live_confirmed_not_landed",
+                )
+                return {
+                    "status": "confirmed_not_landed",
+                    "execution_id": str(execution_id), "signature": signature,
+                    "last_valid_block_height": int(expiry),
+                    "recent_blockhash": execution["recent_blockhash"],
+                    "all_in_cost_complete": True, "rebroadcasted": False,
+                }
             return {"status": "not_observed_no_rebroadcast", "execution_id": str(execution_id),
-                    "signature": signature, "rebroadcasted": False}
+                    "signature": signature, "rebroadcasted": False,
+                    "confirmed_not_landed": False,
+                    "reason": (
+                        "finalized_status_conflicts_with_dual_rpc_absence"
+                        if status == "finalized" else
+                        "transaction_binding_evidence_missing"
+                        if expiry is not None else "expiry_evidence_missing"
+                    )}
+        if status in {"signed", "simulated"}:
+            await transition_execution(
+                conn, execution_id, status, "unknown",
+                failure_code="live_recovery_observed_without_broadcast_receipt",
+            )
+            status = "unknown"
         await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature, timeout_seconds=timeout_seconds)
         tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
         attempt = reconcile_dual_finalized_attempts(
@@ -1061,7 +1290,10 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         if attempt["attempt_status"] == "confirmed_failure":
             cost_complete = await _persist_attempt_cost(
                 conn, attempt, execution_id=execution_id,
-                leg=execution.get("leg"), wallet=execution["wallet"])
+                trade_id=execution.get("closes_execution_id") or execution_id,
+                leg=execution.get("leg"), wallet=execution["wallet"],
+                last_valid_block_height=execution.get("last_valid_block_height"),
+                recent_blockhash=execution.get("recent_blockhash"))
             failure_evidence = {**attempt, "recovered_after_restart": True,
                                 "all_in_cost_complete": cost_complete}
             await append_execution_event(
@@ -1097,7 +1329,10 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
             }
         cost_complete = await _persist_attempt_cost(
             conn, attempt, execution_id=execution_id,
-            leg=execution.get("leg"), wallet=execution["wallet"])
+            trade_id=execution.get("closes_execution_id") or execution_id,
+            leg=execution.get("leg"), wallet=execution["wallet"],
+            last_valid_block_height=execution.get("last_valid_block_height"),
+            recent_blockhash=execution.get("recent_blockhash"))
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
             input_mint=execution["input_mint"], output_mint=execution["output_mint"],
@@ -1143,6 +1378,16 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         signature=signature, slot=reconciled["finalized_slot"],
     )
     await transition_execution(conn, execution_id, "finalized", "reconciled", final_evidence=evidence)
+    closeout = (
+        await _try_seal_live_trade(
+            conn, buy_execution_id=execution["closes_execution_id"],
+            sell_execution_id=str(execution_id),
+        )
+        if execution.get("leg") == "sell" and execution.get("closes_execution_id")
+        else {"closed_trade_outcome_sealed": False,
+              "closed_trade_manifest_digest": None,
+              "closed_trade_outcome_pending": False}
+    )
     return {"status": "reconciled", "execution_id": str(execution_id), "signature": signature,
-            "recovered": True, "rebroadcasted": False, **reconciled,
+            "recovered": True, "rebroadcasted": False, **reconciled, **closeout,
             "paper_fill_created": False, "live_enabled": False}

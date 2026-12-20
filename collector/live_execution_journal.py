@@ -180,6 +180,65 @@ async def reserve_execution(conn, request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def bind_execution_expiry(
+    conn, execution_id: UUID, last_valid_block_height: int,
+    recent_blockhash: str, unsigned_transaction_sha256: str,
+) -> int:
+    """Bind expiry, recent blockhash and unsigned message hash before signing.
+
+    All three values are write-once and must describe the same unsigned
+    transaction. A resumed execution may repeat the exact tuple, never replace
+    any member. Legacy signed rows missing the tuple remain unresolved.
+    """
+    if (isinstance(last_valid_block_height, bool)
+            or not isinstance(last_valid_block_height, int)
+            or last_valid_block_height <= 0):
+        raise ValueError("live_execution_last_valid_block_height_invalid")
+    if (not isinstance(recent_blockhash, str)
+            or not 32 <= len(recent_blockhash) <= 44):
+        raise ValueError("live_execution_recent_blockhash_invalid")
+    if (not isinstance(unsigned_transaction_sha256, str)
+            or len(unsigned_transaction_sha256) != 64
+            or any(ch not in "0123456789abcdef" for ch in unsigned_transaction_sha256)):
+        raise ValueError("live_execution_unsigned_hash_invalid")
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            """SELECT status,last_valid_block_height,recent_blockhash,
+                      unsigned_transaction_sha256
+               FROM live_executions WHERE execution_id=$1 FOR UPDATE""",
+            execution_id,
+        )
+        if row is None:
+            raise LiveExecutionJournalConflict("live_execution_not_found")
+        existing = (
+            row["last_valid_block_height"], row["recent_blockhash"],
+            row["unsigned_transaction_sha256"],
+        )
+        requested = (last_valid_block_height, recent_blockhash,
+                     unsigned_transaction_sha256)
+        if any(value is not None and value != wanted
+               for value, wanted in zip(existing, requested)):
+            raise LiveExecutionJournalConflict("live_execution_transaction_binding_conflict")
+        if all(value is not None for value in existing):
+            return last_valid_block_height
+        if any(value is not None for value in existing):
+            raise LiveExecutionJournalConflict("live_execution_partial_transaction_binding")
+        if row["status"] != "planned":
+            raise LiveExecutionJournalConflict("live_execution_binding_too_late")
+        await conn.execute(
+            """UPDATE live_executions
+               SET last_valid_block_height=$2,recent_blockhash=$3,
+                   unsigned_transaction_sha256=$4,updated_at=now()
+               WHERE execution_id=$1
+                 AND last_valid_block_height IS NULL
+                 AND recent_blockhash IS NULL
+                 AND unsigned_transaction_sha256 IS NULL""",
+            execution_id, last_valid_block_height, recent_blockhash,
+            unsigned_transaction_sha256,
+        )
+    return last_valid_block_height
+
+
 async def transition_execution(
     conn, execution_id: UUID, expected_status: str, next_status: str,
     *, signature: str | None = None, unsigned_hash: str | None = None,
@@ -280,8 +339,8 @@ async def load_execution(conn, execution_id: UUID) -> dict[str, Any] | None:
     row = await conn.fetchrow(
         """SELECT execution_id,idempotency_key,account_id,cluster,wallet,venue,leg,pool,
                   input_mint,output_mint,input_amount_raw,minimum_output_raw,
-                  closes_execution_id,status,signature,
-                  unsigned_transaction_sha256,signed_transaction_sha256,
+                  closes_execution_id,status,signature,last_valid_block_height,
+                  recent_blockhash,unsigned_transaction_sha256,signed_transaction_sha256,
                   request_evidence,final_evidence,failure_code
            FROM live_executions WHERE execution_id=$1""",
         execution_id,
