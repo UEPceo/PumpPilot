@@ -395,11 +395,15 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         row.update({
             "status": "unknown", "signature": "signed-attempt-signature",
             "last_valid_block_height": 500,
+            "recent_blockhash": "11111111111111111111111111111111",
         })
         proof_manifest = {
             "slot": 700, "evidence_sha256": "b" * 64,
             "not_landed_proof_sha256": "a" * 64,
-            "not_landed_proof": {"last_valid_block_height": 500},
+            "not_landed_proof": {
+                "last_valid_block_height": 500,
+                "recent_blockhash": "11111111111111111111111111111111",
+            },
         }
         with patch("collector.live_execution.load_execution", journal.load), \
              patch("collector.live_execution.transition_execution", journal.transition), \
@@ -420,6 +424,8 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(row["final_evidence"]["all_in_cost_complete"])
         persist.assert_awaited_once()
         self.assertEqual(persist.await_args.kwargs["last_valid_block_height"], 500)
+        self.assertEqual(persist.await_args.kwargs["recent_blockhash"],
+                         "11111111111111111111111111111111")
         self.assertEqual(persist.await_args.kwargs["attempt_id"], request["execution_id"])
 
     async def test_unsigned_simulation_failure_blocks_before_turnkey_signing(self):
