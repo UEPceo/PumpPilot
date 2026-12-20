@@ -20,7 +20,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS live_one_active_sell_per_buy_idx
       AND status IN ('planned','signed','simulated','broadcast','finalized','unknown');
 
 CREATE OR REPLACE FUNCTION reject_live_attempt_expiry_mutation()
-RETURNS trigger LANGUAGE plpgsql AS $
+RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF OLD.last_valid_block_height IS NOT NULL
        AND NEW.last_valid_block_height IS DISTINCT FROM OLD.last_valid_block_height THEN
@@ -28,7 +28,7 @@ BEGIN
     END IF;
     RETURN NEW;
 END;
-$;
+$$;
 DROP TRIGGER IF EXISTS live_attempt_expiry_immutable ON live_executions;
 CREATE TRIGGER live_attempt_expiry_immutable
     BEFORE UPDATE OF last_valid_block_height ON live_executions
