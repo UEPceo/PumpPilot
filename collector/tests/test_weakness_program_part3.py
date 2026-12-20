@@ -94,7 +94,7 @@ class CostAdapterSealTests(unittest.TestCase):
         )
         manifest = attempt_cost_from_reconcile(
             raw, trade_id="t1", attempt_id="a-not-landed",
-            leg="sell", wallet="w",
+            leg="sell", wallet="w", last_valid_block_height=500,
             recent_blockhash="11111111111111111111111111111111")
         self.assertEqual(manifest["status"], "confirmed_not_landed")
         self.assertEqual(manifest["signature"], "sig-never-landed")
