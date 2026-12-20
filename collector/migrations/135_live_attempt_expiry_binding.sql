@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS live_closed_trade_outcomes (
     net_lamports BIGINT NOT NULL,
     entry_notional_lamports BIGINT NOT NULL CHECK (entry_notional_lamports > 0),
     net_return_fraction DOUBLE PRECISION NOT NULL,
+    rent_still_locked_lamports BIGINT NOT NULL CHECK (rent_still_locked_lamports >= 0),
     closed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (buy_execution_id <> sell_execution_id)
 );
