@@ -761,7 +761,10 @@ async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> No
         raise LiveExecutionError("live_buy_already_closed")
 
 
-async def _sign_live_plan(session, *, unsigned_plan: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
+async def _sign_live_plan(
+    session, *, unsigned_plan: dict[str, Any], request: dict[str, Any],
+    rpc_a=None, rpc_b=None,
+) -> dict[str, Any]:
     """Sign the exact validated plan with Turnkey Mainnet.
 
     Jupiter plans re-resolve lookup tables and re-check blockhash expiry
@@ -769,8 +772,11 @@ async def _sign_live_plan(session, *, unsigned_plan: dict[str, Any], request: di
     across the sign boundary.
     """
     venue = unsigned_plan["venue"]
+    await check_dual_rpc_blockhash_expiry(
+        session, unsigned_plan["last_valid_block_height"],
+        rpc_a=rpc_a, rpc_b=rpc_b,
+    )
     if venue == "jupiter":
-        await check_dual_rpc_blockhash_expiry(session, unsigned_plan["last_valid_block_height"])
         from solders.transaction import VersionedTransaction
         raw = base64.b64decode(unsigned_plan["unsigned_transaction_base64"], validate=True)
         tx = VersionedTransaction.from_bytes(raw)
@@ -832,10 +838,6 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         # dual-RPC confirmed-not-landed recovery.
         await bind_execution_expiry(
             conn, eid, unsigned_plan["last_valid_block_height"],
-        )
-        await check_dual_rpc_blockhash_expiry(
-            session, unsigned_plan["last_valid_block_height"],
-            rpc_a=rpc_a, rpc_b=rpc_b,
         )
         # Gate 1 (signing) + dynamic limits, before anything is signed.
         amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
