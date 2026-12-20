@@ -24,6 +24,8 @@ from collector.paper_ledger import (
     record_exit,
 )
 from collector.paper_recovery import PaperLedgerCorruption, recover_account_snapshot
+from collector.all_in_cost_model import canonical_sha256
+
 from collector.worker import (
     Provider, register_provider, mark_provider_connected,
     mark_provider_disconnected, update_heartbeat,
@@ -311,11 +313,35 @@ class PaperLedgerIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "SELECT count(*) FROM paper_edge_outcomes WHERE position_id=$1",
                 payload["position"]["position_id"],
             )
+            manifest_row = await conn.fetchrow(
+                """SELECT manifest_digest,manifest,attempt_count,gross_lamports,
+                          success_cost_lamports,failed_cost_lamports,rent_loss_lamports,
+                          net_lamports,entry_notional_lamports
+                   FROM trade_cost_manifests WHERE trade_id=$1""",
+                payload["position"]["position_id"],
+            )
         self.assertEqual(row["regime"], 2)
         self.assertEqual(row["setup"], 17)
         self.assertAlmostEqual(float(row["net_return_fraction"]), 0.004 / 0.05005, places=10)
         self.assertEqual(row["source"], "reconciled_paper_fill_ledger")
         self.assertEqual(count, 1)
+        self.assertIsNotNone(manifest_row)
+        manifest = manifest_row["manifest"]
+        if isinstance(manifest, str):
+            manifest = json.loads(manifest)
+        digest_payload = {key: value for key, value in manifest.items()
+                          if key != "manifest_digest"}
+        self.assertEqual(manifest["source"], "paper_model_fills")
+        self.assertEqual(manifest["attempt_count"], 2)
+        self.assertEqual(manifest_row["attempt_count"], 2)
+        self.assertEqual(manifest_row["success_cost_lamports"], 105_000)
+        self.assertEqual(manifest_row["failed_cost_lamports"], 0)
+        self.assertEqual(manifest_row["rent_loss_lamports"], 0)
+        self.assertEqual(manifest_row["net_lamports"], 4_000_000)
+        self.assertEqual(manifest_row["gross_lamports"], 4_105_000)
+        self.assertEqual(manifest_row["entry_notional_lamports"], 50_050_000)
+        self.assertEqual(manifest_row["manifest_digest"], canonical_sha256(digest_payload))
+        self.assertEqual(manifest["manifest_digest"], manifest_row["manifest_digest"])
 
     async def test_exit_engine_state_is_fill_derived_cas_protected_and_restorable(self):
         payload = self.entry_payload("paper-exit-engine-state-001")
