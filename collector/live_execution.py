@@ -767,9 +767,9 @@ async def _sign_live_plan(
 ) -> dict[str, Any]:
     """Sign the exact validated plan with Turnkey Mainnet.
 
-    Jupiter plans re-resolve lookup tables and re-check blockhash expiry
-    immediately before signing; the plan-time evidence is never trusted
-    across the sign boundary.
+    Every plan re-checks blockhash expiry against the exact runner RPC pair
+    immediately before signing. Jupiter plans additionally re-resolve lookup
+    tables; plan-time freshness evidence is never trusted across the sign boundary.
     """
     venue = unsigned_plan["venue"]
     await check_dual_rpc_blockhash_expiry(
