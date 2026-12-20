@@ -76,6 +76,7 @@ class CostAdapterSealTests(unittest.TestCase):
         proof = {
             "provider_a": "rpc-a.example", "provider_b": "rpc-b.example",
             "signature": "sig-never-landed", "status_a": None, "status_b": None,
+            "recent_blockhash": "11111111111111111111111111111111",
             "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
             "commitment": "finalized", "search_transaction_history": True,
             "last_valid_block_height": 500,
@@ -93,7 +94,8 @@ class CostAdapterSealTests(unittest.TestCase):
         )
         manifest = attempt_cost_from_reconcile(
             raw, trade_id="t1", attempt_id="a-not-landed",
-            leg="sell", wallet="w")
+            leg="sell", wallet="w",
+            recent_blockhash="11111111111111111111111111111111")
         self.assertEqual(manifest["status"], "confirmed_not_landed")
         self.assertEqual(manifest["signature"], "sig-never-landed")
         self.assertEqual(manifest["not_landed_proof"]["last_valid_block_height"], 500)
