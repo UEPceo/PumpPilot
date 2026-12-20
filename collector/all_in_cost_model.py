@@ -184,6 +184,7 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
             _amount(proof.get("finalized_slot_b"), "finalized_slot_b"),
         )
         if (proof.get("signature") != raw.get("signature")
+                or proof.get("recent_blockhash") != raw.get("recent_blockhash")
                 or expiry <= 0
                 or any(height <= expiry for height in finalized_heights)
                 or any(value <= 0 for value in finalized_slots)
@@ -354,7 +355,8 @@ def reconcile_closed_outcome(
 def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
                                 attempt_id: str, leg: str,
                                 wallet: str,
-                                last_valid_block_height: int | None = None) -> dict:
+                                last_valid_block_height: int | None = None,
+                                recent_blockhash: str | None = None) -> dict:
     """Adapt finalized or expiry-proven attempt evidence into a sealed row."""
     if not isinstance(reconciled, dict):
         raise AttemptCostError("reconciled_attempt_missing")
@@ -378,6 +380,9 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
         "provider_agreement": reconciled.get("provider_agreement"),
         "dual_rpc_reconciled": reconciled.get("dual_rpc_reconciled"),
     }
+    bound_recent_blockhash = recent_blockhash or reconciled.get("recent_blockhash")
+    if bound_recent_blockhash is not None:
+        manifest["recent_blockhash"] = bound_recent_blockhash
     if status == "confirmed_not_landed":
         manifest.update({
             "meta_fee_lamports": 0, "priority_fee_lamports": 0,
@@ -415,8 +420,8 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
 
 async def confirm_and_persist_not_landed_attempt(
     conn, *, session, rpc_a, rpc_b, signature: str,
-    last_valid_block_height: int, trade_id: str, attempt_id: str,
-    leg: str, wallet: str,
+    last_valid_block_height: int, recent_blockhash: str,
+    trade_id: str, attempt_id: str, leg: str, wallet: str,
 ) -> dict:
     """Persist zero cost only after dual-RPC finalized expiry proof.
 
@@ -441,17 +446,19 @@ async def confirm_and_persist_not_landed_attempt(
         if (stored.get("status") != "confirmed_not_landed"
                 or stored.get("signature") != signature
                 or stored.get("leg") != leg or stored.get("wallet") != wallet
-                or proof.get("last_valid_block_height") != last_valid_block_height):
+                or proof.get("last_valid_block_height") != last_valid_block_height
+                or proof.get("recent_blockhash") != recent_blockhash):
             raise AttemptCostError("attempt_cost_idempotency_conflict")
         return stored
     from .live_rpc import confirm_not_landed_on_two_rpcs
     reconciled = await confirm_not_landed_on_two_rpcs(
         session, rpc_a, rpc_b, signature,
         last_valid_block_height=last_valid_block_height,
+        recent_blockhash=recent_blockhash,
     )
     manifest = attempt_cost_from_reconcile(
         reconciled, trade_id=trade_id, attempt_id=attempt_id,
-        leg=leg, wallet=wallet,
+        leg=leg, wallet=wallet, recent_blockhash=recent_blockhash,
     )
     await persist_attempt_cost(conn, manifest)
     return manifest
