@@ -167,6 +167,22 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
                 or proof.get("status_b") is not None):
             raise AttemptCostError("not_landed_proof_invalid")
         _timestamp(proof.get("checked_at"))
+        expiry = _amount(proof.get("last_valid_block_height"), "last_valid_block_height")
+        finalized_heights = (
+            _amount(proof.get("finalized_block_height_a"), "finalized_block_height_a"),
+            _amount(proof.get("finalized_block_height_b"), "finalized_block_height_b"),
+        )
+        finalized_slots = (
+            _amount(proof.get("finalized_slot_a"), "finalized_slot_a"),
+            _amount(proof.get("finalized_slot_b"), "finalized_slot_b"),
+        )
+        if (proof.get("signature") != raw.get("signature")
+                or expiry <= 0
+                or any(height <= expiry for height in finalized_heights)
+                or any(value <= 0 for value in finalized_slots)
+                or raw.get("observed_at") != proof.get("checked_at")
+                or slot != min(finalized_slots)):
+            raise AttemptCostError("not_landed_proof_expiry_or_binding_invalid")
         proof_digest = raw.get("not_landed_proof_sha256")
         if (not isinstance(proof_digest, str) or not _SHA256.fullmatch(proof_digest)
                 or proof_digest != _canonical_sha256(proof)):
@@ -330,14 +346,9 @@ def reconcile_closed_outcome(
 
 def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
                                 attempt_id: str, leg: str,
-                                wallet: str) -> dict:
-    """Adapt reconcile_dual_finalized_attempts output to a manifest row.
-
-    Binds trade/attempt/leg/wallet/signature, requires complete
-    dual-RPC evidence and a non-null observation time, seals with the
-    canonical digest and round-trips through validate_attempt_cost.
-    Incomplete evidence raises; it is never stored as zero cost.
-    """
+                                wallet: str,
+                                last_valid_block_height: int | None = None) -> dict:
+    """Adapt finalized or expiry-proven attempt evidence into a sealed row."""
     if not isinstance(reconciled, dict):
         raise AttemptCostError("reconciled_attempt_missing")
     if reconciled.get("attempt_cost_evidence_complete") is not True:
@@ -346,35 +357,70 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
         raise AttemptCostError("observed_at_missing")
     if not reconciled.get("signature"):
         raise AttemptCostError("attempt_signature_missing")
+    status = reconciled.get("status") or reconciled.get("attempt_status")
     manifest = {
         "trade_id": trade_id, "attempt_id": attempt_id,
         "leg": leg, "wallet": wallet,
         "signature": reconciled["signature"],
-        "status": reconciled.get("status") or reconciled.get("attempt_status"),
+        "status": status,
         "slot": reconciled.get("slot") or reconciled.get("finalized_slot"),
         "observed_at": reconciled["observed_at"],
         "provider_count": reconciled.get("provider_count"),
         "provider_agreement": reconciled.get("provider_agreement"),
         "dual_rpc_reconciled": reconciled.get("dual_rpc_reconciled"),
-        "attempt_cost_evidence_complete": True,
-        "meta_fee_lamports": reconciled.get("meta_fee_lamports"),
-        "meta_fee_source": reconciled.get("meta_fee_source"),
-        "priority_fee_lamports": reconciled.get("priority_fee_lamports"),
-        "priority_fee_source": reconciled.get("priority_fee_source"),
-        "jito_tip_paid_lamports": reconciled.get("jito_tip_paid_lamports"),
-        "jito_tip_evidence_complete": reconciled.get("jito_tip_evidence_complete"),
-        "jito_tip_source": reconciled.get("jito_tip_source"),
-        "rent_deposit_lamports": reconciled.get("rent_deposit_lamports"),
-        "rent_refund_lamports": reconciled.get("rent_refund_lamports"),
-        "rent_evidence_complete": reconciled.get("rent_evidence_complete"),
-        "rent_source": reconciled.get("rent_source"),
-        "transaction_error": reconciled.get("transaction_error"),
-        "prior_rent_balance_lamports": reconciled.get("prior_rent_balance_lamports", 0),
     }
+    if status == "confirmed_not_landed":
+        manifest.update({
+            "meta_fee_lamports": 0, "priority_fee_lamports": 0,
+            "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+            "rent_refund_lamports": 0,
+            "not_landed_proof": reconciled.get("not_landed_proof"),
+            "not_landed_proof_sha256": reconciled.get("not_landed_proof_sha256"),
+        })
+    else:
+        manifest.update({
+            "attempt_cost_evidence_complete": True,
+            "meta_fee_lamports": reconciled.get("meta_fee_lamports"),
+            "meta_fee_source": reconciled.get("meta_fee_source"),
+            "priority_fee_lamports": reconciled.get("priority_fee_lamports"),
+            "priority_fee_source": reconciled.get("priority_fee_source"),
+            "jito_tip_paid_lamports": reconciled.get("jito_tip_paid_lamports"),
+            "jito_tip_evidence_complete": reconciled.get("jito_tip_evidence_complete"),
+            "jito_tip_source": reconciled.get("jito_tip_source"),
+            "rent_deposit_lamports": reconciled.get("rent_deposit_lamports"),
+            "rent_refund_lamports": reconciled.get("rent_refund_lamports"),
+            "rent_evidence_complete": reconciled.get("rent_evidence_complete"),
+            "rent_source": reconciled.get("rent_source"),
+            "transaction_error": reconciled.get("transaction_error"),
+            "prior_rent_balance_lamports": reconciled.get("prior_rent_balance_lamports", 0),
+        })
+        if last_valid_block_height is not None:
+            manifest["last_valid_block_height"] = _amount(
+                last_valid_block_height, "last_valid_block_height")
+            if manifest["last_valid_block_height"] <= 0:
+                raise AttemptCostError("last_valid_block_height_invalid")
     manifest["evidence_sha256"] = _canonical_sha256(manifest)
     validate_attempt_cost(manifest)
     return manifest
 
+
+async def confirm_and_persist_not_landed_attempt(
+    conn, *, session, rpc_a, rpc_b, signature: str,
+    last_valid_block_height: int, trade_id: str, attempt_id: str,
+    leg: str, wallet: str,
+) -> dict:
+    """Persist zero cost only after dual-RPC finalized expiry proof."""
+    from .live_rpc import confirm_not_landed_on_two_rpcs
+    reconciled = await confirm_not_landed_on_two_rpcs(
+        session, rpc_a, rpc_b, signature,
+        last_valid_block_height=last_valid_block_height,
+    )
+    manifest = attempt_cost_from_reconcile(
+        reconciled, trade_id=trade_id, attempt_id=attempt_id,
+        leg=leg, wallet=wallet,
+    )
+    await persist_attempt_cost(conn, manifest)
+    return manifest
 
 async def persist_attempt_cost(conn, manifest: dict) -> None:
     """Persist one validated attempt manifest; immutable once stored."""
@@ -389,6 +435,22 @@ async def persist_attempt_cost(conn, manifest: dict) -> None:
         json.dumps(manifest, sort_keys=True), parsed.evidence_sha256,
         parsed.total_network_fee_lamports + parsed.jito_tip_paid_lamports,
         manifest.get("signature"), manifest.get("leg"))
+    stored = await conn.fetchrow(
+        """SELECT status,manifest,evidence_sha256,signature,leg
+           FROM paper_attempt_costs WHERE trade_id=$1 AND attempt_id=$2""",
+        parsed.trade_id, parsed.attempt_id,
+    )
+    if stored is None:
+        raise AttemptCostError("attempt_cost_persist_missing")
+    stored_manifest = stored["manifest"]
+    if isinstance(stored_manifest, str):
+        stored_manifest = json.loads(stored_manifest)
+    if (stored["status"] != parsed.status
+            or stored["evidence_sha256"] != parsed.evidence_sha256
+            or stored["signature"] != manifest.get("signature")
+            or stored["leg"] != manifest.get("leg")
+            or stored_manifest != manifest):
+        raise AttemptCostError("attempt_cost_idempotency_conflict")
 
 
 def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
