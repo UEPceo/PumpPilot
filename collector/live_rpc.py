@@ -526,6 +526,86 @@ async def _signature_status(
     return status
 
 
+async def confirm_not_landed_on_two_rpcs(
+    session: aiohttp.ClientSession,
+    rpc_a: RpcEndpoint,
+    rpc_b: RpcEndpoint,
+    signature: str,
+    *,
+    last_valid_block_height: int,
+) -> dict[str, Any]:
+    """Prove an attempt did not land after its blockhash expired on both RPCs.
+
+    Absence from getSignatureStatuses alone is not proof: require history
+    search, finalized heights beyond lastValidBlockHeight, and null status
+    from both independent providers in the same read-only check.
+    """
+    _validate_rpc_pair(rpc_a.url, rpc_b.url)
+    if not isinstance(signature, str) or not signature.strip():
+        raise LiveExecutionError("not_landed_signature_missing")
+    if (isinstance(last_valid_block_height, bool)
+            or not isinstance(last_valid_block_height, int)
+            or last_valid_block_height <= 0):
+        raise LiveExecutionError("not_landed_blockhash_expiry_invalid")
+    await _genesis_pair(session, rpc_a, rpc_b)
+
+    async def observe(rpc: RpcEndpoint) -> tuple[dict[str, Any] | None, int, int]:
+        status_result, height_result, slot_result = await asyncio.gather(
+            _rpc(session, rpc, "getSignatureStatuses",
+                 [[signature], {"searchTransactionHistory": True}]),
+            _rpc(session, rpc, "getBlockHeight", [{"commitment": "finalized"}]),
+            _rpc(session, rpc, "getSlot", [{"commitment": "finalized"}]),
+        )
+        values = status_result.get("value") if isinstance(status_result, dict) else None
+        if not isinstance(values, list) or len(values) != 1:
+            raise LiveExecutionError("not_landed_signature_status_invalid")
+        status = values[0]
+        if status is not None and not isinstance(status, dict):
+            raise LiveExecutionError("not_landed_signature_status_invalid")
+        height = height_result.get("value") if isinstance(height_result, dict) else None
+        slot = slot_result.get("value") if isinstance(slot_result, dict) else None
+        if (isinstance(height, bool) or not isinstance(height, int) or height <= 0
+                or isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0):
+            raise LiveExecutionError("not_landed_finalized_context_invalid")
+        return status, height, slot
+
+    (status_a, height_a, slot_a), (status_b, height_b, slot_b) = await asyncio.gather(
+        observe(rpc_a), observe(rpc_b),
+    )
+    if status_a is not None or status_b is not None:
+        raise LiveExecutionError("not_landed_signature_observed")
+    if height_a <= last_valid_block_height or height_b <= last_valid_block_height:
+        raise LiveExecutionError("not_landed_blockhash_not_expired_on_both_rpcs")
+    provider_a, provider_b = urlparse(rpc_a.url).hostname, urlparse(rpc_b.url).hostname
+    if not provider_a or not provider_b or provider_a == provider_b:
+        raise LiveExecutionError("not_landed_provider_identity_invalid")
+    checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    proof = {
+        "provider_a": provider_a, "provider_b": provider_b,
+        "signature": signature, "status_a": None, "status_b": None,
+        "last_valid_block_height": last_valid_block_height,
+        "finalized_block_height_a": height_a,
+        "finalized_block_height_b": height_b,
+        "finalized_slot_a": slot_a, "finalized_slot_b": slot_b,
+        "checked_at": checked_at,
+    }
+    proof_digest = hashlib.sha256(json.dumps(
+        proof, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")).hexdigest()
+    return {
+        "attempt_status": "confirmed_not_landed", "status": "confirmed_not_landed",
+        "signature": signature, "slot": min(slot_a, slot_b), "observed_at": checked_at,
+        "provider_count": 2, "provider_agreement": True, "dual_rpc_reconciled": True,
+        "attempt_cost_evidence_complete": True,
+        "meta_fee_lamports": 0, "priority_fee_lamports": 0,
+        "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+        "rent_refund_lamports": 0,
+        "not_landed_proof": proof, "not_landed_proof_sha256": proof_digest,
+        "rebroadcasted": False,
+    }
+
+
 async def broadcast_idempotently(
     session: aiohttp.ClientSession,
     rpc_a: RpcEndpoint,
