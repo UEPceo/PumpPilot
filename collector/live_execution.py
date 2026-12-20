@@ -28,6 +28,7 @@ import aiohttp
 from .live_execution_journal import (
     LiveExecutionJournalConflict,
     append_execution_event,
+    bind_execution_expiry,
     count_live_open_positions,
     live_daily_realized_pnl_lamports,
     load_execution,
@@ -127,7 +128,7 @@ def _require_live_broadcast_approval(confirm: bool) -> None:
         raise LiveExecutionError("live_broadcast_not_approved")
 
 
-async def _persist_attempt_cost(conn, attempt, *, execution_id, leg, wallet) -> bool:
+async def _persist_attempt_cost(conn, attempt, *, execution_id, trade_id=None, leg, wallet) -> bool:
     """Adapt + persist the attempt-cost manifest; True iff complete.
 
     Incomplete evidence stays all_in_cost_complete=False and nothing
@@ -138,7 +139,7 @@ async def _persist_attempt_cost(conn, attempt, *, execution_id, leg, wallet) -> 
     )
     try:
         manifest = attempt_cost_from_reconcile(
-            attempt, trade_id=str(execution_id), attempt_id=str(execution_id),
+            attempt, trade_id=str(trade_id or execution_id), attempt_id=str(execution_id),
             leg=leg or "unknown", wallet=wallet)
     except AttemptCostError:
         return False
@@ -232,7 +233,8 @@ async def build_unsigned_live_jupiter_plan(
 
 def build_unsigned_live_pump_plan(*, request: dict[str, Any], accounts: dict[str, str],
                                   account_evidence: dict[str, Any], venue: str, leg: str,
-                                  recent_blockhash: str) -> dict[str, Any]:
+                                  recent_blockhash: str,
+                                  last_valid_block_height: int) -> dict[str, Any]:
     """Compile one exact unsigned Pump/PumpSwap transaction; never signs or simulates."""
     from .pump_instruction_builder import build_unsigned_swap_transaction
     if not isinstance(request, dict) or request.get("cluster") != "mainnet-beta":
@@ -281,6 +283,7 @@ def build_unsigned_live_pump_plan(*, request: dict[str, Any], accounts: dict[str
         "amount_raw": str(amount_raw), "limit_amount_raw": str(limit_amount_raw),
         "input_mint": request["input_mint"], "output_mint": request["output_mint"],
         "input_amount_raw": str(input_amount), "minimum_output_raw": str(minimum_output),
+        "last_valid_block_height": last_valid_block_height,
         "base_token_program": accounts["base_token_program"],
         "quote_token_program": accounts["quote_token_program"],
         "pool_base_vault": accounts.get("pool_base_token_account"),
@@ -589,8 +592,12 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
                 "paper_fill_created", "unsigned_transaction_base64", "wallet", "mint",
                 "quote_mint", "curve_or_pool", "venue", "leg",
                 "input_mint", "output_mint", "input_amount_raw", "minimum_output_raw"}
+    required.add("last_valid_block_height")
     if not isinstance(plan, dict) or not required.issubset(plan):
         raise LiveExecutionError("live_unsigned_plan_incomplete")
+    expiry = plan.get("last_valid_block_height")
+    if (isinstance(expiry, bool) or not isinstance(expiry, int) or expiry <= 0):
+        raise LiveExecutionError("live_last_valid_block_height_invalid")
     if (plan["cluster"] != "mainnet-beta" or plan["status"] != "unsigned_live_plan"
             or plan["signed"] is not False or plan["simulated"] is not False
             or plan["broadcast"] is not False or plan["execution_ready"] is not False
@@ -628,7 +635,7 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
             raise LiveExecutionError("live_jupiter_output_amount_invalid")
     else:
         for field in ("amount_raw", "limit_amount_raw", "base_token_program",
-                      "quote_token_program", "account_evidence"):
+                      "quote_token_program", "account_evidence", "last_valid_block_height"):
             if field not in plan:
                 raise LiveExecutionError("live_pump_plan_incomplete")
         if leg == "buy":
@@ -779,6 +786,12 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     signature = None
     attempt = None
     try:
+        # Bind the original blockhash expiry durably before any signing request.
+        # This value is immutable and is the only expiry allowed in later
+        # dual-RPC confirmed-not-landed recovery.
+        await bind_execution_expiry(
+            conn, eid, unsigned_plan["last_valid_block_height"],
+        )
         # Gate 1 (signing) + dynamic limits, before anything is signed.
         amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
         state = await _gate_or_deny(
@@ -843,7 +856,8 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             raise RuntimeError("live_resumed_signature_conflict")
         await append_execution_event(
             conn, eid, "turnkey_signed", "turnkey",
-            {"cluster": "mainnet-beta", "signed_hash": signed_hash, "broadcasted": False},
+            {"cluster": "mainnet-beta", "signed_hash": signed_hash, "broadcasted": False,
+             "last_valid_block_height": unsigned_plan["last_valid_block_height"]},
             signature=signature,
         )
         simulation = await simulate_signed_on_two_rpcs(session, rpc_a, rpc_b, signed_b64)
@@ -912,8 +926,9 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         )
         if attempt["attempt_status"] == "confirmed_failure":
             cost_complete = await _persist_attempt_cost(
-                conn, attempt, execution_id=eid, leg=unsigned_plan["leg"],
-                wallet=unsigned_plan["wallet"])
+                conn, attempt, execution_id=eid,
+                trade_id=request.get("closes_execution_id") or eid,
+                leg=unsigned_plan["leg"], wallet=unsigned_plan["wallet"])
             failure_evidence = {
                 **attempt, "venue": unsigned_plan["venue"], "leg": unsigned_plan["leg"],
                 "all_in_cost_complete": cost_complete,
@@ -946,8 +961,9 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 "live_enabled": False,
             }
         cost_complete = await _persist_attempt_cost(
-            conn, attempt, execution_id=eid, leg=unsigned_plan["leg"],
-            wallet=unsigned_plan["wallet"])
+            conn, attempt, execution_id=eid,
+            trade_id=request.get("closes_execution_id") or eid,
+            leg=unsigned_plan["leg"], wallet=unsigned_plan["wallet"])
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
             input_mint=unsigned_plan["input_mint"], output_mint=unsigned_plan["output_mint"],
@@ -1061,6 +1077,7 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         if attempt["attempt_status"] == "confirmed_failure":
             cost_complete = await _persist_attempt_cost(
                 conn, attempt, execution_id=execution_id,
+                trade_id=execution.get("closes_execution_id") or execution_id,
                 leg=execution.get("leg"), wallet=execution["wallet"])
             failure_evidence = {**attempt, "recovered_after_restart": True,
                                 "all_in_cost_complete": cost_complete}
@@ -1097,6 +1114,7 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
             }
         cost_complete = await _persist_attempt_cost(
             conn, attempt, execution_id=execution_id,
+            trade_id=execution.get("closes_execution_id") or execution_id,
             leg=execution.get("leg"), wallet=execution["wallet"])
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
