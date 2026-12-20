@@ -108,6 +108,9 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
         raise AttemptCostError("slot_invalid")
     if raw.get("provider_count") != 2 or raw.get("provider_agreement") is not True:
         raise AttemptCostError("attempt_dual_rpc_proof_missing")
+    if raw.get("last_valid_block_height") is not None:
+        if _amount(raw["last_valid_block_height"], "last_valid_block_height") <= 0:
+            raise AttemptCostError("last_valid_block_height_invalid")
 
     if status in _LANDED:
         if raw.get("dual_rpc_reconciled") is not True:
@@ -357,6 +360,8 @@ def attempt_cost_from_reconcile(reconciled: dict, *, trade_id: str,
         raise AttemptCostError("observed_at_missing")
     if not reconciled.get("signature"):
         raise AttemptCostError("attempt_signature_missing")
+    if leg not in {"buy", "sell"} or not isinstance(wallet, str) or not wallet.strip():
+        raise AttemptCostError("attempt_leg_or_wallet_invalid")
     status = reconciled.get("status") or reconciled.get("attempt_status")
     manifest = {
         "trade_id": trade_id, "attempt_id": attempt_id,
