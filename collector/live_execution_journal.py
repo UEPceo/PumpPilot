@@ -180,6 +180,43 @@ async def reserve_execution(conn, request: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def bind_execution_expiry(
+    conn, execution_id: UUID, last_valid_block_height: int,
+) -> int:
+    """Bind the exact blockhash expiry to the reserved attempt before signing.
+
+    The binding is write-once. A resumed execution may repeat the same value,
+    but may never replace it; legacy signed rows without this value remain
+    ineligible for a confirmed-not-landed conclusion.
+    """
+    if (isinstance(last_valid_block_height, bool)
+            or not isinstance(last_valid_block_height, int)
+            or last_valid_block_height <= 0):
+        raise ValueError("live_execution_last_valid_block_height_invalid")
+    async with conn.transaction():
+        row = await conn.fetchrow(
+            """SELECT status,last_valid_block_height
+               FROM live_executions WHERE execution_id=$1 FOR UPDATE""",
+            execution_id,
+        )
+        if row is None:
+            raise LiveExecutionJournalConflict("live_execution_not_found")
+        existing = row["last_valid_block_height"]
+        if existing is not None:
+            if int(existing) != last_valid_block_height:
+                raise LiveExecutionJournalConflict("live_execution_expiry_binding_conflict")
+            return int(existing)
+        if row["status"] != "planned":
+            raise LiveExecutionJournalConflict("live_execution_expiry_binding_too_late")
+        await conn.execute(
+            """UPDATE live_executions
+               SET last_valid_block_height=$2,updated_at=now()
+               WHERE execution_id=$1 AND last_valid_block_height IS NULL""",
+            execution_id, last_valid_block_height,
+        )
+    return last_valid_block_height
+
+
 async def transition_execution(
     conn, execution_id: UUID, expected_status: str, next_status: str,
     *, signature: str | None = None, unsigned_hash: str | None = None,
@@ -280,7 +317,7 @@ async def load_execution(conn, execution_id: UUID) -> dict[str, Any] | None:
     row = await conn.fetchrow(
         """SELECT execution_id,idempotency_key,account_id,cluster,wallet,venue,leg,pool,
                   input_mint,output_mint,input_amount_raw,minimum_output_raw,
-                  closes_execution_id,status,signature,
+                  closes_execution_id,status,signature,last_valid_block_height,
                   unsigned_transaction_sha256,signed_transaction_sha256,
                   request_evidence,final_evidence,failure_code
            FROM live_executions WHERE execution_id=$1""",
