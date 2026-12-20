@@ -992,3 +992,5 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - Rent ATA recuperable sigue siendo requisito de cash completeness y no se cuenta como pérdida económica. La ruta Jupiter fallback conserva su fracción all-in existente cuando no hay desglose fijo/variable verificable; no se inventa una descomposición.
 - Añadidas pruebas para descomposición de costes PumpSwap, sensibilidad del fijo al reducir notional, límite de riesgo incluyendo fees, coste fijo que agota presupuesto y mínimo viable superior al cap.
 - Este cambio es exclusivamente de lógica PAPER y observabilidad: no modifica los gates de entrada, límites de riesgo, política LIVE, firma, broadcast, ni migraciones. Pendiente CI completa antes de merge.
+
+- Ajuste adicional de semántica diagnóstica: el rug-pull screen bloquea tanto por riesgo observado como por evidencia incompleta. El resumen ahora clasifica High/Critical observado como FAIL y cobertura incompleta como UNKNOWN, sin alterar el bloqueo efectivo del evaluador. Tests separan creator sell crítico de holders desconocidos.
