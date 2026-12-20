@@ -414,7 +414,28 @@ async def confirm_and_persist_not_landed_attempt(
     last_valid_block_height: int, trade_id: str, attempt_id: str,
     leg: str, wallet: str,
 ) -> dict:
-    """Persist zero cost only after dual-RPC finalized expiry proof."""
+    """Persist zero cost only after dual-RPC finalized expiry proof.
+
+    If an earlier recovery already persisted the proof, reuse that immutable
+    observation instead of generating a new timestamp/digest on every retry.
+    """
+    existing = await conn.fetchrow(
+        """SELECT manifest FROM paper_attempt_costs
+           WHERE trade_id=$1 AND attempt_id=$2""",
+        trade_id, attempt_id,
+    )
+    if existing is not None:
+        stored = existing["manifest"]
+        if isinstance(stored, str):
+            stored = json.loads(stored)
+        validate_attempt_cost(stored)
+        proof = stored.get("not_landed_proof") or {}
+        if (stored.get("status") != "confirmed_not_landed"
+                or stored.get("signature") != signature
+                or stored.get("leg") != leg or stored.get("wallet") != wallet
+                or proof.get("last_valid_block_height") != last_valid_block_height):
+            raise AttemptCostError("attempt_cost_idempotency_conflict")
+        return stored
     from .live_rpc import confirm_not_landed_on_two_rpcs
     reconciled = await confirm_not_landed_on_two_rpcs(
         session, rpc_a, rpc_b, signature,
@@ -427,34 +448,68 @@ async def confirm_and_persist_not_landed_attempt(
     await persist_attempt_cost(conn, manifest)
     return manifest
 
+
 async def persist_attempt_cost(conn, manifest: dict) -> None:
-    """Persist one validated attempt manifest; immutable once stored."""
+    """Persist one validated attempt manifest; restart retries retain evidence.
+
+    For landed transactions, observed_at is only the collector's observation
+    time. If recovery repeats the same finalized transaction, all
+    transaction-bound fields must match and the first immutable timestamp and
+    digest are retained. A not-landed proof includes checked_at inside its
+    proof digest and therefore must match exactly.
+    """
     parsed = validate_attempt_cost(manifest)
-    await conn.execute(
-        """INSERT INTO paper_attempt_costs
-             (trade_id,attempt_id,status,manifest,evidence_sha256,
-              realized_cost_lamports,signature,leg)
-           VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8)
-           ON CONFLICT(trade_id,attempt_id) DO NOTHING""",
-        parsed.trade_id, parsed.attempt_id, parsed.status,
-        json.dumps(manifest, sort_keys=True), parsed.evidence_sha256,
-        parsed.total_network_fee_lamports + parsed.jito_tip_paid_lamports,
-        manifest.get("signature"), manifest.get("leg"))
+
+    def same_transaction_evidence(left: dict, right: dict) -> bool:
+        left_core = {k: v for k, v in left.items()
+                     if k not in {"observed_at", "evidence_sha256"}}
+        right_core = {k: v for k, v in right.items()
+                      if k not in {"observed_at", "evidence_sha256"}}
+        return left_core == right_core
+
     stored = await conn.fetchrow(
         """SELECT status,manifest,evidence_sha256,signature,leg
            FROM paper_attempt_costs WHERE trade_id=$1 AND attempt_id=$2""",
         parsed.trade_id, parsed.attempt_id,
     )
     if stored is None:
+        await conn.execute(
+            """INSERT INTO paper_attempt_costs
+                 (trade_id,attempt_id,status,manifest,evidence_sha256,
+                  realized_cost_lamports,signature,leg)
+               VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8)
+               ON CONFLICT(trade_id,attempt_id) DO NOTHING""",
+            parsed.trade_id, parsed.attempt_id, parsed.status,
+            json.dumps(manifest, sort_keys=True), parsed.evidence_sha256,
+            parsed.total_network_fee_lamports + parsed.jito_tip_paid_lamports,
+            manifest.get("signature"), manifest.get("leg"),
+        )
+        stored = await conn.fetchrow(
+            """SELECT status,manifest,evidence_sha256,signature,leg
+               FROM paper_attempt_costs WHERE trade_id=$1 AND attempt_id=$2""",
+            parsed.trade_id, parsed.attempt_id,
+        )
+    if stored is None:
         raise AttemptCostError("attempt_cost_persist_missing")
     stored_manifest = stored["manifest"]
     if isinstance(stored_manifest, str):
         stored_manifest = json.loads(stored_manifest)
-    if (stored["status"] != parsed.status
-            or stored["evidence_sha256"] != parsed.evidence_sha256
-            or stored["signature"] != manifest.get("signature")
-            or stored["leg"] != manifest.get("leg")
-            or stored_manifest != manifest):
+    exact_match = (
+        stored["status"] == parsed.status
+        and stored["signature"] == manifest.get("signature")
+        and stored["leg"] == manifest.get("leg")
+        and stored_manifest == manifest
+        and stored["evidence_sha256"] == parsed.evidence_sha256
+    )
+    retry_match = (
+        parsed.status in _LANDED
+        and stored["status"] == parsed.status
+        and stored["signature"] == manifest.get("signature")
+        and stored["leg"] == manifest.get("leg")
+        and isinstance(stored_manifest, dict)
+        and same_transaction_evidence(stored_manifest, manifest)
+    )
+    if not exact_match and not retry_match:
         raise AttemptCostError("attempt_cost_idempotency_conflict")
 
 
