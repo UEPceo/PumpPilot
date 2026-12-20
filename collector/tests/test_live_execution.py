@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import os
 import unittest
 from contextlib import ExitStack, contextmanager
