@@ -99,6 +99,7 @@ class ConfirmNotLandedProofTests(unittest.IsolatedAsyncioTestCase):
         proof = await confirm_not_landed_on_two_rpcs(
             session, RPC_A, RPC_B, "not-landed-signature",
             last_valid_block_height=999,
+            recent_blockhash="11111111111111111111111111111111",
         )
         self.assertEqual(proof["attempt_status"], "confirmed_not_landed")
         self.assertEqual(proof["not_landed_proof"]["last_valid_block_height"], 999)
@@ -111,12 +112,14 @@ class ConfirmNotLandedProofTests(unittest.IsolatedAsyncioTestCase):
             await confirm_not_landed_on_two_rpcs(
                 session, RPC_A, RPC_B, "not-landed-signature",
                 last_valid_block_height=1000,
+                recent_blockhash="11111111111111111111111111111111",
             )
         session.sent = True
         with self.assertRaisesRegex(LiveExecutionError, "signature_observed"):
             await confirm_not_landed_on_two_rpcs(
                 session, RPC_A, RPC_B, "not-landed-signature",
                 last_valid_block_height=999,
+                recent_blockhash="11111111111111111111111111111111",
             )
 
 
