@@ -1025,6 +1025,41 @@ pub fn pumpswap_round_trip_cost_fraction(
     }
 }
 
+/// Split a PumpSwap quote's measured round-trip cost into route/slippage
+/// costs that scale with notional and fixed BUY+SELL network/priority/Jito
+/// fees. Recoverable rent is intentionally excluded from realized cost.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PumpswapRoundTripCostComponents {
+    pub variable_cost_fraction: f64,
+    pub fixed_cost_sol: f64,
+}
+
+pub fn pumpswap_round_trip_cost_components(
+    quote: &PumpswapRoundTripQuote,
+    notional_lamports: f64,
+) -> Option<PumpswapRoundTripCostComponents> {
+    let all_in = pumpswap_round_trip_cost_fraction(quote, notional_lamports)?;
+    let fees = [
+        quote.buy_network_fee_raw?, quote.sell_network_fee_raw?,
+        quote.buy_priority_fee_raw?, quote.sell_priority_fee_raw?,
+        quote.buy_jito_tip_raw?, quote.sell_jito_tip_raw?,
+    ];
+    let fixed_lamports = fees.iter().try_fold(0u128, |sum, fee| {
+        sum.checked_add(*fee as u128)
+    })?;
+    let fixed_cost_sol = fixed_lamports as f64 / 1_000_000_000.0;
+    let fixed_fraction = fixed_lamports as f64 / notional_lamports;
+    let variable_cost_fraction = all_in - fixed_fraction;
+    if !fixed_cost_sol.is_finite() || !variable_cost_fraction.is_finite()
+        || variable_cost_fraction < 0.0 {
+        return None;
+    }
+    Some(PumpswapRoundTripCostComponents {
+        variable_cost_fraction,
+        fixed_cost_sol,
+    })
+}
+
 /// Missing quote, stale quote, unreconciled collector arithmetic, unmeasured
 /// cost, cost above the existing ceilings, or non-positive expected net edge
 /// all return false.
