@@ -4,7 +4,7 @@ import unittest
 
 from collector.all_in_cost_model import (
     AttemptCostError, aggregate_trade_attempt_costs,
-    apply_all_in_attempt_costs, validate_attempt_cost,
+    apply_all_in_attempt_costs, persist_attempt_cost, validate_attempt_cost,
 )
 
 
@@ -50,7 +50,41 @@ def attempt(**overrides):
     return seal(raw)
 
 
+class _MemoryAttemptCostConn:
+    def __init__(self):
+        self.rows = {}
+
+    async def fetchrow(self, query, trade_id, attempt_id):
+        row = self.rows.get((trade_id, attempt_id))
+        return dict(row) if row else None
+
+    async def execute(self, query, trade_id, attempt_id, status, manifest_json,
+                      evidence_sha256, realized_cost, signature, leg):
+        self.rows.setdefault((trade_id, attempt_id), {
+            "status": status, "manifest": json.loads(manifest_json),
+            "evidence_sha256": evidence_sha256, "signature": signature, "leg": leg,
+        })
+        return "INSERT 0 1"
+
+
 class AllInAttemptCostTests(unittest.TestCase):
+    async def test_attempt_persistence_reuses_identical_landed_facts_after_restart(self):
+        conn = _MemoryAttemptCostConn()
+        first = attempt(signature="sig-1", leg="buy")
+        await persist_attempt_cost(conn, first)
+        retry = attempt(
+            signature="sig-1", leg="buy",
+            observed_at="2026-12-12T08:05:00Z",
+        )
+        await persist_attempt_cost(conn, retry)
+        stored = conn.rows[("trade-1", "attempt-1")]["manifest"]
+        self.assertEqual(stored["observed_at"], "2026-12-12T08:00:00Z")
+        changed = attempt(
+            signature="sig-1", leg="buy", priority_fee_lamports=4_001,
+        )
+        with self.assertRaisesRegex(AttemptCostError, "attempt_cost_idempotency_conflict"):
+            await persist_attempt_cost(conn, changed)
+
     def test_completeness_flags_without_component_provenance_fail_closed(self):
         cases = (
             ("meta_fee_source", "attempt_meta_fee_provenance_missing"),
