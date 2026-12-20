@@ -1034,9 +1034,9 @@ class NotLandedProofTests(unittest.IsolatedAsyncioTestCase):
             elif method == "getSignatureStatuses":
                 result = {"value": [self.status_b if is_b else self.status_a]}
             elif method == "getBlockHeight":
-                result = {"value": self.height_b if is_b else self.height_a}
+                result = self.height_b if is_b else self.height_a
             elif method == "getSlot":
-                result = {"value": self.slot_b if is_b else self.slot_a}
+                result = self.slot_b if is_b else self.slot_a
             else:
                 raise AssertionError(f"unexpected method {method}")
             return _FakeRpcResponse({"jsonrpc": "2.0", "id": 1, "result": result})
