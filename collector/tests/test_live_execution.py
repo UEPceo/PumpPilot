@@ -353,6 +353,22 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
                          "provider_finalized", "balances_reconciled"):
             self.assertIn(expected, event_types)
 
+    async def test_recovery_retires_planned_unsigned_reservation(self):
+        journal = _MemoryJournal()
+        request = _buy_request()
+        await journal.reserve(None, request)
+        row = journal.rows[request["execution_id"]]
+        with patch("collector.live_execution.load_execution", journal.load), \
+             patch("collector.live_execution.transition_execution", journal.transition), \
+             patch("collector.live_execution.append_execution_event", journal.append_event):
+            result = await recover_live_execution(
+                None, UUID(request["execution_id"]),
+                rpc_a=RPC_A, rpc_b=RPC_B,
+            )
+        self.assertEqual(result["status"], "failed_before_signing")
+        self.assertEqual(row["status"], "failed")
+        self.assertFalse(row["final_evidence"]["signature_persisted"])
+
     async def test_recovery_seals_not_landed_only_after_dual_rpc_expiry_proof(self):
         journal = _MemoryJournal()
         request = _buy_request()
