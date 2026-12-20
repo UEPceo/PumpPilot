@@ -4,7 +4,8 @@ import unittest
 
 from collector.all_in_cost_model import (
     AttemptCostError, aggregate_trade_attempt_costs,
-    apply_all_in_attempt_costs, persist_attempt_cost, validate_attempt_cost,
+    apply_all_in_attempt_costs, persist_attempt_cost, seal_live_closed_trade_outcome,
+    validate_attempt_cost,
 )
 
 
@@ -67,7 +68,115 @@ class _MemoryAttemptCostConn:
         return "INSERT 0 1"
 
 
+class _MemoryCloseoutTransaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _MemoryLiveCloseoutConn:
+    def __init__(self, executions, attempts):
+        self.executions = executions
+        self.attempts = attempts
+        self.trade_manifest = None
+        self.outcome = None
+
+    def transaction(self):
+        return _MemoryCloseoutTransaction()
+
+    async def fetch(self, query, trade_id):
+        if "FROM live_executions" in query:
+            return [dict(row) for row in self.executions]
+        if "FROM paper_attempt_costs" in query:
+            return [dict(row) for row in self.attempts]
+        raise AssertionError("unexpected fetch query")
+
+    async def fetchrow(self, query, *args):
+        if "SELECT execution_id FROM live_executions" in query:
+            return {"execution_id": args[0]}
+        if "FROM trade_cost_manifests" in query:
+            return dict(self.trade_manifest) if self.trade_manifest else None
+        if "FROM live_closed_trade_outcomes" in query:
+            return dict(self.outcome) if self.outcome else None
+        raise AssertionError("unexpected fetchrow query")
+
+    async def execute(self, query, *args):
+        if "INSERT INTO trade_cost_manifests" in query:
+            (trade_id, account_id, digest, manifest_json, count, gross,
+             success_cost, failed_cost, net, entry_notional) = args
+            self.trade_manifest = {
+                "manifest_digest": digest, "manifest": json.loads(manifest_json),
+            }
+        elif "INSERT INTO live_closed_trade_outcomes" in query:
+            (trade_id, account_id, buy_id, sell_id, digest, gross, net,
+             entry_notional, return_fraction, rent_locked) = args
+            self.outcome = {
+                "manifest_digest": digest, "gross_lamports": gross,
+                "net_lamports": net, "entry_notional_lamports": entry_notional,
+                "sell_execution_id": sell_id,
+                "rent_still_locked_lamports": rent_locked,
+            }
+        else:
+            raise AssertionError("unexpected execute query")
+        return "INSERT 0 1"
+
+
 class AllInAttemptCostTests(unittest.IsolatedAsyncioTestCase):
+    async def test_live_closeout_requires_exact_attempt_set_and_seals_outcome(self):
+        buy_id, sell_id = str(uuid4()), str(uuid4())
+        account_id = uuid4()
+        buy_manifest = attempt(
+            trade_id=buy_id, attempt_id=buy_id, signature="buy-signature",
+            leg="buy", wallet="wallet", rent_refund_lamports=2_039_280,
+        )
+        sell_manifest = attempt(
+            trade_id=buy_id, attempt_id=sell_id, signature="sell-signature",
+            leg="sell", wallet="wallet", rent_deposit_lamports=0,
+            rent_refund_lamports=0,
+        )
+        executions = [
+            {
+                "execution_id": buy_id, "account_id": account_id, "leg": "buy",
+                "status": "reconciled", "signature": "buy-signature",
+                "closes_execution_id": None, "input_amount_raw": "100000000",
+                "final_evidence": {
+                    "all_in_cost_complete": True, "attempt_status": "confirmed_success",
+                    "input_amount_raw": "100000000",
+                },
+                "created_at": "2026-12-20T12:00:00Z",
+            },
+            {
+                "execution_id": sell_id, "account_id": account_id, "leg": "sell",
+                "status": "reconciled", "signature": "sell-signature",
+                "closes_execution_id": buy_id, "input_amount_raw": "5000000",
+                "final_evidence": {
+                    "all_in_cost_complete": True, "attempt_status": "confirmed_success",
+                    "actual_output_amount_raw": "110000000",
+                },
+                "created_at": "2026-12-20T12:01:00Z",
+            },
+        ]
+        conn = _MemoryLiveCloseoutConn(
+            executions,
+            [{"attempt_id": buy_id, "manifest": buy_manifest},
+             {"attempt_id": sell_id, "manifest": sell_manifest}],
+        )
+        sealed = await seal_live_closed_trade_outcome(
+            conn, buy_execution_id=buy_id, sell_execution_id=sell_id,
+        )
+        self.assertIsNotNone(sealed)
+        self.assertEqual(sealed["gross_lamports"], 10_000_000)
+        self.assertEqual(conn.outcome["manifest_digest"], sealed["manifest_digest"])
+        self.assertEqual(conn.outcome["rent_still_locked_lamports"], 0)
+
+        conn.attempts.pop()
+        incomplete = await seal_live_closed_trade_outcome(
+            conn, buy_execution_id=buy_id, sell_execution_id=sell_id,
+        )
+        self.assertIsNone(incomplete)
+
     async def test_attempt_persistence_reuses_identical_landed_facts_after_restart(self):
         conn = _MemoryAttemptCostConn()
         first = attempt(signature="sig-1", leg="buy")
