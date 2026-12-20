@@ -2363,8 +2363,10 @@ fn process_candidate_preselection(
                                         decision.estimated_position_sol = result.notional_sol;
                                         decision.reasons.push("paper_research_risk_sized");
                                         sizing_policy_json = format!(
-                                            "{{\"status\":\"research_only\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"all_in_round_trip_cost_fraction\":{},\"validated_edge_claimed\":false}}",
-                                            result.notional_sol, result.risk_cap_sol, all_in_cost
+                                            "{{\"status\":\"research_only\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"estimated_stop_loss_sol\":{},\"estimated_round_trip_cost_sol\":{},\"variable_round_trip_cost_fraction\":{},\"fixed_round_trip_cost_sol\":{},\"all_in_round_trip_cost_fraction_at_reference_size\":{},\"validated_edge_claimed\":false}}",
+                                            result.notional_sol, result.risk_cap_sol,
+                                            result.estimated_stop_loss_sol, result.estimated_round_trip_cost_sol,
+                                            variable_cost, fixed_cost_sol, all_in_cost
                                         );
                                         decision_funnel.record_stage(FunnelStage::SizingAccepted);
                                     } else {
@@ -2423,10 +2425,12 @@ fn process_candidate_preselection(
                                     decision.estimated_position_sol = result.notional_sol;
                                     decision.reasons.push("paper_cost_aware_sizing_applied");
                                     sizing_policy_json = format!(
-                                        "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"minimum_notional_sol\":{}}}",
-                                        result.notional_sol, result.break_even_gross_edge_fraction,
+                                        "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"minimum_viable_notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"variable_round_trip_cost_fraction\":{},\"fixed_round_trip_cost_sol\":{},\"minimum_quote_notional_sol\":{}}}",
+                                        result.notional_sol, result.risk_cap_sol,
+                                        result.minimum_viable_notional_sol,
+                                        result.break_even_gross_edge_fraction,
                                         result.expected_net_edge_fraction, result.estimated_net_edge_sol,
-                                        quote_capacity_sol
+                                        variable_cost, fixed_cost_sol, quote_capacity_sol
                                     );
                                     decision_funnel.record_stage(FunnelStage::SizingAccepted);
                                 }
@@ -2467,7 +2471,11 @@ fn process_candidate_preselection(
                         decision.calibration_mode,
                         decision.stages_passed, decision.stages_total, reasons
                     );
-                    let gate_diagnostics_json = diagnose_entry_gates(&build.input).iter()
+                    let gate_diagnostics = diagnose_entry_gates(&build.input);
+                    let gate_pass_count = gate_diagnostics.iter().filter(|gate| gate.state == GateState::Pass).count();
+                    let gate_fail_count = gate_diagnostics.iter().filter(|gate| gate.state == GateState::Fail).count();
+                    let gate_unknown_count = gate_diagnostics.iter().filter(|gate| gate.state == GateState::Unknown).count();
+                    let gate_diagnostics_json = gate_diagnostics.iter()
                         .map(|gate| {
                             let state = match gate.state {
                                 GateState::Pass => "PASS",
@@ -2481,8 +2489,12 @@ fn process_candidate_preselection(
                         })
                         .collect::<Vec<_>>().join(",");
                     let gate_diagnostics_json = format!("[{}]", gate_diagnostics_json);
+                    let gate_diagnostics_counts_json = format!(
+                        "{{\"pass\":{},\"fail\":{},\"unknown\":{},\"total\":{}}}",
+                        gate_pass_count, gate_fail_count, gate_unknown_count, gate_diagnostics.len()
+                    );
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
