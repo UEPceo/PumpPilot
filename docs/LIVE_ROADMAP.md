@@ -981,3 +981,14 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 5. Completar PAPER E2E con quotes/costes completos y ledger reconciliado; exigir cohorte ≥300 trades cerrados y edge neto OOS antes de reconsiderar LIVE.
 
 **Estado:** #534, #535, #537 y #538 fusionadas. El primer tramo durable Collector→Rust→CurveMirror está en main, optimizado para reinicios y opt-in. Sin despliegue VPS; PAPER fail-closed y LIVE desarmado.
+
+
+## 20 dic 2026 — P0 diagnóstico de gates y sizing PAPER con costes fijos
+
+- Se mantiene la clasificación por gate PASS/FAIL/UNKNOWN; el daemon ahora adjunta también el resumen por candidato (pass, fail, unknown, total) junto al detalle de razones. UNKNOWN sigue siendo WATCH y no se transforma en rechazo positivo ni autorización.
+- Se corrige el sizing económico: hasta ahora SizingInput tenía fixed_round_trip_cost_sol, pero el caller lo fijaba a 0.0. El modelo de sizing separa ahora la pérdida variable de ruta/venue/slippage de los costes fijos BUY+SELL (network, priority y Jito) medidos en el quote PumpSwap dual-RPC.
+- El límite de pérdida incluye stop + coste variable + coste fijo. El notional mínimo factible es el máximo entre el mínimo del quote y el tamaño que cubre los costes fijos con el edge bruto menos costes variables y buffer. Si el intervalo entre mínimo viable y cap de riesgo/exposición está vacío, el resultado es SKIP/REJECT; no se aumenta el presupuesto.
+- En research PAPER, sin edge validado, no se declara rentabilidad ni se crea un umbral de edge ficticio; los costes variables y fijos observados sí consumen el mismo presupuesto de riesgo de 0,1%.
+- Rent ATA recuperable sigue siendo requisito de cash completeness y no se cuenta como pérdida económica. La ruta Jupiter fallback conserva su fracción all-in existente cuando no hay desglose fijo/variable verificable; no se inventa una descomposición.
+- Añadidas pruebas para descomposición de costes PumpSwap, sensibilidad del fijo al reducir notional, límite de riesgo incluyendo fees, coste fijo que agota presupuesto y mínimo viable superior al cap.
+- Este cambio es exclusivamente de lógica PAPER y observabilidad: no modifica los gates de entrada, límites de riesgo, política LIVE, firma, broadcast, ni migraciones. Pendiente CI completa antes de merge.
