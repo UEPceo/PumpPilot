@@ -505,3 +505,132 @@ def seal_trade_cost_manifest(*, trade_id: str, gross_pnl_lamports: int,
     }
     sealed["manifest_digest"] = _canonical_sha256(sealed)
     return sealed
+
+
+async def seal_live_closed_trade_outcome(
+    conn, *, buy_execution_id: str, sell_execution_id: str,
+) -> dict | None:
+    """Seal one fully reconciled LIVE BUY→SELL round trip.
+
+    Returns None while any signed attempt is unresolved, any cost manifest is
+    missing, or refundable rent remains locked. It never substitutes a zero
+    for missing attempts or rent evidence. The result is immutable and is not
+    inserted into PAPER learner/outcome tables.
+    """
+    rows = await conn.fetch(
+        """SELECT execution_id,account_id,leg,status,signature,closes_execution_id,
+                  input_amount_raw,final_evidence
+           FROM live_executions
+           WHERE execution_id=$1 OR closes_execution_id=$1
+           ORDER BY created_at""",
+        buy_execution_id,
+    )
+    executions = [dict(row) for row in rows]
+    buy = next((row for row in executions
+                if str(row["execution_id"]) == str(buy_execution_id)), None)
+    sell = next((row for row in executions
+                 if str(row["execution_id"]) == str(sell_execution_id)), None)
+    if (buy is None or sell is None or buy["leg"] != "buy" or sell["leg"] != "sell"
+            or str(sell.get("closes_execution_id")) != str(buy_execution_id)
+            or buy["status"] != "reconciled" or sell["status"] != "reconciled"
+            or str(buy["account_id"]) != str(sell["account_id"])):
+        return None
+    signed = [row for row in executions if row.get("signature")]
+    if not signed or any(row["status"] not in {"reconciled", "failed"} for row in signed):
+        return None
+    for row in signed:
+        evidence = row.get("final_evidence") or {}
+        if isinstance(evidence, str):
+            evidence = json.loads(evidence)
+        if evidence.get("all_in_cost_complete") is not True:
+            return None
+        if row["status"] == "failed" and evidence.get("attempt_status") not in {
+            "confirmed_failure", "confirmed_not_landed",
+        }:
+            return None
+    manifests = await conn.fetch(
+        """SELECT attempt_id,manifest FROM paper_attempt_costs
+           WHERE trade_id=$1 ORDER BY attempt_id""",
+        str(buy_execution_id),
+    )
+    attempt_rows = []
+    for row in manifests:
+        manifest = row["manifest"]
+        if isinstance(manifest, str):
+            manifest = json.loads(manifest)
+        attempt_rows.append(manifest)
+    expected_ids = {str(row["execution_id"]) for row in signed}
+    actual_ids = {str(row.get("attempt_id")) for row in attempt_rows}
+    if not expected_ids or actual_ids != expected_ids:
+        return None
+    totals = aggregate_trade_attempt_costs(attempt_rows)
+    if len(totals) != 1 or totals[0].rent_still_locked_lamports != 0:
+        return None
+    buy_evidence, sell_evidence = buy["final_evidence"], sell["final_evidence"]
+    if isinstance(buy_evidence, str):
+        buy_evidence = json.loads(buy_evidence)
+    if isinstance(sell_evidence, str):
+        sell_evidence = json.loads(sell_evidence)
+    try:
+        gross = int(sell_evidence["actual_output_amount_raw"]) - int(
+            buy_evidence["input_amount_raw"])
+        entry_notional = int(buy["input_amount_raw"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if entry_notional <= 0:
+        return None
+    sealed = seal_trade_cost_manifest(
+        trade_id=str(buy_execution_id), gross_pnl_lamports=gross,
+        attempt_manifest=attempt_rows, expected_attempt_ids=expected_ids,
+        rent_loss_lamports=0, entry_notional_lamports=entry_notional,
+    )
+    await conn.execute(
+        """INSERT INTO trade_cost_manifests
+             (trade_id,account_id,manifest_digest,manifest,attempt_count,
+              gross_lamports,success_cost_lamports,failed_cost_lamports,
+              rent_loss_lamports,net_lamports,entry_notional_lamports)
+           VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,0,$9,$10)
+           ON CONFLICT(trade_id) DO NOTHING""",
+        str(buy_execution_id), buy["account_id"], sealed["manifest_digest"],
+        json.dumps(sealed, sort_keys=True), sealed["attempt_count"],
+        sealed["gross_lamports"], sealed["success_cost_lamports"],
+        sealed["failed_cost_lamports"], sealed["net_lamports"], entry_notional,
+    )
+    stored = await conn.fetchrow(
+        """SELECT manifest_digest,manifest FROM trade_cost_manifests
+           WHERE trade_id=$1""",
+        str(buy_execution_id),
+    )
+    if stored is None:
+        raise AttemptCostError("live_trade_cost_manifest_persist_missing")
+    stored_manifest = stored["manifest"]
+    if isinstance(stored_manifest, str):
+        stored_manifest = json.loads(stored_manifest)
+    if (stored["manifest_digest"] != sealed["manifest_digest"]
+            or stored_manifest != sealed):
+        raise AttemptCostError("live_trade_cost_manifest_idempotency_conflict")
+    await conn.execute(
+        """INSERT INTO live_closed_trade_outcomes
+             (trade_id,account_id,buy_execution_id,sell_execution_id,
+              manifest_digest,gross_lamports,net_lamports,
+              entry_notional_lamports,net_return_fraction)
+           VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+           ON CONFLICT(trade_id) DO NOTHING""",
+        str(buy_execution_id), buy["account_id"], buy_execution_id,
+        sell_execution_id, sealed["manifest_digest"], sealed["gross_lamports"],
+        sealed["net_lamports"], entry_notional, sealed["net_return_fraction"],
+    )
+    outcome = await conn.fetchrow(
+        """SELECT manifest_digest,gross_lamports,net_lamports,
+                  entry_notional_lamports,sell_execution_id
+           FROM live_closed_trade_outcomes WHERE trade_id=$1""",
+        str(buy_execution_id),
+    )
+    if (outcome is None
+            or outcome["manifest_digest"] != sealed["manifest_digest"]
+            or int(outcome["gross_lamports"]) != sealed["gross_lamports"]
+            or int(outcome["net_lamports"]) != sealed["net_lamports"]
+            or int(outcome["entry_notional_lamports"]) != entry_notional
+            or str(outcome["sell_execution_id"]) != str(sell_execution_id)):
+        raise AttemptCostError("live_closed_trade_outcome_idempotency_conflict")
+    return sealed
