@@ -139,7 +139,8 @@ def _require_live_broadcast_approval(confirm: bool) -> None:
 
 
 async def _persist_attempt_cost(conn, attempt, *, execution_id, trade_id=None, leg, wallet,
-                                last_valid_block_height=None) -> bool:
+                                last_valid_block_height=None,
+                                recent_blockhash=None) -> bool:
     """Adapt + persist the attempt-cost manifest; True iff complete.
 
     Incomplete evidence stays all_in_cost_complete=False and nothing
@@ -152,7 +153,8 @@ async def _persist_attempt_cost(conn, attempt, *, execution_id, trade_id=None, l
         manifest = attempt_cost_from_reconcile(
             attempt, trade_id=str(trade_id or execution_id), attempt_id=str(execution_id),
             leg=leg or "unknown", wallet=wallet,
-            last_valid_block_height=last_valid_block_height)
+            last_valid_block_height=last_valid_block_height,
+            recent_blockhash=recent_blockhash)
     except AttemptCostError:
         return False
     await persist_attempt_cost(conn, manifest)
@@ -987,7 +989,8 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 conn, attempt, execution_id=eid,
                 trade_id=request.get("closes_execution_id") or eid,
                 leg=unsigned_plan["leg"], wallet=unsigned_plan["wallet"],
-                last_valid_block_height=unsigned_plan["last_valid_block_height"])
+                last_valid_block_height=unsigned_plan["last_valid_block_height"],
+                recent_blockhash=unsigned_plan["recent_blockhash"])
             failure_evidence = {
                 **attempt, "venue": unsigned_plan["venue"], "leg": unsigned_plan["leg"],
                 "all_in_cost_complete": cost_complete,
@@ -1023,7 +1026,8 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             conn, attempt, execution_id=eid,
             trade_id=request.get("closes_execution_id") or eid,
             leg=unsigned_plan["leg"], wallet=unsigned_plan["wallet"],
-            last_valid_block_height=unsigned_plan["last_valid_block_height"])
+            last_valid_block_height=unsigned_plan["last_valid_block_height"],
+            recent_blockhash=unsigned_plan["recent_blockhash"])
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=unsigned_plan["wallet"],
             input_mint=unsigned_plan["input_mint"], output_mint=unsigned_plan["output_mint"],
@@ -1214,7 +1218,8 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         observed = await observe_signature_on_two_rpcs(session, rpc_a, rpc_b, signature)
         if not observed["rpc_a_observed"] and not observed["rpc_b_observed"]:
             expiry = execution.get("last_valid_block_height")
-            if expiry is not None and status != "finalized":
+            if (expiry is not None and execution.get("recent_blockhash")
+                    and status != "finalized"):
                 from .all_in_cost_model import confirm_and_persist_not_landed_attempt
                 trade_id = execution.get("closes_execution_id") or execution_id
                 try:
@@ -1262,8 +1267,12 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
             return {"status": "not_observed_no_rebroadcast", "execution_id": str(execution_id),
                     "signature": signature, "rebroadcasted": False,
                     "confirmed_not_landed": False,
-                    "reason": "finalized_status_conflicts_with_dual_rpc_absence"
-                    if status == "finalized" else "expiry_evidence_missing"}
+                    "reason": (
+                        "finalized_status_conflicts_with_dual_rpc_absence"
+                        if status == "finalized" else
+                        "transaction_binding_evidence_missing"
+                        if expiry is not None else "expiry_evidence_missing"
+                    )}
         if status in {"signed", "simulated"}:
             await transition_execution(
                 conn, execution_id, status, "unknown",
@@ -1280,7 +1289,8 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                 conn, attempt, execution_id=execution_id,
                 trade_id=execution.get("closes_execution_id") or execution_id,
                 leg=execution.get("leg"), wallet=execution["wallet"],
-                last_valid_block_height=execution.get("last_valid_block_height"))
+                last_valid_block_height=execution.get("last_valid_block_height"),
+                recent_blockhash=execution.get("recent_blockhash"))
             failure_evidence = {**attempt, "recovered_after_restart": True,
                                 "all_in_cost_complete": cost_complete}
             await append_execution_event(
@@ -1318,7 +1328,8 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
             conn, attempt, execution_id=execution_id,
             trade_id=execution.get("closes_execution_id") or execution_id,
             leg=execution.get("leg"), wallet=execution["wallet"],
-            last_valid_block_height=execution.get("last_valid_block_height"))
+            last_valid_block_height=execution.get("last_valid_block_height"),
+            recent_blockhash=execution.get("recent_blockhash"))
         reconciled = reconcile_dual_finalized_swaps(
             tx_a, tx_b, expected_signature=signature, expected_wallet=execution["wallet"],
             input_mint=execution["input_mint"], output_mint=execution["output_mint"],
