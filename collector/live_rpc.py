@@ -562,8 +562,8 @@ async def confirm_not_landed_on_two_rpcs(
         status = values[0]
         if status is not None and not isinstance(status, dict):
             raise LiveExecutionError("not_landed_signature_status_invalid")
-        height = height_result.get("value") if isinstance(height_result, dict) else None
-        slot = slot_result.get("value") if isinstance(slot_result, dict) else None
+        # getBlockHeight and getSlot return scalar JSON-RPC results.
+        height, slot = height_result, slot_result
         if (isinstance(height, bool) or not isinstance(height, int) or height <= 0
                 or isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0):
             raise LiveExecutionError("not_landed_finalized_context_invalid")
