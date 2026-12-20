@@ -2203,6 +2203,34 @@ mod tests {
     }
 
     #[test]
+    fn pumpswap_cost_components_split_fixed_chain_fees_from_variable_route_cost() {
+        let quote = pumpswap_round_trip(60_000);
+        let full = pumpswap_round_trip_cost_components(&quote, 100_000_000.0).unwrap();
+        assert!((full.fixed_cost_sol - 0.000014).abs() < 1e-15);
+        assert!((full.variable_cost_fraction - 0.0152985).abs() < 1e-12);
+
+        let half = pumpswap_round_trip_cost_components(&quote, 50_000_000.0).unwrap();
+        assert!((half.variable_cost_fraction - full.variable_cost_fraction).abs() < 1e-12);
+        assert!((half.fixed_cost_sol - full.fixed_cost_sol).abs() < 1e-15);
+        let full_cost = pumpswap_round_trip_cost_fraction(&quote, 100_000_000.0).unwrap();
+        let half_cost = pumpswap_round_trip_cost_fraction(&quote, 50_000_000.0).unwrap();
+        assert!(half_cost > full_cost);
+        assert!((half_cost - (half.variable_cost_fraction + half.fixed_cost_sol / 0.05)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pumpswap_cost_components_fail_closed_when_fixed_fee_or_cash_evidence_missing() {
+        let mut missing_tip = pumpswap_round_trip(60_000);
+        missing_tip.sell_jito_tip_raw = None;
+        assert!(pumpswap_round_trip_cost_components(&missing_tip, 100_000_000.0).is_none());
+
+        let mut missing_rent_proof = pumpswap_round_trip(60_000);
+        missing_rent_proof.cash_requirements_complete = Some(false);
+        missing_rent_proof.buy_rent_deposit_raw = None;
+        assert!(pumpswap_round_trip_cost_components(&missing_rent_proof, 100_000_000.0).is_none());
+    }
+
+    #[test]
     fn jupiter_declared_jito_tip_is_charged_and_asymmetry_fails_closed() {
         // Explicit zero tip (declared no-bundle policy) keeps the model
         // eligible; a real tip is charged to the round-trip cost.
