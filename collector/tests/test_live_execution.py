@@ -68,11 +68,15 @@ def _buy_request(**overrides):
 
 
 def _jupiter_plan(request, *, unsigned_b64=None):
+    unsigned_b64 = unsigned_b64 or _unsigned_memo_b64()
+    recent_blockhash = str(VersionedTransaction.from_bytes(
+        base64.b64decode(unsigned_b64, validate=True)
+    ).message.recent_blockhash)
     return {
         "status": "unsigned_live_plan", "cluster": "mainnet-beta",
         "signed": False, "simulated": False, "broadcast": False,
         "execution_ready": False, "paper_fill_created": False,
-        "unsigned_transaction_base64": unsigned_b64 or _unsigned_memo_b64(),
+        "unsigned_transaction_base64": unsigned_b64,
         "wallet": WALLET, "mint": MINT, "quote_mint": SOL,
         "curve_or_pool": JUPITER_AGGREGATOR_PROGRAM_ID, "venue": "jupiter", "leg": "buy",
         "input_mint": SOL, "output_mint": MINT,
@@ -81,6 +85,7 @@ def _jupiter_plan(request, *, unsigned_b64=None):
         "jupiter_route_labels": ["Jupiter"],
         "jupiter_out_amount": "950000", "jupiter_min_out_amount": "900000",
         "jupiter_price_impact": "0.1", "last_valid_block_height": 1000,
+        "recent_blockhash": recent_blockhash,
         "lookup_table_evidence": [], "transaction_integrity": {},
     }
 
@@ -116,7 +121,7 @@ class _MemoryJournal:
             "input_amount_raw": str(request["input_amount_raw"]),
             "minimum_output_raw": str(request["minimum_output_raw"]),
             "closes_execution_id": request.get("closes_execution_id"),
-            "status": "planned", "signature": None,
+            "status": "planned", "signature": None, "last_valid_block_height": None,
             "unsigned_transaction_sha256": None, "signed_transaction_sha256": None,
             "request_evidence": request["request_evidence"], "final_evidence": {},
             "failure_code": None,
@@ -124,6 +129,13 @@ class _MemoryJournal:
         self.rows[row["execution_id"]] = row
         return {"execution_id": row["execution_id"], "status": "planned",
                 "idempotent_replay": False}
+
+    async def bind_expiry(self, conn, execution_id, height):
+        row = self.rows[str(execution_id)]
+        if row["last_valid_block_height"] not in (None, height):
+            raise RuntimeError("live_execution_expiry_binding_conflict")
+        row["last_valid_block_height"] = height
+        return height
 
     async def load(self, conn, execution_id):
         row = self.rows.get(str(execution_id))
@@ -289,6 +301,9 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         patches = [
             patch("collector.live_execution.reserve_execution", journal.reserve),
             patch("collector.live_execution.load_execution", journal.load),
+            patch("collector.live_execution.bind_execution_expiry", journal.bind_expiry),
+            patch("collector.live_execution.check_dual_rpc_blockhash_expiry",
+                  new=AsyncMock(return_value={"checked": True, "remaining_blocks": 100})),
             patch("collector.live_execution.transition_execution", journal.transition),
             patch("collector.live_execution.append_execution_event", journal.append_event),
             patch("collector.live_execution.count_live_open_positions",
@@ -331,6 +346,7 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["signature"], signature)
         self.assertEqual(result["actual_output_amount_raw"], 950000)
         self.assertEqual(journal.rows[request["execution_id"]]["status"], "reconciled")
+        self.assertEqual(journal.rows[request["execution_id"]]["last_valid_block_height"], 1000)
         event_types = [e["event_type"] for e in journal.events]
         for expected in ("gate_passed", "unsigned_dual_simulation_passed", "turnkey_signed",
                          "dual_simulation_passed", "broadcast_accepted",
