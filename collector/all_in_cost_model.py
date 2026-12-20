@@ -111,6 +111,9 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
     if raw.get("last_valid_block_height") is not None:
         if _amount(raw["last_valid_block_height"], "last_valid_block_height") <= 0:
             raise AttemptCostError("last_valid_block_height_invalid")
+        recent = raw.get("recent_blockhash")
+        if not isinstance(recent, str) or not 32 <= len(recent) <= 44:
+            raise AttemptCostError("attempt_recent_blockhash_binding_missing")
 
     if status in _LANDED:
         if raw.get("dual_rpc_reconciled") is not True:
