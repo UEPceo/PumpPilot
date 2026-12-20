@@ -420,7 +420,7 @@ async def confirm_and_persist_not_landed_attempt(
     observation instead of generating a new timestamp/digest on every retry.
     """
     existing = await conn.fetchrow(
-        """SELECT manifest FROM paper_attempt_costs
+        """SELECT manifest,evidence_sha256 FROM paper_attempt_costs
            WHERE trade_id=$1 AND attempt_id=$2""",
         trade_id, attempt_id,
     )
@@ -428,7 +428,9 @@ async def confirm_and_persist_not_landed_attempt(
         stored = existing["manifest"]
         if isinstance(stored, str):
             stored = json.loads(stored)
-        validate_attempt_cost(stored)
+        stored_parsed = validate_attempt_cost(stored)
+        if existing["evidence_sha256"] != stored_parsed.evidence_sha256:
+            raise AttemptCostError("attempt_cost_stored_digest_mismatch")
         proof = stored.get("not_landed_proof") or {}
         if (stored.get("status") != "confirmed_not_landed"
                 or stored.get("signature") != signature
