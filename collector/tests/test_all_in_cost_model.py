@@ -114,6 +114,8 @@ class AllInAttemptCostTests(unittest.TestCase):
                 "finalized_slot_a": 600, "finalized_slot_b": 601,
                 "checked_at": "2026-12-12T08:01:00Z",
             },
+            signature="sig-not-landed", slot=600,
+            observed_at="2026-12-12T08:01:00Z",
         )
         self.assertEqual(validate_attempt_cost(raw).cash_cost_lamports, 0)
         raw["not_landed_proof"] = False
