@@ -122,7 +122,7 @@ class _MemoryJournal:
             "minimum_output_raw": str(request["minimum_output_raw"]),
             "closes_execution_id": request.get("closes_execution_id"),
             "status": "planned", "signature": None, "last_valid_block_height": None,
-            "unsigned_transaction_sha256": None, "signed_transaction_sha256": None,
+            "recent_blockhash": None, "unsigned_transaction_sha256": None, "signed_transaction_sha256": None,
             "request_evidence": request["request_evidence"], "final_evidence": {},
             "failure_code": None,
         }
@@ -130,11 +130,19 @@ class _MemoryJournal:
         return {"execution_id": row["execution_id"], "status": "planned",
                 "idempotent_replay": False}
 
-    async def bind_expiry(self, conn, execution_id, height):
+    async def bind_expiry(self, conn, execution_id, height, recent_blockhash, unsigned_hash):
         row = self.rows[str(execution_id)]
-        if row["last_valid_block_height"] not in (None, height):
-            raise RuntimeError("live_execution_expiry_binding_conflict")
+        requested = (height, recent_blockhash, unsigned_hash)
+        existing = (
+            row["last_valid_block_height"], row["recent_blockhash"],
+            row["unsigned_transaction_sha256"],
+        )
+        if any(value is not None and value != wanted
+               for value, wanted in zip(existing, requested)):
+            raise RuntimeError("live_execution_transaction_binding_conflict")
         row["last_valid_block_height"] = height
+        row["recent_blockhash"] = recent_blockhash
+        row["unsigned_transaction_sha256"] = unsigned_hash
         return height
 
     async def load(self, conn, execution_id):
@@ -347,6 +355,16 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["actual_output_amount_raw"], 950000)
         self.assertEqual(journal.rows[request["execution_id"]]["status"], "reconciled")
         self.assertEqual(journal.rows[request["execution_id"]]["last_valid_block_height"], 1000)
+        self.assertEqual(
+            journal.rows[request["execution_id"]]["recent_blockhash"],
+            _jupiter_plan(request)["recent_blockhash"],
+        )
+        self.assertEqual(
+            journal.rows[request["execution_id"]]["unsigned_transaction_sha256"],
+            hashlib.sha256(base64.b64decode(
+                _jupiter_plan(request)["unsigned_transaction_base64"], validate=True,
+            )).hexdigest(),
+        )
         event_types = [e["event_type"] for e in journal.events]
         for expected in ("gate_passed", "unsigned_dual_simulation_passed", "turnkey_signed",
                          "dual_simulation_passed", "broadcast_accepted",
