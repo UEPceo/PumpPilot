@@ -145,6 +145,8 @@ class AllInAttemptCostTests(unittest.TestCase):
             not_landed_proof={
                 "provider_a": "provider-a", "provider_b": "provider-b",
                 "signature": "sig-not-landed", "status_a": None, "status_b": None,
+                "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+                "commitment": "finalized", "search_transaction_history": True,
                 "last_valid_block_height": 500,
                 "finalized_block_height_a": 501, "finalized_block_height_b": 502,
                 "finalized_slot_a": 600, "finalized_slot_b": 601,
