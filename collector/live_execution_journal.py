@@ -221,6 +221,8 @@ async def bind_execution_expiry(
             raise LiveExecutionJournalConflict("live_execution_transaction_binding_conflict")
         if all(value is not None for value in existing):
             return last_valid_block_height
+        if any(value is not None for value in existing):
+            raise LiveExecutionJournalConflict("live_execution_partial_transaction_binding")
         if row["status"] != "planned":
             raise LiveExecutionJournalConflict("live_execution_binding_too_late")
         await conn.execute(
