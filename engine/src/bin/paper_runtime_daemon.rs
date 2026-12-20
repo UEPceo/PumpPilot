@@ -10,7 +10,7 @@ use pumppilot_engine::curve_mirror::{CurveEvent, CurveMirror};
 use pumppilot_engine::pump_trade_event::PumpTradeEvent;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
 use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, pumpswap_round_trip_cost_components, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, UdpSocket};
@@ -2226,12 +2226,13 @@ fn process_candidate_preselection(
                     let mut pumpswap_assessment_json =
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
                     let mut pumpswap_cost_fraction = None;
+                    let mut pumpswap_cost_components = None;
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) {
-                        let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment)> {
+                        let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment, pumppilot_engine::paper_snapshot::PumpswapRoundTripCostComponents)> {
                             let quote = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())?;
                             if !pumpswap_quote_matches_entry_size(&quote, quote_size_lamports)
                                 || !decision.estimated_position_sol.is_finite()
@@ -2239,18 +2240,31 @@ fn process_candidate_preselection(
                                 return None;
                             }
                             let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
-                            let modeled_size_sol = decision.estimated_position_sol.min(quote_capacity_sol);
-                            if !modeled_size_sol.is_finite() || modeled_size_sol <= 0.0 { return None; }
+                            // The collector quote is for the exact configured input amount.
+                            // The sizing boundary below also caps the final position at this
+                            // amount and requires this quote minimum, so every accepted
+                            // PumpSwap entry is either exactly quote-sized or rejected.
+                            // Never assess route impact using the strategy's smaller
+                            // pre-sizing estimate while later sizing to the full quote.
+                            if quote.quote_input_raw != quote_size_lamports as u128
+                                || !quote_capacity_sol.is_finite() || quote_capacity_sol <= 0.0 {
+                                return None;
+                            }
+                            let modeled_notional_lamports = quote.quote_input_raw as f64;
                             let assessment = assess_pumpswap_round_trip_quote_model(
-                                &quote, modeled_size_sol * 1_000_000_000.0,
+                                &quote, modeled_notional_lamports,
                                 build.input.execution.expected_gross_edge_fraction,
                                 build.input.execution.minimum_net_edge_fraction,
                                 build.input.calibration_mode_allowed,
                             ).ok()?;
-                            Some((quote, assessment))
+                            let cost_components = pumpswap_round_trip_cost_components(
+                                &quote, modeled_notional_lamports,
+                            )?;
+                            Some((quote, assessment, cost_components))
                         })();
                         match pumpswap_result {
-                            Some((quote, assessment)) if assessment.paper_model_eligible => {
+                            Some((quote, assessment, cost_components)) if assessment.paper_model_eligible => {
+                                pumpswap_cost_components = Some(cost_components);
                                 let route_binding = verify_pumpswap_route_binding(
                                     pumpfun_pumpswap_quote, now_ms(), true,
                                 );
@@ -2333,6 +2347,11 @@ fn process_candidate_preselection(
                             match pumpswap_cost_fraction
                                 .or(build.input.execution.round_trip_cost_fraction) {
                                 Some(all_in_cost) if all_in_cost.is_finite() && all_in_cost >= 0.0 => {
+                                    // Split exact PumpSwap fixed fees from variable route/venue
+                                    // costs. For Jupiter fallback, retain the all-in fraction.
+                                    let (variable_cost, fixed_cost_sol) = pumpswap_cost_components
+                                        .map(|parts| (parts.variable_cost_fraction, parts.fixed_cost_sol))
+                                        .unwrap_or((all_in_cost, 0.0));
                                     let result = pumppilot_engine::sizing_policy::size_research_only(
                                         pumppilot_engine::sizing_policy::ResearchSizingInput {
                                             equity_sol: build.input.account.equity_sol,
@@ -2341,6 +2360,8 @@ fn process_candidate_preselection(
                                             // size_research_only input validation.
                                             risk_fraction: build.input.account.risk_fraction.min(0.001),
                                             stop_loss_fraction: build.input.account.stop_distance_fraction,
+                                            variable_round_trip_cost_fraction: variable_cost,
+                                            fixed_round_trip_cost_sol: fixed_cost_sol,
                                             max_position_sol,
                                             minimum_notional_sol: quote_capacity_sol,
                                         }
@@ -2350,8 +2371,10 @@ fn process_candidate_preselection(
                                         decision.estimated_position_sol = result.notional_sol;
                                         decision.reasons.push("paper_research_risk_sized");
                                         sizing_policy_json = format!(
-                                            "{{\"status\":\"research_only\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"all_in_round_trip_cost_fraction\":{},\"validated_edge_claimed\":false}}",
-                                            result.notional_sol, result.risk_cap_sol, all_in_cost
+                                            "{{\"status\":\"research_only\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"estimated_stop_loss_sol\":{},\"estimated_round_trip_cost_sol\":{},\"variable_round_trip_cost_fraction\":{},\"fixed_round_trip_cost_sol\":{},\"all_in_round_trip_cost_fraction_at_reference_size\":{},\"validated_edge_claimed\":false}}",
+                                            result.notional_sol, result.risk_cap_sol,
+                                            result.estimated_stop_loss_sol, result.estimated_round_trip_cost_sol,
+                                            variable_cost, fixed_cost_sol, all_in_cost
                                         );
                                         decision_funnel.record_stage(FunnelStage::SizingAccepted);
                                     } else {
@@ -2376,24 +2399,33 @@ fn process_candidate_preselection(
                                 }
                             }
                         } else {
+                            let sizing_cost_components = match (
+                                pumpswap_cost_fraction,
+                                pumpswap_cost_components,
+                            ) {
+                                (Some(_), Some(parts)) => Some((
+                                    parts.variable_cost_fraction, parts.fixed_cost_sol,
+                                )),
+                                (Some(_), None) => None,
+                                (None, _) => build.input.execution.round_trip_cost_fraction
+                                    .map(|all_in_cost| (all_in_cost, 0.0)),
+                            };
                             let sizing = match (
-                                pumpswap_cost_fraction
-                                    .or(build.input.execution.round_trip_cost_fraction),
+                                sizing_cost_components,
                                 build.input.execution.expected_gross_edge_fraction,
                                 build.input.execution.minimum_net_edge_fraction,
                             ) {
-                                (Some(all_in_cost), Some(gross_edge), Some(buffer)) => {
+                                (Some((variable_cost, fixed_cost_sol)), Some(gross_edge), Some(buffer)) => {
                                     Some(pumppilot_engine::sizing_policy::size(
                                         pumppilot_engine::sizing_policy::SizingInput {
                                             equity_sol: build.input.account.equity_sol,
                                             risk_fraction: build.input.account.risk_fraction,
                                             stop_loss_fraction: build.input.account.stop_distance_fraction,
                                             gross_edge_fraction: gross_edge,
-                                            // This assessment already includes route loss,
-                                            // protocol/creator/network/priority costs and
-                                            // slippage at the exact quote size; do not double count.
-                                            variable_round_trip_cost_fraction: all_in_cost,
-                                            fixed_round_trip_cost_sol: 0.0,
+                                            // Route/venue/transfer loss and slippage remain
+                                            // variable; network/priority/Jito fees are fixed.
+                                            variable_round_trip_cost_fraction: variable_cost,
+                                            fixed_round_trip_cost_sol: fixed_cost_sol,
                                             uncertainty_buffer_fraction: buffer,
                                             max_position_sol,
                                             minimum_notional_sol: quote_capacity_sol,
@@ -2402,16 +2434,20 @@ fn process_candidate_preselection(
                                 }
                                 _ => None,
                             };
+                            let (variable_cost, fixed_cost_sol) =
+                                sizing_cost_components.unwrap_or((0.0, 0.0));
                             match sizing {
                                 Some(result) if result.allowed => {
                                     sizing_policy_allowed = true;
                                     decision.estimated_position_sol = result.notional_sol;
                                     decision.reasons.push("paper_cost_aware_sizing_applied");
                                     sizing_policy_json = format!(
-                                        "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"minimum_notional_sol\":{}}}",
-                                        result.notional_sol, result.break_even_gross_edge_fraction,
+                                        "{{\"status\":\"allowed\",\"allowed\":true,\"notional_sol\":{},\"risk_cap_sol\":{},\"minimum_viable_notional_sol\":{},\"break_even_gross_edge_fraction\":{},\"expected_net_edge_fraction\":{},\"estimated_net_edge_sol\":{},\"variable_round_trip_cost_fraction\":{},\"fixed_round_trip_cost_sol\":{},\"minimum_quote_notional_sol\":{}}}",
+                                        result.notional_sol, result.risk_cap_sol,
+                                        result.minimum_viable_notional_sol,
+                                        result.break_even_gross_edge_fraction,
                                         result.expected_net_edge_fraction, result.estimated_net_edge_sol,
-                                        quote_capacity_sol
+                                        variable_cost, fixed_cost_sol, quote_capacity_sol
                                     );
                                     decision_funnel.record_stage(FunnelStage::SizingAccepted);
                                 }
@@ -2452,7 +2488,11 @@ fn process_candidate_preselection(
                         decision.calibration_mode,
                         decision.stages_passed, decision.stages_total, reasons
                     );
-                    let gate_diagnostics_json = diagnose_entry_gates(&build.input).iter()
+                    let gate_diagnostics = diagnose_entry_gates(&build.input);
+                    let gate_pass_count = gate_diagnostics.iter().filter(|gate| gate.state == GateState::Pass).count();
+                    let gate_fail_count = gate_diagnostics.iter().filter(|gate| gate.state == GateState::Fail).count();
+                    let gate_unknown_count = gate_diagnostics.iter().filter(|gate| gate.state == GateState::Unknown).count();
+                    let gate_diagnostics_json = gate_diagnostics.iter()
                         .map(|gate| {
                             let state = match gate.state {
                                 GateState::Pass => "PASS",
@@ -2466,8 +2506,12 @@ fn process_candidate_preselection(
                         })
                         .collect::<Vec<_>>().join(",");
                     let gate_diagnostics_json = format!("[{}]", gate_diagnostics_json);
+                    let gate_diagnostics_counts_json = format!(
+                        "{{\"pass\":{},\"fail\":{},\"unknown\":{},\"total\":{}}}",
+                        gate_pass_count, gate_fail_count, gate_unknown_count, gate_diagnostics.len()
+                    );
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
