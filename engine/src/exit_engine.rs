@@ -78,47 +78,165 @@ pub fn recommend(config:ExitConfig, o:ExitObservation)->Result<ExitRecommendatio
     Ok(ExitRecommendation{reason:None,close_fraction:0.0,quote_required:false})
 }
 #[cfg(test)]
-mod tests{
- use super::*;
- fn cfg()->ExitConfig{ExitConfig{hard_stop_fraction:0.20,first_take_profit_fraction:0.35,first_take_profit_close_fraction:0.5,
- final_take_profit_fraction:1.0,trailing_activation_fraction:0.20,trailing_drawdown_fraction:0.15,
- max_hold_seconds:600,minimum_liquidity_ratio:0.70,max_quote_age_ms:2_000}}
- fn obs()->ExitObservation{ExitObservation{entry_price:1.0,current_price:1.0,peak_price:1.0,entry_liquidity:Some(100.0),
- current_liquidity:Some(100.0),held_seconds:10,quote_age_ms:100,creator_sold:false,first_take_profit_already_taken:false}}
- #[test]fn takes_half_at_first_tp(){let mut o=obs();o.current_price=1.36;o.peak_price=1.36;let r=recommend(cfg(),o).unwrap();assert_eq!(r.reason,Some(ExitReason::FirstTakeProfit));assert_eq!(r.close_fraction,0.5);}
- #[test]fn hard_stop_and_stale_quote(){let mut o=obs();o.current_price=0.79;assert_eq!(recommend(cfg(),o).unwrap().reason,Some(ExitReason::HardStop));let mut o=obs();o.quote_age_ms=2_001;assert_eq!(recommend(cfg(),o),Err(ExitError::StaleQuote));}
-    #[test]
-    fn missing_absolute_liquidity_does_not_trigger_liquidity_floor() {
-        let mut observation = obs();
-        observation.entry_liquidity = None;
-        observation.current_liquidity = None;
-        observation.current_price = 0.99;
-        assert_eq!(recommend(cfg(), observation).unwrap().reason, None);
+mod tests {
+    use super::*;
+
+    fn config() -> ExitConfig {
+        ExitConfig {
+            hard_stop_fraction: 0.20,
+            first_take_profit_fraction: 0.35,
+            first_take_profit_close_fraction: 0.50,
+            final_take_profit_fraction: 1.00,
+            trailing_activation_fraction: 0.20,
+            trailing_drawdown_fraction: 0.15,
+            max_hold_seconds: 600,
+            minimum_liquidity_ratio: 0.70,
+            max_quote_age_ms: 2_000,
+        }
     }
- #[test]
- fn first_take_profit_is_not_repeated_after_persisted_flag() {
-     let mut observation = obs();
-     observation.current_price = 1.40;
-     observation.peak_price = 1.40;
-     observation.first_take_profit_already_taken = true;
-     assert_eq!(recommend(cfg(), observation).unwrap().reason, None);
- }
- #[test]
- fn trailing_stop_uses_persisted_peak_after_activation() {
-     let mut observation = obs();
-     observation.peak_price = 1.50;
-     observation.current_price = 1.27;
-     let recommendation = recommend(cfg(), observation).unwrap();
-     assert_eq!(recommendation.reason, Some(ExitReason::TrailingStop));
-     assert_eq!(recommendation.close_fraction, 1.0);
- }
- #[test]
- fn incomplete_absolute_liquidity_pair_is_unknown_not_a_floor_trigger() {
-     let mut observation = obs();
-     observation.entry_liquidity = Some(100.0);
-     observation.current_liquidity = None;
-     observation.current_price = 0.99;
-     assert_eq!(recommend(cfg(), observation).unwrap().reason, None);
- }
- #[test]fn creator_sell_exits_all(){let mut o=obs();o.creator_sold=true;assert_eq!(recommend(cfg(),o).unwrap().close_fraction,1.0);}
+
+    fn observation() -> ExitObservation {
+        ExitObservation {
+            entry_price: 1.0,
+            current_price: 1.0,
+            peak_price: 1.0,
+            entry_liquidity: Some(100.0),
+            current_liquidity: Some(100.0),
+            held_seconds: 10,
+            quote_age_ms: 100,
+            creator_sold: false,
+            first_take_profit_already_taken: false,
+        }
+    }
+
+    fn reason(value: Result<ExitRecommendation, ExitError>) -> Option<ExitReason> {
+        value.expect("valid observation").reason
+    }
+
+    #[test]
+    fn first_take_profit_recommends_half_but_does_not_claim_a_fill() {
+        let mut value = observation();
+        value.current_price = 1.36;
+        value.peak_price = 1.36;
+        let recommendation = recommend(config(), value).unwrap();
+        assert_eq!(recommendation.reason, Some(ExitReason::FirstTakeProfit));
+        assert_eq!(recommendation.close_fraction, 0.5);
+        assert!(recommendation.quote_required);
+    }
+
+    #[test]
+    fn persisted_first_take_profit_flag_prevents_repeating_partial_take() {
+        let mut value = observation();
+        value.current_price = 1.40;
+        value.peak_price = 1.40;
+        value.first_take_profit_already_taken = true;
+        assert_eq!(reason(recommend(config(), value)), None);
+    }
+
+    #[test]
+    fn hard_stop_and_stale_quote_are_distinct() {
+        let mut value = observation();
+        value.current_price = 0.79;
+        assert_eq!(reason(recommend(config(), value)), Some(ExitReason::HardStop));
+        value.quote_age_ms = 2_001;
+        assert_eq!(recommend(config(), value), Err(ExitError::StaleQuote));
+    }
+
+    #[test]
+    fn stale_quote_blocks_even_creator_sell_recommendation() {
+        let mut value = observation();
+        value.creator_sold = true;
+        value.quote_age_ms = config().max_quote_age_ms + 1;
+        assert_eq!(recommend(config(), value), Err(ExitError::StaleQuote));
+    }
+
+    #[test]
+    fn creator_sell_has_priority_over_price_and_liquidity_rules() {
+        let mut value = observation();
+        value.creator_sold = true;
+        value.current_price = 0.50;
+        value.current_liquidity = Some(0.0);
+        assert_eq!(reason(recommend(config(), value)), Some(ExitReason::CreatorSell));
+    }
+
+    #[test]
+    fn liquidity_floor_triggers_only_below_threshold() {
+        let mut value = observation();
+        value.current_liquidity = Some(69.999);
+        assert_eq!(reason(recommend(config(), value)), Some(ExitReason::LiquidityFloor));
+        value.current_liquidity = Some(70.0);
+        assert_eq!(reason(recommend(config(), value)), None);
+    }
+
+    #[test]
+    fn zero_current_liquidity_is_real_evidence_of_floor_breach() {
+        let mut value = observation();
+        value.current_liquidity = Some(0.0);
+        assert_eq!(reason(recommend(config(), value)), Some(ExitReason::LiquidityFloor));
+    }
+
+    #[test]
+    fn missing_or_one_sided_liquidity_is_unknown_not_a_floor_breach() {
+        let mut value = observation();
+        value.entry_liquidity = None;
+        value.current_liquidity = None;
+        assert_eq!(reason(recommend(config(), value)), None);
+        value.entry_liquidity = Some(100.0);
+        value.current_liquidity = None;
+        assert_eq!(reason(recommend(config(), value)), None);
+        value.entry_liquidity = None;
+        value.current_liquidity = Some(0.0);
+        assert_eq!(reason(recommend(config(), value)), None);
+    }
+
+    #[test]
+    fn trailing_stop_uses_persisted_peak_after_activation() {
+        let mut value = observation();
+        value.peak_price = 1.50;
+        value.current_price = 1.27;
+        assert_eq!(reason(recommend(config(), value)), Some(ExitReason::TrailingStop));
+    }
+
+    #[test]
+    fn time_stop_triggers_at_exact_hold_boundary() {
+        let mut value = observation();
+        value.held_seconds = config().max_hold_seconds;
+        assert_eq!(reason(recommend(config(), value)), Some(ExitReason::TimeStop));
+    }
+
+    #[test]
+    fn final_take_profit_precedes_partial_take_profit() {
+        let mut value = observation();
+        value.current_price = 2.0;
+        value.peak_price = 2.0;
+        assert_eq!(reason(recommend(config(), value)), Some(ExitReason::FinalTakeProfit));
+    }
+
+    #[test]
+    fn invalid_config_and_non_finite_observations_fail_closed() {
+        let mut invalid_config = config();
+        invalid_config.minimum_liquidity_ratio = f64::NAN;
+        assert_eq!(recommend(invalid_config, observation()), Err(ExitError::InvalidConfig));
+        let mut value = observation();
+        value.current_price = f64::INFINITY;
+        assert_eq!(recommend(config(), value), Err(ExitError::InvalidObservation));
+    }
+
+    #[test]
+    fn invalid_liquidity_values_fail_closed() {
+        let mut value = observation();
+        value.entry_liquidity = Some(0.0);
+        assert_eq!(recommend(config(), value), Err(ExitError::InvalidObservation));
+        value = observation();
+        value.current_liquidity = Some(f64::NAN);
+        assert_eq!(recommend(config(), value), Err(ExitError::InvalidObservation));
+    }
+
+    #[test]
+    fn no_exit_returns_no_quote_requirement() {
+        let recommendation = recommend(config(), observation()).unwrap();
+        assert_eq!(recommendation.reason, None);
+        assert_eq!(recommendation.close_fraction, 0.0);
+        assert!(!recommendation.quote_required);
+    }
 }
