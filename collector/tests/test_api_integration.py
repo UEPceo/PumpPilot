@@ -20,7 +20,7 @@ from collector.worker import persist_decoded_event
 from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
 from collector.global_slot_coverage_store import (
     persist_finalized_range, persist_terminal_decode_outcomes,
-    verify_and_advance_runtime_checkpoint,
+    persist_unresolved_range, verify_and_advance_runtime_checkpoint,
 )
 from collector.pumpfun_net_quote import PumpFeeRates
 
@@ -765,6 +765,43 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(checkpoint["checkpoint_invalidated"])
         self.assertEqual(checkpoint["invalidation_reason"],
                          "late_hydration_or_decode_revision")
+
+    async def test_unresolved_finalized_range_is_persisted_without_empty_slot_inference(self):
+        anchor_slot = 920000000
+        providers = ("publicnode", "solana-public")
+        result = await persist_unresolved_range(
+            self.pool,
+            anchor_slot=anchor_slot,
+            anchor_blockhash="unresolved-anchor-hash",
+            start_slot=anchor_slot + 1,
+            end_slot=anchor_slot + 4,
+            block_provider_ids=providers,
+            scan_result={
+                "status": "provider_slot_list_disagreement",
+                "provider_slots": {
+                    "publicnode": [anchor_slot + 2, anchor_slot + 4],
+                    "solana-public": [anchor_slot + 3, anchor_slot + 4],
+                },
+            },
+        )
+        self.assertEqual(result["status"], "unresolved_evidence_persisted")
+        self.assertTrue(result["persisted"])
+        self.assertFalse(result["safe_prefix_promoted"])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT status,gap_reason,diagnostics
+                   FROM collector_global_finalized_slot_scans WHERE scan_id=$1::uuid""",
+                result["scan_id"],
+            )
+        self.assertEqual(row["status"], "unresolved")
+        self.assertEqual(row["gap_reason"], "provider_slot_list_disagreement")
+        diagnostics = row["diagnostics"]
+        if isinstance(diagnostics, str):
+            diagnostics = json.loads(diagnostics)
+        self.assertEqual(
+            diagnostics["provider_slots"]["publicnode"],
+            [anchor_slot + 2, anchor_slot + 4],
+        )
 
     async def test_wallet_balance_ledger_is_scoped_paginated_and_not_pnl(self):
         _, paired = await self.pair_device()
