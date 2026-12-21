@@ -158,6 +158,75 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(journal_count, 2)
         self.assertEqual(state_count, 1)
 
+    async def test_trade_event_mirror_checkpoint_invalidation_is_atomic_and_versioned(self):
+        runtime_id = "integration-runtime-checkpoint"
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index,mirror_state_count)
+                   VALUES($1,12345,7,0,1) ON CONFLICT(runtime_id) DO NOTHING""",
+                runtime_id,
+            )
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_mirror_state
+                   (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                   VALUES($1,$2,12345,7,0,$3::jsonb)
+                   ON CONFLICT(runtime_id,mint) DO UPDATE SET
+                     slot=EXCLUDED.slot,transaction_index=EXCLUDED.transaction_index,
+                     event_index=EXCLUDED.event_index,event_payload=EXCLUDED.event_payload""",
+                runtime_id, MINT, json.dumps({"mint": MINT}),
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET mirror_state_count=1,checkpoint_invalidated=FALSE,
+                       safe_prefix_valid=TRUE,safe_prefix_slot=12345,
+                       safe_prefix_transaction_index=7,safe_prefix_event_index=0
+                   WHERE runtime_id=$1""", runtime_id,
+            )
+            before_generation = await conn.fetchval(
+                "SELECT snapshot_generation FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1",
+                runtime_id,
+            )
+
+        path = "/internal/v1/runtime/trade-events/mirror-state/invalidate"
+        payload = json.dumps({
+            "runtime_id": runtime_id, "rollback_slot": 12345, "reason": "fork_rollback",
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", path, payload,
+        )
+        response = await self.client.post(path, data=payload, headers={
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result["status"], "invalidated")
+        self.assertEqual(result["removed_snapshot_mints"], 1)
+        self.assertFalse(result["safe_prefix_valid"])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT checkpoint_version,snapshot_generation,checkpoint_invalidated,
+                          safe_prefix_valid,invalidation_reason,mirror_state_count
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            remaining = await conn.fetchval(
+                "SELECT count(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
+                runtime_id,
+            )
+        self.assertEqual(row["checkpoint_version"], 1)
+        self.assertGreater(row["snapshot_generation"], before_generation)
+        self.assertTrue(row["checkpoint_invalidated"])
+        self.assertFalse(row["safe_prefix_valid"])
+        self.assertEqual(row["invalidation_reason"], "fork_rollback")
+        self.assertEqual(row["mirror_state_count"], 0)
+        self.assertEqual(remaining, 0)
+
     async def test_confirmed_trade_event_feed_requires_exact_dual_provider_agreement(self):
         now = datetime.now(timezone.utc)
         providers = ("trade-feed-provider-a", "trade-feed-provider-b")
