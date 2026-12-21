@@ -5026,8 +5026,13 @@ fn restore_trade_event_mirror_state(
             .map(|value| value.trim() == "true").unwrap_or(true);
         let safe_prefix_valid = json_raw_value(checkpoint, "safe_prefix_valid")
             .map(|value| value.trim() == "true").unwrap_or(false);
+        let consumer_authorized = json_raw_value(checkpoint, "consumer_authorized")
+            .map(|value| value.trim() == "true").unwrap_or(false);
         if checkpoint_version != 1 || invalidated || !safe_prefix_valid {
             return Err("trade_event_mirror_checkpoint_not_verified".into());
+        }
+        if !consumer_authorized {
+            return Err("trade_event_mirror_epoch_research_only".into());
         }
         let safe_prefix_raw = json_raw_value(checkpoint, "safe_prefix")
             .ok_or("trade_event_mirror_checkpoint_missing_safe_prefix")?;
