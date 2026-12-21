@@ -378,9 +378,17 @@ def curve_execution_data(row, *, now: datetime, quorum_fields: dict) -> dict | N
         "priority_fee_estimate_lamports": (
             _whole(chain["buy_priority_fee_lamports"])
             + _whole(chain["sell_priority_fee_lamports"])),
-        "rent_and_ata_cost_lamports": (
-            _whole(chain["buy_ata_rent_deposit_lamports"])
-            + _whole(chain["sell_ata_rent_deposit_lamports"])),
+        # Keep the legacy rent_fee field populated with the conservative
+        # reserve so downstream PAPER completeness remains fail-closed.
+        # The explicit reserve fields below distinguish it from an observed
+        # deposit or realized economic expense.
+        "rent_and_ata_cost_lamports": None,
+        "rent_and_ata_reserve_lamports": _whole(
+            chain["rent_reserve_total_lamports"]),
+        "rent_actual_deposit_known": False,
+        "rent_reserve_provenance": chain["rent_reserve_provenance"],
+        "cash_required_total_lamports": _whole(
+            chain["cash_required_total_lamports"]),
         "network_fee_total_lamports": sum(
             _whole(chain[f"{side}_{kind}_fee_lamports"])
             for side in ("buy", "sell")
@@ -391,14 +399,14 @@ def curve_execution_data(row, *, now: datetime, quorum_fields: dict) -> dict | N
         "buy_network_fees": {
             "signature_fee_lamports": _whole(chain["buy_network_fee_lamports"]),
             "priority_fee_lamports": _whole(chain["buy_priority_fee_lamports"]),
-            "rent_fee_lamports": _whole(chain["buy_ata_rent_deposit_lamports"]),
+            "rent_fee_lamports": _whole(chain["buy_ata_rent_reserve_lamports"]),
             "jito_tip_lamports": _whole(chain["buy_jito_tip_lamports"]),
             "jito_policy": "not_routed_in_paper",
         },
         "sell_network_fees": {
             "signature_fee_lamports": _whole(chain["sell_network_fee_lamports"]),
             "priority_fee_lamports": _whole(chain["sell_priority_fee_lamports"]),
-            "rent_fee_lamports": _whole(chain["sell_ata_rent_deposit_lamports"]),
+            "rent_fee_lamports": _whole(chain["sell_ata_rent_reserve_lamports"]),
             "jito_tip_lamports": _whole(chain["sell_jito_tip_lamports"]),
             "jito_policy": "not_routed_in_paper",
         },
