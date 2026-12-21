@@ -1925,3 +1925,80 @@ def _pumpswap_sell_quote(pumpswap_quote, now_ms, missing) -> dict:
         "sell_quote_impact_pct": payload.get("sell_impact_pct_gross"),
         "sell_quote_observed_at_ms": _ms(record.get("observed_at")),
     }
+
+
+def build_launch_slot_coverage(
+    created_slot: int | None, slot_rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Return explicit launch-adjacent slot coverage without treating absence as complete.
+
+    Mint-scoped coverage takes precedence over global coverage for the same
+    slot. Missing rows remain missing; provider observations are passed through
+    as evidence and are not converted into a completeness claim.
+    """
+    if created_slot is None or created_slot <= 0:
+        return {
+            "status": "unavailable_no_created_slot",
+            "created_slot": None,
+            "expected_offsets": [0, 1, 2],
+            "complete_count": 0,
+            "incomplete_count": 0,
+            "missing_count": 3,
+            "slots": [],
+        }
+
+    selected: dict[int, dict[str, Any]] = {}
+    priority = {"unknown": 0, "global": 1, "mint": 2}
+    for row in slot_rows:
+        try:
+            slot = int(row["slot"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        scope = row.get("coverage_scope")
+        scope = scope if scope in priority else "unknown"
+        current = selected.get(slot)
+        current_scope = current.get("coverage_scope", "unknown") if current else None
+        replace = current is None or priority[scope] > priority[current_scope]
+        if current is not None and priority[scope] == priority[current_scope]:
+            replace = bool(row.get("complete")) or (
+                bool(row.get("gap_reason")) and not bool(current.get("gap_reason"))
+            )
+        if replace:
+            selected[slot] = {**row, "coverage_scope": scope}
+
+    slots = []
+    for offset in (0, 1, 2):
+        slot = created_slot + offset
+        row = selected.get(slot)
+        if row is None:
+            slots.append({
+                "offset": offset, "slot": slot, "status": "missing_row",
+                "coverage_scope": None, "observed_by": [], "gap_reason": "no_coverage_row",
+            })
+            continue
+        complete = row.get("complete") is True
+        observed_by = row.get("observed_by") or []
+        if not isinstance(observed_by, (list, tuple)):
+            observed_by = []
+        slots.append({
+            "offset": offset,
+            "slot": slot,
+            "status": "complete" if complete else "incomplete",
+            "coverage_scope": row["coverage_scope"],
+            "observed_by": [str(provider) for provider in observed_by],
+            "gap_reason": None if complete else (
+                str(row.get("gap_reason")) if row.get("gap_reason") else "incomplete"
+            ),
+        })
+    complete_count = sum(item["status"] == "complete" for item in slots)
+    missing_count = sum(item["status"] == "missing_row" for item in slots)
+    incomplete_count = 3 - complete_count - missing_count
+    return {
+        "status": "complete" if complete_count == 3 else "incomplete",
+        "created_slot": created_slot,
+        "expected_offsets": [0, 1, 2],
+        "complete_count": complete_count,
+        "incomplete_count": incomplete_count,
+        "missing_count": missing_count,
+        "slots": slots,
+    }
