@@ -18,6 +18,10 @@ from collector.api import create_app
 from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
 from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
+from collector.global_slot_coverage_store import (
+    persist_finalized_range, persist_terminal_decode_outcomes,
+    persist_unresolved_range, verify_and_advance_runtime_checkpoint,
+)
 from collector.pumpfun_net_quote import PumpFeeRates
 
 
@@ -615,6 +619,205 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_global_finalized_range_persists_terminal_decode_and_advances_trusted_checkpoint(self):
+        runtime_id = "integration-global-slot-" + uuid.uuid4().hex
+        anchor_slot = 910000000
+        end_slot = anchor_slot + 2
+        signature = "2" * 64
+        providers = ("publicnode", "solana-public")
+        async with self.pool.acquire() as conn:
+            for provider_id in providers:
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                       VALUES($1,'global-slot-integration',TRUE)
+                       ON CONFLICT(provider_id) DO NOTHING""",
+                    provider_id,
+                )
+                raw_transaction = {
+                    "slot": end_slot,
+                    "transaction": {
+                        "signatures": [signature],
+                        "message": {"accountKeys": [PROGRAM], "instructions": []},
+                    },
+                    "meta": {"err": None, "innerInstructions": []},
+                }
+                await conn.execute(
+                    """INSERT INTO collector_raw_notifications
+                       (provider_id,signature,slot,program_id,decode_status,raw_payload,raw_transaction)
+                       VALUES($1,$2,$3,$4,'decoded','{}'::jsonb,$5::jsonb)
+                       ON CONFLICT(provider_id,signature,program_id) DO UPDATE
+                         SET decode_status='decoded',raw_transaction=EXCLUDED.raw_transaction""",
+                    provider_id, signature, end_slot, PROGRAM,
+                    json.dumps(raw_transaction),
+                )
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index,
+                    safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
+                    invalidation_reason,mirror_state_count)
+                   VALUES($1,0,0,0,$2,TRUE,FALSE,'integration_trusted_anchor',0)
+                   ON CONFLICT(runtime_id) DO UPDATE SET
+                     last_slot=0,last_transaction_index=0,last_event_index=0,
+                     safe_prefix_slot=EXCLUDED.safe_prefix_slot,
+                     safe_prefix_valid=TRUE,checkpoint_invalidated=FALSE,
+                     invalidation_reason='integration_trusted_anchor',mirror_state_count=0""",
+                runtime_id, anchor_slot,
+            )
+            await conn.execute(
+                """INSERT INTO collector_global_finalized_slot_evidence
+                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                    block_endpoint_hosts,provider_finalized_slots,evidence_digest,status)
+                   VALUES($1,$2,$3,$4,0,$5,'[]'::jsonb,$6::text[],$7::text[],$8::text[],
+                          $9::jsonb,$10,'complete')
+                   ON CONFLICT(slot,blockhash) DO UPDATE SET
+                     evidence_digest=EXCLUDED.evidence_digest,status='complete'""",
+                anchor_slot, "global-slot-hash-" + str(anchor_slot),
+                "global-slot-hash-anchor-prev", anchor_slot - 1,
+                "b" * 64, list(providers),
+                ["publicnode", "solana-foundation"],
+                ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+                json.dumps({"publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10}),
+                "c" * 64,
+            )
+        block = {
+            "status": "enumerated", "complete": False, "slot": end_slot,
+            "blockhash": "global-slot-hash-" + str(end_slot),
+            "previous_blockhash": "global-slot-hash-" + str(anchor_slot),
+            "parent_slot": anchor_slot,
+            "provider_ids": list(providers),
+            "operator_ids": ["publicnode", "solana-foundation"],
+            "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": end_slot + 10, "solana-public": end_slot + 10,
+            },
+            "signature_count": 1, "signature_digest": "a" * 64,
+            "pump_transactions": [{
+                "signature": signature, "transaction_index": 0,
+                "program_ids": [PROGRAM],
+            }],
+        }
+        scan = {
+            "status": "range_enumerated", "complete": False,
+            "anchor_slot": anchor_slot,
+            "anchor_blockhash": "global-slot-hash-" + str(anchor_slot),
+            "start_slot": anchor_slot + 1, "end_slot": end_slot,
+            "produced_slots": [end_slot],
+            "block_witness_provider_ids": list(providers),
+            "block_operator_ids": ["publicnode", "solana-foundation"],
+            "block_endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": end_slot + 10, "solana-public": end_slot + 10,
+            },
+            "provider_slot_lists": {
+                providers[0]: [end_slot], providers[1]: [end_slot],
+            },
+            "verified_blocks": [block],
+            "skipped_ranges": [{
+                "start_slot": anchor_slot + 1, "end_slot": end_slot - 1,
+                "before_slot": anchor_slot, "after_slot": end_slot,
+                "before_blockhash": "global-slot-hash-" + str(anchor_slot),
+                "after_blockhash": "global-slot-hash-" + str(end_slot),
+            }],
+        }
+        persisted = await persist_finalized_range(self.pool, scan)
+        self.assertEqual(persisted["status"], "persisted")
+        self.assertFalse(persisted["safe_prefix_promoted"])
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            terminal = await persist_terminal_decode_outcomes(
+                self.pool, end_slot, block["blockhash"], providers,
+            )
+        self.assertTrue(terminal["complete"])
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            advanced = await verify_and_advance_runtime_checkpoint(
+                self.pool, runtime_id, persisted["scan_id"],
+            )
+        self.assertEqual(advanced["status"], "safe_prefix_advanced")
+        self.assertTrue(advanced["promoted"])
+        async with self.pool.acquire() as conn:
+            checkpoint = await conn.fetchrow(
+                """SELECT safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
+                          invalidation_reason
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertEqual(checkpoint["safe_prefix_slot"], end_slot)
+        self.assertTrue(checkpoint["safe_prefix_valid"])
+        self.assertFalse(checkpoint["checkpoint_invalidated"])
+        self.assertEqual(checkpoint["invalidation_reason"],
+                         "verified_global_finalized_prefix")
+
+        # A late terminal-classification revision must invalidate any prefix
+        # that already covered this slot; it cannot silently rewrite history.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_raw_notifications SET decode_status='no_matching_instruction'
+                   WHERE signature=$1 AND provider_id=ANY($2::text[])""",
+                signature, list(providers),
+            )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            revised = await persist_terminal_decode_outcomes(
+                self.pool, end_slot, block["blockhash"], providers,
+            )
+        self.assertEqual(revised["status"],
+                         "terminal_outcome_revision_requires_reverification")
+        async with self.pool.acquire() as conn:
+            checkpoint = await conn.fetchrow(
+                """SELECT safe_prefix_valid,checkpoint_invalidated,invalidation_reason
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertFalse(checkpoint["safe_prefix_valid"])
+        self.assertTrue(checkpoint["checkpoint_invalidated"])
+        self.assertEqual(checkpoint["invalidation_reason"],
+                         "late_hydration_or_decode_revision")
+
+    async def test_unresolved_finalized_range_is_persisted_without_empty_slot_inference(self):
+        anchor_slot = 920000000
+        providers = ("publicnode", "solana-public")
+        result = await persist_unresolved_range(
+            self.pool,
+            anchor_slot=anchor_slot,
+            anchor_blockhash="unresolved-anchor-hash",
+            start_slot=anchor_slot + 1,
+            end_slot=anchor_slot + 4,
+            block_provider_ids=providers,
+            scan_result={
+                "status": "provider_slot_list_disagreement",
+                "provider_slots": {
+                    "publicnode": [anchor_slot + 2, anchor_slot + 4],
+                    "solana-public": [anchor_slot + 3, anchor_slot + 4],
+                },
+            },
+        )
+        self.assertEqual(result["status"], "unresolved_evidence_persisted")
+        self.assertTrue(result["persisted"])
+        self.assertFalse(result["safe_prefix_promoted"])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT status,gap_reason,diagnostics
+                   FROM collector_global_finalized_slot_scans WHERE scan_id=$1::uuid""",
+                result["scan_id"],
+            )
+        self.assertEqual(row["status"], "unresolved")
+        self.assertEqual(row["gap_reason"], "provider_slot_list_disagreement")
+        diagnostics = row["diagnostics"]
+        if isinstance(diagnostics, str):
+            diagnostics = json.loads(diagnostics)
+        self.assertEqual(
+            diagnostics["provider_slots"]["publicnode"],
+            [anchor_slot + 2, anchor_slot + 4],
+        )
 
     async def test_wallet_balance_ledger_is_scoped_paginated_and_not_pnl(self):
         _, paired = await self.pair_device()

@@ -1,42 +1,64 @@
-# Global finalized slot scanner — acquisition contract
+# Global finalized slot scanner and CurveMirror prefix verification
 
-## Scope
+## Acquisition
 
-`collector.finalized_slot_scanner.scan_finalized_slot` acquires and reconciles exactly one requested slot. It is an isolated read-only acquisition layer, not a continuously running scanner.
+`collector.finalized_slot_scanner` has two read-only entry points:
 
-For each of exactly two reviewed providers it performs:
-1. `getSlot(commitment=finalized)` against that provider.
-2. Rejects the provider if the finalized watermark is below the requested slot or unavailable.
-3. `getBlock(slot, commitment=finalized, encoding=json, transactionDetails=full, rewards=false, maxSupportedTransactionVersion=1)`.
-4. Rejects null, oversized, malformed, incomplete, or identity-invalid block evidence.
-5. Reconciles full ordered transaction signatures, block identity, previous blockhash, parent slot, and Pump-touching transaction indexes across the independent witnesses.
+- `scan_finalized_slot`: exactly one requested slot. It obtains an independent `getSlot(finalized)` watermark and a full `getBlock(finalized)` response from each reviewed provider, then reconciles the complete ordered transaction signature set, block identity and Pump-touching transaction indexes.
+- `scan_finalized_range`: a bounded range starting exactly at `anchor_slot + 1`. It obtains `getSlot(finalized)` and `getBlocks(finalized)` independently from both providers, requires identical strictly ordered produced-slot lists, then obtains and reconciles every produced block. A range is returned only when its final slot is itself a produced block; trailing skipped slots cannot be certified without a following produced block.
 
-The request is bounded to one slot, two providers, at most two concurrent HTTP requests, an eight-MiB response cap per RPC response, and an eight-second total request timeout by default. There are no hidden retries or range scans. The caller must acquire the shared provider rate-limit grants before invoking the function. It must not bypass the existing per-provider rate scheduler.
+Bounds: at most 256 slot numbers and 16 produced blocks per range by default; 256 KiB for each getBlocks response; 8 MiB for each getBlock response; 8 s total request timeout by default; one slot is reconciled at a time; each RPC call obtains a grant from the existing shared per-provider limiter. 429 responses feed the existing shared cooldown. No retries, hidden range scans, or new rate budget are created.
 
-## Quorum separation
+A skipped interval is recorded only when the child block's `parentSlot` and `previousBlockhash` match the previous produced block (or supplied anchor). A missing block, watermark gap, list disagreement, timeout, response cap, decode gap or parent discontinuity remains unresolved. An empty getBlocks result is not proof of an empty range because no later parent link closes the interval.
 
-Block-witness providers and terminal-decode providers are different evidence roles.
+## Provider roles
 
-- Block witnesses may be the configured A/B pair or an independently reviewed fallback pair when the scanner's caller has explicitly authorized that pair.
-- Terminal decode proof must separately name exactly two reviewed, independent provider IDs. For production raw-notification completeness this remains the configured A/B pair (`publicnode` and `solana-public`).
-- A C/D fallback block witness never substitutes for A/B raw decode evidence.
+Block-witness providers and terminal-decode providers are independent roles. The two block witnesses must map to different reviewed operators and different endpoint hosts. Terminal transaction classification explicitly requires the configured A/B decode quorum; C/D fallback block witnesses never replace A/B raw-notification evidence.
 
-`attach_terminal_decode_outcomes` therefore requires an explicit `decode_provider_ids` argument. It does not derive the decode quorum from the block witness identities.
+## Durable evidence
 
-## Unresolved states
+Migrations 140 and 141 add:
 
-A missing watermark, watermark behind the target, timeout, HTTP/RPC error, null block, response cap, malformed envelope, incomplete block shape, provider disagreement, or terminal decode gap remains incomplete. None is interpreted as an empty block or empty slot.
+- range records with anchor, exact produced-slot list, dual provider slot lists, digest and skipped intervals; unresolved ranges retain bounded gap reason and provider diagnostics instead of inferring empty slots;
+- per-slot immutable block identity, full signature digest, Pump transaction set, block/decode provider IDs, canonical operator IDs, normalized endpoint hosts, per-provider finalized watermarks, terminal outcomes and normalized dual-provider TradeEvent sets;
+- an expression index built concurrently for bounded latest-per-mint snapshot verification against the append-only runtime journal.
 
-A produced-block parent jump can classify intervening slot numbers as skipped only after parent-slot and previous-blockhash continuity is proven. It does not create synthetic block rows.
+`persist_finalized_range` revalidates the range and parent chain before an idempotent transaction. `persist_unresolved_range` durably records bounded failures and provider disagreements. Replays with changed slot lists, changed evidence for the same block identity, or a different blockhash for an already observed slot mark evidence conflicted and invalidate affected runtime checkpoints. Transient timeouts remain unresolved without being misclassified as provider disagreement. Evidence is never silently overwritten.
 
-## Deliberate non-goals
+`persist_terminal_decode_outcomes` reads each expected (signature, program, provider) raw notification. Every expected A/B row must exist and be terminal; mixed program-level statuses fail closed. For `decoded` rows it requires the retained hydrated `raw_transaction`, verifies its signature and slot, decodes Pump TradeEvent CPIs independently for each provider, and persists only normalized event summaries. The full raw payload is not copied. Both providers must agree on the exact event set.
 
-This layer does not:
-- enumerate a range or run a background loop;
-- write coverage rows, journal events, or checkpoints;
-- infer terminal decode outcomes from missing journal rows;
-- promote `safe_prefix_valid`;
-- restore or rebuild CurveMirror snapshots;
-- enable the feed, worker, migration, PAPER fills, or LIVE execution.
+## Checkpoint extension
 
-A caller integrating persistence must make each slot transition idempotent and transactional, persist explicit unresolved states, and advance a global safe prefix only when finalized block lineage, complete Pump transaction enumeration, and terminal A/B decode outcomes all reconcile against the append-only journal cursor. Until that separate integration exists, checkpoint restore remains fail-closed.
+`verify_and_advance_runtime_checkpoint` is intentionally stricter than a generic bootstrap. It requires the range anchor to equal an already trusted, non-invalidated safe prefix. It then verifies:
+
+1. every produced block in the range has reconciled dual-provider evidence and terminal A/B decode outcomes;
+2. produced-block parent/hash lineage and all skipped intervals are consistent;
+3. every decoded Pump transaction has the same independently decoded TradeEvent set from A/B, with exact slot/transaction positions;
+4. the append-only journal contains exactly those corroborated events for the range, with no uncovered or duplicate events;
+5. the latest-per-mint snapshot equals the bounded latest 50,000 mints recomputed from the journal, and its stored count matches.
+
+The cursor row is locked in a repeatable-read transaction while snapshot generation and content are checked. Only then can the verifier atomically advance the safe prefix. A late terminal-classification revision invalidates any checkpoint that covered the affected slot. Provider or block evidence conflicts invalidate checkpoints as well.
+
+## Operator invocation
+
+The one-shot entry point is `python -m collector.global_slot_coverage_cli`. It is not imported by the normal worker and is never scheduled. It requires a valid existing checkpoint and the matching completed block evidence at that anchor.
+
+- Without flags it performs a bounded read-only scan and writes nothing.
+- `--persist` stores successful range evidence and terminal A/B decode summaries; if acquisition is unresolved, it stores the gap diagnostics without advancing a checkpoint.
+- `--advance-checkpoint` is a separate explicit opt-in, requires `--persist`, and runs the full journal/snapshot verifier.
+
+Example shape (values must come from the trusted runtime checkpoint and an intended finalized endpoint):
+
+```bash
+python -m collector.global_slot_coverage_cli \
+  --runtime-id <runtime-id> \
+  --end-slot <finalized-produced-slot>
+```
+
+Adding `--persist --advance-checkpoint` explicitly requests the corresponding database writes. The CLI refuses to start from an invalidated or untrusted anchor.
+
+## Bootstrap limitation — not solved by this change
+
+Migration 139 deliberately invalidated legacy snapshots. This verifier does not bless an arbitrary anchor, nor does it reconstruct a missing trusted prefix from incomplete historical data. Existing invalidated deployments therefore cannot promote a safe prefix merely by scanning forward. A separate, reviewed bootstrap procedure must establish a trustworthy initial anchor and rebuild the mirror from a complete journal prefix (or a new empty research epoch with explicitly bounded mint scope) before this extension path can be used.
+
+Until that bootstrap exists and has been validated against production evidence, keep `safe_prefix_valid=false`, keep the CurveMirror feed disabled, and do not use this evidence for StrategyInput, PAPER fills or LIVE authorization. No worker is scheduled, no migration is executed, and no VPS/database is modified by this code.

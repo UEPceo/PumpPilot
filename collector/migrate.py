@@ -52,6 +52,9 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "130_candidate_latest_snapshot_index.sql": "idx_candidate_queue_latest_snapshot",
     "131_shadow_entry_candle_index.sql": "idx_shadow_outcomes_entry_candle",
     "132_shadow_exit_candle_index.sql": "idx_shadow_outcomes_exit_candle",
+    # Journal-backed latest-per-mint checkpoint verification (migration 141).
+    "141_trade_event_journal_mint_latest_index.sql":
+        "collector_runtime_trade_event_journal_mint_latest_idx",
 }
 # DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
 # holding several drops cannot run as one multi-statement string either
@@ -141,6 +144,21 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_raw_notifications", "yellowstone_decode_persist_us"),
     ("collector_raw_notifications", "yellowstone_decode_started_at"),
     ("collector_raw_notifications", "yellowstone_decode_completed_at"),
+    # Global finalized slot evidence persistence (migration 140).
+    ("collector_global_finalized_slot_scans", "range_digest"),
+    ("collector_global_finalized_slot_scans", "produced_slots"),
+    ("collector_global_finalized_slot_scans", "gap_reason"),
+    ("collector_global_finalized_slot_scans", "diagnostics"),
+    ("collector_global_finalized_slot_scans", "provider_finalized_slots"),
+    ("collector_global_finalized_slot_scans", "block_operator_ids"),
+    ("collector_global_finalized_slot_scans", "block_endpoint_hosts"),
+    ("collector_global_finalized_slot_evidence", "evidence_digest"),
+    ("collector_global_finalized_slot_evidence", "block_operator_ids"),
+    ("collector_global_finalized_slot_evidence", "block_endpoint_hosts"),
+    ("collector_global_finalized_slot_evidence", "provider_finalized_slots"),
+    ("collector_global_finalized_slot_evidence", "terminal_outcomes"),
+    ("collector_global_finalized_slot_evidence", "provider_event_sets"),
+    ("collector_global_finalized_slot_skips", "after_blockhash"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"
