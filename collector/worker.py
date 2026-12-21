@@ -845,14 +845,17 @@ class FeedPersistenceHub:
                     "prefilter_status": status,
                     "transaction_index": None,
                 })
+        persist_batch_started = time.monotonic()
         ids = await store_raw_notifications_batch(self.pool, rows)
+        persist_batch_ms = (time.monotonic() - persist_batch_started) * 1000.0
         # Per-item completion: decode enqueue for pending rows and
         # Yellowstone stream metrics, unchanged semantics.
         per_item: dict[int, dict] = {}
         for row in rows:
             item = row["item"]
             stats = per_item.setdefault(id(item), {
-                "persisted": 0, "prefiltered": 0, "accepted": 0})
+                "persisted": 0, "prefiltered": 0, "accepted": 0,
+                "queue_dispatch_ms": 0.0})
             raw_id = ids.get((row["provider"].provider_id,
                               row["signature"], row["program_id"]))
             if raw_id is None:
@@ -871,9 +874,12 @@ class FeedPersistenceHub:
                 notification = (
                     provider, raw_id, row["signature"], row["slot"],
                     item["received_at"])
-            if enqueue_persisted_notification(
-                    item["decode_queue"], notification,
-                    provider.provider_id):
+            dispatch_started = time.monotonic()
+            accepted = enqueue_persisted_notification(
+                item["decode_queue"], notification, provider.provider_id)
+            stats["queue_dispatch_ms"] += (
+                time.monotonic() - dispatch_started) * 1000.0
+            if accepted:
                 stats["accepted"] += 1
         for item in batch:
             if item["kind"] != "yellowstone":
@@ -893,8 +899,8 @@ class FeedPersistenceHub:
                     time.monotonic()
                     - item["stream_received_monotonic"]) * 1000.0,
                 slot_offset=item["slot_offset"],
-                persist_ms=0.0,
-                queue_dispatch_ms=0.0,
+                persist_ms=persist_batch_ms,
+                queue_dispatch_ms=stats["queue_dispatch_ms"],
             )
             capacity = metrics.snapshot_if_due(
                 queue_depth=item["decode_queue"].qsize(),
@@ -963,11 +969,14 @@ class FeedPersistenceHub:
             if prefilter_status is not None:
                 prefiltered_rows += 1
                 continue
-            if enqueue_persisted_notification(
-                    decode_queue,
-                    (provider, raw_id, item["signature"], item["slot"],
-                     received_at, item["stream_received_monotonic"]),
-                    provider.provider_id):
+            dispatch_started = time.monotonic()
+            accepted = enqueue_persisted_notification(
+                decode_queue,
+                (provider, raw_id, item["signature"], item["slot"],
+                 received_at, item["stream_received_monotonic"]),
+                provider.provider_id)
+            queue_dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
+            if accepted:
                 queue_accepted_rows += 1
         metrics = YELLOWSTONE_STREAM_METRICS
         metrics.record(
@@ -981,7 +990,7 @@ class FeedPersistenceHub:
                 time.monotonic() - item["stream_received_monotonic"]) * 1000.0,
             slot_offset=item["slot_offset"],
             persist_ms=(time.monotonic() - persist_started) * 1000.0,
-            queue_dispatch_ms=0.0,
+            queue_dispatch_ms=queue_dispatch_ms,
         )
         capacity = metrics.snapshot_if_due(
             queue_depth=decode_queue.qsize(),
