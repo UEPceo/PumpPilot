@@ -996,3 +996,13 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - Ajuste adicional de semántica diagnóstica: el rug-pull screen bloquea tanto por riesgo observado como por evidencia incompleta. El resumen ahora clasifica High/Critical observado como FAIL y cobertura incompleta como UNKNOWN, sin alterar el bloqueo efectivo del evaluador. Tests separan creator sell crítico de holders desconocidos.
 
 - Contrato exacto de tamaño PAPER: la evaluación PumpSwap (impacto de ruta, reserva de slippage y desglose de fees fijos) usa el input exacto `PAPER_QUOTE_SIZE_LAMPORTS`. El sizing limita tanto `max_position` como `minimum_notional` a ese mismo importe, por lo que solo acepta exactamente el notional cotizado; si el límite de estrategia/riesgo/exposición queda por debajo, rechaza. Se añaden pruebas deterministas de invariantes de riesgo en una rejilla de parámetros y de rechazo cuando el cap no alcanza el tamaño cotizado.
+
+
+## Candidate diagnostics: decision vs intent lifecycle (2026-12-21)
+
+- The decision funnel now reports `localnet_intent_queued` instead of `entry_authorized`. A queued localnet simulation intent is not a PAPER fill, not a landed transaction, and never authorizes Mainnet/LIVE execution.
+- The immutable `paper_strategy_observations.evidence` row remains persisted before intent creation. The new `paper_candidate_diagnostic_lifecycle` view joins that write-once observation to the later `paper_localnet_candidate_intents` state, so diagnostics show `not_queued`, `queued`, `claimed`, `completed`, `failed`, or `expired` without rewriting historical decision evidence.
+- Internal read endpoint: `GET /internal/v1/paper/candidate-diagnostics?account_id=...&limit=...` (optional `mint=`). It exposes the original funnel plus the joined intent lifecycle; `localnet_intent.is_fill=false` and `live_execution_authorized=false` are explicit.
+- Cycle telemetry now reports `localnet_intents_queued` and a literal `live_execution_authorized=false`; it no longer derives authorization from intent count.
+- Migration `137_candidate_diagnostic_lifecycle_view.sql` is required by the VPS deployment preflight. It has not been applied to any VPS in this change.
+- This is observability/read-model work only: no strategy gate, sizing, PAPER fill, worker opt-in, signing, broadcast, or LIVE authorization behavior changes.
