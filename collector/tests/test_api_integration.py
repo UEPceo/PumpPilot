@@ -21,7 +21,7 @@ from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_rou
 from collector.global_slot_coverage_store import (
     persist_finalized_range, persist_terminal_decode_outcomes,
     persist_unresolved_range, verify_and_advance_runtime_checkpoint,
-    bootstrap_research_epoch,
+    bootstrap_research_epoch, rebuild_research_epoch_mirror_snapshot,
 )
 from collector.global_slot_coverage import PROVIDER_OPERATOR_BY_ID
 from collector.provider_pair import configured_provider_ids
@@ -657,6 +657,142 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restored_response.status, 200)
         self.assertEqual(restored_snapshot["state_count"], 1)
         self.assertEqual(len(restored_snapshot["events"]), 1)
+
+    async def test_research_epoch_snapshot_rebuild_recovers_late_journal_event(self):
+        runtime_id = "integration-runtime-late-rebuild-" + uuid.uuid4().hex
+        anchor_slot = 940000000
+        create_slot = anchor_slot + 2
+        trade_slot = anchor_slot + 3
+        providers = ("publicnode", "solana-public")
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        hosts = ["rpc-a.late-rebuild.example", "rpc-b.late-rebuild.example"]
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "late-rebuild-anchor-" + uuid.uuid4().hex,
+            "previous_blockhash": "late-rebuild-parent",
+            "parent_slot": anchor_slot - 1, "provider_ids": list(providers),
+            "operator_ids": operators, "endpoint_hosts": hosts,
+            "provider_finalized_slots": {item: anchor_slot + 10 for item in providers},
+            "signature_count": 0, "signature_digest": "a" * 64,
+            "pump_transactions": [],
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            bootstrapped = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertTrue(bootstrapped["bootstrapped"])
+        create_signature = "b" * 64
+        trade_signature = "c" * 64
+        event = {
+            "signature": trade_signature, "event_index": 0, "slot": trade_slot,
+            "transaction_index": 1, "mint": MINT, "user_wallet": WALLET,
+            "fee_recipient": WALLET, "is_buy": True, "sol_amount": "10",
+            "token_amount": "20", "virtual_sol_reserves": "100",
+            "virtual_token_reserves": "200", "real_sol_reserves": "90",
+            "real_token_reserves": "190", "fee_basis_points": 100, "fee": "1",
+            "creator": WALLET, "creator_fee_basis_points": 20, "creator_fee": "1",
+            "block0_fee": None, "quote_mint": None, "ix_name": "buy",
+            "event_timestamp": 1765000000, "provider_count": 2,
+        }
+        stale_mint = "33333333333333333333333333333333"
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                # This event predates the launch/finalized proof and therefore
+                # was not materialized when it entered the append-only journal.
+                await conn.execute(
+                    """INSERT INTO collector_runtime_trade_event_journal
+                       (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                       VALUES($1,$2,1,0,$3,$4::jsonb)""",
+                    runtime_id, trade_slot, trade_signature, json.dumps(event),
+                )
+                await conn.execute(
+                    """INSERT INTO token_launches
+                       (mint,creator,created_slot,created_at,program_id,decoder_version,
+                        completeness,first_seen_provider)
+                       VALUES($1,$2,$3,now(),$4,'late-rebuild-test','complete',$5)
+                       ON CONFLICT(mint) DO UPDATE SET creator=EXCLUDED.creator,
+                         created_slot=EXCLUDED.created_slot,program_id=EXCLUDED.program_id,
+                         completeness='complete'""",
+                    MINT, WALLET, create_slot, PROGRAM, providers[0],
+                )
+                await conn.execute(
+                    """INSERT INTO collector_decoded_events
+                       (signature,slot,event_index,program_id,instruction_name,relation,
+                        actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                       VALUES($1,$2,0,$3,'create','created',$4,$5,$6,now(),
+                              'late-rebuild-test','{}'::jsonb)
+                       ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
+                         slot=EXCLUDED.slot,relation='created',mint=EXCLUDED.mint""",
+                    create_signature, create_slot, PROGRAM, WALLET, MINT, providers[0],
+                )
+                await conn.execute(
+                    """INSERT INTO collector_global_finalized_slot_evidence
+                       (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                        signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                        block_endpoint_hosts,provider_finalized_slots,decode_provider_ids,
+                        terminal_outcomes,provider_event_sets,evidence_digest,status)
+                       VALUES($1,$2,$3,$4,1,$5,$6::jsonb,$7::text[],$8::text[],$9::text[],
+                              $10::jsonb,$7::text[],$11::jsonb,$12::jsonb,$13,'complete')
+                       ON CONFLICT(slot,blockhash) DO UPDATE SET
+                         status='complete',terminal_outcomes=EXCLUDED.terminal_outcomes,
+                         provider_event_sets=EXCLUDED.provider_event_sets""",
+                    create_slot, "late-rebuild-create-block", "late-rebuild-parent",
+                    create_slot - 1, "d" * 64,
+                    json.dumps([{"signature": create_signature, "transaction_index": 0,
+                                 "program_ids": [PROGRAM]}]),
+                    list(providers), operators, hosts,
+                    json.dumps({item: create_slot + 5 for item in providers}),
+                    json.dumps({create_signature: {item: "decoded" for item in providers}}),
+                    json.dumps({create_signature: {item: [] for item in providers}}),
+                    "e" * 64,
+                )
+                await conn.execute(
+                    """INSERT INTO collector_runtime_trade_event_mirror_state
+                       (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                       VALUES($1,$2,$3,0,0,$4::jsonb)""",
+                    runtime_id, stale_mint, trade_slot - 1,
+                    json.dumps({"mint": stale_mint, "slot": trade_slot - 1}),
+                )
+                await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET mirror_state_count=1 WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+                before_generation = await conn.fetchval(
+                    """SELECT snapshot_generation FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+                rebuilt = await rebuild_research_epoch_mirror_snapshot(
+                    conn, runtime_id, anchor_slot, providers,
+                )
+                rows = await conn.fetch(
+                    """SELECT mint,slot,event_payload
+                       FROM collector_runtime_trade_event_mirror_state
+                       WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+                cursor_count = await conn.fetchval(
+                    """SELECT mirror_state_count FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+                after_generation = await conn.fetchval(
+                    """SELECT snapshot_generation FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+        self.assertEqual(rebuilt, 1)
+        self.assertEqual(cursor_count, 1)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["mint"], MINT)
+        self.assertEqual(rows[0]["slot"], trade_slot)
+        payload = rows[0]["event_payload"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        self.assertEqual(payload, event)
+        self.assertGreater(after_generation, before_generation)
 
     async def test_research_epoch_bootstrap_rejects_anchor_not_newer_than_journal(self):
         runtime_id = "integration-runtime-research-epoch-old-anchor"
