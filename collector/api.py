@@ -6407,6 +6407,9 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                     # consumer-unauthorized; invalidated epochs never mutate snapshots.
                     epoch_mint_eligible = current["epoch_status"] != "invalidated"
                     if current["epoch_status"] == "active_research":
+                        # A research epoch must never fall back to legacy
+                        # snapshot insertion when the provider quorum is absent.
+                        epoch_mint_eligible = False
                         providers = configured_provider_ids()
                         if len(providers) == 2:
                             epoch_mint_eligible = bool(await conn.fetchval(
