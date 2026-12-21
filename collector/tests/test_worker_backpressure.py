@@ -31,6 +31,10 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         self.assertEqual(queued[:5], first)
         self.assertIsNone(queued[5])
         self.assertIsInstance(queued[6], float)
+        self.assertIsInstance(queued[7], dict)
+        self.assertGreaterEqual(queued[7]["duration_us"], 0)
+        self.assertIsInstance(queued[7], dict)
+        self.assertGreaterEqual(queued[7]["duration_us"], 0)
 
     def test_yellowstone_receipt_and_queue_enqueue_clocks_keep_distinct_slots(self):
         queue = asyncio.Queue(maxsize=1)
