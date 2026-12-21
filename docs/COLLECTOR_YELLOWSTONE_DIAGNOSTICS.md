@@ -117,13 +117,13 @@ La migración 138 añade spans por raw notification:
 - `yellowstone_pre_hydration_setup_us`: claim del intento y lookup de payloads/
   transaction index antes de iniciar la hidratación RPC.
 - `yellowstone_hydration_us` y `yellowstone_decode_persist_us`: hydration RPC y
-  decode más persistencia de eventos, medidos con reloj monotónico del Collector. La duración
-  excluye la actualización final del estado raw; `yellowstone_decode_completed_at` marca ese
-  límite final en el reloj UTC de PostgreSQL. La diferencia entre ambos timestamps,
-  expuesta como `decode_attempt_db_elapsed_ms_max`, es un intervalo del reloj PostgreSQL
-  y se mantiene separado de las duraciones monotónicas del Collector.
-- `yellowstone_decode_started_at` y `yellowstone_decode_completed_at`: timestamps UTC
-  del reloj PostgreSQL para situar el intento, no para restarlos de un reloj monotónico.
+  decode más persistencia de eventos del último intento, medidos con reloj monotónico del
+  Collector. La duración excluye la actualización final del estado raw.
+- `yellowstone_decode_started_at` conserva el inicio del primer intento Yellowstone y
+  `yellowstone_decode_completed_at` se actualiza al terminar el último retry. Ambos son
+  timestamps UTC del reloj PostgreSQL; `decode_attempt_db_elapsed_ms_max` informa la
+  duración total entre esos límites en ese mismo reloj y `decode_attempts_max` cuenta
+  los intentos. No se restan de relojes monotónicos.
 
 El runtime Rust conserva el mismo `trace_id` y persiste en la observación los tiempos
 individuales de fetch, decode, adaptación inicial, quote de decisión, evaluación,
