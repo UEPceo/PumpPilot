@@ -6721,8 +6721,8 @@ mod candidate_queue_json_tests {
         let envelope = r#"{"launch_slot_coverage":{"status":"incomplete","complete_count":2,"incomplete_count":1,"missing_count":0,"slots":[{"offset":2,"slot":102,"status":"incomplete","gap_reason":"provider_block_disagreement"}]}}"#;
         let coverage = super::json_raw_value(envelope, "launch_slot_coverage").unwrap();
         assert!(coverage.starts_with('{') && coverage.ends_with('}'));
-        assert!(coverage.contains("\\\"provider_block_disagreement\\\""));
-        assert!(coverage.contains("\\\"slot\\\":102"));
+        assert!(coverage.contains("\"provider_block_disagreement\""));
+        assert!(coverage.contains("\"slot\":102"));
     }
 
     #[test]
