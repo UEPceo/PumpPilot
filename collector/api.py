@@ -6672,10 +6672,10 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                 )
                 state_count = int(snapshot_meta["state_count"] or 0)
                 # Research snapshots are derived from journal + eligibility
-                # evidence. The DB cursor generation does not necessarily
-                # change when late launch/decode evidence makes an old journal
-                # row eligible, so fence page reads with a deterministic
-                # content generation over the complete ordered snapshot.
+                # evidence. A finalized block-evidence insert can make an old
+                # journal row eligible without mutating launch/decode rows or
+                # the legacy materialized table, so fence page reads with a
+                # deterministic content generation over the complete snapshot.
                 snapshot_generation = int(snapshot_meta["snapshot_generation"] or 0)
             elif cursor is not None and cursor["epoch_status"] == "invalidated":
                 rows = []
