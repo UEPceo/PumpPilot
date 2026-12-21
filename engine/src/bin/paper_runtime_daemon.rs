@@ -2084,7 +2084,7 @@ fn process_candidate_preselection(
                             }
                             None => {
                                 decision_funnel.record_quote_unavailable();
-                                eprintln!("paper_runtime_preselection_rugpull_quote_unavailable mint={},
+                                eprintln!("paper_runtime_preselection_rugpull_quote_unavailable mint={}",
                                     &mint[..mint.len().min(10)]);
                             }
                         }
