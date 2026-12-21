@@ -2560,6 +2560,69 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
         "route_fingerprint_sha256": route_fingerprint,
     }, status=201)
 
+async def internal_paper_candidate_diagnostics(request: web.Request) -> web.Response:
+    """Read immutable candidate evidence with the separately persisted localnet-intent lifecycle."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.query.get("account_id", ""))
+        limit = int(request.query.get("limit", "50"))
+        mint = request.query.get("mint")
+        if not 1 <= limit <= 100:
+            raise ValueError("limit_out_of_range")
+        if mint is not None and (
+            not 32 <= len(mint) <= 44
+            or any(ch not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz" for ch in mint)
+        ):
+            raise ValueError("invalid_mint")
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_candidate_diagnostics_query") from None
+
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT account_id,observation_id,mint,action,observed_at_ms,
+                      decision_funnel,localnet_intent_queued,localnet_intent_status,
+                      localnet_intent_id,localnet_route_venue,
+                      localnet_intent_created_at,localnet_intent_updated_at,
+                      localnet_intent_has_error,localnet_intent_is_fill,
+                      live_execution_authorized
+               FROM paper_candidate_diagnostic_lifecycle
+               WHERE account_id=$1 AND ($2::text IS NULL OR mint=$2)
+               ORDER BY observed_at_ms DESC,observation_id DESC
+               LIMIT $3""",
+            account_id, mint, limit,
+        )
+    items = []
+    for row in rows:
+        funnel = row["decision_funnel"]
+        if isinstance(funnel, str):
+            try:
+                funnel = json.loads(funnel)
+            except json.JSONDecodeError:
+                funnel = {}
+        items.append({
+            "observation_id": row["observation_id"],
+            "mint": row["mint"],
+            "action": row["action"],
+            "observed_at_ms": row["observed_at_ms"],
+            "decision_funnel": funnel if isinstance(funnel, dict) else {},
+            "localnet_intent": {
+                "queued": row["localnet_intent_queued"],
+                "status": row["localnet_intent_status"],
+                "intent_id": str(row["localnet_intent_id"]) if row["localnet_intent_id"] else None,
+                "venue": row["localnet_route_venue"],
+                "created_at": row["localnet_intent_created_at"].isoformat()
+                    if row["localnet_intent_created_at"] else None,
+                "updated_at": row["localnet_intent_updated_at"].isoformat()
+                    if row["localnet_intent_updated_at"] else None,
+                "has_error": row["localnet_intent_has_error"],
+                "is_fill": row["localnet_intent_is_fill"],
+            },
+            "live_execution_authorized": row["live_execution_authorized"],
+        })
+    return web.json_response({"items": items, "count": len(items), "limit": limit})
+
+
 async def internal_paper_position_exit_quote(request: web.Request) -> web.Response:
     """Fetch a fresh Jupiter sell quote for the exact remaining token quantity."""
     raw = await request.read()
@@ -7029,6 +7092,7 @@ def create_app(
     app.router.add_post("/internal/v1/paper/runtime-heartbeat", internal_paper_runtime_heartbeat)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
+    app.router.add_get("/internal/v1/paper/candidate-diagnostics", internal_paper_candidate_diagnostics)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
