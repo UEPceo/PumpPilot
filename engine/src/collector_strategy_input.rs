@@ -5,7 +5,7 @@
 //! Displayed liquidity and bonding-curve quotes are never promoted to executable depth.
 use crate::behavior::LaunchBehaviour;
 use crate::rugpull::{MarketExitRisk, OwnershipRisk, RugpullSnapshot, TokenControlRisk};
-use crate::strategy_input_builder::{build_strategy_input, EvidenceProvenance, StrategyInputBuild, StrategyInputParts};
+use crate::strategy_input_builder::{build_strategy_input, StrategyInputBuild, StrategyInputParts};
 
 pub const COLLECTOR_STRATEGY_INPUT_SCHEMA_VERSION: u16 = 1;
 pub const MAX_ENVELOPE_AGE_MS: u64 = 10_000;

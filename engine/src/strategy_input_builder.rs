@@ -767,4 +767,33 @@ mod tests {
         assert!(!uncalibrated.apply_learner_edge(Some(f64::NAN)));
         assert_eq!(uncalibrated.input.execution.expected_gross_edge_fraction, None);
     }
+
+    #[test]
+    fn gate_provenance_is_attributed_without_inventing_missing_sources() {
+        let mut built = build_strategy_input(parts_with_stale_execution_sell_quote(), 10_000).unwrap();
+        built.provenance = vec![
+            EvidenceProvenance {
+                source: "rpc_a+rpc_b".into(),
+                observed_at_ms: 9_700,
+                field_path: "execution_readiness".into(),
+                slot: Some(123_456),
+            },
+        ];
+        let evidence = built.gate_provenance("exitability_and_cost", 10_250);
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0].component, "execution_readiness");
+        assert_eq!(evidence[0].status, "present");
+        assert_eq!(evidence[0].source.as_deref(), Some("rpc_a+rpc_b"));
+        assert_eq!(evidence[0].observed_at_ms, Some(9_700));
+        assert_eq!(evidence[0].age_ms, Some(550));
+        assert_eq!(evidence[0].slot, Some(123_456));
+
+        let missing = built.gate_provenance("onchain_graph", 10_250);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].status, "missing");
+        assert_eq!(missing[0].source, None);
+        assert_eq!(missing[0].age_ms, None);
+        assert_eq!(missing[0].slot, None);
+    }
+
 }
