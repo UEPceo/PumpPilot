@@ -1938,6 +1938,9 @@ fn process_candidate_preselection(
         let mut rust_decision_eval_us = 0u64;
         let mut rust_market_context_us = 0u64;
         let mut rust_round_trip_quote_us = 0u64;
+        let mut collector_request_received_at_ms: Option<u64> = None;
+        let mut collector_generated_at_ms: Option<u64> = None;
+        let mut collector_event_trace_status = "unknown".to_string();
         let candidate_compute_started = Instant::now();
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
@@ -1955,6 +1958,12 @@ fn process_candidate_preselection(
                 .to_string();
             collector_server_duration_ms = json_field(&source_envelope, "server_duration_ms")
                 .and_then(|value| value.parse::<u64>().ok());
+            collector_request_received_at_ms = json_field(&source_envelope, "request_received_at_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_generated_at_ms = json_field(&source_envelope, "generated_at_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_event_trace_status = json_field(&source_envelope, "event_trace_status")
+                .unwrap_or("unknown").to_string();
             collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
                 .filter(|value| value.starts_with('{') && value.ends_with('}'))
                 .unwrap_or("{}")
@@ -2679,11 +2688,25 @@ fn process_candidate_preselection(
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
+        let candidate_compute_us = candidate_compute_started.elapsed()
+            .as_micros().min(u64::MAX as u128) as u64;
+        let mut latency_trace_json = format!(
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"candidate_compute_us\":{}}}",
+            trace_id,
+            collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_event_trace_status,
+            collector_server_duration_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_server_timings,
+            strategy_input_fetch_us, rust_decode_us, rust_adapter_initial_us,
+            decision_quote_fetch_us, rust_decision_eval_us, rust_market_context_us,
+            rust_round_trip_quote_us, candidate_compute_us,
+        );
         let mut evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"latency_trace\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
+            readiness_evidence, adapter_status, audit_source_envelope, latency_trace_json, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
             curve_mirror_observation_json, curve_mirror_round_trip_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
