@@ -24,7 +24,7 @@ Campos de latencia:
   independiente por fila.
 - `queue_dispatch_latency`: tiempo local de insertar la notificación en la cola.
 - `queue_wait_latency`: desde el instante real de enqueue hasta que un decode worker retira
-  el elemento. No incluye persistencia raw.
+  el elemento Yellowstone. No incluye persistencia raw ni mezcla muestras de WSS.
 - `hydration_latency`: tiempo empleado en obtener/corroborar las vistas de transacción de
   los proveedores.
 - `decode_persist_latency`: duración del trabajo de decode y persistencia de eventos.
@@ -49,6 +49,9 @@ El snapshot incluye:
 - `reconnect_slot_jumps` y `reconnect_skipped_slots`: salto de slot entre épocas de stream,
   separado de la progresión observada dentro de una conexión.
 - `slot_update_age_ms`: edad local del último slot update al publicar la ventana.
+- `slot_offset`: diferencia entre el último slot update observado en la conexión actual y
+  el slot de la transacción al entrar en persistencia. Es un indicador de desfase del stream,
+  no una estimación de slots perdidos ni de latencia global de red.
 
 **Interpretación obligatoria:** un salto de slot no prueba que falten transacciones. Solana
 puede tener slots sin bloque producido, y Yellowstone no promete que cada slot contenga una
