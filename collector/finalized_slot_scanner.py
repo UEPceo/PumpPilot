@@ -302,6 +302,7 @@ async def scan_finalized_range(
             or not isinstance(start_slot, int) or isinstance(start_slot, bool)
             or start_slot != anchor_slot + 1
             or not isinstance(end_slot, int) or isinstance(end_slot, bool)
+            or not isinstance(max_slot_span, int) or isinstance(max_slot_span, bool)
             or end_slot < start_slot or end_slot - start_slot + 1 > max_slot_span
             or not isinstance(anchor_blockhash, str) or not anchor_blockhash
             or not isinstance(max_produced_blocks, int) or isinstance(max_produced_blocks, bool)
@@ -380,6 +381,12 @@ async def scan_finalized_range(
         blocks.append(evidence)
         previous_slot = slot
         previous_hash = evidence["blockhash"]
+
+    if previous_slot != end_slot:
+        return {"status": "range_end_not_produced_or_parent_linked", "complete": False,
+                "start_slot": start_slot, "end_slot": end_slot,
+                "last_verified_slot": previous_slot,
+                "verified_blocks": blocks, "skipped_ranges": skipped_ranges}
 
     return {
         "status": "range_enumerated",
