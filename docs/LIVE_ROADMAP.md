@@ -1006,3 +1006,45 @@ No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se
 - Cycle telemetry now reports `localnet_intents_queued` and a literal `live_execution_authorized=false`; it no longer derives authorization from intent count.
 - Migration `137_candidate_diagnostic_lifecycle_view.sql` is required by the VPS deployment preflight. It has not been applied to any VPS in this change.
 - This is observability/read-model work only: no strategy gate, sizing, PAPER fill, worker opt-in, signing, broadcast, or LIVE authorization behavior changes.
+
+
+
+## 21 dic 2026 — Auditoría de completitud del diagnóstico por candidato
+
+Auditoría sobre `main` en `459f5f6e3587e97f739d366b27fe831ab49727e0` después de #661.
+
+### Estado corregido de los bloques ya existentes
+
+- La instrumentación PASS/FAIL/UNKNOWN de StrategyInput ya está conectada en `engine/src/bin/paper_runtime_daemon.rs`: se persisten `strategy_input_gate_diagnostics` y los contadores pass/fail/unknown/total dentro de `strategy_input_adapter`.
+- El gate de flujo on-chain dispone de diagnóstico independiente (`onchain_flow_gate_diagnostics`) generado a partir del mismo objeto `OnchainFlowEvidence` que consume `apply_onchain_flow_gate`.
+- La procedencia de componentes existe en `EvidenceProvenance` (source, observed_at_ms, field_path) y el sobre original se conserva en la observación inmutable. La antigüedad de cada componente se valida durante la adaptación.
+- El productor dual-RPC de cobertura de slots sí existe desde #523: `collector/slot_coverage.py`, ejecutado por `collector/worker.py`. Persiste `collector_mint_slot_coverage` y pares exactos por mint/slot; first-block/wash siguen UNKNOWN si la cobertura o el decode terminal dual no se demuestran. La afirmación histórica de 15.3 de que no existía productor quedó supersedida por #523.
+- El sizing PAPER con costes fijos y variables está en el código actual. El mínimo viable no puede superar el cap de riesgo/exposición; si lo supera, se bloquea. No se modifica la política LIVE.
+
+### Debilidad residual confirmada — issue #662
+
+La observabilidad aún no es completa a nivel de cada gate:
+
+1. Cada elemento de `strategy_input_gate_diagnostics` contiene gate/state/reason, pero no enlaza directamente source, observed_at_ms, age_ms, field_path y slot. La procedencia completa existe en el sobre, pero el consumidor debe correlacionarla por separado.
+2. NetEdgeLearner y AdaptiveIndicatorLearner intervienen después de la evaluación base. Sus resultados se reflejan principalmente en la decisión y sus reason codes, no en un contrato diagnóstico tipado unificado.
+3. Los diagnósticos actuales no distinguen de forma uniforme NOT_EVALUATED de UNKNOWN cuando un gate posterior no se ejecuta por bloqueo upstream.
+4. El flujo on-chain está separado correctamente, pero debe agregarse al mismo resumen sin volver a consultar ni alterar la decisión.
+5. Strategy-health solo debe mostrarse como gate si el estado exacto utilizado por el camino de candidato está disponible; no se debe inferir PASS.
+
+### Siguiente implementación
+
+Issue [#662](https://github.com/UEPceo/PumpPilot/issues/662).
+
+- Contrato estable PASS / FAIL / UNKNOWN / NOT_EVALUATED.
+- Atribución por gate a la procedencia real del componente, con edad calculada y slot únicamente cuando esté disponible.
+- Diagnósticos tipados para NetEdgeLearner e IndicatorLearner usando los mismos objetos de evaluación consumidos por el runtime.
+- Resumen con conteos coherentes y NOT_EVALUATED separado de UNKNOWN.
+- Persistencia compacta en la observación inmutable, respetando los límites de payload.
+- Tests que prueben que la instrumentación no cambia StrategyDecision, sizing, quote gates, creación de intents ni autorización LIVE.
+
+### Validación del estado base
+
+- Commit auditado: `459f5f6e3587e97f739d366b27fe831ab49727e0`.
+- PumpPilot CI run `50769990565`: 7/7 jobs completados correctamente (Compose, Android, Rust, Virtual Lab, Devnet, PostgreSQL/API y Collector).
+- Esta auditoría no ejecutó despliegue ni migraciones en VPS. No acredita métricas de producción.
+- PAPER continúa fail-closed; LIVE signing/broadcast sigue deshabilitado. Ninguna evidencia de replay o intención localnet se considera fill real.
