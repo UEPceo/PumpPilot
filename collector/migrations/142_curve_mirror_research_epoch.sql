@@ -62,16 +62,41 @@ ALTER TABLE collector_global_finalized_slot_evidence
 -- dual-provider decode completion. Mutations to those facts must fence paged
 -- snapshot restore even when the mirror-state rows themselves do not change.
 CREATE OR REPLACE FUNCTION collector_bump_trade_event_epoch_scope_generation()
-RETURNS TRIGGER LANGUAGE plpgsql AS $$
+RETURNS TRIGGER LANGUAGE plpgsql AS $
+DECLARE evidence_slot BIGINT;
 BEGIN
-  UPDATE collector_runtime_trade_event_cursors
-  SET snapshot_generation=snapshot_generation+1,
-      checkpoint_updated_at=now()
-  WHERE active_epoch_id IS NOT NULL AND epoch_status='active_research';
+  IF TG_TABLE_NAME='token_launches' THEN
+    IF TG_OP='DELETE' THEN
+      evidence_slot := OLD.created_slot;
+    ELSIF TG_OP='UPDATE' THEN
+      evidence_slot := GREATEST(COALESCE(OLD.created_slot,0),COALESCE(NEW.created_slot,0));
+    ELSE
+      evidence_slot := NEW.created_slot;
+    END IF;
+  ELSIF TG_TABLE_NAME='collector_decoded_events' THEN
+    IF TG_OP='DELETE' THEN
+      evidence_slot := OLD.slot;
+    ELSIF TG_OP='UPDATE' THEN
+      evidence_slot := GREATEST(COALESCE(OLD.slot,0),COALESCE(NEW.slot,0));
+    ELSE
+      evidence_slot := NEW.slot;
+    END IF;
+  ELSE
+    RETURN CASE WHEN TG_OP='DELETE' THEN OLD ELSE NEW END;
+  END IF;
+
+  IF evidence_slot IS NOT NULL AND evidence_slot > 0 THEN
+    UPDATE collector_runtime_trade_event_cursors
+    SET snapshot_generation=snapshot_generation+1,
+        checkpoint_updated_at=now()
+    WHERE active_epoch_id IS NOT NULL
+      AND epoch_status='active_research'
+      AND epoch_anchor_slot < evidence_slot;
+  END IF;
   IF TG_OP='DELETE' THEN RETURN OLD; END IF;
   RETURN NEW;
 END;
-$$;
+$;
 
 DROP TRIGGER IF EXISTS collector_trade_event_epoch_launch_scope_insert
   ON token_launches;
@@ -98,7 +123,7 @@ DROP TRIGGER IF EXISTS collector_trade_event_epoch_create_decode_generation
 CREATE TRIGGER collector_trade_event_epoch_create_decode_generation
 AFTER INSERT OR UPDATE OF mint,slot,relation,program_id ON collector_decoded_events
 FOR EACH ROW
-WHEN (NEW.relation='created')
+WHEN (OLD.relation='created' OR NEW.relation='created')
 EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
 
 CREATE TRIGGER collector_trade_event_epoch_create_decode_delete_generation
