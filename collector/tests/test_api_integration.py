@@ -237,9 +237,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_research_epoch_bootstrap_resets_snapshot_retains_journal_and_is_idempotent(self):
         runtime_id = "integration-runtime-research-epoch"
         anchor_slot = 930000000
-        providers = tuple(sorted(configured_provider_ids()))
-        if len(providers) != 2:
-            self.skipTest("requires configured dual provider pair")
+        providers = ("publicnode", "solana-public")
         operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
         hosts = ["rpc-a.integration.example", "rpc-b.integration.example"]
         anchor = {
@@ -335,7 +333,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_research_epoch_rejects_pre_anchor_events_and_hides_unverified_mints(self):
         runtime_id = "integration-runtime-research-epoch-api"
         anchor_slot = 930000200
-        providers = tuple(sorted(configured_provider_ids()))
+        providers = ("publicnode", "solana-public")
         operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
         anchor = {
             "status": "enumerated", "slot": anchor_slot,
