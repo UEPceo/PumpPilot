@@ -108,8 +108,10 @@ observaciones independientes de ambos proveedores. El conjunto lleva su propio
 
 La migración 138 añade spans por raw notification:
 - `yellowstone_raw_persist_batch_us` y `yellowstone_raw_persist_batch_size`: duración
-  del INSERT compartido y número de filas incluidas. Es una medida de lote, no un coste
+  del INSERT compartido y número total de filas incluidas. Es una medida de lote, no un coste
   exclusivo de una firma.
+- `yellowstone_slot_offset`: diferencia entre el último slot update local y el slot de la
+  notificación al persistirse; contexto por firma, no evidencia de pérdida de transacciones.
 - `yellowstone_queue_dispatch_us`, `yellowstone_queue_wait_us` y
   `yellowstone_decode_semaphore_wait_us`: spans locales por raw row.
 - `yellowstone_pre_hydration_setup_us`: claim del intento y lookup de payloads/
