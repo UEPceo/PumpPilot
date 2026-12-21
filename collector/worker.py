@@ -845,14 +845,17 @@ class FeedPersistenceHub:
                     "prefilter_status": status,
                     "transaction_index": None,
                 })
+        persist_batch_started = time.monotonic()
         ids = await store_raw_notifications_batch(self.pool, rows)
+        persist_batch_ms = (time.monotonic() - persist_batch_started) * 1000.0
         # Per-item completion: decode enqueue for pending rows and
         # Yellowstone stream metrics, unchanged semantics.
         per_item: dict[int, dict] = {}
         for row in rows:
             item = row["item"]
             stats = per_item.setdefault(id(item), {
-                "persisted": 0, "prefiltered": 0, "accepted": 0})
+                "persisted": 0, "prefiltered": 0, "accepted": 0,
+                "queue_dispatch_ms": None})
             raw_id = ids.get((row["provider"].provider_id,
                               row["signature"], row["program_id"]))
             if raw_id is None:
@@ -871,15 +874,20 @@ class FeedPersistenceHub:
                 notification = (
                     provider, raw_id, row["signature"], row["slot"],
                     item["received_at"])
-            if enqueue_persisted_notification(
-                    item["decode_queue"], notification,
-                    provider.provider_id):
+            dispatch_started = time.monotonic()
+            accepted = enqueue_persisted_notification(
+                item["decode_queue"], notification, provider.provider_id)
+            dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
+            stats["queue_dispatch_ms"] = (
+                (stats["queue_dispatch_ms"] or 0.0) + dispatch_ms)
+            if accepted:
                 stats["accepted"] += 1
         for item in batch:
             if item["kind"] != "yellowstone":
                 continue
             stats = per_item.get(id(item), {
-                "persisted": 0, "prefiltered": 0, "accepted": 0})
+                "persisted": 0, "prefiltered": 0, "accepted": 0,
+                "queue_dispatch_ms": None})
             provider = item["provider"]
             metrics = YELLOWSTONE_STREAM_METRICS
             metrics.record(
@@ -893,8 +901,8 @@ class FeedPersistenceHub:
                     time.monotonic()
                     - item["stream_received_monotonic"]) * 1000.0,
                 slot_offset=item["slot_offset"],
-                persist_ms=0.0,
-                queue_dispatch_ms=0.0,
+                persist_ms=persist_batch_ms,
+                queue_dispatch_ms=stats["queue_dispatch_ms"],
             )
             capacity = metrics.snapshot_if_due(
                 queue_depth=item["decode_queue"].qsize(),
@@ -937,6 +945,7 @@ class FeedPersistenceHub:
         decode_queue = item["decode_queue"]
         received_at = item["received_at"]
         persisted_rows = prefiltered_rows = queue_accepted_rows = 0
+        queue_dispatch_ms = None
         persist_started = time.monotonic()
         prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
@@ -963,11 +972,15 @@ class FeedPersistenceHub:
             if prefilter_status is not None:
                 prefiltered_rows += 1
                 continue
-            if enqueue_persisted_notification(
-                    decode_queue,
-                    (provider, raw_id, item["signature"], item["slot"],
-                     received_at, item["stream_received_monotonic"]),
-                    provider.provider_id):
+            dispatch_started = time.monotonic()
+            accepted = enqueue_persisted_notification(
+                decode_queue,
+                (provider, raw_id, item["signature"], item["slot"],
+                 received_at, item["stream_received_monotonic"]),
+                provider.provider_id)
+            dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
+            queue_dispatch_ms = (queue_dispatch_ms or 0.0) + dispatch_ms
+            if accepted:
                 queue_accepted_rows += 1
         metrics = YELLOWSTONE_STREAM_METRICS
         metrics.record(
@@ -981,7 +994,7 @@ class FeedPersistenceHub:
                 time.monotonic() - item["stream_received_monotonic"]) * 1000.0,
             slot_offset=item["slot_offset"],
             persist_ms=(time.monotonic() - persist_started) * 1000.0,
-            queue_dispatch_ms=0.0,
+            queue_dispatch_ms=queue_dispatch_ms,
         )
         capacity = metrics.snapshot_if_due(
             queue_depth=decode_queue.qsize(),
@@ -2040,7 +2053,6 @@ async def decode_and_persist(
     caller: str = "decode_get_transaction",
     only_provider_ids: set[str] | None = None,
 ) -> None:
-    pipeline_started = time.monotonic()
     attempt_number = await mark_decode_attempt_started(pool, raw_id)
     if attempt_number is None:
         return
@@ -2071,6 +2083,7 @@ async def decode_and_persist(
         slot=slot, caller=caller, only_provider_ids=only_provider_ids,
     )
     hydration_ms = (time.monotonic() - hydration_started) * 1000.0
+    decode_started = time.monotonic()
     expected_sources = len(providers) if providers else 1
     expected_provider_ids = (
         set(providers) if providers else {provider.provider_id})
@@ -2301,7 +2314,7 @@ async def decode_and_persist(
     if received_monotonic is not None:
         YELLOWSTONE_STREAM_METRICS.record_pipeline(
             hydration_ms=hydration_ms,
-            decode_persist_ms=(time.monotonic() - pipeline_started) * 1000.0,
+            decode_persist_ms=(time.monotonic() - decode_started) * 1000.0,
         )
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
@@ -2914,14 +2927,22 @@ def enqueue_persisted_notification(
     signature = str(notification[2])
     if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
         return True
+    # Preserve the fixed tuple slots: index 5 is Yellowstone stream receipt
+    # (or None for WSS), and index 6 is the actual decode-queue enqueue time.
+    if len(notification) == 5:
+        queued_notification = (*notification, None, time.monotonic())
+    elif len(notification) == 6:
+        queued_notification = (*notification, time.monotonic())
+    else:
+        raise ValueError("decode_notification_shape_invalid")
     try:
-        decode_queue.put_nowait(notification)
+        decode_queue.put_nowait(queued_notification)
         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
         return True
     except asyncio.QueueFull:
-        if _evict_stale_decode_queue_head(decode_queue, notification):
-            decode_queue.put_nowait(notification)
+        if _evict_stale_decode_queue_head(decode_queue, queued_notification):
+            decode_queue.put_nowait(queued_notification)
             _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
             _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
             return True
@@ -3015,6 +3036,7 @@ async def consume_publicnode_yellowstone(
                 stream_received_monotonic = time.monotonic()
                 stream_received_at = datetime.now(timezone.utc)
                 if first_update:
+                    metrics.record_stream_connected(stream_received_monotonic)
                     await mark_provider_connected(pool, provider.provider_id)
                     LOG.info(
                         "connected provider=%s transport=yellowstone_grpc endpoint=%s commitment=confirmed",
@@ -3030,9 +3052,20 @@ async def consume_publicnode_yellowstone(
                 if kind == "slot":
                     slot = int(update.slot.slot)
                     if slot > 0:
+                        slot_status = int(update.slot.status)
+                        metrics.record_slot_update(
+                            slot, slot_status, stream_received_monotonic)
                         latest_observed_slot = max(latest_observed_slot, slot)
                         hub.offer_heartbeat(
                             provider.provider_id, slot, stream_received_at)
+                        capacity = metrics.snapshot_if_due(
+                            queue_depth=decode_queue.qsize(),
+                            queue_capacity=decode_queue.maxsize)
+                        if capacity is not None:
+                            LOG.info(
+                                "yellowstone_stream_capacity provider=%s metrics=%s",
+                                provider.provider_id,
+                                json.dumps(capacity, sort_keys=True))
                     continue
                 if kind != "transaction":
                     continue
@@ -3140,6 +3173,7 @@ async def consume_publicnode_yellowstone(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            metrics.record_stream_disconnected()
             reason = type(exc).__name__
             code = getattr(exc, "code", None)
             if callable(code):
@@ -3349,16 +3383,27 @@ async def decode_worker(
                     _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS.get(provider_id, 0) + 1
                 )
         received_monotonic = notification[5] if len(notification) > 5 else None
-        if isinstance(received_monotonic, (int, float)) and not isinstance(received_monotonic, bool):
-            YELLOWSTONE_STREAM_METRICS.record_pipeline(
-                queue_wait_ms=max(0.0, (time.monotonic() - received_monotonic) * 1000.0),
-            )
-        else:
+        enqueued_monotonic = notification[6] if len(notification) > 6 else None
+        if (isinstance(received_monotonic, bool)
+                or not isinstance(received_monotonic, (int, float))):
             received_monotonic = None
+        if (received_monotonic is not None
+                and isinstance(enqueued_monotonic, (int, float))
+                and not isinstance(enqueued_monotonic, bool)):
+            YELLOWSTONE_STREAM_METRICS.record_pipeline(
+                queue_wait_ms=max(
+                    0.0, (time.monotonic() - enqueued_monotonic) * 1000.0),
+            )
         _DECODE_QUEUE_ACTIVE_IDS.add(int(raw_id))
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(str(signature))
         try:
+            semaphore_wait_started = time.monotonic()
             async with semaphore:
+                if received_monotonic is not None:
+                    YELLOWSTONE_STREAM_METRICS.record_pipeline(
+                        decode_semaphore_wait_ms=max(
+                            0.0, (time.monotonic() - semaphore_wait_started) * 1000.0),
+                    )
                 await decode_and_persist(
                     pool, session, provider, raw_id, signature,
                     slot, received_at, registry, providers, received_monotonic,

@@ -27,7 +27,19 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         self.assertTrue(enqueue_persisted_notification(queue, first, "provider-a"))
         self.assertFalse(enqueue_persisted_notification(queue, deferred, "provider-a"))
         self.assertEqual(queue.qsize(), 1)
-        self.assertEqual(queue.get_nowait(), first)
+        queued = queue.get_nowait()
+        self.assertEqual(queued[:5], first)
+        self.assertIsNone(queued[5])
+        self.assertIsInstance(queued[6], float)
+
+    def test_yellowstone_receipt_and_queue_enqueue_clocks_keep_distinct_slots(self):
+        queue = asyncio.Queue(maxsize=1)
+        received_monotonic = 123.5
+        item = ("provider", 99, "signature-99", 1099, None, received_monotonic)
+        self.assertTrue(enqueue_persisted_notification(queue, item, "provider-a"))
+        queued = queue.get_nowait()
+        self.assertEqual(queued[:6], item)
+        self.assertIsInstance(queued[6], float)
 
     def test_available_capacity_enqueues_after_prior_saturation(self):
         queue = asyncio.Queue(maxsize=1)
@@ -36,11 +48,11 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         next_item = notification(12)
         self.assertTrue(enqueue_persisted_notification(queue, first, "provider-b"))
         self.assertFalse(enqueue_persisted_notification(queue, deferred, "provider-b"))
-        self.assertEqual(queue.get_nowait(), first)
+        self.assertEqual(queue.get_nowait()[:5], first)
         import collector.worker as worker
         worker._DECODE_QUEUE_ACTIVE_IDS.discard(10)
         self.assertTrue(enqueue_persisted_notification(queue, next_item, "provider-b"))
-        self.assertEqual(queue.get_nowait(), next_item)
+        self.assertEqual(queue.get_nowait()[:5], next_item)
 
     def test_queue_pressure_counters_are_observational_and_resettable(self):
         import collector.worker as worker

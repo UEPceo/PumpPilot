@@ -35,6 +35,7 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         })
         self.assertEqual(result["queue_dispatch_latency"]["max_ms"], 0.2)
         self.assertEqual(result["latency_sample_count"], 2)
+        self.assertEqual(result["latency_sample_counts"]["queue_dispatch"], 2)
         metrics.interval_seconds = 1.0
         metrics.record_processed_lead(12.0)
         metrics.record_processed_lead(18.0)
@@ -47,10 +48,14 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         metrics.interval_seconds = 1.0
         lock_metrics = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=115.0)
         self.assertEqual(lock_metrics["advisory_lock_wait_latency"]["p95_ms"], 7.5)
-        metrics.record_pipeline(queue_wait_ms=5.0, hydration_ms=22.0, decode_persist_ms=31.0)
+        metrics.record_pipeline(
+            queue_wait_ms=5.0, decode_semaphore_wait_ms=3.0,
+            hydration_ms=22.0, decode_persist_ms=31.0)
         # A later snapshot includes pipeline timings measured by downstream workers.
         pipeline = metrics.snapshot_if_due(queue_depth=1, queue_capacity=10, now=120.0)
         self.assertEqual(pipeline["queue_wait_latency"]["p50_ms"], 5.0)
+        self.assertEqual(
+            pipeline["decode_semaphore_wait_latency"]["p50_ms"], 3.0)
         self.assertEqual(pipeline["hydration_latency"]["p95_ms"], 22.0)
         self.assertEqual(pipeline["decode_persist_latency"]["max_ms"], 31.0)
         reset = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=130.0)
@@ -58,6 +63,8 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(reset["latency_sample_count"], 0)
         self.assertEqual(reset["queue_wait_latency"]["p50_ms"], 0.0)
         self.assertEqual(reset["queue_wait_latency"]["p99_ms"], 0.0)
+        self.assertEqual(
+            reset["decode_semaphore_wait_latency"]["p99_ms"], 0.0)
         self.assertEqual(reset["slot_offset"]["p99_slots"], 0.0)
         self.assertEqual(reset["processed_signal_match_count"], 0)
         self.assertEqual(reset["processed_to_confirmed_lead_latency"]["p50_ms"], 0.0)
@@ -86,6 +93,18 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
                 persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
                 slot_offset=-1,
             )
+
+    def test_missing_dispatch_sample_is_not_reported_as_zero_latency(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
+        metrics.record(
+            protobuf_bytes=1, complete=True, program_match_confirmed=False,
+            persisted_raw_rows=1, prefiltered_raw_rows=1,
+            queue_accepted_raw_rows=0, queue_dispatch_ms=None,
+        )
+        result = metrics.snapshot_if_due(
+            queue_depth=0, queue_capacity=1, now=1.0)
+        self.assertEqual(result["queue_dispatch_latency"]["p50_ms"], 0.0)
+        self.assertEqual(result["latency_sample_counts"]["queue_dispatch"], 0)
 
     def test_rejects_invalid_counts_and_queue_state(self):
         metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
@@ -125,3 +144,61 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_tracks_slot_progression_and_separates_reconnect_jumps(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=10, started_at=100.0)
+        metrics.record_stream_connected(now=100.0)
+        metrics.record_slot_update(100, 1, now=101.0)
+        metrics.record_slot_update(102, 1, now=102.0)
+        metrics.record_slot_update(102, 1, now=103.0)
+        metrics.record_slot_update(101, 1, now=104.0)
+        metrics.record_stream_disconnected(now=110.0)
+        metrics.record_stream_connected(now=120.0)
+        metrics.record_slot_update(110, 1, now=121.0)
+
+        result = metrics.snapshot_if_due(
+            queue_depth=0, queue_capacity=10, now=130.0)
+        self.assertEqual(result["slot_updates"], 5)
+        self.assertEqual(
+            result["slot_update_interarrival_latency"]["p50_ms"], 1000.0)
+        self.assertEqual(
+            result["slot_update_interarrival_latency"]["p99_ms"], 1000.0)
+        self.assertEqual(result["slot_gap_events"], 1)
+        self.assertEqual(result["slot_skipped_slots"], 1)
+        self.assertEqual(result["slot_regressions"], 1)
+        self.assertEqual(result["slot_duplicate_updates"], 1)
+        self.assertEqual(result["reconnects"], 1)
+        self.assertEqual(result["reconnect_slot_jumps"], 1)
+        self.assertEqual(result["reconnect_skipped_slots"], 7)
+        self.assertEqual(
+            result["reconnect_downtime_latency"]["p50_ms"], 10000.0)
+        self.assertEqual(result["slot_update_range"], {
+            "first_slot": 100, "last_slot": 110,
+        })
+        self.assertIn("do not prove missing transaction updates",
+                      result["slot_gap_semantics"])
+
+    def test_slot_status_transitions_are_not_counted_as_duplicates(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
+        metrics.record_stream_connected(now=0.0)
+        metrics.record_slot_update(10, 1, now=0.1)
+        metrics.record_slot_update(10, 2, now=0.2)
+        metrics.record_slot_update(10, 2, now=0.3)
+        metrics.record_slot_update(12, 1, now=0.4)
+        metrics.record_slot_update(11, 1, now=0.5)
+        metrics.record_slot_update(13, 1, now=0.6)
+        result = metrics.snapshot_if_due(
+            queue_depth=0, queue_capacity=1, now=1.0)
+        self.assertEqual(result["slot_duplicate_updates"], 1)
+        self.assertEqual(result["slot_regressions"], 1)
+        self.assertEqual(result["slot_gap_events"], 1)
+        self.assertEqual(result["slot_skipped_slots"], 1)
+
+    def test_slot_status_and_clock_validation(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
+        with self.assertRaisesRegex(ValueError, "slot_status_invalid"):
+            metrics.record_slot_update(1, 7, now=0.0)
+        with self.assertRaisesRegex(ValueError, "slot_invalid"):
+            metrics.record_slot_update(0, 1, now=0.0)
+        with self.assertRaisesRegex(ValueError, "stream_clock_invalid"):
+            metrics.record_stream_connected(now=float("nan"))
