@@ -127,6 +127,11 @@ class CurveExecutionDataTests(unittest.TestCase):
         self.assertTrue(data["network_fees_complete"])
         self.assertTrue(data["transfer_fee_complete"])
         self.assertEqual(data["buy_network_fees"]["jito_policy"], "not_routed_in_paper")
+        self.assertIsNone(data["rent_and_ata_cost_lamports"])
+        self.assertEqual(data["rent_and_ata_reserve_lamports"], 2_100_000)
+        self.assertEqual(data["buy_network_fees"]["rent_fee_lamports"], 2_100_000)
+        self.assertEqual(data["sell_network_fees"]["rent_fee_lamports"], 0)
+        self.assertFalse(data["rent_actual_deposit_known"])
         self.assertGreater(data["round_trip_cost_fraction"], 0)
         self.assertLessEqual(data["round_trip_cost_fraction"], 0.20)
         # Only the uncalibrated edge and the >3 s stored-quote age remain
