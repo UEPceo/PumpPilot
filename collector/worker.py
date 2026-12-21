@@ -848,6 +848,22 @@ class FeedPersistenceHub:
         persist_batch_started = time.monotonic()
         ids = await store_raw_notifications_batch(self.pool, rows)
         persist_batch_ms = (time.monotonic() - persist_batch_started) * 1000.0
+        persist_batch_us = max(0, int(persist_batch_ms * 1000.0))
+        yellowstone_raw_ids = sorted({
+            raw_id for row in rows if row["item"]["kind"] == "yellowstone"
+            for raw_id in [ids.get((row["provider"].provider_id,
+                                    row["signature"], row["program_id"]))]
+            if raw_id is not None
+        })
+        if yellowstone_raw_ids:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE collector_raw_notifications
+                       SET yellowstone_raw_persist_batch_us=$2,
+                           yellowstone_raw_persist_batch_size=$3
+                       WHERE id=ANY($1::bigint[])""",
+                    yellowstone_raw_ids, persist_batch_us, len(yellowstone_raw_ids),
+                )
         # Per-item completion: decode enqueue for pending rows and
         # Yellowstone stream metrics, unchanged semantics.
         per_item: dict[int, dict] = {}
@@ -946,6 +962,8 @@ class FeedPersistenceHub:
         received_at = item["received_at"]
         persisted_rows = prefiltered_rows = queue_accepted_rows = 0
         queue_dispatch_ms = None
+        raw_persist_batch_us = 0
+        raw_ids: list[int] = []
         persist_started = time.monotonic()
         prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
@@ -954,6 +972,7 @@ class FeedPersistenceHub:
             else:
                 prefilter_status = classify_notification_before_hydration(
                     item["notification"], program_id, registry)
+            raw_store_started_ns = time.monotonic_ns()
             if item["transaction"] is not None:
                 raw_id = await store_raw_yellowstone_notification(
                     self.pool, provider.provider_id, item["signature"],
@@ -966,8 +985,11 @@ class FeedPersistenceHub:
                     item["slot"], program_id, item["notification"],
                     prefilter_status,
                     transaction_index=item["transaction_index"])
+            raw_persist_batch_us += max(
+                0, (time.monotonic_ns() - raw_store_started_ns) // 1000)
             if raw_id is None:
                 continue
+            raw_ids.append(int(raw_id))
             persisted_rows += 1
             if prefilter_status is not None:
                 prefiltered_rows += 1
@@ -982,6 +1004,15 @@ class FeedPersistenceHub:
             queue_dispatch_ms = (queue_dispatch_ms or 0.0) + dispatch_ms
             if accepted:
                 queue_accepted_rows += 1
+        if raw_ids:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE collector_raw_notifications
+                       SET yellowstone_raw_persist_batch_us=$2,
+                           yellowstone_raw_persist_batch_size=$3
+                       WHERE id=ANY($1::bigint[])""",
+                    raw_ids, raw_persist_batch_us, len(raw_ids),
+                )
         metrics = YELLOWSTONE_STREAM_METRICS
         metrics.record(
             protobuf_bytes=item["protobuf_bytes"],
@@ -2002,6 +2033,8 @@ async def mark_decode_attempt_started(
                  )
                RETURNING decode_attempts""",
             raw_id, DECODER_VERSION,
+            queue_dispatch_us, queue_wait_us, decode_semaphore_wait_us,
+            yellowstone_trace,
         )
     return int(value) if value is not None else None
 
