@@ -49,8 +49,8 @@ def token_account_data_len_for_mint(owner_program: str, mint_data: bytes) -> tup
     """Return exact ATA data length for supported SPL/Token-2022 mint layouts."""
     if not isinstance(mint_data, bytes) or len(mint_data) < MINT_BASE_SIZE:
         raise AtaRentEvidenceError("ata_rent_mint_data_invalid")
-    if mint_data[45] != 1:
-        raise AtaRentEvidenceError("ata_rent_mint_not_initialized")
+    if mint_data[45] != 1 or mint_data[44] > 18:
+        raise AtaRentEvidenceError("ata_rent_mint_not_initialized_or_decimals_invalid")
     if owner_program == TOKEN_PROGRAM_ID:
         if len(mint_data) != MINT_BASE_SIZE:
             raise AtaRentEvidenceError("ata_rent_spl_mint_layout_invalid")
@@ -101,7 +101,17 @@ def token_account_data_len_for_mint(owner_program: str, mint_data: bytes) -> tup
             if extension_type == 14 and len(payload) < 64:
                 raise AtaRentEvidenceError("ata_rent_transfer_hook_length_invalid")
             account_extensions[account_type] = expected_payload_len
-        elif extension_type not in _NO_ACCOUNT_SIZE_EXTENSIONS:
+        elif extension_type in _NO_ACCOUNT_SIZE_EXTENSIONS:
+            expected_lengths = {
+                3: {32}, 6: {1}, 10: {52}, 12: {32},
+                17: {64}, 18: None, 19: {64}, 21: {64},
+            }
+            allowed_lengths = expected_lengths[extension_type]
+            if (allowed_lengths is not None and len(payload) not in allowed_lengths) or (
+                extension_type == 18 and len(payload) < 1
+            ):
+                raise AtaRentEvidenceError("ata_rent_mint_extension_payload_invalid")
+        else:
             raise AtaRentEvidenceError("ata_rent_mint_extension_unrecognized")
 
     size = TOKEN_ACCOUNT_BASE_SIZE + 1
