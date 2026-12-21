@@ -302,6 +302,18 @@ class YellowstoneStreamWindow:
             "decode_persist_latency": self._latency_summary(self.decode_persist_ms),
             "advisory_lock_wait_latency": self._latency_summary(self.advisory_lock_wait_ms),
             "latency_sample_count": len(self.receive_to_queue_ms),
+            "latency_sample_counts": {
+                "receive_to_queue": len(self.receive_to_queue_ms),
+                "raw_persist": len(self.persist_ms),
+                "queue_dispatch": len(self.queue_dispatch_ms),
+                "queue_wait": len(self.queue_wait_ms),
+                "decode_semaphore_wait": len(self.decode_semaphore_wait_ms),
+                "hydration": len(self.hydration_ms),
+                "decode_persist": len(self.decode_persist_ms),
+                "advisory_lock_wait": len(self.advisory_lock_wait_ms),
+                "slot_update_interarrival": len(self.slot_update_interarrival_ms),
+                "reconnect_downtime": len(self.reconnect_downtime_ms),
+            },
         }
         self.started_at = current
         self.transactions_received = 0
