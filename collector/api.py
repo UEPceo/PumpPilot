@@ -5707,6 +5707,10 @@ async def _internal_strategy_input_evidence_uncached(
             _json_value(row["provider_observations"])
             if row["provider_observations"] is not None else []),
     } for row in event_trace_rows]
+    LOG.debug(
+        "strategy_input_trace trace_id=%s mint=%s total_ms=%s event_trace_count=%s",
+        trace_id, mint[:8], evidence_total_ms, len(event_trace),
+    )
     if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
         LOG.warning(
             "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s pending=%s",
