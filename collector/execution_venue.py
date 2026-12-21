@@ -223,6 +223,29 @@ def _validated_net_quote(record: dict) -> dict | None:
         or not isinstance(provenance.get("account_extensions"), list)
     ):
         return None
+    account_extensions = provenance.get("account_extensions")
+    if (not isinstance(account_extensions, list)
+            or any(isinstance(value, bool) or not isinstance(value, int)
+                   or value < 0 for value in account_extensions)
+            or account_extensions != sorted(set(account_extensions))):
+        return None
+    token_program = provenance.get("token_program")
+    account_data_len = provenance.get("account_data_len")
+    if token_program == "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA":
+        if account_data_len != 165 or account_extensions:
+            return None
+    elif token_program == "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb":
+        if 7 not in account_extensions or not set(account_extensions).issubset({2, 7, 13, 15}):
+            return None
+        extension_payload_lengths = {2: 8, 7: 0, 13: 0, 15: 1}
+        expected_len = 166 + sum(
+            4 + extension_payload_lengths[extension]
+            for extension in account_extensions
+        )
+        if account_data_len != expected_len:
+            return None
+    else:
+        return None
     if (chain.get("buy_ata_rent_deposit_lamports") is not None
             or chain.get("sell_ata_rent_deposit_lamports") is not None
             or chain.get("rent_recoverable_if_closed_lamports") is not None
