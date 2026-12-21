@@ -21,7 +21,10 @@ from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_rou
 from collector.global_slot_coverage_store import (
     persist_finalized_range, persist_terminal_decode_outcomes,
     persist_unresolved_range, verify_and_advance_runtime_checkpoint,
+    bootstrap_research_epoch,
 )
+from collector.global_slot_coverage import PROVIDER_OPERATOR_BY_ID
+from collector.provider_pair import configured_provider_ids
 from collector.pumpfun_net_quote import PumpFeeRates
 
 
@@ -230,6 +233,354 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["invalidation_reason"], "fork_rollback")
         self.assertEqual(row["mirror_state_count"], 0)
         self.assertEqual(remaining, 0)
+
+    async def test_research_epoch_bootstrap_resets_snapshot_retains_journal_and_is_idempotent(self):
+        runtime_id = "integration-runtime-research-epoch"
+        anchor_slot = 930000000
+        providers = ("publicnode", "solana-public")
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        hosts = ["rpc-a.integration.example", "rpc-b.integration.example"]
+        anchor = {
+            "status": "enumerated",
+            "slot": anchor_slot,
+            "blockhash": "research-epoch-anchor-blockhash",
+            "previous_blockhash": "research-epoch-parent-blockhash",
+            "parent_slot": anchor_slot - 1,
+            "provider_ids": list(providers),
+            "operator_ids": operators,
+            "endpoint_hosts": hosts,
+            "provider_finalized_slots": {item: anchor_slot + 10 for item in providers},
+            "signature_count": 2,
+            "signature_digest": "a" * 64,
+            "pump_transactions": [{
+                "signature": "5" * 64,
+                "transaction_index": 1,
+                "program_ids": [PROGRAM],
+            }],
+        }
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index,
+                    mirror_state_count,checkpoint_invalidated,safe_prefix_valid)
+                   VALUES($1,$2,4,0,1,TRUE,FALSE)""",
+                runtime_id, anchor_slot - 10,
+            )
+            old_event = {"mint": MINT, "signature": "4" * 64, "slot": anchor_slot - 9}
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_journal
+                   (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                   VALUES($1,$2,4,0,$3,$4::jsonb)""",
+                runtime_id, anchor_slot - 9, "4" * 64, json.dumps(old_event),
+            )
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_mirror_state
+                   (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                   VALUES($1,$2,$3,4,0,$4::jsonb)""",
+                runtime_id, MINT, anchor_slot - 9, json.dumps(old_event),
+            )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            result = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+            repeated = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertTrue(result["bootstrapped"])
+        self.assertFalse(result["consumer_authorized"])
+        self.assertEqual(result["mint_scope_start_slot"], anchor_slot + 1)
+        self.assertEqual(repeated["status"], "research_epoch_already_bootstrapped")
+        self.assertTrue(repeated["idempotent"])
+        async with self.pool.acquire() as conn:
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,
+                          mirror_state_count,safe_prefix_valid,checkpoint_invalidated,
+                          active_epoch_id,epoch_anchor_slot,epoch_mint_scope_policy,
+                          epoch_consumer_authorized,epoch_status
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            journal_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
+                runtime_id,
+            )
+            snapshot_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
+                runtime_id,
+            )
+            evidence_status = await conn.fetchval(
+                """SELECT status FROM collector_global_finalized_slot_evidence
+                   WHERE slot=$1 AND blockhash=$2""",
+                anchor_slot, anchor["blockhash"],
+            )
+            epoch_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_epochs WHERE runtime_id=$1",
+                runtime_id,
+            )
+        self.assertEqual(cursor["last_slot"], anchor_slot)
+        self.assertEqual((cursor["last_transaction_index"], cursor["last_event_index"]), (0, 0))
+        self.assertEqual(cursor["mirror_state_count"], 0)
+        self.assertTrue(cursor["safe_prefix_valid"])
+        self.assertFalse(cursor["checkpoint_invalidated"])
+        self.assertEqual(cursor["epoch_anchor_slot"], anchor_slot)
+        self.assertEqual(cursor["epoch_mint_scope_policy"], "post_anchor_verified_launches")
+        self.assertFalse(cursor["epoch_consumer_authorized"])
+        self.assertEqual(cursor["epoch_status"], "active_research")
+        self.assertEqual(journal_count, 1, "append-only legacy journal must be retained")
+        self.assertEqual(snapshot_count, 0, "legacy snapshot must be rebuilt as an empty epoch")
+        self.assertEqual(evidence_status, "trusted_anchor")
+        self.assertEqual(epoch_count, 1)
+
+    async def test_research_epoch_rejects_pre_anchor_events_and_hides_unverified_mints(self):
+        runtime_id = "integration-runtime-research-epoch-api"
+        anchor_slot = 930000200
+        providers = ("publicnode", "solana-public")
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "api-research-anchor-blockhash", "previous_blockhash": "api-research-parent",
+            "parent_slot": anchor_slot - 1, "provider_ids": list(providers),
+            "operator_ids": operators,
+            "endpoint_hosts": ["rpc-a.integration.example", "rpc-b.integration.example"],
+            "provider_finalized_slots": {item: anchor_slot + 2 for item in providers},
+            "signature_count": 0, "signature_digest": "c" * 64, "pump_transactions": [],
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+
+        path = "/internal/v1/runtime/trade-events/journal"
+        async def post_event(slot, signature):
+            event = {
+                "signature": signature, "event_index": 0, "slot": slot,
+                "transaction_index": 1, "mint": MINT, "user_wallet": WALLET,
+                "fee_recipient": WALLET, "is_buy": True, "sol_amount": "10",
+                "token_amount": "20", "virtual_sol_reserves": "100",
+                "virtual_token_reserves": "200", "real_sol_reserves": "90",
+                "real_token_reserves": "190", "fee_basis_points": 100, "fee": "1",
+                "creator": WALLET, "creator_fee_basis_points": 20, "creator_fee": "1",
+                "block0_fee": None, "quote_mint": None, "ix_name": "buy",
+                "event_timestamp": 1765000000, "provider_count": 2,
+            }
+            body = json.dumps({
+                "runtime_id": runtime_id, "events": [event],
+                "cursor": {"slot": slot, "transaction_index": 1, "event_index": 0},
+            }, separators=(",", ":")).encode()
+            timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+            nonce = uuid.uuid4().hex
+            signature_header = internal_request_signature(
+                self.internal_secret, timestamp, nonce, "POST", path, body,
+            )
+            return await self.client.post(path, data=body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature_header,
+            })
+
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            before = await post_event(anchor_slot, "6" * 64)
+            self.assertEqual(before.status, 409)
+            after = await post_event(anchor_slot + 1, "7" * 64)
+            self.assertEqual(after.status, 200)
+        async with self.pool.acquire() as conn:
+            journal_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
+                runtime_id,
+            )
+            state_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
+                runtime_id,
+            )
+        self.assertEqual(journal_count, 1)
+        self.assertEqual(state_count, 0, "pre-anchor or unverified launch mints never enter the epoch snapshot")
+
+        read_path = "/internal/v1/runtime/trade-events/mirror-state/read"
+        read_body = json.dumps({
+            "runtime_id": runtime_id, "after_mint": None, "limit": 50,
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        read_signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+        )
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
+        self.assertEqual(response.status, 200)
+        snapshot = await response.json()
+        self.assertEqual(snapshot["events"], [])
+        self.assertEqual(snapshot["state_count"], 0)
+        self.assertFalse(snapshot["checkpoint"]["consumer_authorized"])
+        self.assertEqual(snapshot["checkpoint"]["epoch"]["status"], "active_research")
+        self.assertEqual(snapshot["checkpoint"]["epoch"]["anchor_slot"], anchor_slot)
+
+        # A mint becomes eligible only after its complete post-anchor launch
+        # record is tied to a globally finalized block and dual terminal decode.
+        create_slot = anchor_slot + 2
+        create_signature = "8" * 64
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            for provider_id in providers:
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                       VALUES($1,'research-epoch-scope-test',TRUE)
+                       ON CONFLICT(provider_id) DO NOTHING""",
+                    provider_id,
+                )
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,created_at,program_id,decoder_version,
+                    completeness,first_seen_provider)
+                   VALUES($1,$2,$3,$4,$5,'research-epoch-test','complete',$6)
+                   ON CONFLICT(mint) DO UPDATE SET creator=EXCLUDED.creator,
+                     created_slot=EXCLUDED.created_slot,created_at=EXCLUDED.created_at,
+                     program_id=EXCLUDED.program_id,completeness='complete'""",
+                MINT, WALLET, create_slot, now, PROGRAM, providers[0],
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,$2,0,$3,'create','created',$4,$5,$6,$7,
+                          'research-epoch-test','{}'::jsonb)
+                   ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
+                     slot=EXCLUDED.slot,relation='created',mint=EXCLUDED.mint""",
+                create_signature, create_slot, PROGRAM, WALLET, MINT, providers[0], now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_global_finalized_slot_evidence
+                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                    block_endpoint_hosts,provider_finalized_slots,decode_provider_ids,
+                    terminal_outcomes,provider_event_sets,evidence_digest,status)
+                   VALUES($1,$2,$3,$4,1,$5,$6::jsonb,$7::text[],$8::text[],$9::text[],
+                          $10::jsonb,$7::text[],$11::jsonb,$12::jsonb,$13,'complete')
+                   ON CONFLICT(slot,blockhash) DO UPDATE SET status='complete',
+                     terminal_outcomes=EXCLUDED.terminal_outcomes,
+                     provider_event_sets=EXCLUDED.provider_event_sets""",
+                create_slot, "verified-create-blockhash", "verified-create-parent",
+                create_slot - 1, "d" * 64,
+                json.dumps([{"signature": create_signature, "transaction_index": 0,
+                             "program_ids": [PROGRAM]}]),
+                list(providers), operators,
+                ["rpc-a.integration.example", "rpc-b.integration.example"],
+                json.dumps({item: create_slot + 5 for item in providers}),
+                json.dumps({create_signature: {item: "decoded" for item in providers}}),
+                json.dumps({create_signature: {item: [] for item in providers}}),
+                "e" * 64,
+            )
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            eligible_trade = await post_event(anchor_slot + 3, "9" * 64)
+        self.assertEqual(eligible_trade.status, 200)
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+            nonce = uuid.uuid4().hex
+            read_signature = internal_request_signature(
+                self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+            )
+            response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
+        self.assertEqual(response.status, 200)
+        eligible_snapshot = await response.json()
+        self.assertEqual(eligible_snapshot["state_count"], 1)
+        self.assertEqual(len(eligible_snapshot["events"]), 1)
+        self.assertEqual(eligible_snapshot["events"][0]["mint"], MINT)
+        self.assertFalse(eligible_snapshot["checkpoint"]["consumer_authorized"])
+        initial_generation = eligible_snapshot["checkpoint"]["snapshot_generation"]
+
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE token_launches SET created_slot=$2 WHERE mint=$1",
+                MINT, anchor_slot,
+            )
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        read_signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+        )
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            hidden_response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
+        hidden_snapshot = await hidden_response.json()
+        self.assertEqual(hidden_response.status, 200)
+        self.assertEqual(hidden_snapshot["events"], [])
+        self.assertEqual(hidden_snapshot["state_count"], 0)
+        self.assertGreater(hidden_snapshot["checkpoint"]["snapshot_generation"],
+                           initial_generation)
+
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE token_launches SET created_slot=$2 WHERE mint=$1",
+                MINT, create_slot,
+            )
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        read_signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+        )
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            restored_response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
+        restored_snapshot = await restored_response.json()
+        self.assertEqual(restored_response.status, 200)
+        self.assertEqual(restored_snapshot["state_count"], 1)
+        self.assertEqual(len(restored_snapshot["events"]), 1)
+
+    async def test_research_epoch_bootstrap_rejects_anchor_not_newer_than_journal(self):
+        runtime_id = "integration-runtime-research-epoch-old-anchor"
+        anchor_slot = 930000100
+        providers = ("publicnode", "solana-public")
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "old-anchor-blockhash", "previous_blockhash": "parent",
+            "parent_slot": anchor_slot - 1, "provider_ids": list(providers),
+            "operator_ids": operators,
+            "endpoint_hosts": ["rpc-a.integration.example", "rpc-b.integration.example"],
+            "provider_finalized_slots": {item: anchor_slot + 2 for item in providers},
+            "signature_count": 0, "signature_digest": "b" * 64,
+            "pump_transactions": [],
+        }
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors(runtime_id,last_slot)
+                   VALUES($1,$2)""",
+                runtime_id, anchor_slot,
+            )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            result = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertEqual(result["status"], "anchor_not_newer_than_existing_history")
+        self.assertFalse(result["bootstrapped"])
+        async with self.pool.acquire() as conn:
+            cursor = await conn.fetchrow(
+                """SELECT safe_prefix_valid,checkpoint_invalidated,active_epoch_id
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertFalse(cursor["safe_prefix_valid"])
+        self.assertTrue(cursor["checkpoint_invalidated"])
+        self.assertIsNone(cursor["active_epoch_id"])
 
     async def test_trade_event_mirror_snapshot_read_exposes_fail_closed_checkpoint(self):
         runtime_id = "integration-runtime-checkpoint-read"
@@ -651,36 +1002,27 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     provider_id, signature, end_slot, PROGRAM,
                     json.dumps(raw_transaction),
                 )
-            await conn.execute(
-                """INSERT INTO collector_runtime_trade_event_cursors
-                   (runtime_id,last_slot,last_transaction_index,last_event_index,
-                    safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
-                    invalidation_reason,mirror_state_count)
-                   VALUES($1,0,0,0,$2,TRUE,FALSE,'integration_trusted_anchor',0)
-                   ON CONFLICT(runtime_id) DO UPDATE SET
-                     last_slot=0,last_transaction_index=0,last_event_index=0,
-                     safe_prefix_slot=EXCLUDED.safe_prefix_slot,
-                     safe_prefix_valid=TRUE,checkpoint_invalidated=FALSE,
-                     invalidation_reason='integration_trusted_anchor',mirror_state_count=0""",
-                runtime_id, anchor_slot,
-            )
-            await conn.execute(
-                """INSERT INTO collector_global_finalized_slot_evidence
-                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
-                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
-                    block_endpoint_hosts,provider_finalized_slots,evidence_digest,status)
-                   VALUES($1,$2,$3,$4,0,$5,'[]'::jsonb,$6::text[],$7::text[],$8::text[],
-                          $9::jsonb,$10,'complete')
-                   ON CONFLICT(slot,blockhash) DO UPDATE SET
-                     evidence_digest=EXCLUDED.evidence_digest,status='complete'""",
-                anchor_slot, "global-slot-hash-" + str(anchor_slot),
-                "global-slot-hash-anchor-prev", anchor_slot - 1,
-                "b" * 64, list(providers),
-                ["publicnode", "solana-foundation"],
-                ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
-                json.dumps({"publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10}),
-                "c" * 64,
-            )
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "global-slot-hash-" + str(anchor_slot),
+            "previous_blockhash": "global-slot-hash-anchor-prev",
+            "parent_slot": anchor_slot - 1,
+            "provider_ids": list(providers),
+            "operator_ids": ["publicnode", "solana-foundation"],
+            "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10,
+            },
+            "signature_count": 0, "signature_digest": "b" * 64,
+            "pump_transactions": [],
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            bootstrapped = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertTrue(bootstrapped["bootstrapped"])
+        self.assertFalse(bootstrapped["consumer_authorized"])
         block = {
             "status": "enumerated", "complete": False, "slot": end_slot,
             "blockhash": "global-slot-hash-" + str(end_slot),
