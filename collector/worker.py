@@ -2051,7 +2051,6 @@ async def decode_and_persist(
     caller: str = "decode_get_transaction",
     only_provider_ids: set[str] | None = None,
 ) -> None:
-    pipeline_started = time.monotonic()
     attempt_number = await mark_decode_attempt_started(pool, raw_id)
     if attempt_number is None:
         return
@@ -2082,6 +2081,7 @@ async def decode_and_persist(
         slot=slot, caller=caller, only_provider_ids=only_provider_ids,
     )
     hydration_ms = (time.monotonic() - hydration_started) * 1000.0
+    decode_started = time.monotonic()
     expected_sources = len(providers) if providers else 1
     expected_provider_ids = (
         set(providers) if providers else {provider.provider_id})
@@ -2312,7 +2312,7 @@ async def decode_and_persist(
     if received_monotonic is not None:
         YELLOWSTONE_STREAM_METRICS.record_pipeline(
             hydration_ms=hydration_ms,
-            decode_persist_ms=(time.monotonic() - pipeline_started) * 1000.0,
+            decode_persist_ms=(time.monotonic() - decode_started) * 1000.0,
         )
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
