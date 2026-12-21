@@ -326,7 +326,7 @@ def test_ohlcv_provenance_is_newest_fetch_with_per_row_bounds() -> None:
 
 def test_strategy_input_envelope_exposes_bounded_signature_trace_and_clock_domains() -> None:
     handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
-    handler = handler.split("\\nasync def ", 1)[0]
+    handler = handler.split("\nasync def ", 1)[0]
     assert 'trace_id = uuid.uuid4().hex' in handler
     assert '"trace_clock_domain": "collector_process_monotonic_for_durations_utc_wall_for_timestamps"' in handler
     assert '"server_duration_ms": evidence_total_ms' in handler
@@ -342,7 +342,7 @@ def test_strategy_input_envelope_exposes_bounded_signature_trace_and_clock_domai
 
 def test_strategy_input_trace_never_subtracts_cross_host_wall_clocks() -> None:
     handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
-    handler = handler.split("\\nasync def ", 1)[0]
+    handler = handler.split("\nasync def ", 1)[0]
     assert 'time.monotonic()' in handler
     assert 'request_received_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)' in handler
     assert 'generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)' in handler
