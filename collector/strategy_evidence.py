@@ -1469,11 +1469,13 @@ async def fetch_strategy_evidence_rows(
         slots.extend(prior_slots)
         if slots:
             fetched["slot_rows"] = [dict(row) for row in await _q("slot_rows", "fetch",
-                """SELECT slot, complete, observed_by, gap_reason
+                """SELECT slot, complete, observed_by, gap_reason,
+                          'global'::text AS coverage_scope
                    FROM collector_slot_coverage
                    WHERE slot = ANY($1::bigint[])
                    UNION ALL
-                   SELECT slot, complete, observed_by, gap_reason
+                   SELECT slot, complete, observed_by, gap_reason,
+                          'mint'::text AS coverage_scope
                    FROM collector_mint_slot_coverage
                    WHERE mint = $2 AND slot = ANY($1::bigint[])""",
                 slots, mint,
