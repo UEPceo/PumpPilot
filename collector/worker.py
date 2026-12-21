@@ -2102,6 +2102,7 @@ async def decode_and_persist(
     caller: str = "decode_get_transaction",
     only_provider_ids: set[str] | None = None,
 ) -> None:
+    attempt_started = time.monotonic()
     attempt_number = await mark_decode_attempt_started(
         pool, raw_id,
         queue_dispatch_us=queue_dispatch_us,
@@ -2132,6 +2133,7 @@ async def decode_and_persist(
                    LIMIT 1""",
                 signature, slot,
             )
+    pre_hydration_setup_us = max(0, int((time.monotonic() - attempt_started) * 1_000_000))
     hydration_started = time.monotonic()
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
@@ -2327,6 +2329,8 @@ async def decode_and_persist(
                      WHEN $2 IN ('no_matching_instruction','failed_transaction')
                      THEN NULL ELSE raw_transaction
                    END,
+               yellowstone_pre_hydration_setup_us=CASE WHEN $4::bigint IS NULL
+                   THEN yellowstone_pre_hydration_setup_us ELSE $6::bigint END,
                yellowstone_hydration_us=CASE WHEN $4::bigint IS NULL
                    THEN yellowstone_hydration_us ELSE $4::bigint END,
                yellowstone_decode_persist_us=CASE WHEN $4::bigint IS NULL
@@ -2337,6 +2341,7 @@ async def decode_and_persist(
             raw_id, status, DECODER_VERSION,
             hydration_us if received_monotonic is not None else None,
             decode_persist_us if received_monotonic is not None else None,
+            pre_hydration_setup_us if received_monotonic is not None else None,
         )
         if status == "decode_error":
             # Quarantine the row: 'decode_error' is never expired by
