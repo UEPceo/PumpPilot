@@ -70,6 +70,8 @@ def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
             or anchor <= 0 or start != anchor + 1 or end < start
             or not isinstance(anchor_hash, str) or not anchor_hash
             or not isinstance(produced, list) or not produced
+            or any(not isinstance(item, int) or isinstance(item, bool) or item <= 0
+                   for item in produced)
             or produced != sorted(set(produced))
             or produced[-1] != end
             or not isinstance(blocks, list) or len(blocks) != len(produced)
@@ -529,6 +531,20 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             )
             if cursor_key > (end_slot, MAX_PG_BIGINT, MAX_PG_INTEGER):
                 return {"status": "journal_cursor_beyond_verified_range", "promoted": False}
+            latest_journal_key = await conn.fetchrow(
+                """SELECT slot,transaction_index,event_index
+                   FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1
+                   ORDER BY slot DESC,transaction_index DESC,event_index DESC LIMIT 1""",
+                runtime_id,
+            )
+            observed_journal_key = (
+                (int(latest_journal_key["slot"]), int(latest_journal_key["transaction_index"]),
+                 int(latest_journal_key["event_index"]))
+                if latest_journal_key is not None else (0, 0, 0)
+            )
+            if observed_journal_key != cursor_key:
+                return {"status": "journal_cursor_row_mismatch", "promoted": False}
             snapshot_diff = await conn.fetchval(
                 """WITH latest AS (
                      SELECT DISTINCT ON (event_payload->>'mint')
