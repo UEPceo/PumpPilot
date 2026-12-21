@@ -6621,11 +6621,11 @@ mod candidate_queue_json_tests {
                  "host_boot_id":"boot-a","time_namespace_id":"time:[42]"}
             ]}
         ]"#;
-        let boot_mismatch = super::event_receive_to_decision_json(
+        let boot_mismatch = super::build_event_receive_to_decision_json(
             trace, Some("boot-b"), Some("time:[42]"), Some(1_005_123_000));
         assert!(boot_mismatch.contains("\"receive_to_decision_us\":null"));
         assert!(boot_mismatch.contains("\"clock_alignment_status\":\"boot_id_mismatch\""));
-        let namespace_mismatch = super::event_receive_to_decision_json(
+        let namespace_mismatch = super::build_event_receive_to_decision_json(
             trace, Some("boot-a"), Some("time:[99]"), Some(1_005_123_000));
         assert!(namespace_mismatch.contains("\"receive_to_decision_us\":null"));
         assert!(namespace_mismatch.contains("\"clock_alignment_status\":\"time_namespace_mismatch\""));
@@ -6637,7 +6637,7 @@ mod candidate_queue_json_tests {
             {"provider_id":"publicnode","stream_received_monotonic_ns":null,
              "host_boot_id":null,"time_namespace_id":null}
         ]}]"#;
-        let result = super::event_receive_to_decision_json(
+        let result = super::build_event_receive_to_decision_json(
             trace, Some("boot-a"), Some("time:[42]"), Some(1_005_123_000));
         assert!(result.contains("\"receive_to_decision_us\":null"));
         assert!(result.contains("\"clock_alignment_status\":\"receive_anchor_missing\""));
