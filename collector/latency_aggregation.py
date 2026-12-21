@@ -139,6 +139,7 @@ def aggregate_latency_traces(
         raise ValueError("generated_at_ms_invalid")
 
     values: dict[str, list[float]] = {name: [] for name in STAGES}
+    values["event_receive_to_decision"] = []
     exclusions: Counter = Counter()
     coverage: dict[str, Counter] = {"status": Counter()}
     trace_count = 0
@@ -167,7 +168,11 @@ def aggregate_latency_traces(
                 values[stage].append(value)
             else:
                 exclusions[f"{stage}_sample_cap_reached"] += 1
-        values["event_receive_to_decision"].extend(_event_samples(trace, exclusions))
+        event_values = _event_samples(trace, exclusions)
+        event_room = max(0, MAX_SAMPLES_PER_STAGE - len(values["event_receive_to_decision"]))
+        values["event_receive_to_decision"].extend(event_values[:event_room])
+        if len(event_values) > event_room:
+            exclusions["event_receive_to_decision_sample_cap_reached"] += len(event_values) - event_room
         _coverage(trace, coverage)
 
     stages = {}
