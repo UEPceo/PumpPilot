@@ -1045,14 +1045,22 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                    ORDER BY slot DESC,transaction_index DESC,event_index DESC LIMIT 1""",
                 runtime_id, int(scan["anchor_slot"]),
             )
-            observed_journal_key = (
-                (int(latest_journal_key["slot"]), int(latest_journal_key["transaction_index"]),
-                 int(latest_journal_key["event_index"]))
-                if latest_journal_key is not None
-                else (int(scan["anchor_slot"]), 0, 0)
-            )
-            if observed_journal_key != cursor_key:
-                return {"status": "journal_cursor_row_mismatch", "promoted": False}
+            if latest_journal_key is None:
+                # The durable ingest cursor may legitimately precede this
+                # range anchor when the intervening verified slots had no
+                # Pump TradeEvents. It must not, however, point beyond it.
+                if cursor_key > (
+                    int(scan["anchor_slot"]), MAX_PG_BIGINT, MAX_PG_INTEGER,
+                ):
+                    return {"status": "journal_cursor_row_mismatch", "promoted": False}
+            else:
+                observed_journal_key = (
+                    int(latest_journal_key["slot"]),
+                    int(latest_journal_key["transaction_index"]),
+                    int(latest_journal_key["event_index"]),
+                )
+                if observed_journal_key != cursor_key:
+                    return {"status": "journal_cursor_row_mismatch", "promoted": False}
             decode_ids = _decode_pair(configured_provider_ids())
             if decode_ids is None:
                 return {"status": "configured_decode_provider_pair_missing", "promoted": False}
