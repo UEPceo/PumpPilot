@@ -2031,7 +2031,8 @@ async def mark_decode_attempt_started(
                  yellowstone_decode_semaphore_wait_us=CASE WHEN $6::boolean AND $5::bigint IS NOT NULL
                    THEN $5::bigint ELSE yellowstone_decode_semaphore_wait_us END,
                  yellowstone_decode_started_at=CASE
-                   WHEN $6::boolean AND yellowstone_decode_started_at IS NULL
+                   WHEN ($6::boolean OR yellowstone_raw_persist_batch_us IS NOT NULL)
+                        AND yellowstone_decode_started_at IS NULL
                    THEN clock_timestamp() ELSE yellowstone_decode_started_at END
                WHERE id=$1
                  AND (
