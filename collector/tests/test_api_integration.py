@@ -590,6 +590,24 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(eligible_snapshot["events"][0]["mint"], MINT)
         self.assertFalse(eligible_snapshot["checkpoint"]["consumer_authorized"])
         initial_generation = eligible_snapshot["checkpoint"]["snapshot_generation"]
+        # The content generation is stable across independent page requests
+        # while the eligible snapshot is unchanged.
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        read_signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+        )
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            stable_response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
+        stable_snapshot = await stable_response.json()
+        self.assertEqual(stable_response.status, 200)
+        self.assertEqual(stable_snapshot["checkpoint"]["snapshot_generation"],
+                         initial_generation)
 
         async with self.pool.acquire() as conn:
             await conn.execute(
@@ -612,8 +630,8 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hidden_response.status, 200)
         self.assertEqual(hidden_snapshot["events"], [])
         self.assertEqual(hidden_snapshot["state_count"], 0)
-        self.assertGreater(hidden_snapshot["checkpoint"]["snapshot_generation"],
-                           initial_generation)
+        self.assertNotEqual(hidden_snapshot["checkpoint"]["snapshot_generation"],
+                            initial_generation)
 
         async with self.pool.acquire() as conn:
             await conn.execute(
