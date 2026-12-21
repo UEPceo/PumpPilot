@@ -85,6 +85,16 @@ class FinalizedSlotScannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "invalid_scan_request")
         rpc.assert_not_awaited()
 
+    async def test_same_endpoint_host_is_rejected_before_network(self):
+        providers = (
+            FinalizedRpcProvider("publicnode", "https://rpc.shared.example/a"),
+            FinalizedRpcProvider("solana-public", "https://rpc.shared.example/b"),
+        )
+        with patch("collector.finalized_slot_scanner._rpc_call", new=AsyncMock()) as rpc:
+            result = await scan_finalized_slot(101, providers, {PROGRAM})
+        self.assertEqual(result["status"], "invalid_scan_request")
+        rpc.assert_not_awaited()
+
     async def test_duplicate_provider_ids_are_rejected(self):
         provider = FinalizedRpcProvider("publicnode", "https://rpc.publicnode.example")
         with patch("collector.finalized_slot_scanner._rpc_call", new=AsyncMock()) as rpc:
