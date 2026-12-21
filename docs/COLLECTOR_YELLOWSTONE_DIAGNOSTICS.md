@@ -25,6 +25,9 @@ Campos de latencia:
 - `queue_dispatch_latency`: tiempo local de insertar la notificación en la cola.
 - `queue_wait_latency`: desde el instante real de enqueue hasta que un decode worker retira
   el elemento Yellowstone. No incluye persistencia raw ni mezcla muestras de WSS.
+- `decode_semaphore_wait_latency`: espera adicional desde el dequeue hasta obtener el
+  permiso de concurrencia del worker; permite separar saturación de cola de saturación
+  del límite de workers activos.
 - `hydration_latency`: tiempo empleado en obtener/corroborar las vistas de transacción de
   los proveedores.
 - `decode_persist_latency`: duración del trabajo de decode y persistencia de eventos.
