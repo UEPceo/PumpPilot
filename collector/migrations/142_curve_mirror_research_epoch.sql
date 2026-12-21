@@ -106,19 +106,3 @@ AFTER DELETE ON collector_decoded_events
 FOR EACH ROW
 WHEN (OLD.relation='created')
 EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
-
-DROP TRIGGER IF EXISTS collector_trade_event_epoch_finalized_evidence_generation
-  ON collector_global_finalized_slot_evidence;
-CREATE TRIGGER collector_trade_event_epoch_finalized_evidence_generation
-AFTER INSERT OR UPDATE OF status,terminal_outcomes,pump_transactions
-ON collector_global_finalized_slot_evidence
-FOR EACH ROW
-WHEN (NEW.status='complete')
-EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
-
-CREATE TRIGGER collector_trade_event_epoch_finalized_evidence_delete_generation
-AFTER DELETE ON collector_global_finalized_slot_evidence
-FOR EACH ROW
-WHEN (OLD.status='complete')
-EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
-
