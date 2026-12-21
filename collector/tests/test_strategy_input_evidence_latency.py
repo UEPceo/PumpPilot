@@ -16,6 +16,7 @@ from collector.migrate import CONCURRENT_INDEX_MIGRATIONS, concurrent_index_name
 ROOT = Path(__file__).resolve().parents[1]
 API = (ROOT / "api.py").read_text(encoding="utf-8")
 EVIDENCE = (ROOT / "strategy_evidence.py").read_text(encoding="utf-8")
+RUNTIME = (ROOT.parent / "engine" / "src" / "bin" / "paper_runtime_daemon.rs").read_text(encoding="utf-8")
 
 EXPECTED_INDEXES = {
     "088_decoded_events_signature_index.sql": "idx_decoded_events_signature_event",
@@ -406,3 +407,5 @@ def test_launch_slot_coverage_is_part_of_strategy_evidence_contract() -> None:
     assert '"missing_row"' in evidence
     assert '"unavailable_no_created_slot"' in evidence
     assert '"launch_slot_coverage": launch_slot_coverage' in API
+    assert 'collector_launch_slot_coverage_json = json_raw_value(' in RUNTIME
+    assert '"launch_slot_coverage"' in RUNTIME
