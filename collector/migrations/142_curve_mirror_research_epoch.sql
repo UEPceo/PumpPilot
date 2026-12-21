@@ -56,3 +56,46 @@ ALTER TABLE collector_global_finalized_slot_evidence
 
 -- No old checkpoint is promoted by this migration. Epoch bootstrap is an
 -- explicit authenticated operator action backed by a fresh finalized witness.
+
+-- Snapshot eligibility depends on launch creation provenance and finalized
+-- dual-provider decode completion. Mutations to those facts must fence paged
+-- snapshot restore even when the mirror-state rows themselves do not change.
+CREATE OR REPLACE FUNCTION collector_bump_trade_event_epoch_scope_generation()
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE collector_runtime_trade_event_cursors
+  SET snapshot_generation=snapshot_generation+1,
+      checkpoint_updated_at=now()
+  WHERE active_epoch_id IS NOT NULL AND epoch_status='active_research';
+  IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+  RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS collector_trade_event_epoch_launch_scope_generation
+  ON token_launches;
+CREATE TRIGGER collector_trade_event_epoch_launch_scope_generation
+AFTER INSERT OR UPDATE OF created_slot,completeness,program_id ON token_launches
+FOR EACH ROW
+WHEN (TG_OP='INSERT' OR OLD.created_slot IS DISTINCT FROM NEW.created_slot
+      OR OLD.completeness IS DISTINCT FROM NEW.completeness
+      OR OLD.program_id IS DISTINCT FROM NEW.program_id)
+EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
+DROP TRIGGER IF EXISTS collector_trade_event_epoch_create_decode_generation
+  ON collector_decoded_events;
+CREATE TRIGGER collector_trade_event_epoch_create_decode_generation
+AFTER INSERT OR UPDATE OF mint,slot,relation,program_id ON collector_decoded_events
+FOR EACH ROW
+WHEN (NEW.relation='created')
+EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
+DROP TRIGGER IF EXISTS collector_trade_event_epoch_finalized_evidence_generation
+  ON collector_global_finalized_slot_evidence;
+CREATE TRIGGER collector_trade_event_epoch_finalized_evidence_generation
+AFTER INSERT OR UPDATE OF status,terminal_outcomes,pump_transactions
+ON collector_global_finalized_slot_evidence
+FOR EACH ROW
+WHEN (NEW.status='complete')
+EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
