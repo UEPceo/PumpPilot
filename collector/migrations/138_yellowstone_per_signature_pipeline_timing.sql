@@ -5,6 +5,7 @@
 ALTER TABLE collector_raw_notifications
   ADD COLUMN IF NOT EXISTS yellowstone_raw_persist_batch_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_raw_persist_batch_size INTEGER,
+  ADD COLUMN IF NOT EXISTS yellowstone_slot_offset BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_queue_dispatch_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_queue_wait_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_decode_semaphore_wait_us BIGINT,
