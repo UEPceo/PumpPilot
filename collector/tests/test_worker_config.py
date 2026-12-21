@@ -634,14 +634,19 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
                 return self.connection
 
         pool = FakePool()
-        attempt = await mark_decode_attempt_started(pool, 42)
+        attempt = await mark_decode_attempt_started(
+            pool, 42, queue_dispatch_us=12, queue_wait_us=34,
+            decode_semaphore_wait_us=5, yellowstone_trace=True)
         self.assertEqual(attempt, 1)
         self.assertIn("decode_attempts=decode_attempts+1", pool.connection.sql)
         self.assertIn("retry_exhausted=(decode_attempts+1 >= 20)", pool.connection.sql)
         self.assertIn("retry_exhaustion_reason=CASE", pool.connection.sql)
         self.assertIn("'max_decode_attempts'", pool.connection.sql)
         self.assertIn("decoder_version IS DISTINCT FROM $2", pool.connection.sql)
-        self.assertEqual(pool.connection.args, (42, DECODER_VERSION))
+        self.assertIn("yellowstone_queue_wait_us", pool.connection.sql)
+        self.assertIn("yellowstone_decode_started_at", pool.connection.sql)
+        self.assertEqual(
+            pool.connection.args, (42, DECODER_VERSION, 12, 34, 5, True))
 
     async def test_concurrent_notifications_share_one_signature_hydration(self):
         from collector.worker import _SIGNATURE_HYDRATION_TASKS
