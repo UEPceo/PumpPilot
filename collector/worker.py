@@ -2342,7 +2342,13 @@ async def process_pending_retry_batch(
                         row["id"], row["provider_id"])
             return False
         try:
+            semaphore_wait_started = time.monotonic()
             async with semaphore:
+                if received_monotonic is not None:
+                    YELLOWSTONE_STREAM_METRICS.record_pipeline(
+                        decode_semaphore_wait_ms=max(
+                            0.0, (time.monotonic() - semaphore_wait_started) * 1000.0),
+                    )
                 await decode_and_persist(
                     pool, session, provider, int(row["id"]), row["signature"],
                     int(row["slot"]), row["received_at"], registry, providers,
