@@ -667,13 +667,19 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 """INSERT INTO collector_global_finalized_slot_evidence
                    (slot,blockhash,previous_blockhash,parent_slot,signature_count,
-                    signature_digest,pump_transactions,block_provider_ids,evidence_digest,status)
-                   VALUES($1,$2,$3,$4,0,$5,'[]'::jsonb,$6::text[],$7,'complete')
+                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                    block_endpoint_hosts,provider_finalized_slots,evidence_digest,status)
+                   VALUES($1,$2,$3,$4,0,$5,'[]'::jsonb,$6::text[],$7::text[],$8::text[],
+                          $9::jsonb,$10,'complete')
                    ON CONFLICT(slot,blockhash) DO UPDATE SET
                      evidence_digest=EXCLUDED.evidence_digest,status='complete'""",
                 anchor_slot, "global-slot-hash-" + str(anchor_slot),
                 "global-slot-hash-anchor-prev", anchor_slot - 1,
-                "b" * 64, list(providers), "c" * 64,
+                "b" * 64, list(providers),
+                ["publicnode", "solana-foundation"],
+                ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+                json.dumps({"publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10}),
+                "c" * 64,
             )
         block = {
             "status": "enumerated", "complete": False, "slot": end_slot,
