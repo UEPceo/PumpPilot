@@ -9,6 +9,13 @@ from collector.pump_ata_rent import (
 from collector.pump_account_decoders import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID
 
 
+def legacy_mint():
+    raw = bytearray(82)
+    raw[44] = 6
+    raw[45] = 1
+    return bytes(raw)
+
+
 def mint_with_extensions(*extensions):
     raw = bytearray(166)
     raw[44] = 6
@@ -101,7 +108,7 @@ class DualRpcAtaRentTests(unittest.IsolatedAsyncioTestCase):
                 await fetch_dual_rpc_ata_rent_reserve(
                     object(),
                     mint_owner=TOKEN_PROGRAM_ID,
-                    mint_data=(lambda raw: (raw.__setitem__(45, 1), bytes(raw))[1])(bytearray(82)),
+                    mint_data=legacy_mint(),
                     rpc_a="https://rpc-a.example",
                     rpc_b="https://rpc-b.example",
                 )
