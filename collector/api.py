@@ -4834,7 +4834,7 @@ async def _internal_strategy_input_evidence_uncached(
                       floor(extract(epoch FROM e.observed_at)*1000)::bigint
                         AS event_observed_at_ms,
                       floor(extract(epoch FROM e.received_at)*1000)::bigint
-                        AS event_received_at_ms,
+                        AS canonical_received_at_ms,
                       jsonb_agg(jsonb_build_object(
                         'provider_id',s.provider_id,
                         'source_observed_at_ms',
