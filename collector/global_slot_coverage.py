@@ -131,11 +131,18 @@ def reconcile_finalized_provider_witnesses(witnesses: Iterable[dict]) -> dict:
     if len(items) != 2 or any(not isinstance(item, dict) for item in items):
         return {"status": "incomplete_provider_witnesses", "complete": False}
     left, right = items
-    if (not left.get("provider_id") or not right.get("provider_id")
-            or left["provider_id"] == right["provider_id"]
-            or not left.get("operator_id") or not right.get("operator_id")
+    # Revalidate identity at the trust boundary; do not trust caller-supplied
+    # operator labels merely because the witness is a dict.
+    if any(
+        item.get("provider_id") not in PROVIDER_OPERATOR_BY_ID
+        or item.get("operator_id") != PROVIDER_OPERATOR_BY_ID.get(item.get("provider_id"))
+        or not isinstance(item.get("endpoint_host"), str)
+        or not item.get("endpoint_host")
+        for item in items
+    ):
+        return {"status": "invalid_provider_identity", "complete": False}
+    if (left["provider_id"] == right["provider_id"]
             or left["operator_id"] == right["operator_id"]
-            or not left.get("endpoint_host") or not right.get("endpoint_host")
             or left["endpoint_host"] == right["endpoint_host"]):
         return {"status": "non_independent_provider_witnesses", "complete": False}
     fields = (
