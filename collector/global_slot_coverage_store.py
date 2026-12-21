@@ -1292,12 +1292,13 @@ async def bootstrap_research_epoch(pool, runtime_id: str, anchor: dict) -> dict:
                     or list(existing_anchor["block_endpoint_hosts"] or []) != hosts
                     or _json_value(existing_anchor["provider_finalized_slots"]) != finalized):
                     return {"status": "anchor_evidence_conflict", "bootstrapped": False}
-                await conn.execute(
-                    """UPDATE collector_global_finalized_slot_evidence
-                       SET status='trusted_anchor',updated_at=now()
-                       WHERE slot=$1 AND blockhash=$2""",
-                    slot, blockhash,
-                )
+                if existing_anchor["status"] in {"enumerated", "terminal_decode_gap"}:
+                    await conn.execute(
+                        """UPDATE collector_global_finalized_slot_evidence
+                           SET status='trusted_anchor',updated_at=now()
+                           WHERE slot=$1 AND blockhash=$2""",
+                        slot, blockhash,
+                    )
             else:
                 await conn.execute(
                     """INSERT INTO collector_global_finalized_slot_evidence
