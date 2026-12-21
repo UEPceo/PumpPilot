@@ -558,37 +558,6 @@ async def persist_terminal_decode_outcomes(
             return result
 
 
-def _event_payload(row: Any) -> dict:
-    def number(name: str) -> str | None:
-        value = row[name]
-        return None if value is None else str(value)
-    return {
-        "signature": row["signature"],
-        "event_index": int(row["event_index"]),
-        "slot": int(row["slot"]),
-        "transaction_index": int(row["transaction_index"]),
-        "mint": row["mint"],
-        "user_wallet": row["user_wallet"],
-        "fee_recipient": row["fee_recipient"],
-        "is_buy": bool(row["is_buy"]),
-        "sol_amount": number("sol_amount"),
-        "token_amount": number("token_amount"),
-        "virtual_sol_reserves": number("virtual_sol_reserves"),
-        "virtual_token_reserves": number("virtual_token_reserves"),
-        "real_sol_reserves": number("real_sol_reserves"),
-        "real_token_reserves": number("real_token_reserves"),
-        "fee_basis_points": int(row["fee_basis_points"]),
-        "fee": number("fee"),
-        "creator": row["creator"],
-        "creator_fee_basis_points": int(row["creator_fee_basis_points"]),
-        "creator_fee": number("creator_fee"),
-        "block0_fee": number("block0_fee"),
-        "quote_mint": row["quote_mint"],
-        "ix_name": row["ix_name"],
-        "event_timestamp": int(row["event_timestamp"]),
-        "provider_count": 2,
-    }
-
 
 async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: str) -> dict:
     """Advance only from a previously trusted anchor after full journal/snapshot proof.
@@ -685,7 +654,6 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             transaction_index_by_signature: dict[str, tuple[int, int]] = {}
             outcomes_by_signature: dict[str, dict[str, str]] = {}
             event_sets_by_signature: dict[str, dict[str, list[dict]]] = {}
-            all_signatures = []
             decode_providers = set()
             for row in evidence_rows:
                 block = {
@@ -745,7 +713,6 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                         return {"status": "provider_trade_event_set_missing", "promoted": False}
                     outcomes_by_signature[signature] = provider_map
                     event_sets_by_signature[signature] = provider_event_map
-                    all_signatures.append(signature)
             if len(decode_providers) != 2:
                 return {"status": "decode_provider_pair_changed", "promoted": False}
             if previous_slot != end_slot:
