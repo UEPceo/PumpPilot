@@ -329,7 +329,8 @@ async def scan_finalized_range(
             or providers[0].provider_id == providers[1].provider_id
             or PROVIDER_OPERATOR_BY_ID[providers[0].provider_id]
                == PROVIDER_OPERATOR_BY_ID[providers[1].provider_id]
-            or urlsplit(providers[0].http_url).hostname == urlsplit(providers[1].http_url).hostname
+            or (urlsplit(providers[0].http_url).hostname or "").lower().rstrip(".")
+               == (urlsplit(providers[1].http_url).hostname or "").lower().rstrip(".")
             or not isinstance(program_ids, set) or not program_ids
             or any(not isinstance(program_id, str) or not program_id for program_id in program_ids)
             or isinstance(timeout_seconds, bool)
