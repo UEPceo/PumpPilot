@@ -62,7 +62,7 @@ def _net_quote(state=None, **chain):
         sell_ata_rent_reserve_lamports=0,
         rent_reserve_provenance={
             "status": "verified_dual_rpc", "provider_values_match": True,
-            "account_data_len": 165, "token_program": "spl_token",
+            "account_data_len": 165, "token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
             "account_extensions": [], "ata_existence": "unknown_assume_missing",
             "reserve_semantics": "maximum_required_if_ata_missing",
             "actual_deposit_lamports": None, "recoverable_rent_lamports": None,
