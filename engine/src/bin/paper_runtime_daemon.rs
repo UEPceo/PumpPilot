@@ -2051,8 +2051,12 @@ fn process_candidate_preselection(
                                 let age_ms = quote_age_with_elapsed_ms(fresh.age_ms, received_at);
                                 let fresh = FreshDecisionQuote { age_ms, ..fresh };
                                 decision_quote_usable = fresh.usable();
-                                decision_quote_tuple_validates =
-                                    fresh.tuple_validates();
+                                decision_quote_tuple_validates = fresh.tuple_validates();
+                                if !decision_quote_usable {
+                                    decision_funnel.record_quote_unusable();
+                                } else if !decision_quote_tuple_validates {
+                                    decision_funnel.record_quote_tuple_invalid();
+                                }
                                 build.refresh_rugpull_sell_quote_tuple(
                                     sell_output_lamports,
                                     age_ms,
