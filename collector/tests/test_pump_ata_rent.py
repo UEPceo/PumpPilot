@@ -59,7 +59,7 @@ class PumpAtaRentTests(unittest.TestCase):
             TOKEN_2022_PROGRAM_ID,
             mint_with_extensions((9, b""), (14, bytes(64))),
         )
-        self.assertEqual(size, 175)
+        self.assertEqual(size, 179)
         self.assertEqual(extensions, (7, 13, 15))
 
     def test_unknown_token2022_extension_fails_closed(self):
