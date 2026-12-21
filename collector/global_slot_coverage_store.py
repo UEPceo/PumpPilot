@@ -1057,6 +1057,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                        )
                        AND e.terminal_outcomes->d.signature->>$4='decoded'
                        AND e.terminal_outcomes->d.signature->>$5='decoded'
+                       AND e.provider_event_sets->d.signature->($4::text)='[]'::jsonb
+                       AND e.provider_event_sets->d.signature->($5::text)='[]'::jsonb
                    ), latest AS (
                      SELECT DISTINCT ON (j.event_payload->>'mint')
                        j.event_payload->>'mint' AS mint,j.slot,j.transaction_index,
