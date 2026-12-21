@@ -20,12 +20,12 @@ Block-witness providers and terminal-decode providers are independent roles. The
 Migrations 140 and 141 add:
 
 - range records with anchor, exact produced-slot list, dual provider slot lists, digest and skipped intervals;
-- per-slot immutable block identity, full signature digest, Pump transaction set, block/decode provider IDs and terminal outcomes;
+- per-slot immutable block identity, full signature digest, Pump transaction set, block/decode provider IDs, terminal outcomes and normalized dual-provider TradeEvent sets;
 - an expression index built concurrently for bounded latest-per-mint snapshot verification against the append-only runtime journal.
 
 `persist_finalized_range` revalidates the range and parent chain before an idempotent transaction. Replays with changed slot lists, changed evidence for the same block identity, or a different blockhash for an already observed slot mark evidence conflicted and invalidate affected runtime checkpoints. It never silently overwrites evidence.
 
-`persist_terminal_decode_outcomes` reads each expected (signature, program, provider) raw notification. Every expected A/B row must exist and be terminal; mixed program-level statuses fail closed. Only status summaries are persisted; raw payloads are not copied.
+`persist_terminal_decode_outcomes` reads each expected (signature, program, provider) raw notification. Every expected A/B row must exist and be terminal; mixed program-level statuses fail closed. For `decoded` rows it requires the retained hydrated `raw_transaction`, verifies its signature and slot, decodes Pump TradeEvent CPIs independently for each provider, and persists only normalized event summaries. The full raw payload is not copied. Both providers must agree on the exact event set.
 
 ## Checkpoint extension
 
@@ -33,7 +33,7 @@ Migrations 140 and 141 add:
 
 1. every produced block in the range has reconciled dual-provider evidence and terminal A/B decode outcomes;
 2. produced-block parent/hash lineage and all skipped intervals are consistent;
-3. every decoded Pump transaction has the same provider-attributed TradeEvent set from A/B, with exact slot/transaction positions;
+3. every decoded Pump transaction has the same independently decoded TradeEvent set from A/B, with exact slot/transaction positions;
 4. the append-only journal contains exactly those corroborated events for the range, with no uncovered or duplicate events;
 5. the latest-per-mint snapshot equals the bounded latest 50,000 mints recomputed from the journal, and its stored count matches.
 
