@@ -6626,7 +6626,7 @@ async def internal_trade_event_mirror_state_invalidate(request: web.Request) -> 
                 """UPDATE collector_runtime_trade_event_cursors
                    SET checkpoint_invalidated=TRUE,safe_prefix_valid=FALSE,
                        invalidation_reason=$2,
-                       mirror_state_count=GREATEST(0,mirror_state_count-$3),
+                       mirror_state_count=mirror_state_count-$3,
                        checkpoint_updated_at=now()
                    WHERE runtime_id=$1""",
                 runtime_id, reason, int(deleted or 0),
