@@ -1,0 +1,11 @@
+# Durable CurveMirror checkpoint protocol
+
+Migration 139 adds checkpoint metadata to the per-runtime cursor: schema version, snapshot generation, safe-prefix cursor and validity, invalidation state/reason, provider-quorum and slot-coverage evidence containers, and update time. Existing snapshots are explicitly invalidated because the previous latest-per-mint format has no fork lineage. They must not be trusted after upgrade.
+
+A database trigger increments `snapshot_generation` on every insert, update or delete in the bounded latest-per-mint table. The authenticated snapshot-read API returns this generation and the checkpoint metadata in the same repeatable-read transaction as the page. The daemon requires checkpoint version 1, a non-invalidated checkpoint, a valid safe prefix at or beyond the ingest cursor, and identical cursor/count/version/generation/safe-prefix metadata across every page. Any mismatch fails restoration before mirror observations become valid.
+
+The authenticated invalidation endpoint accepts only named reasons (fork rollback, provider disagreement, late hydration, slot-coverage revision, or explicit operator invalidation). It locks the runtime cursor, removes latest-per-mint rows at or after the affected slot, decrements the stored count, marks the checkpoint invalid, and clears safe-prefix validity in one transaction. The append-only journal is retained. The generation trigger records the snapshot mutation.
+
+**Important limitation:** this is the durable invalidation and restore-rejection half of recovery, not a complete automatic rebuild. No code in this change advances `safe_prefix_valid` to true. A snapshot therefore remains unusable until a separately validated journal-prefix verifier can prove contiguous ordering, provider quorum and slot coverage, then atomically publish a safe prefix and rebuilt generation. This deliberate fail-closed state is preferable to silently restoring unverifiable history. The feed remains opt-in/disabled by default; do not enable it as a result of this change.
+
+CurveMirror remains research-only. It is not a fill, does not alter StrategyInput, gates, quotes, sizing, PAPER fills or LIVE authorization. No deployed migration or database operation is performed by this PR.
