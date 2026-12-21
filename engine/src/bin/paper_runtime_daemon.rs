@@ -1951,7 +1951,7 @@ fn process_candidate_preselection(
             let fetch_result = source_envelopes.get(mint).cloned()
                 .unwrap_or_else(|| TimedStrategyInputFetch {
                     result: Err("candidate_strategy_input_prefetch_missing".into()),
-                    elapsed_us: 0,
+                    elapsed_us: None,
                 });
             strategy_input_fetch_us = fetch_result.elapsed_us;
             let mut source_envelope = fetch_result.result
@@ -2026,8 +2026,10 @@ fn process_candidate_preselection(
                     let adapt_retry_quote = fetch_fresh_decision_quote(
                         client, mint, quote_size_lamports,
                         venue_quote_first);
-                    decision_quote_fetch_us = decision_quote_fetch_us.saturating_add(
-                        quote_fetch_started.elapsed().as_micros().min(u64::MAX as u128) as u64);
+                    let elapsed_us = quote_fetch_started.elapsed().as_micros()
+                        .min(u64::MAX as u128) as u64;
+                    decision_quote_fetch_us = Some(
+                        decision_quote_fetch_us.unwrap_or(0).saturating_add(elapsed_us));
                     if adapt_retry_quote.is_some()
                     {
                         decision_quote_already_spent = true;
@@ -2197,10 +2199,10 @@ fn process_candidate_preselection(
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let decision_started = Instant::now();
                     let base_decision = build.evaluate();
-                    rust_decision_eval_us = Some(decision_started.elapsed().as_micros()
-                        .min(u64::MAX as u128) as u64);
-                    decision_funnel.record_decision_ms(
-                        rust_decision_eval_us / 1000);
+                    let decision_eval_us = decision_started.elapsed().as_micros()
+                        .min(u64::MAX as u128) as u64;
+                    rust_decision_eval_us = Some(decision_eval_us);
+                    decision_funnel.record_decision_ms(decision_eval_us / 1000);
                     decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
                     let decision = if matches!(
                         base_decision.action,
