@@ -6616,6 +6616,7 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                     WITH eligible_latest AS (
                         SELECT DISTINCT ON (j.event_payload->>'mint')
                                j.event_payload->>'mint' AS mint,
+                               j.slot,j.transaction_index,j.event_index,
                                j.event_payload
                         FROM collector_runtime_trade_event_journal j
                         JOIN token_launches l
@@ -6649,11 +6650,17 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                           AND j.slot>=l.created_slot
                         ORDER BY j.event_payload->>'mint',
                                  j.slot DESC,j.transaction_index DESC,j.event_index DESC
+                    ),
+                    eligible_bounded AS (
+                        SELECT mint,slot,transaction_index,event_index,event_payload
+                        FROM eligible_latest
+                        ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
+                        LIMIT 50000
                     )
                 """
                 rows = await conn.fetch(
                     eligible_latest + """
-                    SELECT mint,event_payload FROM eligible_latest
+                    SELECT mint,event_payload FROM eligible_bounded
                     WHERE mint>$6 ORDER BY mint LIMIT $7
                     """,
                     runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
@@ -6665,7 +6672,7 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                            ('x'||substr(md5(COALESCE(
                                string_agg(mint||':'||event_payload::text,E'\\n' ORDER BY mint), ''
                            )),1,15))::bit(60)::bigint AS snapshot_generation
-                    FROM eligible_latest
+                    FROM eligible_bounded
                     """,
                     runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
                     providers[0], providers[1],
