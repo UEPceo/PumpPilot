@@ -197,7 +197,10 @@ def attach_terminal_decode_outcomes(
     required = {
         item["signature"] for item in reconciled["pump_transactions"]
     }
-    decode_ids = tuple(decode_provider_ids)
+    try:
+        decode_ids = tuple(decode_provider_ids)
+    except TypeError:
+        return {"status": "invalid_decode_quorum", "complete": False}
     if (len(decode_ids) != 2 or len(set(decode_ids)) != 2
             or any(provider_id not in PROVIDER_OPERATOR_BY_ID for provider_id in decode_ids)
             or PROVIDER_OPERATOR_BY_ID[decode_ids[0]] == PROVIDER_OPERATOR_BY_ID[decode_ids[1]]):
