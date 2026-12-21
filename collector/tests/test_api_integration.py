@@ -454,8 +454,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.api.configured_provider_ids", return_value=providers):
             before = await post_event(anchor_slot, "6" * 64)
             self.assertEqual(before.status, 409)
+        # Missing provider quorum must not fall back to the legacy materialized
+        # snapshot, while the append-only journal still accepts the event.
+        with patch("collector.api.configured_provider_ids", return_value=()):
             after = await post_event(anchor_slot + 3, "7" * 64)
-            self.assertEqual(after.status, 200)
+        self.assertEqual(after.status, 200)
         async with self.pool.acquire() as conn:
             journal_count = await conn.fetchval(
                 "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
