@@ -82,7 +82,8 @@ BEGIN
       evidence_slot := NEW.slot;
     END IF;
   ELSE
-    RETURN CASE WHEN TG_OP='DELETE' THEN OLD ELSE NEW END;
+    IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+    RETURN NEW;
   END IF;
 
   IF evidence_slot IS NOT NULL AND evidence_slot > 0 THEN
