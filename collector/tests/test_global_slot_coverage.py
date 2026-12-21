@@ -139,11 +139,11 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
             block(transactions=[tx("sig-other", ["wallet"])])))
         self.assertEqual(result["status"], "enumerated")
         self.assertEqual(result["pump_transaction_count"], 0)
-        self.assertTrue(attach_terminal_decode_outcomes(result, {})["complete"])
+        self.assertTrue(attach_terminal_decode_outcomes(result, {}, decode_provider_ids=("publicnode", "solana-public"))["complete"])
 
     def test_missing_terminal_outcome_blocks_completion(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
-        terminal = attach_terminal_decode_outcomes(result, {})
+        terminal = attach_terminal_decode_outcomes(result, {}, decode_provider_ids=("publicnode", "solana-public"))
         self.assertEqual(terminal["status"], "terminal_decode_gap")
         self.assertEqual(terminal["decode_gap_signatures"], ["sig-pump"])
         self.assertFalse(terminal["complete"])
@@ -151,7 +151,8 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
     def test_each_pump_transaction_requires_a_terminal_outcome(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
         terminal = attach_terminal_decode_outcomes(
-            result, {"sig-pump": {"publicnode": "decoded", "solana-public": "decoded"}})
+            result, {"sig-pump": {"publicnode": "decoded", "solana-public": "decoded"}},
+            decode_provider_ids=("publicnode", "solana-public"))
         self.assertTrue(terminal["complete"])
         self.assertEqual(terminal["terminal_transaction_count"], 1)
         self.assertEqual(set(terminal["terminal_outcomes"]["sig-pump"]),
@@ -160,14 +161,49 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
     def test_non_terminal_and_unexpected_outcomes_fail_closed(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
         self.assertFalse(attach_terminal_decode_outcomes(
-            result, {"sig-pump": {"publicnode": "decoded"}})["complete"])
+            result, {"sig-pump": {"publicnode": "decoded"}},
+            decode_provider_ids=("publicnode", "solana-public"))["complete"])
         self.assertFalse(attach_terminal_decode_outcomes(
             result, {"sig-pump": {"publicnode": "decoded",
-                                  "solana-public": "pending"}})["complete"])
+                                  "solana-public": "pending"}},
+            decode_provider_ids=("publicnode", "solana-public"))["complete"])
         self.assertEqual(attach_terminal_decode_outcomes(
             result, {"other": {"publicnode": "decoded",
-                               "solana-public": "decoded"}})["status"],
+                               "solana-public": "decoded"}},
+            decode_provider_ids=("publicnode", "solana-public"))["status"],
             "unexpected_terminal_outcome")
+
+    def test_decode_quorum_is_independent_from_block_witness_pair(self):
+        value = block(transactions=[tx("sig-pump", [PROGRAM])])
+        block_witnesses = [
+            build_finalized_provider_witness(
+                101, "publicnode", "https://rpc.publicnode.example", 110, value, {PROGRAM}),
+            build_finalized_provider_witness(
+                101, "alchemy", "https://rpc.alchemy.example", 110, value, {PROGRAM}),
+        ]
+        enumerated = reconcile_finalized_provider_witnesses(block_witnesses)
+        self.assertEqual(enumerated["status"], "enumerated")
+        completed = attach_terminal_decode_outcomes(
+            enumerated,
+            {"sig-pump": {"publicnode": "decoded", "solana-public": "decoded"}},
+            decode_provider_ids=("publicnode", "solana-public"),
+        )
+        self.assertTrue(completed["complete"])
+
+    def test_invalid_decode_quorum_fails_closed(self):
+        enumerated = reconcile_finalized_provider_witnesses(witnesses())
+        result = attach_terminal_decode_outcomes(
+            enumerated, {},
+            decode_provider_ids=("publicnode", "publicnode"),
+        )
+        self.assertEqual(result["status"], "invalid_decode_quorum")
+        self.assertFalse(result["complete"])
+
+    def test_missing_decode_quorum_fails_closed(self):
+        enumerated = reconcile_finalized_provider_witnesses(witnesses())
+        result = attach_terminal_decode_outcomes(enumerated, {}, decode_provider_ids=None)
+        self.assertEqual(result["status"], "invalid_decode_quorum")
+        self.assertFalse(result["complete"])
 
     def test_lineage_requires_parent_slot_and_previous_blockhash(self):
         current = reconcile_finalized_provider_witnesses(witnesses())

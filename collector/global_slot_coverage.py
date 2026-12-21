@@ -186,6 +186,8 @@ def reconcile_finalized_provider_witnesses(witnesses: Iterable[dict]) -> dict:
 def attach_terminal_decode_outcomes(
     reconciled: dict,
     outcomes: dict[str, dict[str, str]],
+    *,
+    decode_provider_ids: Iterable[str],
 ) -> dict:
     """Complete only after both providers terminally classify every Pump transaction."""
     if not isinstance(reconciled, dict) or reconciled.get("status") != "enumerated":
@@ -195,8 +197,16 @@ def attach_terminal_decode_outcomes(
     required = {
         item["signature"] for item in reconciled["pump_transactions"]
     }
-    provider_ids = set(reconciled.get("provider_ids") or [])
-    if len(provider_ids) != 2 or set(outcomes) - required:
+    try:
+        decode_ids = tuple(decode_provider_ids)
+    except TypeError:
+        return {"status": "invalid_decode_quorum", "complete": False}
+    if (len(decode_ids) != 2 or len(set(decode_ids)) != 2
+            or any(provider_id not in PROVIDER_OPERATOR_BY_ID for provider_id in decode_ids)
+            or PROVIDER_OPERATOR_BY_ID[decode_ids[0]] == PROVIDER_OPERATOR_BY_ID[decode_ids[1]]):
+        return {"status": "invalid_decode_quorum", "complete": False}
+    provider_ids = set(decode_ids)
+    if set(outcomes) - required:
         return {"status": "unexpected_terminal_outcome", "complete": False}
     if any(not isinstance(signature, str) or not isinstance(provider_map, dict)
            for signature, provider_map in outcomes.items()):
