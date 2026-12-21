@@ -460,7 +460,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 return {"status": "runtime_checkpoint_missing", "promoted": False}
             scan = await conn.fetchrow(
                 """SELECT anchor_slot,anchor_blockhash,start_slot,end_slot,
-                          produced_slots,block_provider_ids,skipped_ranges,status
+                          produced_slots,block_provider_ids,provider_slot_lists,
+                          skipped_ranges,status
                    FROM collector_global_finalized_slot_scans WHERE scan_id=$1::uuid""",
                 scan_id,
             )
