@@ -224,8 +224,9 @@ def quote_curve_net_round_trip(
     sell_priority_fee_lamports: int | None = None,
     buy_jito_tip_lamports: int | None = None,
     sell_jito_tip_lamports: int | None = None,
-    buy_ata_rent_deposit_lamports: int | None = None,
-    sell_ata_rent_deposit_lamports: int | None = None,
+    buy_ata_rent_reserve_lamports: int | None = None,
+    sell_ata_rent_reserve_lamports: int | None = None,
+    rent_reserve_provenance: dict[str, Any] | None = None,
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
 ) -> dict[str, Any]:
@@ -308,15 +309,15 @@ def quote_curve_net_round_trip(
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
             raise ValueError("pump_net_quote_chain_cost_invalid")
     execution_costs_complete = all(value is not None for value in chain_fee_values)
-    rent_values = (buy_ata_rent_deposit_lamports, sell_ata_rent_deposit_lamports)
+    rent_values = (buy_ata_rent_reserve_lamports, sell_ata_rent_reserve_lamports)
     for value in rent_values:
         if value is not None and (
             isinstance(value, bool) or not isinstance(value, int) or value < 0
         ):
-            raise ValueError("pump_net_quote_rent_cost_invalid")
-    rent_costs_complete = all(value is not None for value in rent_values)
-    cash_requirements_complete = execution_costs_complete and rent_costs_complete
-    rent_recoverable_if_closed = sum(rent_values) if rent_costs_complete else None
+            raise ValueError("pump_net_quote_rent_reserve_invalid")
+    rent_reserve_complete = all(value is not None for value in rent_values)
+    cash_requirements_complete = execution_costs_complete and rent_reserve_complete
+    rent_reserve_total = sum(rent_values) if rent_reserve_complete else None
     chain_fee_total = sum(chain_fee_values) if execution_costs_complete else None
     all_in_pnl = pnl - chain_fee_total if chain_fee_total is not None else None
     return {
@@ -338,20 +339,25 @@ def quote_curve_net_round_trip(
             "sell_network_fee_lamports": sell_network_fee_lamports,
             "buy_priority_fee_lamports": buy_priority_fee_lamports,
             "sell_priority_fee_lamports": sell_priority_fee_lamports,
-            "buy_ata_rent_deposit_lamports": buy_ata_rent_deposit_lamports,
-            "sell_ata_rent_deposit_lamports": sell_ata_rent_deposit_lamports,
-            "rent_recoverable_if_closed_lamports": rent_recoverable_if_closed,
+            "buy_ata_rent_deposit_lamports": None,
+            "sell_ata_rent_deposit_lamports": None,
+            "buy_ata_rent_reserve_lamports": buy_ata_rent_reserve_lamports,
+            "sell_ata_rent_reserve_lamports": sell_ata_rent_reserve_lamports,
+            "rent_reserve_total_lamports": rent_reserve_total,
+            "rent_recoverable_if_closed_lamports": None,
             "rent_recovered_actual_lamports": None,
+            "rent_actual_deposit_known": False,
+            "rent_reserve_provenance": rent_reserve_provenance,
             "buy_jito_tip_lamports": buy_jito_tip_lamports,
             "sell_jito_tip_lamports": sell_jito_tip_lamports,
-            "rent_recoverable_lamports": rent_recoverable_if_closed,
+            "rent_recoverable_lamports": None,
             "all_in_net_pnl_lamports": all_in_pnl,
             "all_in_net_return_bps": (
                 (all_in_pnl * 10_000) // quote_lamports
                 if all_in_pnl is not None else None
             ),
             "execution_costs_complete": execution_costs_complete,
-            "rent_costs_complete": rent_costs_complete,
+            "rent_reserve_complete": rent_reserve_complete,
             "cash_requirements_complete": cash_requirements_complete,
             "priority_fee_provenance": priority_fee_provenance,
             "priority_fee_error": priority_fee_error,
@@ -482,6 +488,8 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str,
 async def persist_quote(
     pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
     fee_evidence: tuple | None = None, fee_evidence_error: str | None = None, *,
+    ata_rent_evidence: dict[str, Any] | None = None,
+    ata_rent_error: str | None = None,
     priority_fee_lamports: int | None = None,
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
@@ -509,12 +517,22 @@ async def persist_quote(
                         # PAPER does not route Jito bundles: explicit zero.
                         buy_jito_tip_lamports=0,
                         sell_jito_tip_lamports=0,
+                        buy_ata_rent_reserve_lamports=(
+                            ata_rent_evidence["rent_reserve_lamports"]
+                            if ata_rent_evidence is not None else None
+                        ),
+                        sell_ata_rent_reserve_lamports=(
+                            0 if ata_rent_evidence is not None else None
+                        ),
+                        rent_reserve_provenance=ata_rent_evidence,
                         priority_fee_provenance=priority_fee_provenance,
                         priority_fee_error=priority_fee_error,
                     )
                 except Exception as net_exc:
                     LOG.warning("pump_curve_net_quote_rejected mint=%s error=%s",
                                 state.mint[:10], type(net_exc).__name__)
+            if net_quote is not None and ata_rent_error is not None:
+                net_quote["chain_costs"]["rent_reserve_error"] = ata_rent_error
             await conn.execute(
                 """INSERT INTO pumpfun_curve_quotes
                    (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
