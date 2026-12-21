@@ -213,7 +213,7 @@ mod tests {
         funnel.record_stage(FunnelStage::LocalnetIntentQueued);
         assert_eq!(funnel.stage_count(FunnelStage::LocalnetIntentQueued), 1);
         let snapshot = funnel.snapshot_json();
-        assert!(snapshot.contains("\\"localnet_intent_queued\\":1"));
+        assert!(snapshot.contains("\"localnet_intent_queued\":1"));
         assert!(!snapshot.contains("entry_authorized"));
     }
 
