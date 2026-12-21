@@ -4844,12 +4844,14 @@ async def _internal_strategy_input_evidence_uncached(
                         'queue_dispatch_us_max',r.queue_dispatch_us_max,
                         'queue_wait_us_max',r.queue_wait_us_max,
                         'decode_semaphore_wait_us_max',r.decode_semaphore_wait_us_max,
+                        'pre_hydration_setup_us_max',r.pre_hydration_setup_us_max,
                         'hydration_us_max',r.hydration_us_max,
                         'decode_persist_us_max',r.decode_persist_us_max,
                         'decode_started_at_ms',
                           floor(extract(epoch FROM r.decode_started_at)*1000)::bigint,
                         'decode_completed_at_ms',
                           floor(extract(epoch FROM r.decode_completed_at)*1000)::bigint,
+                        'decode_attempt_db_elapsed_ms_max',r.decode_attempt_db_elapsed_ms_max,
                         'decode_statuses',COALESCE(r.decode_statuses,'[]'::jsonb)
                       ) ORDER BY s.provider_id) AS provider_observations
                FROM selected e
@@ -4870,6 +4872,11 @@ async def _internal_strategy_input_evidence_uncached(
                         MAX(yellowstone_queue_wait_us) AS queue_wait_us_max,
                         MAX(yellowstone_decode_semaphore_wait_us)
                           AS decode_semaphore_wait_us_max,
+                        MAX(yellowstone_pre_hydration_setup_us)
+                          AS pre_hydration_setup_us_max,
+                        MAX(EXTRACT(EPOCH FROM (
+                          yellowstone_decode_completed_at-yellowstone_decode_started_at
+                        ))*1000.0) AS decode_attempt_db_elapsed_ms_max,
                         MAX(yellowstone_hydration_us) AS hydration_us_max,
                         MAX(yellowstone_decode_persist_us)
                           AS decode_persist_us_max,
