@@ -52,8 +52,8 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
             buy_network_fee_lamports=5_000, sell_network_fee_lamports=5_000,
             buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
             buy_jito_tip_lamports=0, sell_jito_tip_lamports=0,
-            buy_ata_rent_deposit_lamports=2_039_280,
-            sell_ata_rent_deposit_lamports=0,
+            buy_ata_rent_reserve_lamports=2_039_280,
+            sell_ata_rent_reserve_lamports=0,
             priority_fee_provenance={"source": "dual_rpc_p90", "common_samples": 10},
         )
         chain = payload["chain_costs"]
@@ -68,8 +68,12 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
         # observations must not infer a fixed rent amount or assume an ATA
         # already exists merely because the round-trip model reuses it.
         self.assertTrue(chain["cash_requirements_complete"])
-        self.assertEqual(chain["buy_ata_rent_deposit_lamports"], 2_039_280)
-        self.assertEqual(chain["sell_ata_rent_deposit_lamports"], 0)
+        self.assertTrue(chain["rent_reserve_complete"])
+        self.assertEqual(chain["buy_ata_rent_reserve_lamports"], 2_039_280)
+        self.assertEqual(chain["sell_ata_rent_reserve_lamports"], 0)
+        self.assertIsNone(chain["buy_ata_rent_reserve_lamports"])
+        self.assertIsNone(chain["rent_recoverable_if_closed_lamports"])
+        self.assertFalse(chain["rent_actual_deposit_known"])
         self.assertFalse(chain["complete"])
         self.assertFalse(payload["execution_ready"])
 
@@ -90,7 +94,7 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
         )
         chain = payload["chain_costs"]
         self.assertTrue(chain["execution_costs_complete"])
-        self.assertFalse(chain["rent_costs_complete"])
+        self.assertFalse(chain["rent_reserve_complete"])
         self.assertFalse(chain["cash_requirements_complete"])
         self.assertIsNone(chain["buy_ata_rent_deposit_lamports"])
         self.assertIsNone(chain["sell_ata_rent_deposit_lamports"])
