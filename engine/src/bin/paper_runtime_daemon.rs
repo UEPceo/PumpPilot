@@ -1392,9 +1392,15 @@ fn open_candidate_paper_position(
     }
 }
 
+#[derive(Clone, Debug)]
+struct TimedStrategyInputFetch {
+    result: Result<String, String>,
+    elapsed_us: u64,
+}
+
 fn load_candidate_strategy_inputs<F>(
     mints: &[String], concurrency: usize, fetch: F,
-) -> HashMap<String, Result<String, String>>
+) -> HashMap<String, TimedStrategyInputFetch>
 where
     F: Fn(&str) -> Result<String, String> + Sync,
 {
@@ -1410,15 +1416,26 @@ where
             let handles = batch.iter().map(|mint| {
                 let mint = mint.clone();
                 let fetch = &fetch;
-                scope.spawn(move || (mint.clone(), fetch(&mint)))
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    let result = fetch(&mint);
+                    (mint, result, started.elapsed().as_micros().min(u64::MAX as u128) as u64)
+                })
             }).collect::<Vec<_>>();
             handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
         });
         for (index, result) in fetched.into_iter().enumerate() {
             match result {
-                Ok((mint, envelope)) => { results.insert(mint, envelope); }
+                Ok((mint, envelope, elapsed_us)) => {
+                    results.insert(mint, TimedStrategyInputFetch {
+                        result: envelope, elapsed_us,
+                    });
+                }
                 Err(_) => {
-                    results.insert(batch[index].clone(), Err("strategy_input_fetch_worker_panicked".into()));
+                    results.insert(batch[index].clone(), TimedStrategyInputFetch {
+                        result: Err("strategy_input_fetch_worker_panicked".into()),
+                        elapsed_us: 0,
+                    });
                 }
             }
         }
@@ -1912,9 +1929,25 @@ fn process_candidate_preselection(
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
-            let mut source_envelope = source_envelopes.get(mint).cloned()
-                .unwrap_or_else(|| Err("candidate_strategy_input_prefetch_missing".into()))
+            let fetch_result = source_envelopes.get(mint).cloned()
+                .unwrap_or_else(|| TimedStrategyInputFetch {
+                    result: Err("candidate_strategy_input_prefetch_missing".into()),
+                    elapsed_us: 0,
+                });
+            let strategy_input_fetch_us = fetch_result.elapsed_us;
+            let mut source_envelope = fetch_result.result
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+            let candidate_compute_started = Instant::now();
+            let trace_id = json_field(&source_envelope, "trace_id")
+                .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("trace_unavailable")
+                .to_string();
+            let collector_server_duration_ms = json_field(&source_envelope, "server_duration_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            let collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
+                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                .unwrap_or("{}")
+                .to_string();
             // Do not spend Jupiter rate-limit capacity on candidates that the
             // typed StrategyInput and on-chain flow gates already reject.
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
@@ -3966,7 +3999,8 @@ mod tests {
         assert_eq!(results.len(), 7);
         assert!(maximum.load(Ordering::SeqCst) > 1);
         assert!(maximum.load(Ordering::SeqCst) <= 3);
-        assert_eq!(results["mint-1"].as_deref(), Ok("mint-1-evidence"));
+        assert_eq!(results["mint-1"].result.as_deref(), Ok("mint-1-evidence"));
+        assert!(results["mint-1"].elapsed_us > 0);
     }
 
     #[test]
