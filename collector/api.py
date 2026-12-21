@@ -4819,8 +4819,8 @@ async def _internal_strategy_input_evidence_uncached(
         )
     async def _sec_event_trace(conn):
         # Bounded provenance for the exact dual-provider events contributing to
-        # this mint's recent flow. Wall-clock values are UTC observations; no
-        # cross-host duration is inferred from them.
+        # this mint's recent flow. UTC wall timestamps remain separate; Rust uses
+        # the explicit monotonic anchor only after verifying boot/time-namespace identity.
         return await conn.fetch(
             """WITH selected AS (
                  SELECT e.signature,e.slot,
@@ -4971,7 +4971,7 @@ async def _internal_strategy_input_evidence_uncached(
                GROUP BY e.signature,e.slot,e.event_indices,e.program_ids,e.relations,
                         e.event_observed_at,e.canonical_received_at
                HAVING COUNT(DISTINCT p.provider_id)=cardinality($2::text[])
-               ORDER BY e.canonical_received_at DESC,e.slot DESC""",
+               ORDER BY COALESCE(e.canonical_received_at,e.event_observed_at) DESC,e.slot DESC""",
             mint, list(provider_ids),
         )
 
