@@ -299,15 +299,19 @@ async def persist_terminal_decode_outcomes(
             transactions = _json_value(evidence_row["pump_transactions"])
             if not isinstance(transactions, list):
                 return {"status": "stored_pump_transaction_set_invalid", "complete": False}
-            signatures = [item.get("signature") for item in transactions
-                          if isinstance(item, dict)]
-            programs = sorted({
+            if any(not isinstance(item, dict) for item in transactions):
+                return {"status": "stored_pump_transaction_set_invalid", "complete": False}
+            signatures = [item.get("signature") for item in transactions]
+            if (any(not isinstance(signature, str) or not signature for signature in signatures)
+                    or len(signatures) != len(set(signatures))):
+                return {"status": "stored_pump_transaction_set_invalid", "complete": False}
+            all_programs = [
                 program for item in transactions
                 for program in (item.get("program_ids") or [])
-                if isinstance(program, str) and program
-            })
-            if len(signatures) != len(transactions) or len(signatures) != len(set(signatures)):
-                return {"status": "stored_pump_transaction_set_invalid", "complete": False}
+            ]
+            if any(not isinstance(program, str) or not program for program in all_programs):
+                return {"status": "stored_pump_program_set_invalid", "complete": False}
+            programs = sorted(set(all_programs))
             rows = []
             if signatures and programs:
                 rows = await conn.fetch(
@@ -326,7 +330,8 @@ async def persist_terminal_decode_outcomes(
             for item in transactions:
                 signature = item["signature"]
                 expected_programs = item.get("program_ids")
-                if not isinstance(expected_programs, list) or not expected_programs:
+                if (not isinstance(expected_programs, list) or not expected_programs
+                        or len(expected_programs) != len(set(expected_programs))):
                     return {"status": "stored_pump_program_set_invalid", "complete": False}
                 outcomes[signature] = {}
                 for provider_id in providers:
