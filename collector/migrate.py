@@ -150,6 +150,8 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_global_finalized_slot_scans", "gap_reason"),
     ("collector_global_finalized_slot_scans", "diagnostics"),
     ("collector_global_finalized_slot_scans", "provider_finalized_slots"),
+    ("collector_global_finalized_slot_scans", "block_operator_ids"),
+    ("collector_global_finalized_slot_scans", "block_endpoint_hosts"),
     ("collector_global_finalized_slot_evidence", "evidence_digest"),
     ("collector_global_finalized_slot_evidence", "block_operator_ids"),
     ("collector_global_finalized_slot_evidence", "block_endpoint_hosts"),
