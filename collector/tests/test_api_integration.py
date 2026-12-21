@@ -358,6 +358,22 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         errors = [value for value in (first, second) if isinstance(value, BaseException)]
         self.assertEqual(errors, [], f"concurrent bootstrap raised: {errors!r}")
         results = (first, second)
+        competing_anchor = dict(
+            anchor,
+            slot=anchor_slot + 1,
+            blockhash="competing-research-anchor-blockhash",
+            previous_blockhash=anchor["blockhash"],
+            parent_slot=anchor_slot,
+            signature_digest="e" * 64,
+            provider_finalized_slots={item: anchor_slot + 6 for item in providers},
+        )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            competing = await bootstrap_research_epoch(self.pool, runtime_id, competing_anchor)
+        self.assertEqual(competing["status"], "active_research_epoch_already_exists")
+        self.assertFalse(competing["bootstrapped"])
         self.assertEqual(sum(bool(value.get("bootstrapped")) for value in results), 2)
         self.assertEqual(
             sum(value.get("status") == "research_epoch_bootstrapped" for value in results), 1
