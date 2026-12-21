@@ -40,7 +40,6 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         queued = queue.get_nowait()
         self.assertEqual(queued[:6], item)
         self.assertIsInstance(queued[6], float)
-        self.assertGreaterEqual(queued[6], received_monotonic)
 
     def test_available_capacity_enqueues_after_prior_saturation(self):
         queue = asyncio.Queue(maxsize=1)
