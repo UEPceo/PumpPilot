@@ -322,6 +322,19 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", observation)
         self.assertEqual(response.status, 201, await response.text())
 
+        diagnostics_path = "/internal/v1/paper/candidate-diagnostics"
+        diagnostics_headers = self.signed_headers("GET", diagnostics_path, b"")
+        diagnostics_response = await self.client.get(
+            diagnostics_path + f"?account_id={self.account_id}&mint={mint}&limit=5",
+            headers=diagnostics_headers,
+        )
+        self.assertEqual(diagnostics_response.status, 200, await diagnostics_response.text())
+        before_intent = await diagnostics_response.json()
+        self.assertEqual(before_intent["count"], 1)
+        self.assertFalse(before_intent["items"][0]["localnet_intent"]["queued"])
+        self.assertEqual(before_intent["items"][0]["localnet_intent"]["status"], "not_queued")
+        self.assertFalse(before_intent["items"][0]["live_execution_authorized"])
+
         intent = self.localnet_intent_payload(
             mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
         )
