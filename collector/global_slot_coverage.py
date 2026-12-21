@@ -206,6 +206,10 @@ def advance_finalized_block_lineage(
         "complete": True,
         "previous_slot": previous_slot,
         "slot": slot,
-        "skipped_slots": list(range(previous_slot + 1, slot)),
+        # Keep the reducer bounded even after a long collector outage.
+        # The persistence worker materializes this interval in bounded batches.
+        "skipped_slot_start": previous_slot + 1 if slot > previous_slot + 1 else None,
+        "skipped_slot_end": slot - 1 if slot > previous_slot + 1 else None,
+        "skipped_slot_count": max(0, slot - previous_slot - 1),
         "blockhash": current.get("blockhash"),
     }
