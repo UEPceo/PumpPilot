@@ -142,6 +142,10 @@ def aggregate_latency_traces(
     values["event_receive_to_decision"] = []
     exclusions: Counter = Counter()
     coverage: dict[str, Counter] = {"status": Counter()}
+    for offset in (0, 1, 2):
+        coverage[f"offset_{offset}_mint"] = Counter()
+        coverage[f"offset_{offset}_global"] = Counter()
+        coverage[f"offset_{offset}_all"] = Counter()
     trace_count = 0
     truncated = False
 
