@@ -2414,6 +2414,21 @@ fn process_candidate_preselection(
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let decision_started = Instant::now();
                     let base_decision = build.evaluate();
+                    // Learner diagnostics are derived from the exact restored learner
+                    // state and candle features used by runtime.evaluate_entry. If an
+                    // upstream StrategyInput gate blocks, downstream learner gates are
+                    // explicitly NOT_EVALUATED rather than being counted as UNKNOWN.
+                    let runtime_gate_diagnostics = if matches!(
+                        base_decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        Some(runtime.diagnose_runtime_entry_gates(
+                            &build.input, SetupKey { regime, setup },
+                        ))
+                    } else {
+                        None
+                    };
                     let decision_eval_us = decision_started.elapsed().as_micros()
                         .min(u64::MAX as u128) as u64;
                     rust_decision_eval_us = Some(decision_eval_us);
@@ -2826,8 +2841,25 @@ fn process_candidate_preselection(
                         "{{\"pass\":{},\"fail\":{},\"unknown\":{},\"total\":{}}}",
                         gate_pass_count, gate_fail_count, gate_unknown_count, gate_diagnostics.len()
                     );
+                    let runtime_gate_diagnostics_json = match runtime_gate_diagnostics.as_ref() {
+                        Some(gates) => {
+                            let entries = gates.iter().map(|gate| {
+                                let state = match gate.state {
+                                    GateState::Pass => "PASS",
+                                    GateState::Fail => "FAIL",
+                                    GateState::Unknown => "UNKNOWN",
+                                };
+                                format!(
+                                    "{{\"gate\":\"{}\",\"state\":\"{}\",\"reason\":\"{}\"}}",
+                                    gate.gate, state, gate.reason
+                                )
+                            }).collect::<Vec<_>>().join(",");
+                            format!("{{\"status\":\"evaluated\",\"gates\":[{}]}}", entries)
+                        }
+                        None => "{\"status\":\"not_evaluated_upstream_block\",\"gates\":[{\"gate\":\"net_edge_learner\",\"state\":\"NOT_EVALUATED\"},{\"gate\":\"adaptive_indicator_learner\",\"state\":\"NOT_EVALUATED\"}]}".to_string(),
+                    };
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
