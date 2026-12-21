@@ -183,6 +183,18 @@ PROVIDER_IDLE_TIMEOUT_SECONDS = max(15, float(os.getenv("COLLECTOR_PROVIDER_IDLE
 PROVIDER_LOG_STALENESS_SECONDS = max(
     60.0, float(os.getenv("COLLECTOR_PROVIDER_LOG_STALENESS_SECONDS", "300"))
 )
+# Mirror image (2026-12-21): a provider can keep sending logs while its
+# slotSubscribe stream goes silent. The idle timeout never fires (every
+# log resets it) and the log watchdog above is satisfied, so the slot
+# heartbeat froze for 17+ minutes with connected=true, slot dispersion
+# grew past 3,400 slots and dual_feeds_healthy stayed false until the
+# collector was restarted by hand. Slot notifications normally arrive
+# every ~400 ms and feed health already requires a heartbeat <=30 s
+# old, so after this long without one, force a reconnect:
+# re-subscribing revives slot flow.
+PROVIDER_SLOT_STALENESS_SECONDS = max(
+    15.0, float(os.getenv("COLLECTOR_PROVIDER_SLOT_STALENESS_SECONDS", "30"))
+)
 TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS", "180")))
 # Authority/holder evidence must be <=120 s old at the adapter. A cycle
 # that sleeps the full refresh interval *after* spending ~45 s of
@@ -250,6 +262,20 @@ def provider_log_delivery_stale(
     for quorum purposes, even though the idle timeout never fires for it.
     """
     return now - last_logs_at > staleness_seconds
+
+
+def provider_slot_delivery_stale(
+    last_slot_at: float, now: float,
+    *, staleness_seconds: float = PROVIDER_SLOT_STALENESS_SECONDS,
+) -> bool:
+    """True when no slot notification arrived for longer than the threshold.
+
+    The clock starts at connect (or at the last slot notification). A
+    provider whose logs flow but whose slot stream is silent freezes
+    its heartbeat and fails dual-feed health forever, even though the
+    idle timeout and the log watchdog never fire for it.
+    """
+    return now - last_slot_at > staleness_seconds
 
 
 def authorization_failure_reason(status: int) -> str | None:
@@ -3182,6 +3208,7 @@ async def consume_publicnode_yellowstone(
     delay = 1.0
     while True:
         latest_observed_slot = 0
+        last_slot_at = time.monotonic()
         try:
             first_update = True
             async for update in publicnode_yellowstone_updates(config, program_ids):
@@ -3202,6 +3229,21 @@ async def consume_publicnode_yellowstone(
                     if hub.reconnect_delay_reset_allowed():
                         delay = 1.0
                 kind = update.WhichOneof("update_oneof")
+                if kind == "slot" and int(update.slot.slot) > 0:
+                    last_slot_at = stream_received_monotonic
+                elif provider_slot_delivery_stale(
+                        last_slot_at, stream_received_monotonic):
+                    # Transactions flowing with a silent slot stream
+                    # freeze the heartbeat exactly like the websocket
+                    # feed did on 2026-12-21; reconnect to resubscribe.
+                    LOG.warning(
+                        "provider_slot_delivery_stale provider_id=%s "
+                        "transport=yellowstone_grpc "
+                        "seconds_since_last_slot=%.0f reconnecting",
+                        provider.provider_id,
+                        stream_received_monotonic - last_slot_at,
+                    )
+                    raise RuntimeError("provider_slot_delivery_stale")
                 if kind == "slot":
                     slot = int(update.slot.slot)
                     if slot > 0:
@@ -3399,6 +3441,7 @@ async def consume_provider(
                 if hub.reconnect_delay_reset_allowed():
                     delay = 1
                 last_logs_at = time.monotonic()
+                last_slot_at = last_logs_at
                 unknown_subscription_logged = False
                 while True:
                     # A quiet-but-open websocket can leave `connected=true` forever
@@ -3426,6 +3469,10 @@ async def consume_provider(
                                 "subscription=%s", provider.provider_id, subscription_id,
                             )
                             unknown_subscription_logged = True
+                    if method == "slotNotification":
+                        slot = result.get("slot")
+                        if isinstance(slot, int) and not isinstance(slot, bool):
+                            last_slot_at = time.monotonic()
                     if provider_log_delivery_stale(last_logs_at, time.monotonic()):
                         LOG.warning(
                             "provider_log_delivery_stale provider_id=%s "
@@ -3434,6 +3481,14 @@ async def consume_provider(
                             time.monotonic() - last_logs_at,
                         )
                         raise RuntimeError("provider_log_delivery_stale")
+                    if provider_slot_delivery_stale(last_slot_at, time.monotonic()):
+                        LOG.warning(
+                            "provider_slot_delivery_stale provider_id=%s "
+                            "seconds_since_last_slot=%.0f reconnecting",
+                            provider.provider_id,
+                            time.monotonic() - last_slot_at,
+                        )
+                        raise RuntimeError("provider_slot_delivery_stale")
                     if method == "slotNotification":
                         slot = result.get("slot")
                         if isinstance(slot, int) and not isinstance(slot, bool):
