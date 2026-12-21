@@ -1056,7 +1056,7 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             decode_ids = sorted(configured_provider_ids())
             snapshot_diff = await conn.fetchval(
                 """WITH eligible_mints AS (
-                     SELECT DISTINCT l.mint
+                     SELECT DISTINCT l.mint,l.created_slot
                      FROM token_launches l
                      JOIN collector_decoded_events d
                        ON d.mint=l.mint AND d.slot=l.created_slot
@@ -1088,8 +1088,9 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                        j.event_payload->>'mint' AS mint,j.slot,j.transaction_index,
                        j.event_index,j.event_payload
                      FROM collector_runtime_trade_event_journal j
+                     JOIN eligible_mints em
+                       ON em.mint=j.event_payload->>'mint' AND j.slot>=em.created_slot
                      WHERE j.runtime_id=$1 AND j.slot>$2
-                       AND j.event_payload->>'mint' IN (SELECT mint FROM eligible_mints)
                      ORDER BY j.event_payload->>'mint',j.slot DESC,
                               j.transaction_index DESC,j.event_index DESC
                    ), expected AS (
