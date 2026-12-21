@@ -38,9 +38,9 @@ def witnesses(value=None, finalized_slot=110):
     ])
     return [
         build_finalized_provider_witness(
-            101, "provider-a", finalized_slot, value, {PROGRAM}),
+            101, "publicnode", "https://rpc.publicnode.example", finalized_slot, value, {PROGRAM}),
         build_finalized_provider_witness(
-            101, "provider-b", finalized_slot, value, {PROGRAM}),
+            101, "solana-public", "https://api.mainnet-beta.solana.com", finalized_slot, value, {PROGRAM}),
     ]
 
 
@@ -72,8 +72,8 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
             tx("sig-other", ["wallet"]), tx("sig-pump", [PROGRAM]),
         ])
         result = reconcile_finalized_provider_witnesses(
-            [build_finalized_provider_witness(101, "a", 110, left, {PROGRAM}),
-             build_finalized_provider_witness(101, "b", 110, right, {PROGRAM})])
+            [build_finalized_provider_witness(101, "publicnode", "https://rpc.publicnode.example", 110, left, {PROGRAM}),
+             build_finalized_provider_witness(101, "solana-public", "https://api.mainnet-beta.solana.com", 110, right, {PROGRAM})])
         self.assertEqual(result["status"], "provider_disagreement")
         self.assertFalse(result["complete"])
 
@@ -83,6 +83,31 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         self.assertEqual(
             reconcile_finalized_provider_witnesses(items)["status"],
             "non_independent_provider_witnesses")
+
+    def test_same_operator_aliases_are_not_independent(self):
+        items = witnesses()
+        items[1]["provider_id"] = "helius"
+        items[1]["operator_id"] = "publicnode"
+        self.assertEqual(
+            reconcile_finalized_provider_witnesses(items)["status"],
+            "non_independent_provider_witnesses")
+
+    def test_same_endpoint_aliases_are_not_independent(self):
+        items = witnesses()
+        items[1]["endpoint_host"] = items[0]["endpoint_host"]
+        self.assertEqual(
+            reconcile_finalized_provider_witnesses(items)["status"],
+            "non_independent_provider_witnesses")
+
+    def test_unknown_provider_identity_fails_closed(self):
+        value = block(transactions=[])
+        self.assertIsNone(build_finalized_provider_witness(
+            101, "custom-alias", "https://rpc.example", 110, value, {PROGRAM}))
+
+    def test_non_https_provider_endpoint_fails_closed(self):
+        value = block(transactions=[])
+        self.assertIsNone(build_finalized_provider_witness(
+            101, "publicnode", "http://rpc.publicnode.example", 110, value, {PROGRAM}))
 
     def test_empty_pump_block_requires_dual_full_finalized_witnesses(self):
         result = reconcile_finalized_provider_witnesses(witnesses(
@@ -136,8 +161,8 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         value = block(slot=105, parent_slot=100, blockhash="hash-105",
                       previous_blockhash="hash-100", transactions=[])
         pair = [
-            build_finalized_provider_witness(105, "a", 110, value, {PROGRAM}),
-            build_finalized_provider_witness(105, "b", 110, value, {PROGRAM}),
+            build_finalized_provider_witness(105, "publicnode", "https://rpc.publicnode.example", 110, value, {PROGRAM}),
+            build_finalized_provider_witness(105, "solana-public", "https://api.mainnet-beta.solana.com", 110, value, {PROGRAM}),
         ]
         current = reconcile_finalized_provider_witnesses(pair)
         result = advance_finalized_block_lineage(100, "hash-100", current)
