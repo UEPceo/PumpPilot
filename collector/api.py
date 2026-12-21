@@ -6425,6 +6425,8 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                    )
                                    AND e.terminal_outcomes->d.signature->>$4='decoded'
                                    AND e.terminal_outcomes->d.signature->>$5='decoded'
+                                   AND e.provider_event_sets->d.signature->($4::text)='[]'::jsonb
+                                   AND e.provider_event_sets->d.signature->($5::text)='[]'::jsonb
                                )""",
                             event["mint"], int(current["epoch_anchor_slot"]),
                             PUMP_PROGRAM_ID, providers[0], providers[1],
@@ -6603,6 +6605,8 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                       )
                       AND e.terminal_outcomes->d.signature->>$6='decoded'
                       AND e.terminal_outcomes->d.signature->>$7='decoded'
+                      AND e.provider_event_sets->d.signature->($6::text)='[]'::jsonb
+                      AND e.provider_event_sets->d.signature->($7::text)='[]'::jsonb
                 )"""
                 rows = await conn.fetch(
                     f"""SELECT s.mint,s.event_payload
@@ -6628,6 +6632,8 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                       )
                       AND e.terminal_outcomes->d.signature->>$4='decoded'
                       AND e.terminal_outcomes->d.signature->>$5='decoded'
+                      AND e.provider_event_sets->d.signature->($4::text)='[]'::jsonb
+                      AND e.provider_event_sets->d.signature->($5::text)='[]'::jsonb
                 )"""
                 state_count = await conn.fetchval(
                     f"""SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state s
