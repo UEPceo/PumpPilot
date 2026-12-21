@@ -862,7 +862,7 @@ class FeedPersistenceHub:
                        SET yellowstone_raw_persist_batch_us=$2,
                            yellowstone_raw_persist_batch_size=$3
                        WHERE id=ANY($1::bigint[])""",
-                    yellowstone_raw_ids, persist_batch_us, len(yellowstone_raw_ids),
+                    yellowstone_raw_ids, persist_batch_us, len(rows),
                 )
         # Per-item completion: decode enqueue for pending rows and
         # Yellowstone stream metrics, unchanged semantics.
