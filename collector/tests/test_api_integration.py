@@ -686,7 +686,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         trade_signature = "c" * 64
         event = {
             "signature": trade_signature, "event_index": 0, "slot": trade_slot,
-            "transaction_index": 1, "mint": MINT, "user_wallet": WALLET,
+            "transaction_index": 1, "mint": late_mint, "user_wallet": WALLET,
             "fee_recipient": WALLET, "is_buy": True, "sol_amount": "10",
             "token_amount": "20", "virtual_sol_reserves": "100",
             "virtual_token_reserves": "200", "real_sol_reserves": "90",
@@ -696,6 +696,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "event_timestamp": 1765000000, "provider_count": 2,
         }
         stale_mint = "33333333333333333333333333333333"
+        late_mint = "4" * 43
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 # This event predates the launch/finalized proof and therefore
@@ -714,7 +715,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                        ON CONFLICT(mint) DO UPDATE SET creator=EXCLUDED.creator,
                          created_slot=EXCLUDED.created_slot,program_id=EXCLUDED.program_id,
                          completeness='complete'""",
-                    MINT, WALLET, create_slot, PROGRAM, providers[0],
+                    late_mint, WALLET, create_slot, PROGRAM, providers[0],
                 )
                 await conn.execute(
                     """INSERT INTO collector_decoded_events
@@ -724,7 +725,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                               'late-rebuild-test','{}'::jsonb)
                        ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
                          slot=EXCLUDED.slot,relation='created',mint=EXCLUDED.mint""",
-                    create_signature, create_slot, PROGRAM, WALLET, MINT, providers[0],
+                    create_signature, create_slot, PROGRAM, WALLET, late_mint, providers[0],
                 )
                 await conn.execute(
                     """INSERT INTO collector_global_finalized_slot_evidence
@@ -786,7 +787,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rebuilt, 1)
         self.assertEqual(cursor_count, 1)
         self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["mint"], MINT)
+        self.assertEqual(rows[0]["mint"], late_mint)
         self.assertEqual(rows[0]["slot"], trade_slot)
         payload = rows[0]["event_payload"]
         if isinstance(payload, str):
