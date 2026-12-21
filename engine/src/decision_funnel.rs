@@ -208,6 +208,16 @@ mod tests {
     }
 
     #[test]
+    fn localnet_intent_queue_is_not_an_execution_authorization_stage() {
+        let mut funnel = DecisionFunnel::default();
+        funnel.record_stage(FunnelStage::LocalnetIntentQueued);
+        assert_eq!(funnel.stage_count(FunnelStage::LocalnetIntentQueued), 1);
+        let snapshot = funnel.snapshot_json();
+        assert!(snapshot.contains("\\"localnet_intent_queued\\":1"));
+        assert!(!snapshot.contains("entry_authorized"));
+    }
+
+    #[test]
     fn quote_age_and_decision_histograms() {
         let mut funnel = DecisionFunnel::default();
         funnel.record_quote_age_ms(400);
