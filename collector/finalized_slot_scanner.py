@@ -59,19 +59,20 @@ async def _rpc_call(
     provider: FinalizedRpcProvider,
     method: str,
     params: list,
+    max_response_bytes: int,
 ) -> tuple[Any, str | None, int, float]:
     request = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     started = time.monotonic()
     try:
         async with session.post(provider.http_url, json=request, headers=headers) as response:
-            if response.content_length is not None and response.content_length > MAX_RESPONSE_BYTES:
+            if response.content_length is not None and response.content_length > max_response_bytes:
                 return None, "response_size_cap_exceeded", int(response.content_length), (time.monotonic() - started) * 1000
             chunks: list[bytes] = []
             total = 0
             async for chunk in response.content.iter_chunked(64 * 1024):
                 total += len(chunk)
-                if total > MAX_RESPONSE_BYTES:
+                if total > max_response_bytes:
                     return None, "response_size_cap_exceeded", total, (time.monotonic() - started) * 1000
                 chunks.append(chunk)
             elapsed = (time.monotonic() - started) * 1000
@@ -101,9 +102,10 @@ async def _fetch_provider_witness(
     provider: FinalizedRpcProvider,
     slot: int,
     program_ids: set[str],
+    max_response_bytes: int,
 ) -> dict:
     watermark, error, watermark_bytes, watermark_ms = await _rpc_call(
-        session, provider, "getSlot", [{"commitment": "finalized"}],
+        session, provider, "getSlot", [{"commitment": "finalized"}], max_response_bytes,
     )
     if error:
         return {
@@ -132,7 +134,7 @@ async def _fetch_provider_witness(
             "transactionDetails": "full",
             "maxSupportedTransactionVersion": MAX_SUPPORTED_TRANSACTION_VERSION,
             "rewards": False,
-        }],
+        }], max_response_bytes,
     )
     if error or block is None:
         return {
@@ -193,7 +195,7 @@ async def scan_finalized_slot(
     connector = aiohttp.TCPConnector(limit=2, limit_per_host=1)
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
         results = await asyncio.gather(*(
-            _fetch_provider_witness(session, provider, slot, program_ids)
+            _fetch_provider_witness(session, provider, slot, program_ids, response_cap)
             for provider in providers
         ))
 
