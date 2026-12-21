@@ -849,29 +849,6 @@ class FeedPersistenceHub:
         ids = await store_raw_notifications_batch(self.pool, rows)
         persist_batch_ms = (time.monotonic() - persist_batch_started) * 1000.0
         persist_batch_us = max(0, int(persist_batch_ms * 1000.0))
-        yellowstone_trace_by_id = {}
-        for row in rows:
-            if row["item"]["kind"] != "yellowstone":
-                continue
-            raw_id = ids.get((row["provider"].provider_id,
-                              row["signature"], row["program_id"]))
-            if raw_id is not None:
-                yellowstone_trace_by_id[int(raw_id)] = row["item"].get("slot_offset")
-        yellowstone_trace_rows = sorted(yellowstone_trace_by_id.items())
-        if yellowstone_trace_rows:
-            async with self.pool.acquire() as conn:
-                await conn.execute(
-                    """UPDATE collector_raw_notifications AS raw
-                       SET yellowstone_raw_persist_batch_us=$2,
-                           yellowstone_raw_persist_batch_size=$3,
-                           yellowstone_slot_offset=trace.slot_offset
-                       FROM unnest($1::bigint[], $4::bigint[])
-                         AS trace(id, slot_offset)
-                       WHERE raw.id=trace.id""",
-                    [row[0] for row in yellowstone_trace_rows],
-                    persist_batch_us, len(rows),
-                    [row[1] for row in yellowstone_trace_rows],
-                )
         # Per-item completion: decode enqueue for pending rows and
         # Yellowstone stream metrics, unchanged semantics.
         per_item: dict[int, dict] = {}
@@ -906,6 +883,31 @@ class FeedPersistenceHub:
                 (stats["queue_dispatch_ms"] or 0.0) + dispatch_ms)
             if accepted:
                 stats["accepted"] += 1
+        # Persist trace metadata after queue dispatch so the diagnostic write
+        # does not add a database round-trip to the ingest-to-queue critical path.
+        yellowstone_trace_by_id = {}
+        for row in rows:
+            if row["item"]["kind"] != "yellowstone":
+                continue
+            raw_id = ids.get((row["provider"].provider_id,
+                              row["signature"], row["program_id"]))
+            if raw_id is not None:
+                yellowstone_trace_by_id[int(raw_id)] = row["item"].get("slot_offset")
+        yellowstone_trace_rows = sorted(yellowstone_trace_by_id.items())
+        if yellowstone_trace_rows:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """UPDATE collector_raw_notifications AS raw
+                       SET yellowstone_raw_persist_batch_us=$2,
+                           yellowstone_raw_persist_batch_size=$3,
+                           yellowstone_slot_offset=trace.slot_offset
+                       FROM unnest($1::bigint[], $4::bigint[])
+                         AS trace(id, slot_offset)
+                       WHERE raw.id=trace.id""",
+                    [row[0] for row in yellowstone_trace_rows],
+                    persist_batch_us, len(rows),
+                    [row[1] for row in yellowstone_trace_rows],
+                )
         for item in batch:
             if item["kind"] != "yellowstone":
                 continue
