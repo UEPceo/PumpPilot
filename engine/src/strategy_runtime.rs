@@ -1593,3 +1593,42 @@ mod tests {
     }
 
 }
+
+
+#[cfg(test)]
+mod learner_training_clock_tests {
+    use super::learner_training_clock;
+
+    #[test]
+    fn empty_learner_has_no_fabricated_timestamp_or_age() {
+        let clock = learner_training_clock("net_edge", 0, 0, 10_000);
+        assert_eq!(clock.status, "empty");
+        assert_eq!(clock.last_closed_at_ms, None);
+        assert_eq!(clock.age_ms, None);
+    }
+
+    #[test]
+    fn learner_age_uses_latest_reconciled_close_timestamp() {
+        let clock = learner_training_clock("net_edge", 42, 9_450, 10_000);
+        assert_eq!(clock.status, "observed");
+        assert_eq!(clock.sample_count, 42);
+        assert_eq!(clock.last_closed_at_ms, Some(9_450));
+        assert_eq!(clock.age_ms, Some(550));
+    }
+
+    #[test]
+    fn future_training_timestamp_is_reported_without_negative_age() {
+        let clock = learner_training_clock("adaptive_indicator", 3, 10_001, 10_000);
+        assert_eq!(clock.status, "future_timestamp");
+        assert_eq!(clock.last_closed_at_ms, Some(10_001));
+        assert_eq!(clock.age_ms, None);
+    }
+
+    #[test]
+    fn nonempty_learner_without_close_timestamp_is_explicitly_unknown() {
+        let clock = learner_training_clock("net_edge", 2, 0, 10_000);
+        assert_eq!(clock.status, "timestamp_unavailable");
+        assert_eq!(clock.last_closed_at_ms, None);
+        assert_eq!(clock.age_ms, None);
+    }
+}
