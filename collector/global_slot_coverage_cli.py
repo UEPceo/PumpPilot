@@ -85,15 +85,18 @@ async def _run(args: argparse.Namespace) -> dict:
             "checkpoint_advance_requested": bool(args.advance_checkpoint),
         }
         if scan.get("status") != "range_enumerated":
+            result["status"] = "scan_incomplete"
             result["safe_prefix_advanced"] = False
             return result
         if not args.persist:
+            result["status"] = "read_only_scan_complete"
             result["safe_prefix_advanced"] = False
             result["reason"] = "read_only_scan_no_persistence_requested"
             return result
         persisted = await persist_finalized_range(pool, scan)
         result["persistence"] = persisted
         if not persisted.get("persisted") or persisted.get("status") != "persisted":
+            result["status"] = "persistence_failed_closed"
             result["safe_prefix_advanced"] = False
             return result
         terminal_results = []
@@ -108,10 +111,12 @@ async def _run(args: argparse.Namespace) -> dict:
             "statuses": [item.get("status") for item in terminal_results],
         }
         if not args.advance_checkpoint:
+            result["status"] = "evidence_persisted_checkpoint_not_advanced"
             result["safe_prefix_advanced"] = False
             result["reason"] = "checkpoint_advance_not_requested"
             return result
         if not all(item.get("complete") for item in terminal_results):
+            result["status"] = "terminal_decode_incomplete"
             result["safe_prefix_advanced"] = False
             result["reason"] = "terminal_decode_evidence_incomplete"
             return result
@@ -120,6 +125,7 @@ async def _run(args: argparse.Namespace) -> dict:
         )
         result["checkpoint"] = advanced
         result["safe_prefix_advanced"] = bool(advanced.get("promoted"))
+        result["status"] = "checkpoint_advanced" if advanced.get("promoted") else "checkpoint_verification_failed"
         return result
     finally:
         await pool.close()
@@ -147,7 +153,11 @@ def main() -> int:
         print(json.dumps({"status": "failed_closed", "reason": str(exc)}, sort_keys=True))
         return 2
     print(json.dumps(result, sort_keys=True, default=str))
-    return 0 if result.get("scan_status") == "range_enumerated" else 2
+    return 0 if result.get("status") in {
+        "read_only_scan_complete",
+        "evidence_persisted_checkpoint_not_advanced",
+        "checkpoint_advanced",
+    } else 2
 
 
 if __name__ == "__main__":
