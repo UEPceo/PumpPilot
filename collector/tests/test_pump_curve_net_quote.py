@@ -71,6 +71,10 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
         self.assertTrue(chain["rent_reserve_complete"])
         self.assertEqual(chain["buy_ata_rent_reserve_lamports"], 2_039_280)
         self.assertEqual(chain["sell_ata_rent_reserve_lamports"], 0)
+        self.assertEqual(
+            chain["cash_required_total_lamports"],
+            100_000_000 + 14_000 + 2_039_280,
+        )
         self.assertIsNone(chain["buy_ata_rent_deposit_lamports"])
         self.assertIsNone(chain["rent_recoverable_if_closed_lamports"])
         self.assertFalse(chain["rent_actual_deposit_known"])
