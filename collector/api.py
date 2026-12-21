@@ -10,6 +10,7 @@ import os
 import secrets
 import time
 import uuid
+
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -56,6 +57,25 @@ from .execution_venue import (
     pumpswap_execution_data, select_valid_pumpswap_quote,
     pumpswap_sell_depth_ratio,
 )
+
+def _read_host_boot_id() -> str | None:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as handle:
+            value = handle.read().strip()
+            return value or None
+    except OSError:
+        return None
+
+
+def _read_time_namespace_id() -> str | None:
+    try:
+        return os.readlink("/proc/self/ns/time")
+    except OSError:
+        return None
+
+
+API_HOST_BOOT_ID = _read_host_boot_id()
+API_TIME_NAMESPACE_ID = _read_time_namespace_id()
 
 REFRESH_TTL_DAYS = 30
 MAX_GRAPH_EDGES = 100
@@ -4504,6 +4524,9 @@ async def _internal_strategy_input_evidence_uncached(
         request: web.Request, *, authenticated: bool = False) -> web.Response:
     """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
     evidence_started = time.monotonic()
+    request_received_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    request_received_monotonic_ns = time.monotonic_ns()
+    trace_id = uuid.uuid4().hex
     timings: dict[str, int] = {}
     raw = await request.read()
     if not authenticated:
@@ -4794,6 +4817,164 @@ async def _internal_strategy_input_evidence_uncached(
                ORDER BY provider_id""",
             list(provider_ids),
         )
+    async def _sec_event_trace(conn):
+        # Bounded provenance for the exact dual-provider events contributing to
+        # this mint's recent flow. UTC wall timestamps remain separate; Rust uses
+        # the explicit monotonic anchor only after verifying boot/time-namespace identity.
+        return await conn.fetch(
+            """WITH selected AS (
+                 SELECT e.signature,e.slot,
+                        array_agg(DISTINCT e.event_index ORDER BY e.event_index)
+                          AS event_indices,
+                        array_agg(DISTINCT e.program_id ORDER BY e.program_id)
+                          AS program_ids,
+                        array_agg(DISTINCT e.relation ORDER BY e.relation)
+                          AS relations,
+                        MAX(e.observed_at) AS event_observed_at,
+                        MAX(e.received_at) AS canonical_received_at
+                 FROM collector_decoded_events e
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
+                 WHERE e.mint=$1 AND e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+                   AND EXISTS (
+                     SELECT 1 FROM collector_decoded_event_sources source
+                     WHERE source.signature=e.signature AND source.slot=e.slot
+                       AND source.event_index=e.event_index
+                       AND source.program_id=e.program_id
+                       AND source.mint=e.mint AND source.actor_wallet=e.actor_wallet
+                       AND source.relation=e.relation
+                       AND source.provider_id=ANY($2::text[])
+                     GROUP BY source.signature,source.slot,
+                              source.event_index,source.program_id
+                     HAVING COUNT(DISTINCT source.provider_id)=cardinality($2::text[])
+                   )
+                 GROUP BY e.signature,e.slot
+                 ORDER BY MAX(COALESCE(e.observed_at,e.received_at)) DESC,e.slot DESC
+                 LIMIT 12
+               )
+               SELECT e.signature,e.slot,e.event_indices,e.program_ids,e.relations,
+                      floor(extract(epoch FROM e.event_observed_at)*1000)::bigint
+                        AS event_observed_at_ms,
+                      floor(extract(epoch FROM e.canonical_received_at)*1000)::bigint
+                        AS canonical_received_at_ms,
+                      jsonb_agg(jsonb_build_object(
+                        'provider_id',p.provider_id,
+                        'source_observed_at_ms',
+                          floor(extract(epoch FROM p.source_observed_at)*1000)::bigint,
+                        'collector_received_at_ms',
+                          floor(extract(epoch FROM p.source_received_at)*1000)::bigint,
+                        'raw_notification_received_at_ms',
+                          floor(extract(epoch FROM p.raw_received_at)*1000)::bigint,
+                        'stream_received_monotonic_ns',p.stream_received_monotonic_ns,
+                        'host_boot_id',p.host_boot_id,
+                        'time_namespace_id',p.time_namespace_id,
+                        'transaction_fetched_at_ms',
+                          floor(extract(epoch FROM p.transaction_fetched_at)*1000)::bigint,
+                        'raw_notification_count',COALESCE(p.raw_notification_count,0),
+                        'decode_attempts_max',p.decode_attempts_max,
+                        'raw_persist_batch_us_max',p.raw_persist_batch_us_max,
+                        'raw_persist_batch_size_max',p.raw_persist_batch_size_max,
+                        'slot_offset_max',p.slot_offset_max,
+                        'queue_dispatch_us_max',p.queue_dispatch_us_max,
+                        'queue_wait_us_max',p.queue_wait_us_max,
+                        'decode_semaphore_wait_us_max',p.decode_semaphore_wait_us_max,
+                        'pre_hydration_setup_us_max',p.pre_hydration_setup_us_max,
+                        'hydration_us_max',p.hydration_us_max,
+                        'decode_persist_us_max',p.decode_persist_us_max,
+                        'decode_started_at_ms',
+                          floor(extract(epoch FROM p.decode_started_at)*1000)::bigint,
+                        'decode_completed_at_ms',
+                          floor(extract(epoch FROM p.decode_completed_at)*1000)::bigint,
+                        'decode_attempt_db_elapsed_ms_max',p.decode_attempt_db_elapsed_ms_max,
+                        'decode_statuses',COALESCE(p.decode_statuses,'[]'::jsonb)
+                      ) ORDER BY p.provider_id) AS provider_observations
+               FROM selected e
+               JOIN LATERAL (
+                 SELECT s.provider_id,
+                        MAX(s.observed_at) AS source_observed_at,
+                        MAX(s.received_at) AS source_received_at,
+                        r.raw_received_at,r.transaction_fetched_at,
+                        r.raw_notification_count,r.decode_attempts_max,
+                        r.stream_received_monotonic_ns,r.host_boot_id,
+                        r.time_namespace_id,r.raw_persist_batch_us_max,
+                        r.raw_persist_batch_size_max,r.slot_offset_max,
+                        r.queue_dispatch_us_max,r.queue_wait_us_max,
+                        r.decode_semaphore_wait_us_max,r.pre_hydration_setup_us_max,
+                        r.decode_attempt_db_elapsed_ms_max,r.hydration_us_max,
+                        r.decode_persist_us_max,r.decode_started_at,
+                        r.decode_completed_at,r.decode_statuses
+                 FROM collector_decoded_event_sources s
+                 LEFT JOIN LATERAL (
+                   SELECT MIN(received_at) AS raw_received_at,
+                          MAX(transaction_fetched_at) AS transaction_fetched_at,
+                          COUNT(*)::integer AS raw_notification_count,
+                          MAX(decode_attempts) AS decode_attempts_max,
+                          (array_agg(yellowstone_stream_received_monotonic_ns
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS stream_received_monotonic_ns,
+                          (array_agg(yellowstone_host_boot_id
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS host_boot_id,
+                          (array_agg(yellowstone_time_namespace_id
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS time_namespace_id,
+                          MAX(yellowstone_raw_persist_batch_us)
+                            AS raw_persist_batch_us_max,
+                          MAX(yellowstone_raw_persist_batch_size)
+                            AS raw_persist_batch_size_max,
+                          MAX(yellowstone_slot_offset) AS slot_offset_max,
+                          MAX(yellowstone_queue_dispatch_us)
+                            AS queue_dispatch_us_max,
+                          MAX(yellowstone_queue_wait_us) AS queue_wait_us_max,
+                          MAX(yellowstone_decode_semaphore_wait_us)
+                            AS decode_semaphore_wait_us_max,
+                          MAX(yellowstone_pre_hydration_setup_us)
+                            AS pre_hydration_setup_us_max,
+                          MAX(EXTRACT(EPOCH FROM (
+                            yellowstone_decode_completed_at-yellowstone_decode_started_at
+                          ))*1000.0) AS decode_attempt_db_elapsed_ms_max,
+                          MAX(yellowstone_hydration_us) AS hydration_us_max,
+                          MAX(yellowstone_decode_persist_us)
+                            AS decode_persist_us_max,
+                          MIN(yellowstone_decode_started_at) AS decode_started_at,
+                          MAX(yellowstone_decode_completed_at) AS decode_completed_at,
+                          to_jsonb(array_agg(DISTINCT decode_status))
+                            AS decode_statuses
+                   FROM collector_raw_notifications raw
+                   WHERE raw.signature=s.signature AND raw.slot=s.slot
+                     AND raw.provider_id=s.provider_id
+                 ) r ON TRUE
+                 WHERE s.signature=e.signature AND s.slot=e.slot
+                   AND s.mint=$1 AND s.provider_id=ANY($2::text[])
+                 GROUP BY s.provider_id,r.raw_received_at,r.transaction_fetched_at,
+                          r.raw_notification_count,r.decode_attempts_max,
+                          r.stream_received_monotonic_ns,r.host_boot_id,
+                          r.time_namespace_id,r.raw_persist_batch_us_max,
+                          r.raw_persist_batch_size_max,r.slot_offset_max,
+                          r.queue_dispatch_us_max,r.queue_wait_us_max,
+                          r.decode_semaphore_wait_us_max,r.pre_hydration_setup_us_max,
+                          r.decode_attempt_db_elapsed_ms_max,r.hydration_us_max,
+                          r.decode_persist_us_max,r.decode_started_at,
+                          r.decode_completed_at,r.decode_statuses
+               ) p ON TRUE
+               GROUP BY e.signature,e.slot,e.event_indices,e.program_ids,e.relations,
+                        e.event_observed_at,e.canonical_received_at
+               HAVING COUNT(DISTINCT p.provider_id)=cardinality($2::text[])
+               ORDER BY COALESCE(e.canonical_received_at,e.event_observed_at) DESC,e.slot DESC""",
+            mint, list(provider_ids),
+        )
+
     async def _sec_launch_flow(conn):
         # Counts from dual-provider decoded events with
         # direction-consistent token deltas, not quote-notional
@@ -4917,9 +5098,10 @@ async def _internal_strategy_input_evidence_uncached(
         finally:
             timings["evidence_rows"] = round((time.monotonic() - started) * 1000)
 
-    launch_flow, evidence_rows = await asyncio.gather(
+    launch_flow, evidence_rows, event_trace_rows = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch_flow", _sec_launch_flow),
         _evidence_rows_timed(),
+        _evidence_section(pool, slots, timings, "event_trace", _sec_event_trace),
     )
     # Feed health is judged on one fresh single-statement read of
     # both provider rows taken at component-build time, not on the
@@ -5622,6 +5804,29 @@ async def _internal_strategy_input_evidence_uncached(
     # sell-depth ladder: the previous log sat before the ladder, so the
     # section that actually hung envelopes never appeared in it.
     evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
+    event_trace = [{
+        "signature": row["signature"],
+        "slot": int(row["slot"]),
+        "event_indices": _json_value(row["event_indices"]),
+        "program_ids": _json_value(row["program_ids"]),
+        "relations": _json_value(row["relations"]),
+        "event_observed_at_ms": (
+            int(row["event_observed_at_ms"])
+            if row["event_observed_at_ms"] is not None else None),
+        "canonical_received_at_ms": (
+            int(row["canonical_received_at_ms"])
+            if row["canonical_received_at_ms"] is not None else None),
+        "provider_observations": (
+            _json_value(row["provider_observations"])
+            if row["provider_observations"] is not None else []),
+    } for row in event_trace_rows]
+    LOG.debug(
+        "strategy_input_trace trace_id=%s mint=%s total_ms=%s event_trace_count=%s",
+        trace_id, mint[:8], evidence_total_ms, len(event_trace),
+    )
+    event_trace_digest = hashlib.sha256(json.dumps(
+        event_trace, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
     if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
         LOG.warning(
             "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s pending=%s",
@@ -5728,6 +5933,37 @@ async def _internal_strategy_input_evidence_uncached(
         "schema_version": 1,
         "contract_id": "pumppilot.strategy-input.v1",
         "mint": mint,
+        "trace_id": trace_id,
+        "trace_clock_domain": "collector_process_monotonic_for_durations_utc_wall_for_timestamps",
+        "monotonic_clock_host_boot_id": API_HOST_BOOT_ID,
+        "monotonic_clock_time_namespace_id": API_TIME_NAMESPACE_ID,
+        "request_received_monotonic_ns": request_received_monotonic_ns,
+        "trace_timestamp_clock_domains": {
+            "request_received_at_ms": "collector_host_utc_wall",
+            "request_received_monotonic_ns": "collector_linux_clock_monotonic",
+            "monotonic_clock_host_boot_id": "linux_boot_id",
+            "monotonic_clock_time_namespace_id": "linux_time_namespace_id",
+            "generated_at_ms": "collector_host_utc_wall",
+            "event_observed_at_ms": "chain_observed_utc",
+            "canonical_received_at_ms": "collector_host_utc_wall",
+            "source_observed_at_ms": "chain_observed_utc",
+            "collector_received_at_ms": "collector_host_utc_wall",
+            "raw_notification_received_at_ms": "collector_host_utc_wall",
+            "stream_received_monotonic_ns": "collector_linux_clock_monotonic",
+            "host_boot_id": "linux_boot_id",
+            "time_namespace_id": "linux_time_namespace_id",
+            "transaction_fetched_at_ms": "postgres_utc_wall",
+            "decode_started_at_ms": "postgres_utc_wall",
+            "decode_completed_at_ms": "postgres_utc_wall",
+        },
+        "request_received_at_ms": request_received_at_ms,
+        "server_duration_ms": evidence_total_ms,
+        "server_timings_ms": timings,
+        "event_trace_status": "available" if event_trace else "unknown",
+        "event_trace_window_seconds": 300,
+        "event_trace_limit": 12,
+        "event_trace_digest": event_trace_digest,
+        "event_trace": event_trace,
         "generated_at_ms": generated_at_ms,
         "evidence_digest": evidence_digest,
         "component_statuses": component_statuses,

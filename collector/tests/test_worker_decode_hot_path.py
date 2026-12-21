@@ -55,6 +55,8 @@ class FakeConnection:
 
     async def fetchrow(self, sql, *args):
         self.fetchrows.append((sql, args))
+        if "RETURNING decode_attempts" in sql:
+            return {"decode_attempts": self.fetchval_result, "yellowstone_trace": bool(args[5])}
         if "SELECT id,edge_id FROM wallet_graph_evidence" in sql:
             return None
         return {"id": 7}

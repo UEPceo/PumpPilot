@@ -15,6 +15,7 @@ use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, In
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{diagnose_onchain_flow_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
@@ -25,6 +26,70 @@ use std::env;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn clock_gettime(clock_id: i32, tp: *mut LinuxTimespec) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_clock_now_ns() -> Option<u64> {
+    let mut value = LinuxTimespec { tv_sec: 0, tv_nsec: 0 };
+    // CLOCK_MONOTONIC is shared by processes in the same Linux time namespace.
+    let result = unsafe { clock_gettime(1, &mut value) };
+    if result != 0 || value.tv_sec < 0 || !(0..1_000_000_000).contains(&value.tv_nsec) {
+        return None;
+    }
+    (value.tv_sec as u64).checked_mul(1_000_000_000)?
+        .checked_add(value.tv_nsec as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_clock_now_ns() -> Option<u64> {
+    None
+}
+
+fn host_boot_id() -> Option<String> {
+    static HOST_BOOT_ID: OnceLock<Option<String>> = OnceLock::new();
+    HOST_BOOT_ID.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    }).clone()
+}
+
+fn host_time_namespace_id() -> Option<String> {
+    static TIME_NAMESPACE_ID: OnceLock<Option<String>> = OnceLock::new();
+    TIME_NAMESPACE_ID.get_or_init(|| {
+        std::fs::read_link("/proc/self/ns/time")
+            .ok()
+            .map(|value| value.to_string_lossy().into_owned())
+            .filter(|value| !value.is_empty())
+    }).clone()
+}
+
+fn monotonic_clock_alignment_status(
+    collector_boot_id: Option<&str>,
+    collector_namespace_id: Option<&str>,
+    rust_boot_id: Option<&str>,
+    rust_namespace_id: Option<&str>,
+) -> &'static str {
+    match (collector_boot_id, collector_namespace_id, rust_boot_id, rust_namespace_id) {
+        (Some(cb), Some(cn), Some(rb), Some(rn)) if cb == rb && cn == rn =>
+            "same_boot_and_time_namespace",
+        (Some(cb), Some(_), Some(rb), Some(_)) if cb != rb => "boot_id_mismatch",
+        (Some(_), Some(cn), Some(_), Some(rn)) if cn != rn => "time_namespace_mismatch",
+        _ => "clock_alignment_unknown",
+    }
+}
 
 fn required(name: &str) -> Result<String, String> {
     env::var(name).map_err(|_| format!("missing_required_env:{name}"))
@@ -523,6 +588,117 @@ fn json_raw_value<'a>(object: &'a str, key: &str) -> Option<&'a str> {
         _ => bytes.iter().position(|b| *b == b',' || *b == b'}')?,
     };
     Some(&object[offset..offset + end])
+}
+
+fn json_array_objects(array: &str) -> Result<Vec<&str>, String> {
+    let bytes = array.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Err("json_array_expected".into());
+    }
+    let mut index = 1usize;
+    let mut objects = Vec::new();
+    while index < bytes.len() {
+        match bytes[index] {
+            b']' => return Ok(objects),
+            b' ' | b'\n' | b'\r' | b'\t' | b',' => index += 1,
+            b'{' => {
+                let start = index;
+                let mut depth = 0usize;
+                let mut in_string = false;
+                let mut escaped = false;
+                while index < bytes.len() {
+                    let byte = bytes[index];
+                    if in_string {
+                        if escaped { escaped = false; }
+                        else if byte == b'\\' { escaped = true; }
+                        else if byte == b'"' { in_string = false; }
+                    } else {
+                        match byte {
+                            b'"' => in_string = true,
+                            b'{' => depth += 1,
+                            b'}' => {
+                                depth = depth.saturating_sub(1);
+                                if depth == 0 {
+                                    index += 1;
+                                    objects.push(&array[start..index]);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    index += 1;
+                }
+                if depth != 0 {
+                    return Err("json_array_object_unterminated".into());
+                }
+            }
+            _ => return Err("json_array_non_object_item".into()),
+        }
+    }
+    Err("json_array_unterminated".into())
+}
+
+fn build_event_receive_to_decision_json(
+    event_trace_json: &str,
+    rust_boot_id: Option<&str>,
+    rust_namespace_id: Option<&str>,
+    rust_decision_monotonic_ns: Option<u64>,
+) -> String {
+    let events = match json_array_objects(event_trace_json) {
+        Ok(events) => events,
+        Err(_) => return "[]".into(),
+    };
+    let mut rows = Vec::new();
+    for event in events {
+        let signature = json_field(event, "signature")
+            .filter(|value| value.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+            .unwrap_or("");
+        let slot = json_field(event, "slot")
+            .and_then(|value| value.parse::<u64>().ok())
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "null".into());
+        let provider_json = json_raw_value(event, "provider_observations").unwrap_or("[]");
+        let providers = json_array_objects(provider_json).unwrap_or_default();
+        for provider in providers {
+            let provider_id = json_field(provider, "provider_id")
+                .filter(|value| value.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
+                }))
+                .unwrap_or("");
+            let receive_ns = json_field(provider, "stream_received_monotonic_ns")
+                .and_then(|value| value.parse::<u64>().ok());
+            let provider_boot_id = json_field(provider, "host_boot_id")
+                .filter(|value| *value != "null" && !value.is_empty());
+            let provider_namespace_id = json_field(provider, "time_namespace_id")
+                .filter(|value| *value != "null" && !value.is_empty());
+            let (elapsed, status) = match (
+                rust_boot_id, rust_namespace_id, rust_decision_monotonic_ns,
+                provider_boot_id, provider_namespace_id, receive_ns,
+            ) {
+                (None, _, _, _, _, _) | (_, None, _, _, _, _)
+                | (_, _, None, _, _, _) => (None, "decision_clock_unavailable"),
+                (_, _, _, None, _, _) | (_, _, _, _, None, _)
+                | (_, _, _, _, _, None) => (None, "receive_anchor_missing"),
+                (Some(rust_boot), Some(rust_ns), Some(decision_ns),
+                 Some(provider_boot), Some(provider_ns), Some(received_ns))
+                    if rust_boot != provider_boot => (None, "boot_id_mismatch"),
+                (Some(_), Some(rust_ns), Some(_), Some(_), Some(provider_ns), _)
+                    if rust_ns != provider_ns => (None, "time_namespace_mismatch"),
+                (Some(_), Some(_), Some(decision_ns), Some(_), Some(_), Some(received_ns))
+                    if decision_ns < received_ns => (None, "monotonic_order_invalid"),
+                (Some(_), Some(_), Some(decision_ns), Some(_), Some(_), Some(received_ns)) =>
+                    (Some((decision_ns - received_ns) / 1000), "same_boot_and_time_namespace"),
+            };
+            let elapsed_json = elapsed.map(|value| value.to_string())
+                .unwrap_or_else(|| "null".into());
+            rows.push(format!(
+                "{{\"signature\":\"{}\",\"slot\":{},\"provider_id\":\"{}\",\"receive_to_decision_us\":{},\"clock_alignment_status\":\"{}\"}}",
+                signature, slot, provider_id, elapsed_json, status,
+            ));
+        }
+    }
+    format!("[{}]", rows.join(","))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1392,9 +1568,15 @@ fn open_candidate_paper_position(
     }
 }
 
+#[derive(Clone, Debug)]
+struct TimedStrategyInputFetch {
+    result: Result<String, String>,
+    elapsed_us: Option<u64>,
+}
+
 fn load_candidate_strategy_inputs<F>(
     mints: &[String], concurrency: usize, fetch: F,
-) -> HashMap<String, Result<String, String>>
+) -> HashMap<String, TimedStrategyInputFetch>
 where
     F: Fn(&str) -> Result<String, String> + Sync,
 {
@@ -1410,15 +1592,26 @@ where
             let handles = batch.iter().map(|mint| {
                 let mint = mint.clone();
                 let fetch = &fetch;
-                scope.spawn(move || (mint.clone(), fetch(&mint)))
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    let result = fetch(&mint);
+                    (mint, result, started.elapsed().as_micros().min(u64::MAX as u128) as u64)
+                })
             }).collect::<Vec<_>>();
             handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
         });
         for (index, result) in fetched.into_iter().enumerate() {
             match result {
-                Ok((mint, envelope)) => { results.insert(mint, envelope); }
+                Ok((mint, envelope, elapsed_us)) => {
+                    results.insert(mint, TimedStrategyInputFetch {
+                        result: envelope, elapsed_us: Some(elapsed_us),
+                    });
+                }
                 Err(_) => {
-                    results.insert(batch[index].clone(), Err("strategy_input_fetch_worker_panicked".into()));
+                    results.insert(batch[index].clone(), TimedStrategyInputFetch {
+                        result: Err("strategy_input_fetch_worker_panicked".into()),
+                        elapsed_us: None,
+                    });
                 }
             }
         }
@@ -1793,7 +1986,7 @@ fn process_candidate_preselection(
     let mut prepersisted_watch: HashSet<String> = HashSet::new();
     let mut watch_prepersist_ms = 0u128;
     let deferred_decision_persists: std::cell::RefCell<Vec<(
-        String, String, String, String, u64)>> =
+        String, String, String, String, u64, String)>> =
         std::cell::RefCell::new(Vec::new());
     let mut hot_processing_ms = 0u128;
     let candidate_processing_started = Instant::now();
@@ -1911,14 +2104,87 @@ fn process_candidate_preselection(
         // A single malformed/missing candidate envelope must not abort the whole
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
+        let mut trace_id = "trace_unavailable".to_string();
+        let mut strategy_input_fetch_us: Option<u64> = None;
+        let mut collector_server_duration_ms: Option<u64> = None;
+        let mut collector_server_timings = "{}".to_string();
+        let mut collector_timestamp_clock_domains_json = "{}".to_string();
+        let mut rust_decode_us: Option<u64> = None;
+        let mut rust_adapter_initial_us: Option<u64> = None;
+        let mut decision_quote_fetch_us: Option<u64> = None;
+        let mut rust_decision_eval_us: Option<u64> = None;
+        let mut rust_market_context_us: Option<u64> = None;
+        let mut rust_round_trip_quote_us: Option<u64> = None;
+        let mut rust_risk_budget_us: Option<u64> = None;
+        let mut rust_strategy_input_refresh_us: Option<u64> = None;
+        let mut refresh_trace_id = "none".to_string();
+        let mut refresh_event_trace_digest = "none".to_string();
+        let mut refresh_event_trace_json = "[]".to_string();
+        let mut refresh_server_duration_ms: Option<u64> = None;
+        let mut refresh_server_timings = "{}".to_string();
+        let mut collector_request_received_at_ms: Option<u64> = None;
+        let mut collector_request_received_monotonic_ns: Option<u64> = None;
+        let mut collector_host_boot_id: Option<String> = None;
+        let mut collector_time_namespace_id: Option<String> = None;
+        let mut collector_generated_at_ms: Option<u64> = None;
+        let mut collector_event_trace_status = "unknown".to_string();
+        let mut collector_event_trace_digest = "none".to_string();
+        let mut collector_event_trace_json = "[]".to_string();
+        let candidate_compute_started = Instant::now();
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
-            let mut source_envelope = source_envelopes.get(mint).cloned()
-                .unwrap_or_else(|| Err("candidate_strategy_input_prefetch_missing".into()))
+            let fetch_result = source_envelopes.get(mint).cloned()
+                .unwrap_or_else(|| TimedStrategyInputFetch {
+                    result: Err("candidate_strategy_input_prefetch_missing".into()),
+                    elapsed_us: None,
+                });
+            strategy_input_fetch_us = fetch_result.elapsed_us;
+            let mut source_envelope = fetch_result.result
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+            trace_id = json_field(&source_envelope, "trace_id")
+                .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("trace_unavailable")
+                .to_string();
+            collector_server_duration_ms = json_field(&source_envelope, "server_duration_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_request_received_at_ms = json_field(&source_envelope, "request_received_at_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_request_received_monotonic_ns = json_field(
+                &source_envelope, "request_received_monotonic_ns")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_host_boot_id = json_field(
+                &source_envelope, "monotonic_clock_host_boot_id")
+                .filter(|value| *value != "null" && !value.is_empty())
+                .map(str::to_string);
+            collector_time_namespace_id = json_field(
+                &source_envelope, "monotonic_clock_time_namespace_id")
+                .filter(|value| *value != "null" && !value.is_empty())
+                .map(str::to_string);
+            collector_generated_at_ms = json_field(&source_envelope, "generated_at_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_event_trace_status = json_field(&source_envelope, "event_trace_status")
+                .unwrap_or("unknown").to_string();
+            collector_event_trace_digest = json_field(&source_envelope, "event_trace_digest")
+                .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("none").to_string();
+            collector_event_trace_json = json_raw_value(&source_envelope, "event_trace")
+                .filter(|value| value.starts_with('[') && value.ends_with(']'))
+                .unwrap_or("[]").to_string();
+            collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
+                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                .unwrap_or("{}")
+                .to_string();
+            collector_timestamp_clock_domains_json = json_raw_value(
+                &source_envelope, "trace_timestamp_clock_domains")
+                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                .unwrap_or("{}").to_string();
             // Do not spend Jupiter rate-limit capacity on candidates that the
             // typed StrategyInput and on-chain flow gates already reject.
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
-            let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
+            let decode_started = Instant::now();
+            let decoded_result = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint);
+            rust_decode_us = Some(decode_started.elapsed().as_micros()
+                .min(u64::MAX as u128) as u64);
+            let decoded = decoded_result
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
             // Circularity break: execution_readiness missing only
             // because the quote is stale made adapt Err, and the
@@ -1928,8 +2194,11 @@ fn process_candidate_preselection(
             // original Err (fail-closed).
             let mut decision_quote_already_spent = false;
             let mut adapt_retry_fresh_quote: Option<FreshDecisionQuote> = None;
+            let adapter_started = Instant::now();
             let mut adapted = adapt_collector_strategy_input(
                 decoded.clone(), mint, now_ms());
+            rust_adapter_initial_us = Some(adapter_started.elapsed().as_micros()
+                .min(u64::MAX as u128) as u64);
             if let Err(CollectorAdapterError::MissingComponents(missing)) =
                 &adapted
             {
@@ -1952,9 +2221,14 @@ fn process_candidate_preselection(
                     let venue_quote_first =
                         pumpfun_pumpswap_quote != "null"
                         || pumpfun_curve_quote != "null";
+                    let quote_fetch_started = Instant::now();
                     let adapt_retry_quote = fetch_fresh_decision_quote(
                         client, mint, quote_size_lamports,
                         venue_quote_first);
+                    let elapsed_us = quote_fetch_started.elapsed().as_micros()
+                        .min(u64::MAX as u128) as u64;
+                    decision_quote_fetch_us = Some(
+                        decision_quote_fetch_us.unwrap_or(0).saturating_add(elapsed_us));
                     if adapt_retry_quote.is_some()
                     {
                         decision_quote_already_spent = true;
@@ -1963,9 +2237,32 @@ fn process_candidate_preselection(
                         // re-adapted envelope aged past 1.5 s and
                         // stayed SellQuoteStale despite the spend).
                         adapt_retry_fresh_quote = adapt_retry_quote;
-                        if let Ok(refreshed) =
-                            client.strategy_input_evidence(mint, account_id)
-                        {
+                        let refresh_started = Instant::now();
+                        let refreshed_result =
+                            client.strategy_input_evidence(mint, account_id);
+                        rust_strategy_input_refresh_us = Some(refresh_started.elapsed()
+                            .as_micros().min(u64::MAX as u128) as u64);
+                        if let Ok(refreshed) = refreshed_result {
+                            refresh_trace_id = json_field(&refreshed, "trace_id")
+                                .filter(|value| value.len() == 32
+                                    && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                                .unwrap_or("trace_unavailable").to_string();
+                            refresh_event_trace_digest = json_field(
+                                &refreshed, "event_trace_digest")
+                                .filter(|value| value.len() == 64
+                                    && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                                .unwrap_or("none").to_string();
+                            refresh_event_trace_json = json_raw_value(
+                                &refreshed, "event_trace")
+                                .filter(|value| value.starts_with('[') && value.ends_with(']'))
+                                .unwrap_or("[]").to_string();
+                            refresh_server_duration_ms = json_field(
+                                &refreshed, "server_duration_ms")
+                                .and_then(|value| value.parse::<u64>().ok());
+                            refresh_server_timings = json_raw_value(
+                                &refreshed, "server_timings_ms")
+                                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                                .unwrap_or("{}").to_string();
                             if let Ok(redecoded) =
                                 decode_collector_strategy_input_json(
                                     refreshed.as_bytes(), mint)
@@ -2036,12 +2333,17 @@ fn process_candidate_preselection(
                         let venue_quote_first = pumpfun_pumpswap_quote != "null"
                             || pumpfun_curve_quote != "null";
                         decision_funnel.record_quote_attempt();
+                        let quote_fetch_started = Instant::now();
                         let fresh_quote = match adapt_retry_fresh_quote.take() {
                             Some(carried) => Some(carried),
                             None => fetch_fresh_decision_quote(
                                 client, mint, quote_size_lamports,
                                 venue_quote_first),
                         };
+                        let elapsed_us = quote_fetch_started.elapsed().as_micros()
+                            .min(u64::MAX as u128) as u64;
+                        decision_quote_fetch_us = Some(
+                            decision_quote_fetch_us.unwrap_or(0).saturating_add(elapsed_us));
                         match fresh_quote {
                             Some(fresh) => {
                                 let sell_output_lamports = fresh.sell_output_lamports;
@@ -2112,8 +2414,10 @@ fn process_candidate_preselection(
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let decision_started = Instant::now();
                     let base_decision = build.evaluate();
-                    decision_funnel.record_decision_ms(
-                        decision_started.elapsed().as_millis() as u64);
+                    let decision_eval_us = decision_started.elapsed().as_micros()
+                        .min(u64::MAX as u128) as u64;
+                    rust_decision_eval_us = Some(decision_eval_us);
+                    decision_funnel.record_decision_ms(decision_eval_us / 1000);
                     decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
                     let decision = if matches!(
                         base_decision.action,
@@ -2123,7 +2427,10 @@ fn process_candidate_preselection(
                         // Candidate decisions must consume the same fresh, dual-provider
                         // on-chain flow gate used by the persisted PAPER entry boundary.
                         // A failed context fetch becomes an unhealthy snapshot and therefore WATCH.
+                        let context_started = Instant::now();
                         let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
+                        rust_market_context_us = Some(context_started.elapsed().as_micros()
+                            .min(u64::MAX as u128) as u64);
                         let flow = OnchainFlowEvidence {
                             age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
                             provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
@@ -2177,6 +2484,7 @@ fn process_candidate_preselection(
                         // Only strategy-approved candidates pay for a fresh exact-notional
                         // Jupiter pair. This keeps quote traffic bounded and preserves the
                         // three-second freshness budget for candidates that may enter.
+                        let round_trip_quote_started = Instant::now();
                         quote_assessment_json = match client.paper_round_trip_quote(
                             mint, quote_size_lamports, 3,
                         ) {
@@ -2210,6 +2518,8 @@ fn process_candidate_preselection(
                             }
                             Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
                         };
+                        rust_round_trip_quote_us = Some(round_trip_quote_started.elapsed()
+                            .as_micros().min(u64::MAX as u128) as u64);
                     }
                     // The Jupiter quote above is retained as independent diagnostic
                     // evidence only. A PumpSwap localnet intent must be gated by the
@@ -2579,6 +2889,7 @@ fn process_candidate_preselection(
             json_field(&decision_json, "action"),
             Some("EnterPaper") | Some("EnterPaperResearch")
         );
+        let risk_budget_started = Instant::now();
         let (paper_risk_budget_allowed, paper_risk_budget_json) = if strategy_entry_candidate {
             match client.account_snapshot(account_id) {
                 Ok(snapshot) => match assess_paper_risk_budget(&snapshot, quote_size_lamports) {
@@ -2603,6 +2914,8 @@ fn process_candidate_preselection(
         } else {
             (false, "{\"status\":\"not_applicable\",\"mark_to_market_used\":false}".to_string())
         };
+        rust_risk_budget_us = Some(risk_budget_started.elapsed().as_micros()
+            .min(u64::MAX as u128) as u64);
         if paper_risk_budget_allowed { decision_funnel.record_stage(FunnelStage::RiskBudgetPassed); }
         else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
         let decision_funnel_json = decision_funnel.snapshot_json();
@@ -2610,17 +2923,78 @@ fn process_candidate_preselection(
         // top-level in evidence_json; repeating them here (PumpSwap
         // quote three times total) pushed hot evidence past the
         // API 48 KiB cap and decision persistence failed.
+        let rust_decision_monotonic_ns = monotonic_clock_now_ns();
+        let rust_boot_id = host_boot_id();
+        let rust_time_namespace_id = host_time_namespace_id();
+        let monotonic_alignment = monotonic_clock_alignment_status(
+            collector_host_boot_id.as_deref(),
+            collector_time_namespace_id.as_deref(),
+            rust_boot_id.as_deref(),
+            rust_time_namespace_id.as_deref(),
+        );
+        let collector_request_to_decision_us = if monotonic_alignment
+            == "same_boot_and_time_namespace" {
+            match (collector_request_received_monotonic_ns, rust_decision_monotonic_ns) {
+                (Some(received), Some(decision)) if decision >= received =>
+                    Some((decision - received) / 1000),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let event_receive_to_decision_rows_json = build_event_receive_to_decision_json(
+            &collector_event_trace_json, rust_boot_id.as_deref(),
+            rust_time_namespace_id.as_deref(), rust_decision_monotonic_ns,
+        );
+        let refresh_event_receive_to_decision_rows_json = build_event_receive_to_decision_json(
+            &refresh_event_trace_json, rust_boot_id.as_deref(),
+            rust_time_namespace_id.as_deref(), rust_decision_monotonic_ns,
+        );
         let readiness_evidence = candidate_readiness_evidence.clone();
         let fingerprint = format!("{}|{}|{}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}", mint, state, score, flow, buyers, sellers, candles, age, last_seen, readiness_evidence, missing_evidence, pumpfun_curve_quote, decision_json, quote_assessment_json, paper_risk_budget_json);
         let observation_id = candidate_observation_id_from_fingerprint(&fingerprint);
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
+        let candidate_compute_us = candidate_compute_started.elapsed()
+            .as_micros().min(u64::MAX as u128) as u64;
+        let latency_trace_json = format!(
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_verified_shared_clock_only\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_event_trace\":{},\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"collector_timestamp_clock_domains\":{},\"collector_host_boot_id\":{},\"collector_time_namespace_id\":{},\"collector_request_received_monotonic_ns\":{},\"rust_host_boot_id\":{},\"rust_time_namespace_id\":{},\"rust_decision_monotonic_ns\":{},\"monotonic_clock_alignment\":\"{}\",\"collector_request_to_decision_us\":{},\"event_receive_to_decision\":{},\"refresh_event_receive_to_decision\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"refresh_event_trace_digest\":\"{}\",\"refresh_event_trace\":{},\"refresh_server_duration_ms\":{},\"refresh_server_timings_ms\":{},\"candidate_compute_us\":{}}}",
+            trace_id,
+            collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_event_trace_status, collector_event_trace_digest,
+            collector_event_trace_json,
+            collector_server_duration_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_server_timings, collector_timestamp_clock_domains_json,
+            collector_host_boot_id.as_deref().map(|v| format!("\"{}\"", v)).unwrap_or_else(|| "null".into()),
+            collector_time_namespace_id.as_deref().map(|v| format!("\"{}\" ", v).trim().to_string()).unwrap_or_else(|| "null".into()),
+            collector_request_received_monotonic_ns.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_boot_id.as_deref().map(|v| format!("\"{}\" ", v).trim().to_string()).unwrap_or_else(|| "null".into()),
+            rust_time_namespace_id.as_deref().map(|v| format!("\"{}\" ", v).trim().to_string()).unwrap_or_else(|| "null".into()),
+            rust_decision_monotonic_ns.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            monotonic_alignment,
+            collector_request_to_decision_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            event_receive_to_decision_rows_json, refresh_event_receive_to_decision_rows_json,
+            strategy_input_fetch_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_decode_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_adapter_initial_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            decision_quote_fetch_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_decision_eval_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_market_context_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_round_trip_quote_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_risk_budget_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            rust_strategy_input_refresh_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            refresh_trace_id, refresh_event_trace_digest,
+            refresh_event_trace_json,
+            refresh_server_duration_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            refresh_server_timings, candidate_compute_us,
+        );
         let mut evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"latency_trace\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
+            readiness_evidence, adapter_status, audit_source_envelope, latency_trace_json, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
             curve_mirror_observation_json, curve_mirror_round_trip_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
@@ -2653,11 +3027,24 @@ fn process_candidate_preselection(
             // creation depends on the durable decision.
             deferred_decision_persists.borrow_mut().push((
                 mint.to_owned(), observation_id.clone(),
-                decision_json.clone(), evidence_json.clone(), now_ms()));
+                decision_json.clone(), evidence_json.clone(), now_ms(), trace_id.clone()));
         } else {
-            client.record_candidate_strategy_decision(
+            let persist_started = Instant::now();
+            let persist_result = client.record_candidate_strategy_decision(
                 account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
-            ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
+            );
+            let persist_duration_us = persist_started.elapsed().as_micros();
+            match persist_result {
+                Ok(()) => eprintln!(
+                    "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={} observation_id={}",
+                    trace_id, persist_duration_us, observation_id),
+                Err(error) => {
+                    eprintln!(
+                        "paper_runtime_trace_stage trace_id={} stage=observation_persist_failed duration_us={} observation_id={}",
+                        trace_id, persist_duration_us, observation_id);
+                    return Err(format!("candidate_decision_persist:{error}"));
+                }
+            }
         }
         let mut pumpswap_intent_queued = false;
         if strategy_entry_candidate && !paper_risk_budget_allowed {
@@ -2735,18 +3122,27 @@ fn process_candidate_preselection(
         let results = thread::scope(|scope| {
             let handles = batch.iter().map(|job| {
                 scope.spawn(move || {
-                    client.record_candidate_strategy_decision(
+                    let persist_started = Instant::now();
+                    let result = client.record_candidate_strategy_decision(
                         account_id, &job.0, &job.1, &job.2, &job.3, job.4)
                         .map_err(|error| format!(
-                            "candidate_decision_persist:{error}"))
+                            "candidate_decision_persist:{error}"));
+                    (job.5.clone(), persist_started.elapsed().as_micros(), result)
                 })
             }).collect::<Vec<_>>();
             handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
         });
         for result in results {
             match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+                Ok((trace_id, duration_us, Ok(()))) => {
+                    eprintln!(
+                        "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={}",
+                        trace_id, duration_us);
+                }
+                Ok((trace_id, duration_us, Err(error))) => {
+                    eprintln!(
+                        "paper_runtime_trace_stage trace_id={} stage=observation_persist_failed duration_us={}",
+                        trace_id, duration_us);
                     eprintln!(
                         "paper_runtime_candidate_persist_failed error={}",
                         safe_heartbeat_error(&error));
@@ -3966,7 +4362,8 @@ mod tests {
         assert_eq!(results.len(), 7);
         assert!(maximum.load(Ordering::SeqCst) > 1);
         assert!(maximum.load(Ordering::SeqCst) <= 3);
-        assert_eq!(results["mint-1"].as_deref(), Ok("mint-1-evidence"));
+        assert_eq!(results["mint-1"].result.as_deref(), Ok("mint-1-evidence"));
+        assert!(results["mint-1"].elapsed_us.unwrap_or(0) > 0);
     }
 
     #[test]
@@ -6173,6 +6570,77 @@ mod candidate_queue_json_tests {
             super::assess_paper_risk_budget(&max_positions, 10_000_000),
             Err("paper_open_position_limit_reached"),
         );
+    }
+
+    #[test]
+    fn monotonic_alignment_requires_matching_boot_and_time_namespace() {
+        assert_eq!(
+            super::monotonic_clock_alignment_status(
+                Some("boot-a"), Some("time:[42]"),
+                Some("boot-a"), Some("time:[42]")),
+            "same_boot_and_time_namespace",
+        );
+        assert_eq!(
+            super::monotonic_clock_alignment_status(
+                Some("boot-a"), Some("time:[42]"),
+                Some("boot-b"), Some("time:[42]")),
+            "boot_id_mismatch",
+        );
+        assert_eq!(
+            super::monotonic_clock_alignment_status(
+                Some("boot-a"), Some("time:[42]"),
+                Some("boot-a"), Some("time:[99]")),
+            "time_namespace_mismatch",
+        );
+        assert_eq!(
+            super::monotonic_clock_alignment_status(
+                None, Some("time:[42]"), Some("boot-a"), Some("time:[42]")),
+            "clock_alignment_unknown",
+        );
+    }
+
+    #[test]
+    fn signature_receive_to_decision_uses_shared_boot_and_time_namespace_clock() {
+        let trace = r#"[
+            {"signature":"5igNatureABC","slot":123,"provider_observations":[
+                {"provider_id":"publicnode","stream_received_monotonic_ns":1000000000,
+                 "host_boot_id":"boot-a","time_namespace_id":"time:[42]"}
+            ]}
+        ]"#;
+        let aligned = super::build_event_receive_to_decision_json(
+            trace, Some("boot-a"), Some("time:[42]"), Some(1_005_123_000));
+        assert!(aligned.contains("\"receive_to_decision_us\":5123"));
+        assert!(aligned.contains("\"clock_alignment_status\":\"same_boot_and_time_namespace\""));
+    }
+
+    #[test]
+    fn signature_receive_to_decision_fails_closed_on_clock_mismatch() {
+        let trace = r#"[
+            {"signature":"5igNatureABC","slot":123,"provider_observations":[
+                {"provider_id":"publicnode","stream_received_monotonic_ns":1000000000,
+                 "host_boot_id":"boot-a","time_namespace_id":"time:[42]"}
+            ]}
+        ]"#;
+        let boot_mismatch = super::build_event_receive_to_decision_json(
+            trace, Some("boot-b"), Some("time:[42]"), Some(1_005_123_000));
+        assert!(boot_mismatch.contains("\"receive_to_decision_us\":null"));
+        assert!(boot_mismatch.contains("\"clock_alignment_status\":\"boot_id_mismatch\""));
+        let namespace_mismatch = super::build_event_receive_to_decision_json(
+            trace, Some("boot-a"), Some("time:[99]"), Some(1_005_123_000));
+        assert!(namespace_mismatch.contains("\"receive_to_decision_us\":null"));
+        assert!(namespace_mismatch.contains("\"clock_alignment_status\":\"time_namespace_mismatch\""));
+    }
+
+    #[test]
+    fn signature_receive_to_decision_marks_missing_anchor_unknown() {
+        let trace = r#"[{"signature":"5igNatureABC","slot":123,"provider_observations":[
+            {"provider_id":"publicnode","stream_received_monotonic_ns":null,
+             "host_boot_id":null,"time_namespace_id":null}
+        ]}]"#;
+        let result = super::build_event_receive_to_decision_json(
+            trace, Some("boot-a"), Some("time:[42]"), Some(1_005_123_000));
+        assert!(result.contains("\"receive_to_decision_us\":null"));
+        assert!(result.contains("\"clock_alignment_status\":\"receive_anchor_missing\""));
     }
 
     #[test]

@@ -95,3 +95,66 @@ cuando falte un extremo o no se pueda validar el reloj.
 - No se infiere que un feed esté completo por tener heartbeat o slots crecientes.
 - La validación CI con mocks comprueba semántica y regresiones; sólo una observación sostenida
   en VPS con los proveedores reales permite establecer p50/p95/p99 de producción.
+
+
+## Traza correlacionada por firma hasta la decisión Rust
+
+El envelope interno de StrategyInput añade un `trace_id` de petición, duración total
+monotónica del proceso API, tiempos de sus secciones y un `event_trace` acotado a las
+12 transacciones dual-provider más recientes del mint dentro de cinco minutos. Cada
+elemento conserva signature, slot, event index, timestamps de observación/recepción y
+observaciones independientes de ambos proveedores. El conjunto lleva su propio
+`event_trace_digest`; no altera el digest de los componentes tipados ni ningún gate.
+
+La migración 138 añade spans por raw notification:
+- `yellowstone_raw_persist_batch_us` y `yellowstone_raw_persist_batch_size`: duración
+  del INSERT compartido y número total de filas incluidas. Es una medida de lote, no un coste
+  exclusivo de una firma.
+- `yellowstone_slot_offset`: diferencia entre el último slot update local y el slot de la
+  notificación al persistirse; contexto por firma, no evidencia de pérdida de transacciones.
+- `yellowstone_queue_dispatch_us`, `yellowstone_queue_wait_us` y
+  `yellowstone_decode_semaphore_wait_us`: spans locales por raw row.
+- `yellowstone_pre_hydration_setup_us`: claim del intento y lookup de payloads/
+  transaction index antes de iniciar la hidratación RPC.
+- `yellowstone_hydration_us` y `yellowstone_decode_persist_us`: hydration RPC y
+  decode más persistencia de eventos del último intento, medidos con reloj monotónico del
+  Collector. La duración excluye la actualización final del estado raw.
+- `yellowstone_decode_started_at` conserva el inicio del primer intento Yellowstone y
+  `yellowstone_decode_completed_at` se actualiza al terminar el último retry. Ambos son
+  timestamps UTC del reloj PostgreSQL; `decode_attempt_db_elapsed_ms_max` informa la
+  duración total entre esos límites en ese mismo reloj y `decode_attempts_max` cuenta
+  los intentos. No se restan de relojes monotónicos.
+
+El runtime Rust conserva el mismo `trace_id` y persiste en la observación los tiempos
+individuales de fetch, decode, adaptación inicial, quote de decisión, evaluación,
+market-context, round-trip quote y risk budget. La persistencia final se mide y emite
+como span correlacionado en el log del runtime.
+
+**Modelo de reloj:** todos los intervalos `*_us` se calculan dentro del proceso que los
+produce. El envelope declara el dominio de cada timestamp: Collector host UTC, PostgreSQL
+UTC o tiempo de bloque observado on-chain. Los timestamps UTC de hosts distintos nunca se
+restan. Para el único cálculo cross-process se usa CLOCK_MONOTONIC, y solo tras verificar
+boot ID y time namespace idénticos. El `trace_id` une la petición API con la observación
+Rust; las signatures unen el envelope con los eventos on-chain.
+Si falta una muestra o una fuente, el campo queda null/UNKNOWN, nunca cero inventado.
+
+
+### Reloj monotónico común Collector→Rust
+
+El Collector guarda, por raw notification, el valor absoluto de CLOCK_MONOTONIC en
+nanosegundos al recibir el update, junto con Linux boot ID y el identificador de
+`/proc/self/ns/time`. El API publica la misma identidad y el instante monotónico de
+recepción de la petición. Rust lee CLOCK_MONOTONIC y sus propias identidades al finalizar
+la decisión.
+
+Rust calcula `receive_to_decision_us` por firma/proveedor **solo** cuando coinciden tanto
+boot ID como time namespace y el orden monotónico es válido. En cualquier otro caso deja
+la duración en null e indica `boot_id_mismatch`, `time_namespace_mismatch`,
+`receive_anchor_missing` o `decision_clock_unavailable`. Así se obtiene latencia real
+entre procesos cuando comparten el mismo reloj Linux, sin asumirlo por el mero hecho de
+estar en el mismo VPS o Docker host.
+
+El instante final de decisión se captura después de los gates y del risk-budget stage,
+antes de construir y persistir la observación. La persistencia posterior tiene su propio
+span correlacionado. Las duraciones por firma incluyen desde la recepción Yellowstone
+hasta la decisión; no deben sumarse de nuevo a los spans parciales, que son su desglose.
