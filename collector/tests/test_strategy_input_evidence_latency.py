@@ -334,6 +334,8 @@ def test_strategy_input_envelope_exposes_bounded_signature_trace_and_clock_domai
     assert '"event_trace": event_trace' in handler
     assert 'LIMIT 12' in handler
     assert 'collector_decoded_event_sources' in handler
+    assert 'collector_event_balance_deltas' in handler
+    assert 'd.direction_consistent=TRUE' in handler
     assert 'collector_raw_notifications' in handler
     assert "'collector_received_at_ms'" in handler
     assert "'transaction_fetched_at_ms'" in handler
@@ -358,6 +360,7 @@ def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
     for column in (
         "yellowstone_raw_persist_batch_us",
         "yellowstone_raw_persist_batch_size",
+        "yellowstone_slot_offset",
         "yellowstone_queue_dispatch_us",
         "yellowstone_queue_wait_us",
         "yellowstone_decode_semaphore_wait_us",
@@ -370,6 +373,7 @@ def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
         assert column in sql
         assert column in API
     assert '"event_trace_digest": event_trace_digest' in API
+    assert "'slot_offset_max'" in API
     assert "'queue_wait_us_max'" in API
     assert "'decode_semaphore_wait_us_max'" in API
     assert "'pre_hydration_setup_us_max'" in API
