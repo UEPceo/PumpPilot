@@ -3382,15 +3382,16 @@ async def decode_worker(
                 )
         received_monotonic = notification[5] if len(notification) > 5 else None
         enqueued_monotonic = notification[6] if len(notification) > 6 else None
-        if (isinstance(enqueued_monotonic, (int, float))
+        if (isinstance(received_monotonic, bool)
+                or not isinstance(received_monotonic, (int, float))):
+            received_monotonic = None
+        if (received_monotonic is not None
+                and isinstance(enqueued_monotonic, (int, float))
                 and not isinstance(enqueued_monotonic, bool)):
             YELLOWSTONE_STREAM_METRICS.record_pipeline(
                 queue_wait_ms=max(
                     0.0, (time.monotonic() - enqueued_monotonic) * 1000.0),
             )
-        if (isinstance(received_monotonic, bool)
-                or not isinstance(received_monotonic, (int, float))):
-            received_monotonic = None
         _DECODE_QUEUE_ACTIVE_IDS.add(int(raw_id))
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(str(signature))
         try:
