@@ -335,7 +335,7 @@ def test_strategy_input_envelope_exposes_bounded_signature_trace_and_clock_domai
     assert 'LIMIT 12' in handler
     assert 'collector_decoded_event_sources' in handler
     assert 'collector_raw_notifications' in handler
-    assert "'source_received_at_ms'" in handler
+    assert "'collector_received_at_ms'" in handler
     assert "'transaction_fetched_at_ms'" in handler
     assert 'COUNT(DISTINCT s.provider_id)=cardinality($2::text[])' in handler
 
