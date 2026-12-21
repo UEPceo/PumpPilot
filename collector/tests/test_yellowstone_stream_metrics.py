@@ -47,10 +47,14 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         metrics.interval_seconds = 1.0
         lock_metrics = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=115.0)
         self.assertEqual(lock_metrics["advisory_lock_wait_latency"]["p95_ms"], 7.5)
-        metrics.record_pipeline(queue_wait_ms=5.0, hydration_ms=22.0, decode_persist_ms=31.0)
+        metrics.record_pipeline(
+            queue_wait_ms=5.0, decode_semaphore_wait_ms=3.0,
+            hydration_ms=22.0, decode_persist_ms=31.0)
         # A later snapshot includes pipeline timings measured by downstream workers.
         pipeline = metrics.snapshot_if_due(queue_depth=1, queue_capacity=10, now=120.0)
         self.assertEqual(pipeline["queue_wait_latency"]["p50_ms"], 5.0)
+        self.assertEqual(
+            pipeline["decode_semaphore_wait_latency"]["p50_ms"], 3.0)
         self.assertEqual(pipeline["hydration_latency"]["p95_ms"], 22.0)
         self.assertEqual(pipeline["decode_persist_latency"]["max_ms"], 31.0)
         reset = metrics.snapshot_if_due(queue_depth=0, queue_capacity=10, now=130.0)
@@ -58,6 +62,8 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         self.assertEqual(reset["latency_sample_count"], 0)
         self.assertEqual(reset["queue_wait_latency"]["p50_ms"], 0.0)
         self.assertEqual(reset["queue_wait_latency"]["p99_ms"], 0.0)
+        self.assertEqual(
+            reset["decode_semaphore_wait_latency"]["p99_ms"], 0.0)
         self.assertEqual(reset["slot_offset"]["p99_slots"], 0.0)
         self.assertEqual(reset["processed_signal_match_count"], 0)
         self.assertEqual(reset["processed_to_confirmed_lead_latency"]["p50_ms"], 0.0)
