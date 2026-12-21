@@ -396,3 +396,13 @@ def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
     assert "'decode_attempt_db_elapsed_ms_max'" in API
     assert "'hydration_us_max'" in API
     assert "'decode_persist_us_max'" in API
+
+
+def test_launch_slot_coverage_is_part_of_strategy_evidence_contract() -> None:
+    evidence = (ROOT / "strategy_evidence.py").read_text(encoding="utf-8")
+    assert "'global'::text AS coverage_scope" in evidence
+    assert "'mint'::text AS coverage_scope" in evidence
+    assert "def build_launch_slot_coverage(" in evidence
+    assert '"missing_row"' in evidence
+    assert '"unavailable_no_created_slot"' in evidence
+    assert '"launch_slot_coverage": launch_slot_coverage' in API
