@@ -5,7 +5,7 @@
 //! Displayed liquidity and bonding-curve quotes are never promoted to executable depth.
 use crate::behavior::LaunchBehaviour;
 use crate::rugpull::{MarketExitRisk, OwnershipRisk, RugpullSnapshot, TokenControlRisk};
-use crate::strategy_input_builder::{build_strategy_input, StrategyInputBuild, StrategyInputParts};
+use crate::strategy_input_builder::{build_strategy_input, EvidenceProvenance, StrategyInputBuild, StrategyInputParts};
 
 pub const COLLECTOR_STRATEGY_INPUT_SCHEMA_VERSION: u16 = 1;
 pub const MAX_ENVELOPE_AGE_MS: u64 = 10_000;
@@ -17,12 +17,7 @@ pub const MAX_COMPONENT_AGE_MS: u64 = 120_000;
 /// which the candle timestamps themselves prove.
 pub const MAX_OHLCV_COMPONENT_AGE_MS: u64 = 300_000;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EvidenceProvenance {
-    pub source: String,
-    pub observed_at_ms: u64,
-    pub field_path: String,
-}
+pub use crate::strategy_input_builder::EvidenceProvenance;
 
 #[derive(Clone, Debug)]
 pub struct CollectorStrategyInputEnvelope {
@@ -690,6 +685,18 @@ pub fn decode_collector_strategy_input_json(
                 source: component.get("source").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
                 observed_at_ms,
                 field_path: component.get("field_path").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                slot: component.get("slot").and_then(|v| v.as_u64()),
+            });
+        }
+    }
+    if let Some(component) = components.get("strategy_cohort") {
+        let observed_at_ms = component.get("observed_at_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        if observed_at_ms > 0 && component.get("data").is_some_and(|v| !v.is_null()) {
+            provenance.push(EvidenceProvenance {
+                source: component.get("source").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                observed_at_ms,
+                field_path: component.get("field_path").and_then(|v| v.as_str()).unwrap_or("").to_owned(),
+                slot: component.get("slot").and_then(|v| v.as_u64()),
             });
         }
     }
@@ -800,7 +807,15 @@ pub fn adapt_collector_strategy_input_with_max_age(
         }
         return Err(CollectorAdapterError::MissingComponents(missing));
     }
-    build_strategy_input(envelope.parts, now_ms).map_err(CollectorAdapterError::MissingComponents)
+    let generated_at_ms = envelope.generated_at_ms;
+    let provenance = envelope.provenance;
+    build_strategy_input(envelope.parts, now_ms)
+        .map(|mut build| {
+            build.evidence_generated_at_ms = generated_at_ms;
+            build.provenance = provenance;
+            build
+        })
+        .map_err(CollectorAdapterError::MissingComponents)
 }
 
 #[cfg(test)]
@@ -851,7 +866,7 @@ mod tests {
             },
             provenance: names.iter().map(|name| EvidenceProvenance {
                 source: format!("collector:{}", name), observed_at_ms: 9_990,
-                field_path: (*name).into(),
+                field_path: (*name).into(), slot: None,
             }).collect(),
         }
     }

@@ -23,15 +23,76 @@ pub struct StrategyInputParts {
     pub strategy_cohort: Option<TraderCohort>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceProvenance {
+    pub source: String,
+    pub observed_at_ms: u64,
+    pub field_path: String,
+    pub slot: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GateEvidenceProvenance {
+    pub component: &'static str,
+    pub status: &'static str,
+    pub source: Option<String>,
+    pub observed_at_ms: Option<u64>,
+    pub age_ms: Option<u64>,
+    pub field_path: Option<String>,
+    pub slot: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct StrategyInputBuild {
     pub input: StrategyInput,
     /// Explicit blockers discovered while validating the assembled evidence.
     /// A non-empty list means the input is diagnostic/WATCH-only.
     pub missing_evidence: Vec<&'static str>,
+    pub evidence_generated_at_ms: u64,
+    pub provenance: Vec<EvidenceProvenance>,
 }
 
 impl StrategyInputBuild {
+    /// Per-gate component mapping. Missing source metadata stays explicit.
+    pub fn gate_provenance(&self, gate: &str, now_ms: u64) -> Vec<GateEvidenceProvenance> {
+        let components: &[&'static str] = match gate {
+            "provider_integrity" => &["execution_readiness", "launch_behaviour", "token_snapshot"],
+            "onchain_graph" => &["onchain_graph"],
+            "token_and_launch_risk" => &["token_snapshot", "launch_behaviour", "token_control_and_ownership_risk"],
+            "organic_demand" => &["token_snapshot", "launch_behaviour"],
+            "price_structure" => &["ohlcv_history"],
+            "exitability_and_cost" | "net_edge" => &["execution_readiness"],
+            "closed_trade_cohort" => &["strategy_cohort"],
+            "account_risk" => &["account_risk_snapshot"],
+            _ => &[],
+        };
+        let mut out = Vec::new();
+        for component in components {
+            let matching: Vec<_> = self.provenance.iter()
+                .filter(|record| record.field_path == *component).collect();
+            if matching.is_empty() {
+                out.push(GateEvidenceProvenance {
+                    component, status: "missing", source: None, observed_at_ms: None,
+                    age_ms: None, field_path: None, slot: None,
+                });
+            } else {
+                for record in matching {
+                    let future = record.observed_at_ms > now_ms;
+                    out.push(GateEvidenceProvenance {
+                        component,
+                        status: if future { "future_observation" } else { "present" },
+                        source: Some(record.source.clone()),
+                        observed_at_ms: Some(record.observed_at_ms),
+                        age_ms: if future { None } else { Some(now_ms.saturating_sub(record.observed_at_ms)) },
+                        field_path: Some(record.field_path.clone()),
+                        slot: record.slot,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     /// The only supported evaluation entry point for assembled inputs.
     /// Any missing source evidence forces WATCH and prevents paper entry evaluation.
     pub fn evaluate(&self) -> StrategyDecision {
@@ -331,6 +392,8 @@ pub fn build_strategy_input(parts: StrategyInputParts, now_ms: u64)
     }
 
     Ok(StrategyInputBuild {
+        evidence_generated_at_ms: now_ms,
+        provenance: Vec::new(),
         input: StrategyInput {
             snapshot, onchain_graph, behaviour, rugpull, candles, execution, account,
             strategy_cohort: parts.strategy_cohort,
