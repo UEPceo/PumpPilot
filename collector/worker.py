@@ -3300,6 +3300,9 @@ async def consume_publicnode_yellowstone(
                         "received_at": received_at,
                         "stream_received_monotonic":
                             stream_received_monotonic,
+                        "stream_received_monotonic_ns": stream_received_monotonic_ns,
+                        "host_boot_id": HOST_BOOT_ID,
+                        "time_namespace_id": HOST_TIME_NAMESPACE_ID,
                         "signature": signature, "slot": slot,
                         "matched_programs": list(matched_programs),
                         "notification": notification,
