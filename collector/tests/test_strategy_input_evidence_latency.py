@@ -361,6 +361,7 @@ def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
         "yellowstone_queue_dispatch_us",
         "yellowstone_queue_wait_us",
         "yellowstone_decode_semaphore_wait_us",
+        "yellowstone_pre_hydration_setup_us",
         "yellowstone_hydration_us",
         "yellowstone_decode_persist_us",
         "yellowstone_decode_started_at",
@@ -371,5 +372,7 @@ def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
     assert '"event_trace_digest": event_trace_digest' in API
     assert "'queue_wait_us_max'" in API
     assert "'decode_semaphore_wait_us_max'" in API
+    assert "'pre_hydration_setup_us_max'" in API
+    assert "'decode_attempt_db_elapsed_ms_max'" in API
     assert "'hydration_us_max'" in API
     assert "'decode_persist_us_max'" in API
