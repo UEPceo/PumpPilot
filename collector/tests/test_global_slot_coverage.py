@@ -163,6 +163,32 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
             decode_provider_ids=("publicnode", "solana-public"))["status"],
             "unexpected_terminal_outcome")
 
+    def test_decode_quorum_is_independent_from_block_witness_pair(self):
+        value = block(transactions=[tx("sig-pump", [PROGRAM])])
+        block_witnesses = [
+            build_finalized_provider_witness(
+                101, "publicnode", "https://rpc.publicnode.example", 110, value, {PROGRAM}),
+            build_finalized_provider_witness(
+                101, "alchemy", "https://rpc.alchemy.example", 110, value, {PROGRAM}),
+        ]
+        enumerated = reconcile_finalized_provider_witnesses(block_witnesses)
+        self.assertEqual(enumerated["status"], "enumerated")
+        completed = attach_terminal_decode_outcomes(
+            enumerated,
+            {"sig-pump": {"publicnode": "decoded", "solana-public": "decoded"}},
+            decode_provider_ids=("publicnode", "solana-public"),
+        )
+        self.assertTrue(completed["complete"])
+
+    def test_invalid_decode_quorum_fails_closed(self):
+        enumerated = reconcile_finalized_provider_witnesses(witnesses())
+        result = attach_terminal_decode_outcomes(
+            enumerated, {},
+            decode_provider_ids=("publicnode", "publicnode"),
+        )
+        self.assertEqual(result["status"], "invalid_decode_quorum")
+        self.assertFalse(result["complete"])
+
     def test_lineage_requires_parent_slot_and_previous_blockhash(self):
         current = reconcile_finalized_provider_witnesses(witnesses())
         result = advance_finalized_block_lineage(100, "hash-100", current)
