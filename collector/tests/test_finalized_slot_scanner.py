@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock, patch
 
 from collector.finalized_slot_scanner import (
     FinalizedRpcProvider,
+    scan_finalized_range,
     scan_finalized_slot,
 )
 
@@ -74,6 +75,76 @@ class FinalizedSlotScannerTests(unittest.IsolatedAsyncioTestCase):
             next(row for row in result["providers"] if row["provider_id"] == "publicnode")["reason"],
             "timeout",
         )
+
+    async def test_range_requires_dual_getblocks_and_parent_linkage(self):
+        async def rpc(_session, provider, method, params, max_response_bytes):
+            if method == "getSlot":
+                return 120, None, 12, 1.0
+            return [102, 104], None, 64, 2.0
+
+        blocks = {
+            102: {
+                "status": "enumerated", "complete": False, "slot": 102,
+                "parent_slot": 100, "previous_blockhash": "hash-100",
+                "blockhash": "hash-102",
+            },
+            104: {
+                "status": "enumerated", "complete": False, "slot": 104,
+                "parent_slot": 102, "previous_blockhash": "hash-102",
+                "blockhash": "hash-104",
+            },
+        }
+        with patch("collector.finalized_slot_scanner._rpc_call", new=AsyncMock(side_effect=rpc)):
+            with patch("collector.finalized_slot_scanner.scan_finalized_slot",
+                       new=AsyncMock(side_effect=lambda slot, *_args, **_kwargs: blocks[slot])):
+                result = await scan_finalized_range(
+                    101, 110, 100, "hash-100", self.providers(), {PROGRAM},
+                )
+        self.assertEqual(result["status"], "range_enumerated")
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["produced_slots"], [102, 104])
+        self.assertEqual(result["skipped_ranges"], [{
+            "start_slot": 101, "end_slot": 101, "before_slot": 100,
+            "after_slot": 102, "before_blockhash": "hash-100",
+            "after_blockhash": "hash-102",
+        }])
+
+    async def test_range_slot_list_disagreement_fails_closed(self):
+        async def rpc(_session, provider, method, params, max_response_bytes):
+            if method == "getSlot":
+                return 120, None, 12, 1.0
+            return ([102, 104] if provider.provider_id == "publicnode"
+                    else [102, 103, 104]), None, 64, 2.0
+
+        with patch("collector.finalized_slot_scanner._rpc_call", new=AsyncMock(side_effect=rpc)):
+            with patch("collector.finalized_slot_scanner.scan_finalized_slot",
+                       new=AsyncMock()) as scan:
+                result = await scan_finalized_range(
+                    101, 110, 100, "hash-100", self.providers(), {PROGRAM},
+                )
+        self.assertEqual(result["status"], "provider_slot_list_disagreement")
+        scan.assert_not_awaited()
+
+    async def test_range_parent_gap_never_certifies_skipped_slots(self):
+        async def rpc(_session, provider, method, params, max_response_bytes):
+            if method == "getSlot":
+                return 120, None, 12, 1.0
+            return [102], None, 64, 2.0
+
+        bad = {
+            "status": "enumerated", "complete": False, "slot": 102,
+            "parent_slot": 99, "previous_blockhash": "hash-99",
+            "blockhash": "hash-102",
+        }
+        with patch("collector.finalized_slot_scanner._rpc_call", new=AsyncMock(side_effect=rpc)):
+            with patch("collector.finalized_slot_scanner.scan_finalized_slot",
+                       new=AsyncMock(return_value=bad)):
+                result = await scan_finalized_range(
+                    101, 110, 100, "hash-100", self.providers(), {PROGRAM},
+                )
+        self.assertEqual(result["status"], "block_lineage_gap")
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["skipped_ranges"], [])
 
     async def test_invalid_provider_pair_is_rejected_before_network(self):
         providers = (
