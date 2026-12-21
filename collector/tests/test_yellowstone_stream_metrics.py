@@ -140,6 +140,10 @@ if __name__ == "__main__":
         result = metrics.snapshot_if_due(
             queue_depth=0, queue_capacity=10, now=130.0)
         self.assertEqual(result["slot_updates"], 5)
+        self.assertEqual(
+            result["slot_update_interarrival_latency"]["p50_ms"], 1000.0)
+        self.assertEqual(
+            result["slot_update_interarrival_latency"]["p99_ms"], 1000.0)
         self.assertEqual(result["slot_gap_events"], 1)
         self.assertEqual(result["slot_skipped_slots"], 1)
         self.assertEqual(result["slot_regressions"], 1)
