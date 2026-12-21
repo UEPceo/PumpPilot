@@ -6403,7 +6403,7 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                       else stored["event_payload"])
                     if stored["signature"] != event["signature"] or stored_payload != event:
                         raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
-                    epoch_mint_eligible = current["epoch_status"] != "invalidated"
+                    epoch_mint_eligible = current["epoch_status"] == "active_research"
                     if current["epoch_status"] == "active_research":
                         providers = configured_provider_ids()
                         epoch_mint_eligible = bool(await conn.fetchval(
