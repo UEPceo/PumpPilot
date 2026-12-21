@@ -3015,6 +3015,7 @@ async def consume_publicnode_yellowstone(
                 stream_received_monotonic = time.monotonic()
                 stream_received_at = datetime.now(timezone.utc)
                 if first_update:
+                    metrics.record_stream_connected(stream_received_monotonic)
                     await mark_provider_connected(pool, provider.provider_id)
                     LOG.info(
                         "connected provider=%s transport=yellowstone_grpc endpoint=%s commitment=confirmed",
@@ -3030,9 +3031,20 @@ async def consume_publicnode_yellowstone(
                 if kind == "slot":
                     slot = int(update.slot.slot)
                     if slot > 0:
+                        slot_status = int(update.slot.status)
+                        metrics.record_slot_update(
+                            slot, slot_status, stream_received_monotonic)
                         latest_observed_slot = max(latest_observed_slot, slot)
                         hub.offer_heartbeat(
                             provider.provider_id, slot, stream_received_at)
+                        capacity = metrics.snapshot_if_due(
+                            queue_depth=decode_queue.qsize(),
+                            queue_capacity=decode_queue.maxsize)
+                        if capacity is not None:
+                            LOG.info(
+                                "yellowstone_stream_capacity provider=%s metrics=%s",
+                                provider.provider_id,
+                                json.dumps(capacity, sort_keys=True))
                     continue
                 if kind != "transaction":
                     continue
@@ -3140,6 +3152,7 @@ async def consume_publicnode_yellowstone(
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            metrics.record_stream_disconnected()
             reason = type(exc).__name__
             code = getattr(exc, "code", None)
             if callable(code):
