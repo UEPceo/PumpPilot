@@ -2487,7 +2487,7 @@ fn process_candidate_preselection(
                         );
                         (gated, flow_json, flow_diagnostics_json)
                     } else {
-                        (base_decision, "null".to_string(), "{\"state\":\"UNKNOWN\",\"status\":\"not_assessed\",\"reasons\":[\"strategy_not_entry_candidate\"]}".to_string())
+                        (base_decision, "null".to_string(), "{\"state\":\"NOT_EVALUATED\",\"status\":\"not_evaluated_upstream_block\",\"reasons\":[\"strategy_not_entry_candidate\"]}".to_string())
                     };
                     let (mut decision, flow_json, flow_diagnostics_json) = decision;
                     for reason in &decision.reasons { decision_funnel.record_blocker(reason); }
