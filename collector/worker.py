@@ -2013,10 +2013,10 @@ async def mark_decode_attempt_started(
     queue_wait_us: int | None = None,
     decode_semaphore_wait_us: int | None = None,
     yellowstone_trace: bool = False,
-) -> int | None:
-    """Count a decode attempt and persist its Collector-local queue spans."""
+ ) -> tuple[int, bool] | None:
+    """Count an attempt and identify whether its raw row originated in Yellowstone."""
     async with pool.acquire() as conn:
-        value = await conn.fetchval(
+        value = await conn.fetchrow(
             """UPDATE collector_raw_notifications SET
                  decode_attempts=decode_attempts+1,
                  retry_exhausted=(decode_attempts+1 >= 20),
@@ -2024,13 +2024,14 @@ async def mark_decode_attempt_started(
                    WHEN decode_attempts+1 >= 20 THEN 'max_decode_attempts'
                    ELSE NULL END,
                  last_decode_attempt_at=now(),
-                 yellowstone_queue_dispatch_us=CASE WHEN $6::boolean
+                 yellowstone_queue_dispatch_us=CASE WHEN $6::boolean AND $3::bigint IS NOT NULL
                    THEN $3::bigint ELSE yellowstone_queue_dispatch_us END,
-                 yellowstone_queue_wait_us=CASE WHEN $6::boolean
+                 yellowstone_queue_wait_us=CASE WHEN $6::boolean AND $4::bigint IS NOT NULL
                    THEN $4::bigint ELSE yellowstone_queue_wait_us END,
-                 yellowstone_decode_semaphore_wait_us=CASE WHEN $6::boolean
+                 yellowstone_decode_semaphore_wait_us=CASE WHEN $6::boolean AND $5::bigint IS NOT NULL
                    THEN $5::bigint ELSE yellowstone_decode_semaphore_wait_us END,
-                 yellowstone_decode_started_at=CASE WHEN $6::boolean
+                 yellowstone_decode_started_at=CASE
+                   WHEN $6::boolean AND yellowstone_decode_started_at IS NULL
                    THEN clock_timestamp() ELSE yellowstone_decode_started_at END
                WHERE id=$1
                  AND (
@@ -2040,12 +2041,14 @@ async def mark_decode_attempt_started(
                      AND decoder_version IS DISTINCT FROM $2
                    )
                  )
-               RETURNING decode_attempts""",
+               RETURNING decode_attempts,
+                 (yellowstone_raw_persist_batch_us IS NOT NULL) AS yellowstone_trace""",
             raw_id, DECODER_VERSION,
             queue_dispatch_us, queue_wait_us, decode_semaphore_wait_us,
             yellowstone_trace,
         )
-    return int(value) if value is not None else None
+    return (int(value["decode_attempts"]), bool(value["yellowstone_trace"])) \
+        if value is not None else None
 
 
 def _decode_views_disputed(
@@ -2113,17 +2116,18 @@ async def decode_and_persist(
     only_provider_ids: set[str] | None = None,
 ) -> None:
     attempt_started = time.monotonic()
-    attempt_number = await mark_decode_attempt_started(
+    attempt_result = await mark_decode_attempt_started(
         pool, raw_id,
         queue_dispatch_us=queue_dispatch_us,
         queue_wait_us=queue_wait_us,
         decode_semaphore_wait_us=decode_semaphore_wait_us,
         yellowstone_trace=received_monotonic is not None,
     )
-    if attempt_number is None:
+    if attempt_result is None:
         return
-    LOG.debug("decode attempt started provider=%s signature=%s attempt=%s",
-              provider.provider_id, signature[:10], attempt_number)
+    attempt_number, yellowstone_trace = attempt_result
+    LOG.debug("decode attempt started provider=%s signature=%s attempt=%s yellowstone_trace=%s",
+              provider.provider_id, signature[:10], attempt_number, yellowstone_trace)
 
     # A gRPC transaction is already complete provider-A evidence. Reuse any
     # durable provider-specific transaction payloads for this signature, then
@@ -2349,9 +2353,9 @@ async def decode_and_persist(
                    THEN yellowstone_decode_completed_at ELSE clock_timestamp() END
                WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
-            hydration_us if received_monotonic is not None else None,
-            decode_persist_us if received_monotonic is not None else None,
-            pre_hydration_setup_us if received_monotonic is not None else None,
+            hydration_us if yellowstone_trace else None,
+            decode_persist_us if yellowstone_trace else None,
+            pre_hydration_setup_us if yellowstone_trace else None,
         )
         if status == "decode_error":
             # Quarantine the row: 'decode_error' is never expired by
@@ -2392,10 +2396,10 @@ async def decode_and_persist(
                      AND decode_status IN ('pending','transaction_unavailable')""",
                 signature, status, DECODER_VERSION, raw_id, slot,
             )
-    if received_monotonic is not None:
+    if yellowstone_trace:
         YELLOWSTONE_STREAM_METRICS.record_pipeline(
             hydration_ms=hydration_ms,
-            decode_persist_ms=(time.monotonic() - decode_started) * 1000.0,
+            decode_persist_ms=decode_persist_us / 1000.0,
         )
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
