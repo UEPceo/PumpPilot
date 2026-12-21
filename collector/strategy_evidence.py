@@ -1942,9 +1942,9 @@ def build_launch_slot_coverage(
             "status": "unavailable_no_created_slot",
             "created_slot": None,
             "expected_offsets": [0, 1, 2],
-            "complete_count": 0,
-            "incomplete_count": 0,
-            "missing_count": 3,
+            "complete_count": None,
+            "incomplete_count": None,
+            "missing_count": None,
             "slots": [],
         }
 
