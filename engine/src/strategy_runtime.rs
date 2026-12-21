@@ -17,9 +17,6 @@ use crate::portfolio_allocator::{
 };
 use std::collections::{HashMap, HashSet};
 
-/// Outcome of a learner-history restore: how many closed outcomes the
-/// runtime now represents, whether they came from the durable snapshot,
-/// and how many outcomes the keyset catch-up refresh added after it.
 fn edge_diagnostic_state(action: EdgeAction) -> GateState {
     match action {
         EdgeAction::AllowValidated => GateState::Pass,
@@ -38,6 +35,9 @@ fn indicator_diagnostic_state(assessment: &IndicatorAssessment) -> GateState {
     }
 }
 
+/// Outcome of a learner-history restore: how many closed outcomes the
+/// runtime now represents, whether they came from the durable snapshot,
+/// and how many outcomes the keyset catch-up refresh added after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LearnerRestoreOutcome {
     pub restored_count: usize,
