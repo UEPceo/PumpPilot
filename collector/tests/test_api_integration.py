@@ -330,6 +330,62 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence_status, "trusted_anchor")
         self.assertEqual(epoch_count, 1)
 
+    async def test_research_epoch_bootstrap_serializes_concurrent_identical_requests(self):
+        runtime_id = "integration-runtime-research-epoch-concurrent"
+        anchor_slot = 930000050
+        providers = ("publicnode", "solana-public")
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "concurrent-research-anchor-blockhash",
+            "previous_blockhash": "concurrent-research-parent-blockhash",
+            "parent_slot": anchor_slot - 1, "provider_ids": list(providers),
+            "operator_ids": operators,
+            "endpoint_hosts": ["rpc-a.concurrent.example", "rpc-b.concurrent.example"],
+            "provider_finalized_slots": {item: anchor_slot + 5 for item in providers},
+            "signature_count": 0, "signature_digest": "d" * 64,
+            "pump_transactions": [],
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            first, second = await asyncio.gather(
+                bootstrap_research_epoch(self.pool, runtime_id, anchor),
+                bootstrap_research_epoch(self.pool, runtime_id, anchor),
+                return_exceptions=True,
+            )
+        errors = [value for value in (first, second) if isinstance(value, BaseException)]
+        self.assertEqual(errors, [], f"concurrent bootstrap raised: {errors!r}")
+        results = (first, second)
+        self.assertEqual(sum(bool(value.get("bootstrapped")) for value in results), 2)
+        self.assertEqual(
+            sum(value.get("status") == "research_epoch_bootstrapped" for value in results), 1
+        )
+        self.assertEqual(
+            sum(value.get("status") == "research_epoch_already_bootstrapped" for value in results), 1
+        )
+        async with self.pool.acquire() as conn:
+            epochs = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_epochs WHERE runtime_id=$1",
+                runtime_id,
+            )
+            cursor = await conn.fetchrow(
+                """SELECT active_epoch_id,epoch_status,epoch_consumer_authorized,
+                          last_slot,safe_prefix_slot
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertEqual(epochs, 1)
+        self.assertEqual(cursor["epoch_status"], "active_research")
+        self.assertFalse(cursor["epoch_consumer_authorized"])
+        self.assertEqual(cursor["last_slot"], anchor_slot)
+        self.assertEqual(cursor["safe_prefix_slot"], anchor_slot)
+        self.assertEqual(
+            {value["epoch_id"] for value in results},
+            {str(cursor["active_epoch_id"])},
+        )
+
     async def test_research_epoch_rejects_pre_anchor_events_and_hides_unverified_mints(self):
         runtime_id = "integration-runtime-research-epoch-api"
         anchor_slot = 930000200
