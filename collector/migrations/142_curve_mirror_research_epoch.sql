@@ -72,12 +72,18 @@ BEGIN
 END;
 $$;
 
-DROP TRIGGER IF EXISTS collector_trade_event_epoch_launch_scope_generation
+DROP TRIGGER IF EXISTS collector_trade_event_epoch_launch_scope_insert
   ON token_launches;
-CREATE TRIGGER collector_trade_event_epoch_launch_scope_generation
-AFTER INSERT OR UPDATE OF created_slot,completeness,program_id ON token_launches
+CREATE TRIGGER collector_trade_event_epoch_launch_scope_insert
+AFTER INSERT ON token_launches
+FOR EACH ROW EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
+DROP TRIGGER IF EXISTS collector_trade_event_epoch_launch_scope_update
+  ON token_launches;
+CREATE TRIGGER collector_trade_event_epoch_launch_scope_update
+AFTER UPDATE OF created_slot,completeness,program_id ON token_launches
 FOR EACH ROW
-WHEN (TG_OP='INSERT' OR OLD.created_slot IS DISTINCT FROM NEW.created_slot
+WHEN (OLD.created_slot IS DISTINCT FROM NEW.created_slot
       OR OLD.completeness IS DISTINCT FROM NEW.completeness
       OR OLD.program_id IS DISTINCT FROM NEW.program_id)
 EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
