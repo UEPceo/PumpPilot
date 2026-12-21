@@ -1,0 +1,154 @@
+"""One-shot operator CLI for bounded finalized Pump slot verification.
+
+Read-only by default. --persist writes evidence; --advance-checkpoint is a
+separate explicit action and still requires an already trusted anchor.
+Nothing is scheduled or enabled by the collector worker.
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+
+import asyncpg
+
+from .database_url_guard import validated_database_url
+from .global_slot_coverage_store import (
+    persist_finalized_range,
+    persist_terminal_decode_outcomes,
+    verify_and_advance_runtime_checkpoint,
+)
+from .finalized_slot_scanner import FinalizedRpcProvider, scan_finalized_range
+from .provider_pair import configured_provider_ids
+from .pump_trade_events import PUMP_PROGRAM_ID
+
+
+def _providers_from_environment() -> tuple[FinalizedRpcProvider, FinalizedRpcProvider]:
+    ids = configured_provider_ids()
+    if len(ids) != 2:
+        raise RuntimeError("global_slot_scan_requires_configured_ab_provider_pair")
+    result = []
+    for suffix, provider_id in zip(("A", "B"), ids):
+        http_url = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
+        bearer = os.getenv(f"SOLANA_PROVIDER_{suffix}_BEARER_TOKEN", "").strip() or None
+        if not http_url:
+            raise RuntimeError(f"global_slot_scan_provider_{suffix}_http_missing")
+        result.append(FinalizedRpcProvider(provider_id, http_url, bearer))
+    return result[0], result[1]
+
+
+async def _run(args: argparse.Namespace) -> dict:
+    if args.advance_checkpoint and not args.persist:
+        raise RuntimeError("advance_checkpoint_requires_persist")
+    database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
+    pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=20)
+    try:
+        async with pool.acquire() as conn:
+            checkpoint = await conn.fetchrow(
+                """SELECT safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                args.runtime_id,
+            )
+            if (checkpoint is None or not checkpoint["safe_prefix_valid"]
+                    or checkpoint["checkpoint_invalidated"]):
+                raise RuntimeError("trusted_anchor_checkpoint_required")
+            anchor_slot = int(checkpoint["safe_prefix_slot"])
+            anchor_blockhash = await conn.fetchval(
+                """SELECT blockhash FROM collector_global_finalized_slot_evidence
+                   WHERE slot=$1 AND status='complete'
+                   ORDER BY updated_at DESC LIMIT 1""",
+                anchor_slot,
+            )
+            if not isinstance(anchor_blockhash, str) or not anchor_blockhash:
+                raise RuntimeError("trusted_anchor_block_evidence_missing")
+        providers = _providers_from_environment()
+        scan = await scan_finalized_range(
+            anchor_slot + 1,
+            args.end_slot,
+            anchor_slot,
+            anchor_blockhash,
+            providers,
+            {PUMP_PROGRAM_ID},
+            max_slot_span=args.max_slot_span,
+            max_produced_blocks=args.max_produced_blocks,
+        )
+        result = {
+            "scan_status": scan.get("status"),
+            "runtime_id": args.runtime_id,
+            "anchor_slot": anchor_slot,
+            "requested_end_slot": args.end_slot,
+            "verified_block_count": scan.get("verified_block_count", 0),
+            "skipped_range_count": len(scan.get("skipped_ranges", [])),
+            "persist_requested": bool(args.persist),
+            "checkpoint_advance_requested": bool(args.advance_checkpoint),
+        }
+        if scan.get("status") != "range_enumerated":
+            result["safe_prefix_advanced"] = False
+            return result
+        if not args.persist:
+            result["safe_prefix_advanced"] = False
+            result["reason"] = "read_only_scan_no_persistence_requested"
+            return result
+        persisted = await persist_finalized_range(pool, scan)
+        result["persistence"] = persisted
+        if not persisted.get("persisted") or persisted.get("status") != "persisted":
+            result["safe_prefix_advanced"] = False
+            return result
+        terminal_results = []
+        for block in scan["verified_blocks"]:
+            terminal_results.append(await persist_terminal_decode_outcomes(
+                pool, block["slot"], block["blockhash"],
+                configured_provider_ids(),
+            ))
+        result["terminal_decode"] = {
+            "blocks": len(terminal_results),
+            "complete_blocks": sum(bool(item.get("complete")) for item in terminal_results),
+            "statuses": [item.get("status") for item in terminal_results],
+        }
+        if not args.advance_checkpoint:
+            result["safe_prefix_advanced"] = False
+            result["reason"] = "checkpoint_advance_not_requested"
+            return result
+        if not all(item.get("complete") for item in terminal_results):
+            result["safe_prefix_advanced"] = False
+            result["reason"] = "terminal_decode_evidence_incomplete"
+            return result
+        advanced = await verify_and_advance_runtime_checkpoint(
+            pool, args.runtime_id, persisted["scan_id"],
+        )
+        result["checkpoint"] = advanced
+        result["safe_prefix_advanced"] = bool(advanced.get("promoted"))
+        return result
+    finally:
+        await pool.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Bounded finalized Pump slot evidence scan")
+    parser.add_argument("--runtime-id", required=True)
+    parser.add_argument("--end-slot", required=True, type=int)
+    parser.add_argument("--max-slot-span", type=int, default=256)
+    parser.add_argument("--max-produced-blocks", type=int, default=16)
+    parser.add_argument("--persist", action="store_true",
+                        help="persist block and terminal-decode evidence")
+    parser.add_argument("--advance-checkpoint", action="store_true",
+                        help="advance only after full journal/snapshot reconciliation")
+    args = parser.parse_args()
+    if (not args.runtime_id or len(args.runtime_id) > 96
+            or args.end_slot <= 0
+            or not 1 <= args.max_slot_span <= 256
+            or not 1 <= args.max_produced_blocks <= 16):
+        parser.error("invalid bounded scan arguments")
+    try:
+        result = asyncio.run(_run(args))
+    except Exception as exc:
+        print(json.dumps({"status": "failed_closed", "reason": str(exc)}, sort_keys=True))
+        return 2
+    print(json.dumps(result, sort_keys=True, default=str))
+    return 0 if result.get("scan_status") == "range_enumerated" else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
