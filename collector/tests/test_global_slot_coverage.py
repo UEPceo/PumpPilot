@@ -123,7 +123,9 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         current = reconcile_finalized_provider_witnesses(witnesses())
         result = advance_finalized_block_lineage(100, "hash-100", current)
         self.assertEqual(result["status"], "lineage_verified")
-        self.assertEqual(result["skipped_slots"], [])
+        self.assertEqual(result["skipped_slot_count"], 0)
+        self.assertIsNone(result["skipped_slot_start"])
+        self.assertIsNone(result["skipped_slot_end"])
 
         current["previous_blockhash"] = "wrong-parent"
         self.assertEqual(
