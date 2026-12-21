@@ -6,7 +6,7 @@ use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetE
 use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::paper_snapshot::{field, integer_field, object, parse_json_value_large, Value};
-use crate::strategy::{evaluate_entry, EntryAction, GateState, StrategyDecision, StrategyInput};
+use crate::strategy::{evaluate_entry, EntryAction, EntryGateDiagnostic, GateState, StrategyDecision, StrategyInput};
 use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner, IndicatorTrainingSample};
 use crate::ftrl_proximal::{FtrlConfig, FtrlFeature, FtrlOutcome, FtrlProximal, hash_feature};
 use crate::discounted_bandit::{DiscountedThompson, ReconciledOutcome as BanditOutcome};
@@ -503,6 +503,64 @@ impl AdaptiveNetEdgeRuntime {
             decision.reasons.push(assessment.reason);
         }
         decision
+    }
+
+    /// Diagnose the exact learner assessments used by candidate evaluation.
+    /// This is observational only: it does not mutate learner state or the decision.
+    /// Callers must mark these gates NOT_EVALUATED when an upstream gate prevented
+    /// the runtime from reaching the learner stage.
+    pub fn diagnose_runtime_entry_gates(
+        &self, input: &StrategyInput, key: SetupKey,
+    ) -> Vec<EntryGateDiagnostic> {
+        let edge = self.learner.assess(key);
+        let edge_state = match edge.action {
+            EdgeAction::AllowValidated => GateState::Pass,
+            EdgeAction::ReduceResearchOnly => GateState::Unknown,
+            EdgeAction::Block => GateState::Fail,
+        };
+        let mut diagnostics = vec![
+            EntryGateDiagnostic {
+                gate: "net_edge_learner",
+                state: edge_state,
+                reason: edge.reason,
+            },
+        ];
+
+        let indicator_state = match analyze_indicators(&input.candles) {
+            None => GateState::Unknown,
+            Some(indicators) => {
+                let indicator_key = SetupKey {
+                    regime: indicators.regime as u8,
+                    setup: key.setup,
+                };
+                let assessment = self.indicator_learner.assess(
+                    indicator_key, &indicators.values,
+                );
+                if assessment.allow_validated {
+                    GateState::Pass
+                } else if assessment.research_only {
+                    GateState::Unknown
+                } else {
+                    GateState::Fail
+                }
+            }
+        };
+        let indicator_reason = match analyze_indicators(&input.candles) {
+            None => "indicator_history_missing_or_invalid",
+            Some(indicators) => {
+                let indicator_key = SetupKey {
+                    regime: indicators.regime as u8,
+                    setup: key.setup,
+                };
+                self.indicator_learner.assess(indicator_key, &indicators.values).reason
+            }
+        };
+        diagnostics.push(EntryGateDiagnostic {
+            gate: "adaptive_indicator_learner",
+            state: indicator_state,
+            reason: indicator_reason,
+        });
+        diagnostics
     }
 
     /// Serialize the whole learner state as one versioned JSON document
