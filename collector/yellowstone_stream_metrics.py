@@ -24,6 +24,7 @@ class YellowstoneStreamWindow:
     persist_ms: list[float] = field(default_factory=list)
     queue_dispatch_ms: list[float] = field(default_factory=list)
     queue_wait_ms: list[float] = field(default_factory=list)
+    decode_semaphore_wait_ms: list[float] = field(default_factory=list)
     hydration_ms: list[float] = field(default_factory=list)
     decode_persist_ms: list[float] = field(default_factory=list)
     advisory_lock_wait_ms: list[float] = field(default_factory=list)
@@ -108,11 +109,12 @@ class YellowstoneStreamWindow:
 
     def record_pipeline(
         self, *, queue_wait_ms: float | None = None,
+        decode_semaphore_wait_ms: float | None = None,
         hydration_ms: float | None = None, decode_persist_ms: float | None = None,
         advisory_lock_ms: float | None = None,
     ) -> None:
-        values = (queue_wait_ms, hydration_ms, decode_persist_ms, advisory_lock_ms)
-        targets = (self.queue_wait_ms, self.hydration_ms, self.decode_persist_ms, self.advisory_lock_wait_ms)
+        values = (queue_wait_ms, decode_semaphore_wait_ms, hydration_ms, decode_persist_ms, advisory_lock_ms)
+        targets = (self.queue_wait_ms, self.decode_semaphore_wait_ms, self.hydration_ms, self.decode_persist_ms, self.advisory_lock_wait_ms)
         for samples, value in zip(targets, values):
             if value is None:
                 continue
@@ -292,6 +294,7 @@ class YellowstoneStreamWindow:
             "raw_persist_latency": self._latency_summary(self.persist_ms),
             "queue_dispatch_latency": self._latency_summary(self.queue_dispatch_ms),
             "queue_wait_latency": self._latency_summary(self.queue_wait_ms),
+            "decode_semaphore_wait_latency": self._latency_summary(self.decode_semaphore_wait_ms),
             "hydration_latency": self._latency_summary(self.hydration_ms),
             "decode_persist_latency": self._latency_summary(self.decode_persist_ms),
             "advisory_lock_wait_latency": self._latency_summary(self.advisory_lock_wait_ms),
@@ -310,6 +313,7 @@ class YellowstoneStreamWindow:
         self.persist_ms.clear()
         self.queue_dispatch_ms.clear()
         self.queue_wait_ms.clear()
+        self.decode_semaphore_wait_ms.clear()
         self.hydration_ms.clear()
         self.decode_persist_ms.clear()
         self.advisory_lock_wait_ms.clear()
