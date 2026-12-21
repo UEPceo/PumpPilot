@@ -321,3 +321,30 @@ def test_ohlcv_provenance_is_newest_fetch_with_per_row_bounds() -> None:
     assert "min(int(row[\"fetched_at\"].timestamp() * 1000) for row in ordered_candles)" not in API
     assert "0 <= (now - row[\"fetched_at\"]).total_seconds() <= 900" in API
     assert "0 <= (now - ordered_candles[-1][\"candle_opened_at\"]).total_seconds() <= 240" in API
+
+
+
+def test_strategy_input_envelope_exposes_bounded_signature_trace_and_clock_domains() -> None:
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
+    handler = handler.split("\\nasync def ", 1)[0]
+    assert 'trace_id = uuid.uuid4().hex' in handler
+    assert '"trace_clock_domain": "collector_process_monotonic_for_durations_utc_wall_for_timestamps"' in handler
+    assert '"server_duration_ms": evidence_total_ms' in handler
+    assert '"server_timings_ms": timings' in handler
+    assert '"event_trace": event_trace' in handler
+    assert 'LIMIT 12' in handler
+    assert 'collector_decoded_event_sources' in handler
+    assert 'collector_raw_notifications' in handler
+    assert "'source_received_at_ms'" in handler
+    assert "'transaction_fetched_at_ms'" in handler
+    assert 'COUNT(DISTINCT s.provider_id)=cardinality($2::text[])' in handler
+
+
+def test_strategy_input_trace_never_subtracts_cross_host_wall_clocks() -> None:
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
+    handler = handler.split("\\nasync def ", 1)[0]
+    assert 'time.monotonic()' in handler
+    assert 'request_received_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)' in handler
+    assert 'generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)' in handler
+    assert 'trace_clock_domain' in handler
+    assert 'strategy_input_trace trace_id=%s' in handler
