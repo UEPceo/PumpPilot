@@ -639,7 +639,7 @@ fn json_array_objects(array: &str) -> Result<Vec<&str>, String> {
     Err("json_array_unterminated".into())
 }
 
-fn event_receive_to_decision_json(
+fn build_event_receive_to_decision_json(
     event_trace_json: &str,
     rust_boot_id: Option<&str>,
     rust_namespace_id: Option<&str>,
@@ -663,7 +663,7 @@ fn event_receive_to_decision_json(
         for provider in providers {
             let provider_id = json_field(provider, "provider_id")
                 .filter(|value| value.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_'
+                    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
                 }))
                 .unwrap_or("");
             let receive_ns = json_field(provider, "stream_received_monotonic_ns")
@@ -2942,11 +2942,11 @@ fn process_candidate_preselection(
         } else {
             None
         };
-        let event_receive_to_decision_json = event_receive_to_decision_json(
+        let event_receive_to_decision_rows_json = build_event_receive_to_decision_json(
             &collector_event_trace_json, rust_boot_id.as_deref(),
             rust_time_namespace_id.as_deref(), rust_decision_monotonic_ns,
         );
-        let refresh_event_receive_to_decision_json = event_receive_to_decision_json(
+        let refresh_event_receive_to_decision_rows_json = build_event_receive_to_decision_json(
             &refresh_event_trace_json, rust_boot_id.as_deref(),
             rust_time_namespace_id.as_deref(), rust_decision_monotonic_ns,
         );
@@ -2975,7 +2975,7 @@ fn process_candidate_preselection(
             rust_decision_monotonic_ns.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             monotonic_alignment,
             collector_request_to_decision_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            event_receive_to_decision_json, refresh_event_receive_to_decision_json,
+            event_receive_to_decision_rows_json, refresh_event_receive_to_decision_rows_json,
             strategy_input_fetch_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             rust_decode_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             rust_adapter_initial_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
@@ -6607,7 +6607,7 @@ mod candidate_queue_json_tests {
                  "host_boot_id":"boot-a","time_namespace_id":"time:[42]"}
             ]}
         ]"#;
-        let aligned = super::event_receive_to_decision_json(
+        let aligned = super::build_event_receive_to_decision_json(
             trace, Some("boot-a"), Some("time:[42]"), Some(1_005_123_000));
         assert!(aligned.contains("\"receive_to_decision_us\":5123"));
         assert!(aligned.contains("\"clock_alignment_status\":\"same_boot_and_time_namespace\""));
