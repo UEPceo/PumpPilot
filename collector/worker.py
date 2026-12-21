@@ -2914,14 +2914,17 @@ def enqueue_persisted_notification(
     signature = str(notification[2])
     if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
         return True
+    # Capture the actual enqueue instant separately from stream receipt:
+    # queue wait must not include raw persistence or feed-hub dispatch time.
+    queued_notification = (*notification, time.monotonic())
     try:
-        decode_queue.put_nowait(notification)
+        decode_queue.put_nowait(queued_notification)
         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
         return True
     except asyncio.QueueFull:
-        if _evict_stale_decode_queue_head(decode_queue, notification):
-            decode_queue.put_nowait(notification)
+        if _evict_stale_decode_queue_head(decode_queue, queued_notification):
+            decode_queue.put_nowait(queued_notification)
             _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
             _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
             return True
@@ -3362,11 +3365,15 @@ async def decode_worker(
                     _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS.get(provider_id, 0) + 1
                 )
         received_monotonic = notification[5] if len(notification) > 5 else None
-        if isinstance(received_monotonic, (int, float)) and not isinstance(received_monotonic, bool):
+        enqueued_monotonic = notification[6] if len(notification) > 6 else None
+        if (isinstance(enqueued_monotonic, (int, float))
+                and not isinstance(enqueued_monotonic, bool)):
             YELLOWSTONE_STREAM_METRICS.record_pipeline(
-                queue_wait_ms=max(0.0, (time.monotonic() - received_monotonic) * 1000.0),
+                queue_wait_ms=max(
+                    0.0, (time.monotonic() - enqueued_monotonic) * 1000.0),
             )
-        else:
+        if (isinstance(received_monotonic, bool)
+                or not isinstance(received_monotonic, (int, float))):
             received_monotonic = None
         _DECODE_QUEUE_ACTIVE_IDS.add(int(raw_id))
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(str(signature))
