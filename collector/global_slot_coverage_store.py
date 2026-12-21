@@ -501,7 +501,9 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                        SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
                            invalidation_reason='global_finalized_slot_evidence_conflict',
                            checkpoint_updated_at=now()
-                       WHERE safe_prefix_valid OR NOT checkpoint_invalidated""",
+                       WHERE safe_prefix_slot >= $1
+                         AND (safe_prefix_valid OR NOT checkpoint_invalidated)""",
+                    min(conflict_slots),
                 )
     return {
         "status": "evidence_conflict" if conflict_slots else "persisted",
