@@ -1,0 +1,211 @@
+"""Pure, fail-closed evidence reducer for global finalized Pump slot coverage.
+
+This module deliberately does not perform RPC, persistence, or checkpoint promotion.
+It canonicalizes independent finalized getBlock witnesses and proves produced-block
+ancestry. Transaction terminality is a separate input and cannot be inferred from
+an absent TradeEvent journal row.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any, Iterable
+
+from .slot_coverage import block_evidence
+
+
+TERMINAL_DECODE_STATUSES = frozenset({
+    "decoded",
+    "no_matching_instruction",
+    "failed_transaction",
+})
+
+
+def _valid_slot(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _ordered_signatures(block: dict) -> list[str] | None:
+    transactions = block.get("transactions")
+    if not isinstance(transactions, list):
+        return None
+    signatures: list[str] = []
+    for entry in transactions:
+        if not isinstance(entry, dict):
+            return None
+        transaction = entry.get("transaction")
+        signature_list = transaction.get("signatures") if isinstance(transaction, dict) else None
+        if not isinstance(signature_list, list) or not signature_list:
+            return None
+        signature = signature_list[0]
+        if not isinstance(signature, str) or not signature:
+            return None
+        signatures.append(signature)
+    if len(signatures) != len(set(signatures)):
+        return None
+    return signatures
+
+
+def _signature_digest(signatures: Iterable[str]) -> str:
+    # Preserve canonical transaction order; do not sort away a provider's
+    # transaction-index disagreement.
+    encoded = json.dumps(list(signatures), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
+
+
+def build_finalized_provider_witness(
+    slot: int,
+    provider_id: str,
+    finalized_slot: int,
+    block: Any,
+    program_ids: set[str],
+) -> dict | None:
+    """Return a canonical provider witness, or None when any proof is absent.
+
+    The caller must have requested getBlock at finalized commitment. The
+    finalized_slot watermark is independently fetched from the same provider.
+    """
+    if (not _valid_slot(slot) or not isinstance(provider_id, str) or not provider_id
+            or not _valid_slot(finalized_slot) or finalized_slot < slot
+            or not isinstance(program_ids, set) or not program_ids):
+        return None
+    if not isinstance(block, dict):
+        return None
+    previous_blockhash = block.get("previousBlockhash")
+    if not isinstance(previous_blockhash, str) or not previous_blockhash:
+        return None
+    evidence = block_evidence(block, program_ids)
+    signatures = _ordered_signatures(block)
+    if evidence is None or signatures is None:
+        return None
+    pump_transactions = []
+    watched = evidence["watched_pairs"]
+    for transaction_index, signature in enumerate(signatures):
+        programs = sorted(program for sig, program in watched if sig == signature)
+        if programs:
+            pump_transactions.append({
+                "signature": signature,
+                "transaction_index": transaction_index,
+                "program_ids": programs,
+            })
+    return {
+        "slot": slot,
+        "provider_id": provider_id,
+        "finalized_slot": finalized_slot,
+        "blockhash": evidence["blockhash"],
+        "previous_blockhash": previous_blockhash,
+        "parent_slot": evidence["parent_slot"],
+        "signature_count": len(signatures),
+        "signature_digest": _signature_digest(signatures),
+        "pump_transactions": pump_transactions,
+        "pump_transaction_count": len(pump_transactions),
+    }
+
+
+def reconcile_finalized_provider_witnesses(witnesses: Iterable[dict]) -> dict:
+    """Require exactly two independent, fully matching finalized witnesses."""
+    items = list(witnesses)
+    if len(items) != 2 or any(not isinstance(item, dict) for item in items):
+        return {"status": "incomplete_provider_witnesses", "complete": False}
+    left, right = items
+    if (not left.get("provider_id") or not right.get("provider_id")
+            or left["provider_id"] == right["provider_id"]):
+        return {"status": "non_independent_provider_witnesses", "complete": False}
+    fields = (
+        "slot", "blockhash", "previous_blockhash", "parent_slot",
+        "signature_count", "signature_digest", "pump_transactions",
+        "pump_transaction_count",
+    )
+    if any(left.get(field) != right.get(field) for field in fields):
+        return {
+            "status": "provider_disagreement",
+            "complete": False,
+            "provider_ids": [left["provider_id"], right["provider_id"]],
+        }
+    slot = left.get("slot")
+    if not _valid_slot(slot):
+        return {"status": "invalid_slot", "complete": False}
+    if any(not _valid_slot(item.get("finalized_slot"))
+           or item["finalized_slot"] < slot for item in items):
+        return {"status": "not_finalized_by_both_providers", "complete": False}
+    return {
+        "status": "enumerated",
+        "complete": False,
+        "slot": slot,
+        "blockhash": left["blockhash"],
+        "previous_blockhash": left["previous_blockhash"],
+        "parent_slot": left["parent_slot"],
+        "provider_ids": sorted([left["provider_id"], right["provider_id"]]),
+        "signature_count": left["signature_count"],
+        "signature_digest": left["signature_digest"],
+        "pump_transactions": left["pump_transactions"],
+        "pump_transaction_count": left["pump_transaction_count"],
+        "terminal_transaction_count": 0,
+        "decode_gap_signatures": [
+            item["signature"] for item in left["pump_transactions"]
+        ],
+    }
+
+
+def attach_terminal_decode_outcomes(
+    reconciled: dict,
+    outcomes: dict[str, str],
+) -> dict:
+    """Complete only after every enumerated Pump transaction has a terminal result."""
+    if not isinstance(reconciled, dict) or reconciled.get("status") != "enumerated":
+        return {"status": "coverage_not_enumerated", "complete": False}
+    if not isinstance(outcomes, dict):
+        return {"status": "invalid_terminal_outcomes", "complete": False}
+    required = {
+        item["signature"] for item in reconciled["pump_transactions"]
+    }
+    if any(not isinstance(key, str) or not isinstance(value, str)
+           for key, value in outcomes.items()):
+        return {"status": "invalid_terminal_outcomes", "complete": False}
+    if set(outcomes) - required:
+        return {"status": "unexpected_terminal_outcome", "complete": False}
+    gaps = sorted(
+        signature for signature in required
+        if outcomes.get(signature) not in TERMINAL_DECODE_STATUSES
+    )
+    result = dict(reconciled)
+    result["terminal_transaction_count"] = len(required) - len(gaps)
+    result["decode_gap_signatures"] = gaps
+    result["complete"] = not gaps
+    result["status"] = "complete" if not gaps else "terminal_decode_gap"
+    result["terminal_outcomes"] = {
+        signature: outcomes[signature]
+        for signature in sorted(required)
+        if signature in outcomes and outcomes[signature] in TERMINAL_DECODE_STATUSES
+    }
+    return result
+
+
+def advance_finalized_block_lineage(
+    previous_slot: int,
+    previous_blockhash: str,
+    current: dict,
+) -> dict:
+    """Prove the next produced block descends directly from the prior anchor.
+
+    A parent-slot jump proves the intervening slot numbers were skipped on
+    this finalized chain; it does not manufacture getBlock rows for them.
+    """
+    if (not _valid_slot(previous_slot) or not isinstance(previous_blockhash, str)
+            or not previous_blockhash or not isinstance(current, dict)
+            or current.get("status") not in {"enumerated", "complete"}):
+        return {"status": "invalid_lineage_input", "complete": False}
+    slot = current.get("slot")
+    if not _valid_slot(slot) or slot <= previous_slot:
+        return {"status": "non_monotonic_slot", "complete": False}
+    if (current.get("parent_slot") != previous_slot
+            or current.get("previous_blockhash") != previous_blockhash):
+        return {"status": "block_lineage_discontinuity", "complete": False}
+    return {
+        "status": "lineage_verified",
+        "complete": True,
+        "previous_slot": previous_slot,
+        "slot": slot,
+        "skipped_slots": list(range(previous_slot + 1, slot)),
+        "blockhash": current.get("blockhash"),
+    }
