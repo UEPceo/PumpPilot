@@ -805,7 +805,7 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     or cursor["epoch_status"] != "active_research"
                     or cursor["epoch_mint_scope_policy"] != "post_anchor_verified_launches"
                     or bool(cursor["epoch_consumer_authorized"])
-                    or int(cursor["epoch_anchor_slot"]) != int(scan["anchor_slot"])):
+                    or int(cursor["epoch_anchor_slot"]) > int(scan["anchor_slot"])):
                 return {"status": "anchor_checkpoint_or_research_epoch_not_trusted", "promoted": False}
             anchor_evidence = await conn.fetchrow(
                 """SELECT blockhash,block_provider_ids,block_operator_ids,
@@ -1083,7 +1083,7 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                            IS DISTINCT FROM
                            ROW(a.slot,a.transaction_index,a.event_index,a.event_payload)
                    ) differences""",
-                runtime_id, int(scan["anchor_slot"]), PUMP_PROGRAM_ID,
+                runtime_id, int(cursor["epoch_anchor_slot"]), PUMP_PROGRAM_ID,
                 decode_ids[0], decode_ids[1], MAX_MIRROR_STATE,
             )
             actual_count = await conn.fetchval(
