@@ -15,6 +15,8 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
+from .rpc_rate_limit import record_provider_rate_limit, wait_for_provider_slot
+
 from .global_slot_coverage import (
     PROVIDER_OPERATOR_BY_ID,
     build_finalized_provider_witness,
@@ -63,7 +65,19 @@ async def _rpc_call(
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
     started = time.monotonic()
     try:
+        await wait_for_provider_slot(
+            provider.provider_id,
+            priority="background",
+            caller="global_slot_scan",
+            method=method,
+        )
         async with session.post(provider.http_url, json=request, headers=headers) as response:
+            if response.status == 429:
+                record_provider_rate_limit(
+                    provider.provider_id,
+                    response.headers.get("Retry-After"),
+                    method=method,
+                )
             if response.content_length is not None and response.content_length > max_response_bytes:
                 return None, "response_size_cap_exceeded", int(response.content_length), (time.monotonic() - started) * 1000
             chunks: list[bytes] = []
