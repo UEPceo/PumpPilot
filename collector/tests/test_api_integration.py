@@ -21,7 +21,10 @@ from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_rou
 from collector.global_slot_coverage_store import (
     persist_finalized_range, persist_terminal_decode_outcomes,
     persist_unresolved_range, verify_and_advance_runtime_checkpoint,
+    bootstrap_research_epoch,
 )
+from collector.global_slot_coverage import PROVIDER_OPERATOR_BY_ID
+from collector.provider_pair import configured_provider_ids
 from collector.pumpfun_net_quote import PumpFeeRates
 
 
@@ -230,6 +233,142 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["invalidation_reason"], "fork_rollback")
         self.assertEqual(row["mirror_state_count"], 0)
         self.assertEqual(remaining, 0)
+
+    async def test_research_epoch_bootstrap_resets_snapshot_retains_journal_and_is_idempotent(self):
+        runtime_id = "integration-runtime-research-epoch"
+        anchor_slot = 930000000
+        providers = tuple(sorted(configured_provider_ids()))
+        if len(providers) != 2:
+            self.skipTest("requires configured dual provider pair")
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        hosts = ["rpc-a.integration.example", "rpc-b.integration.example"]
+        anchor = {
+            "status": "enumerated",
+            "slot": anchor_slot,
+            "blockhash": "research-epoch-anchor-blockhash",
+            "previous_blockhash": "research-epoch-parent-blockhash",
+            "parent_slot": anchor_slot - 1,
+            "provider_ids": list(providers),
+            "operator_ids": operators,
+            "endpoint_hosts": hosts,
+            "provider_finalized_slots": {item: anchor_slot + 10 for item in providers},
+            "signature_count": 2,
+            "signature_digest": "a" * 64,
+            "pump_transactions": [{
+                "signature": "5" * 64,
+                "transaction_index": 1,
+                "program_ids": [PROGRAM],
+            }],
+        }
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index,
+                    mirror_state_count,checkpoint_invalidated,safe_prefix_valid)
+                   VALUES($1,$2,4,0,1,TRUE,FALSE)""",
+                runtime_id, anchor_slot - 10,
+            )
+            old_event = {"mint": MINT, "signature": "4" * 64, "slot": anchor_slot - 9}
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_journal
+                   (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                   VALUES($1,$2,4,0,$3,$4::jsonb)""",
+                runtime_id, anchor_slot - 9, "4" * 64, json.dumps(old_event),
+            )
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_mirror_state
+                   (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                   VALUES($1,$2,$3,4,0,$4::jsonb)""",
+                runtime_id, MINT, anchor_slot - 9, json.dumps(old_event),
+            )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            result = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+            repeated = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertTrue(result["bootstrapped"])
+        self.assertFalse(result["consumer_authorized"])
+        self.assertEqual(result["mint_scope_start_slot"], anchor_slot + 1)
+        self.assertEqual(repeated["status"], "research_epoch_already_bootstrapped")
+        self.assertTrue(repeated["idempotent"])
+        async with self.pool.acquire() as conn:
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,
+                          mirror_state_count,safe_prefix_valid,checkpoint_invalidated,
+                          active_epoch_id,epoch_anchor_slot,epoch_mint_scope_policy,
+                          epoch_consumer_authorized,epoch_status
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            journal_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
+                runtime_id,
+            )
+            snapshot_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
+                runtime_id,
+            )
+            evidence_status = await conn.fetchval(
+                """SELECT status FROM collector_global_finalized_slot_evidence
+                   WHERE slot=$1 AND blockhash=$2""",
+                anchor_slot, anchor["blockhash"],
+            )
+            epoch_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_epochs WHERE runtime_id=$1",
+                runtime_id,
+            )
+        self.assertEqual(cursor["last_slot"], anchor_slot)
+        self.assertEqual((cursor["last_transaction_index"], cursor["last_event_index"]), (0, 0))
+        self.assertEqual(cursor["mirror_state_count"], 0)
+        self.assertTrue(cursor["safe_prefix_valid"])
+        self.assertFalse(cursor["checkpoint_invalidated"])
+        self.assertEqual(cursor["epoch_anchor_slot"], anchor_slot)
+        self.assertEqual(cursor["epoch_mint_scope_policy"], "post_anchor_verified_launches")
+        self.assertFalse(cursor["epoch_consumer_authorized"])
+        self.assertEqual(cursor["epoch_status"], "active_research")
+        self.assertEqual(journal_count, 1, "append-only legacy journal must be retained")
+        self.assertEqual(snapshot_count, 0, "legacy snapshot must be rebuilt as an empty epoch")
+        self.assertEqual(evidence_status, "trusted_anchor")
+        self.assertEqual(epoch_count, 1)
+
+    async def test_research_epoch_bootstrap_rejects_anchor_not_newer_than_journal(self):
+        runtime_id = "integration-runtime-research-epoch-old-anchor"
+        anchor_slot = 930000100
+        providers = tuple(sorted(configured_provider_ids()))
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "old-anchor-blockhash", "previous_blockhash": "parent",
+            "parent_slot": anchor_slot - 1, "provider_ids": list(providers),
+            "operator_ids": operators,
+            "endpoint_hosts": ["rpc-a.integration.example", "rpc-b.integration.example"],
+            "provider_finalized_slots": {item: anchor_slot + 2 for item in providers},
+            "signature_count": 0, "signature_digest": "b" * 64,
+            "pump_transactions": [],
+        }
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors(runtime_id,last_slot)
+                   VALUES($1,$2)""",
+                runtime_id, anchor_slot,
+            )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            result = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertEqual(result["status"], "anchor_not_newer_than_existing_history")
+        self.assertFalse(result["bootstrapped"])
+        async with self.pool.acquire() as conn:
+            cursor = await conn.fetchrow(
+                """SELECT safe_prefix_valid,checkpoint_invalidated,active_epoch_id
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertFalse(cursor["safe_prefix_valid"])
+        self.assertTrue(cursor["checkpoint_invalidated"])
+        self.assertIsNone(cursor["active_epoch_id"])
 
     async def test_trade_event_mirror_snapshot_read_exposes_fail_closed_checkpoint(self):
         runtime_id = "integration-runtime-checkpoint-read"
