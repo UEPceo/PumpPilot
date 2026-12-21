@@ -710,6 +710,30 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checkpoint["invalidation_reason"],
                          "verified_global_finalized_prefix")
 
+        # A late terminal-classification revision must invalidate any prefix
+        # that already covered this slot; it cannot silently rewrite history.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE collector_raw_notifications SET decode_status='decoded'
+                   WHERE signature=$1 AND provider_id=ANY($2::text[])""",
+                signature, list(providers),
+            )
+        revised = await persist_terminal_decode_outcomes(
+            self.pool, end_slot, block["blockhash"], providers,
+        )
+        self.assertEqual(revised["status"],
+                         "terminal_outcome_revision_requires_reverification")
+        async with self.pool.acquire() as conn:
+            checkpoint = await conn.fetchrow(
+                """SELECT safe_prefix_valid,checkpoint_invalidated,invalidation_reason
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertFalse(checkpoint["safe_prefix_valid"])
+        self.assertTrue(checkpoint["checkpoint_invalidated"])
+        self.assertEqual(checkpoint["invalidation_reason"],
+                         "late_hydration_or_decode_revision")
+
     async def test_wallet_balance_ledger_is_scoped_paginated_and_not_pnl(self):
         _, paired = await self.pair_device()
         headers = {"Authorization": "Bearer " + paired["access_token"]}
