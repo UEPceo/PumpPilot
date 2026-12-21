@@ -1009,17 +1009,37 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             )
             if observed_journal_key != cursor_key:
                 return {"status": "journal_cursor_row_mismatch", "promoted": False}
+            decode_ids = sorted(configured_provider_ids())
             snapshot_diff = await conn.fetchval(
-                """WITH latest AS (
-                     SELECT DISTINCT ON (event_payload->>'mint')
-                       event_payload->>'mint' AS mint,slot,transaction_index,event_index,event_payload
-                     FROM collector_runtime_trade_event_journal
-                     WHERE runtime_id=$1
-                     ORDER BY event_payload->>'mint',slot DESC,transaction_index DESC,event_index DESC
+                """WITH eligible_mints AS (
+                     SELECT DISTINCT l.mint
+                     FROM token_launches l
+                     JOIN collector_decoded_events d
+                       ON d.mint=l.mint AND d.slot=l.created_slot
+                      AND d.relation='created' AND d.program_id=$3
+                     JOIN collector_global_finalized_slot_evidence e
+                       ON e.slot=l.created_slot AND e.status='complete'
+                     WHERE l.created_slot>$2 AND l.completeness='complete'
+                       AND l.program_id=$3
+                       AND EXISTS (
+                         SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                         WHERE tx->>'signature'=d.signature
+                       )
+                       AND e.terminal_outcomes->d.signature->>$4='decoded'
+                       AND e.terminal_outcomes->d.signature->>$5='decoded'
+                   ), latest AS (
+                     SELECT DISTINCT ON (j.event_payload->>'mint')
+                       j.event_payload->>'mint' AS mint,j.slot,j.transaction_index,
+                       j.event_index,j.event_payload
+                     FROM collector_runtime_trade_event_journal j
+                     WHERE j.runtime_id=$1 AND j.slot>$2
+                       AND j.event_payload->>'mint' IN (SELECT mint FROM eligible_mints)
+                     ORDER BY j.event_payload->>'mint',j.slot DESC,
+                              j.transaction_index DESC,j.event_index DESC
                    ), expected AS (
                      SELECT * FROM latest
                      ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
-                     LIMIT $2
+                     LIMIT $6
                    ), actual AS (
                      SELECT mint,slot,transaction_index,event_index,event_payload
                      FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1
@@ -1031,7 +1051,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                            IS DISTINCT FROM
                            ROW(a.slot,a.transaction_index,a.event_index,a.event_payload)
                    ) differences""",
-                runtime_id, MAX_MIRROR_STATE,
+                runtime_id, int(scan["anchor_slot"]), PUMP_PROGRAM_ID,
+                decode_ids[0], decode_ids[1], MAX_MIRROR_STATE,
             )
             actual_count = await conn.fetchval(
                 "SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
