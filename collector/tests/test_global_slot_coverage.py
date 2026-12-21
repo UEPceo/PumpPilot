@@ -79,6 +79,18 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         self.assertEqual(result["pump_transaction_count"], 1)
         self.assertEqual(result["pump_transactions"][0]["signature"], "sig-v0")
 
+    def test_reconciled_witnesses_preserve_each_finalized_watermark(self):
+        result = reconcile_finalized_provider_witnesses(witnesses())
+        self.assertEqual(result["status"], "enumerated")
+        self.assertEqual(result["provider_finalized_slots"], {
+            "publicnode": 110,
+            "solana-public": 110,
+        })
+        self.assertEqual(set(result["operator_ids"]), {
+            "publicnode", "solana-foundation",
+        })
+        self.assertEqual(len(result["endpoint_hosts"]), 2)
+
     def test_provider_signature_order_disagreement_fails_closed(self):
         left = block(transactions=[
             tx("sig-pump", [PROGRAM]), tx("sig-other", ["wallet"]),
