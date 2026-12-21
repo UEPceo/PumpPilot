@@ -54,7 +54,7 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         value = block(transactions=[])
         del value["previousBlockhash"]
         self.assertIsNone(build_finalized_provider_witness(
-            101, "provider-a", 110, value, {PROGRAM}))
+            101, "publicnode", "https://rpc.publicnode.example", 110, value, {PROGRAM}))
 
     def test_reconciles_complete_signature_enumeration_and_pump_transactions(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
@@ -126,22 +126,22 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
     def test_each_pump_transaction_requires_a_terminal_outcome(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
         terminal = attach_terminal_decode_outcomes(
-            result, {"sig-pump": {"provider-a": "decoded", "provider-b": "decoded"}})
+            result, {"sig-pump": {"publicnode": "decoded", "solana-public": "decoded"}})
         self.assertTrue(terminal["complete"])
         self.assertEqual(terminal["terminal_transaction_count"], 1)
         self.assertEqual(set(terminal["terminal_outcomes"]["sig-pump"]),
-                         {"provider-a", "provider-b"})
+                         {"publicnode", "solana-public"})
 
     def test_non_terminal_and_unexpected_outcomes_fail_closed(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
         self.assertFalse(attach_terminal_decode_outcomes(
-            result, {"sig-pump": {"provider-a": "decoded"}})["complete"])
+            result, {"sig-pump": {"publicnode": "decoded"}})["complete"])
         self.assertFalse(attach_terminal_decode_outcomes(
-            result, {"sig-pump": {"provider-a": "decoded",
-                                  "provider-b": "pending"}})["complete"])
+            result, {"sig-pump": {"publicnode": "decoded",
+                                  "solana-public": "pending"}})["complete"])
         self.assertEqual(attach_terminal_decode_outcomes(
-            result, {"other": {"provider-a": "decoded",
-                               "provider-b": "decoded"}})["status"],
+            result, {"other": {"publicnode": "decoded",
+                               "solana-public": "decoded"}})["status"],
             "unexpected_terminal_outcome")
 
     def test_lineage_requires_parent_slot_and_previous_blockhash(self):
