@@ -6403,7 +6403,9 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                       else stored["event_payload"])
                     if stored["signature"] != event["signature"] or stored_payload != event:
                         raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
-                    epoch_mint_eligible = current["epoch_status"] == "active_research"
+                    # Preserve legacy append behavior while its checkpoint remains
+                    # consumer-unauthorized; invalidated epochs never mutate snapshots.
+                    epoch_mint_eligible = current["epoch_status"] != "invalidated"
                     if current["epoch_status"] == "active_research":
                         providers = configured_provider_ids()
                         if len(providers) == 2:
