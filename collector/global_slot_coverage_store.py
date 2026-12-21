@@ -147,7 +147,7 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                 f"global-range:{scan['anchor_slot']}:{scan['anchor_blockhash']}:"
                 f"{scan['start_slot']}:{scan['end_slot']}",
             )
-            prior_range = await conn.fetchrow(
+            prior_ranges = await conn.fetch(
                 """SELECT scan_id,produced_slots,status
                    FROM collector_global_finalized_slot_scans
                    WHERE anchor_slot=$1 AND anchor_blockhash=$2
@@ -156,17 +156,20 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                 scan["anchor_slot"], scan["anchor_blockhash"],
                 scan["start_slot"], scan["end_slot"],
             )
-            range_revision = (
-                prior_range is not None
-                and (list(prior_range["produced_slots"]) != list(scan["produced_slots"])
-                     or prior_range["status"] == "conflicted")
+            range_revision = any(
+                list(prior["produced_slots"]) != list(scan["produced_slots"])
+                or prior["status"] == "conflicted"
+                for prior in prior_ranges
             )
             if range_revision:
                 conflict_slots.extend(scan["produced_slots"])
                 await conn.execute(
                     """UPDATE collector_global_finalized_slot_scans
-                       SET status='conflicted',updated_at=now() WHERE scan_id=$1""",
-                    prior_range["scan_id"],
+                       SET status='conflicted',updated_at=now()
+                       WHERE anchor_slot=$1 AND anchor_blockhash=$2
+                         AND start_slot=$3 AND end_slot=$4""",
+                    scan["anchor_slot"], scan["anchor_blockhash"],
+                    scan["start_slot"], scan["end_slot"],
                 )
             await conn.execute(
                 """INSERT INTO collector_global_finalized_slot_scans
