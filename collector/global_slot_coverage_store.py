@@ -755,7 +755,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 return {"status": "runtime_checkpoint_missing", "promoted": False}
             scan = await conn.fetchrow(
                 """SELECT anchor_slot,anchor_blockhash,start_slot,end_slot,
-                          produced_slots,block_provider_ids,provider_slot_lists,
+                          produced_slots,block_provider_ids,block_operator_ids,
+                          block_endpoint_hosts,provider_finalized_slots,provider_slot_lists,
                           skipped_ranges,status
                    FROM collector_global_finalized_slot_scans WHERE scan_id=$1::uuid""",
                 scan_id,
@@ -789,11 +790,23 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                            for item in provider_slot_lists)):
                 return {"status": "provider_slot_list_persistence_mismatch", "promoted": False}
             expected_block_providers = _decode_pair(scan["block_provider_ids"])
-            if expected_block_providers is None:
-                return {"status": "block_provider_pair_invalid", "promoted": False}
+            expected_block_operators = sorted(
+                PROVIDER_OPERATOR_BY_ID[item] for item in expected_block_providers or ()
+            )
+            range_finalized = _json_value(scan["provider_finalized_slots"])
+            range_hosts = list(scan["block_endpoint_hosts"] or [])
+            if (expected_block_providers is None
+                    or list(scan["block_operator_ids"] or []) != expected_block_operators
+                    or len(range_hosts) != 2 or range_hosts != sorted(set(range_hosts))
+                    or not isinstance(range_finalized, dict)
+                    or set(range_finalized) != set(expected_block_providers)
+                    or any(not isinstance(value, int) or isinstance(value, bool) or value < end_slot
+                           for value in range_finalized.values())):
+                return {"status": "block_provider_provenance_invalid", "promoted": False}
             evidence_rows = await conn.fetch(
                 """SELECT slot,blockhash,previous_blockhash,parent_slot,
-                          pump_transactions,block_provider_ids,decode_provider_ids,
+                          pump_transactions,block_provider_ids,block_operator_ids,
+                          block_endpoint_hosts,provider_finalized_slots,decode_provider_ids,
                           terminal_outcomes,provider_event_sets,status
                    FROM collector_global_finalized_slot_evidence
                    WHERE slot=ANY($1::bigint[]) ORDER BY slot""",
@@ -847,8 +860,16 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     return {"status": "persisted_terminal_evidence_invalid", "promoted": False}
                 block_pair = _decode_pair(row["block_provider_ids"] or ())
                 decode_pair = _decode_pair(row["decode_provider_ids"] or ())
-                if block_pair is None or block_pair != expected_block_providers:
-                    return {"status": "block_provider_pair_mismatch", "promoted": False}
+                block_finalized = _json_value(row["provider_finalized_slots"])
+                if (block_pair is None or block_pair != expected_block_providers
+                        or list(row["block_operator_ids"] or []) != expected_block_operators
+                        or list(row["block_endpoint_hosts"] or []) != range_hosts
+                        or not isinstance(block_finalized, dict)
+                        or set(block_finalized) != set(expected_block_providers)
+                        or any(not isinstance(value, int) or isinstance(value, bool)
+                               or value < int(row["slot"])
+                               for value in block_finalized.values())):
+                    return {"status": "block_provider_provenance_mismatch", "promoted": False}
                 if decode_pair is None or decode_pair != _decode_pair(configured_provider_ids()):
                     return {"status": "decode_quorum_not_configured_ab_pair", "promoted": False}
                 providers = set(decode_pair)
