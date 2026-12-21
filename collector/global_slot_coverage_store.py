@@ -443,21 +443,20 @@ async def persist_terminal_decode_outcomes(
                 provider_event_sets[signature] = {}
                 for provider_id in providers:
                     raw_row = by_key.get((signature, provider_id, PUMP_PROGRAM_ID))
-                    status = raw_row["decode_status"] if raw_row is not None else None
-                    if status not in TERMINAL_DECODE_STATUSES:
+                    if (raw_row is None or int(raw_row["slot"]) != slot
+                            or (raw_row["transaction_index"] is not None
+                                and int(raw_row["transaction_index"]) != transaction_index)):
                         outcomes[signature][provider_id] = "pending"
                         provider_event_sets[signature][provider_id] = []
                         continue
-                    if raw_row["transaction_index"] is not None and int(
-                        raw_row["transaction_index"]
-                    ) != transaction_index:
+                    status = raw_row["decode_status"]
+                    if status not in TERMINAL_DECODE_STATUSES:
                         outcomes[signature][provider_id] = "pending"
                         provider_event_sets[signature][provider_id] = []
                         continue
                     if status == "decoded":
                         raw_transaction = _json_value(raw_row["raw_transaction"])
-                        if (int(raw_row["slot"]) != slot
-                                or not _raw_transaction_matches(raw_transaction, signature, slot)):
+                        if not _raw_transaction_matches(raw_transaction, signature, slot):
                             outcomes[signature][provider_id] = "pending"
                             provider_event_sets[signature][provider_id] = []
                             continue
