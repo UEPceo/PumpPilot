@@ -18,6 +18,7 @@ from .database_url_guard import validated_database_url
 from .global_slot_coverage_store import (
     persist_finalized_range,
     persist_terminal_decode_outcomes,
+    persist_unresolved_range,
     verify_and_advance_runtime_checkpoint,
 )
 from .finalized_slot_scanner import FinalizedRpcProvider, scan_finalized_range
@@ -87,6 +88,21 @@ async def _run(args: argparse.Namespace) -> dict:
         if scan.get("status") != "range_enumerated":
             result["status"] = "scan_incomplete"
             result["safe_prefix_advanced"] = False
+            if args.persist:
+                gap = await persist_unresolved_range(
+                    pool,
+                    anchor_slot=anchor_slot,
+                    anchor_blockhash=anchor_blockhash,
+                    start_slot=anchor_slot + 1,
+                    end_slot=args.end_slot,
+                    block_provider_ids=[item.provider_id for item in providers],
+                    scan_result=scan,
+                )
+                result["persistence"] = gap
+                result["status"] = (
+                    "unresolved_evidence_persisted"
+                    if gap.get("persisted") else "unresolved_persistence_failed"
+                )
             return result
         if not args.persist:
             result["status"] = "read_only_scan_complete"
