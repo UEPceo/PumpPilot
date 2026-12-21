@@ -27,6 +27,27 @@ Migrations 140 and 141 add:
 
 `persist_terminal_decode_outcomes` reads each expected (signature, program, provider) raw notification. Every expected A/B row must exist and be terminal; mixed program-level statuses fail closed. For `decoded` rows it requires the retained hydrated `raw_transaction`, verifies its signature and slot, decodes Pump TradeEvent CPIs independently for each provider, and persists only normalized event summaries. The full raw payload is not copied. Both providers must agree on the exact event set.
 
+## Research epoch bootstrap
+
+The one-shot collector.global_slot_coverage_cli can establish a new empty research epoch from one dual-provider finalized block:
+
+- scan_finalized_slot obtains both providers' finalized watermarks and full block witnesses. The anchor must be newer than both the durable ingest cursor and every existing journal row; an arbitrary supplied blockhash is never accepted.
+- The anchor evidence is stored with status trusted_anchor. Transactions in the anchor slot are outside the epoch; the new mint scope starts strictly at anchor_slot + 1.
+- Bootstrap clears the invalidated latest-per-mint snapshot but retains the append-only legacy journal. It moves the ingest cursor to (anchor_slot,0,0) and atomically records epoch ID, anchor provenance, scope policy and snapshot generation.
+- The only permitted scope is post_anchor_verified_launches: a mint must have a complete Pump launch record with created_slot > anchor, a matching decoded created instruction, and a matching transaction in a complete finalized slot record whose A/B terminal outcomes are both decoded. Unknown or pre-anchor mints remain outside the snapshot.
+- Journal events remain auditable even when a mint is outside the epoch scope; only eligible mints enter the latest-per-mint mirror snapshot. Snapshot reads re-check eligibility. Changes to launch, create-decode or finalized evidence bump snapshot generation so a paged restore cannot silently mix eligibility versions.
+- The bootstrap marks the empty epoch's anchor as a valid research safe prefix, but consumer_authorized=false is a database-enforced invariant. The Rust daemon refuses to restore or consume a research-only epoch. This is not a strategy/PAPER/LIVE data source.
+
+Explicit operator invocation:
+
+    python -m collector.global_slot_coverage_cli \
+      --runtime-id <runtime-id> \
+      --bootstrap-research-epoch \
+      --anchor-slot <finalized-slot> \
+      --persist
+
+Without --persist, the command only verifies the anchor and writes nothing. The persistent form is opt-in and is not run by the worker or by this change.
+
 ## Checkpoint extension
 
 `verify_and_advance_runtime_checkpoint` is intentionally stricter than a generic bootstrap. It requires the range anchor to equal an already trusted, non-invalidated safe prefix. It then verifies:
