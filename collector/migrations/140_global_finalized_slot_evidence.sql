@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS collector_global_finalized_slot_evidence (
   block_provider_ids TEXT[] NOT NULL CHECK (cardinality(block_provider_ids)=2),
   decode_provider_ids TEXT[] NOT NULL DEFAULT '{}'::text[],
   terminal_outcomes JSONB NOT NULL DEFAULT '{}'::jsonb,
+  provider_event_sets JSONB NOT NULL DEFAULT '{}'::jsonb,
   evidence_digest TEXT NOT NULL CHECK (length(evidence_digest)=64),
   status TEXT NOT NULL DEFAULT 'enumerated'
     CHECK (status IN (
