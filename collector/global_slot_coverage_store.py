@@ -12,6 +12,7 @@ import json
 from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
+from .provider_pair import configured_provider_ids
 from .global_slot_coverage import (
     PROVIDER_OPERATOR_BY_ID,
     TERMINAL_DECODE_STATUSES,
@@ -275,9 +276,12 @@ async def persist_terminal_decode_outcomes(
 ) -> dict:
     """Attach explicit terminal A/B raw-notification outcomes to one block."""
     providers = _decode_pair(decode_provider_ids)
+    configured = _decode_pair(configured_provider_ids())
     if (not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0
-            or not isinstance(blockhash, str) or not blockhash or providers is None):
-        return {"status": "invalid_decode_request", "complete": False}
+            or not isinstance(blockhash, str) or not blockhash
+            or providers is None or configured is None or providers != configured):
+        return {"status": "invalid_decode_request_or_nonconfigured_ab_quorum",
+                "complete": False}
     async with pool.acquire() as conn:
         async with conn.transaction(isolation="repeatable_read"):
             evidence_row = await conn.fetchrow(
