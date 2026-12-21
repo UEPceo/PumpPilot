@@ -688,9 +688,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         persisted = await persist_finalized_range(self.pool, scan)
         self.assertEqual(persisted["status"], "persisted")
         self.assertFalse(persisted["safe_prefix_promoted"])
-        terminal = await persist_terminal_decode_outcomes(
-            self.pool, end_slot, block["blockhash"], providers,
-        )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            terminal = await persist_terminal_decode_outcomes(
+                self.pool, end_slot, block["blockhash"], providers,
+            )
         self.assertTrue(terminal["complete"])
         advanced = await verify_and_advance_runtime_checkpoint(
             self.pool, runtime_id, persisted["scan_id"],
@@ -718,9 +722,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                    WHERE signature=$1 AND provider_id=ANY($2::text[])""",
                 signature, list(providers),
             )
-        revised = await persist_terminal_decode_outcomes(
-            self.pool, end_slot, block["blockhash"], providers,
-        )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            revised = await persist_terminal_decode_outcomes(
+                self.pool, end_slot, block["blockhash"], providers,
+            )
         self.assertEqual(revised["status"],
                          "terminal_outcome_revision_requires_reverification")
         async with self.pool.acquire() as conn:
