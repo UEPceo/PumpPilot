@@ -159,6 +159,9 @@ def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
     blocks = scan.get("verified_blocks")
     providers = _decode_pair(scan.get("block_witness_provider_ids") or ())
     slot_lists = scan.get("provider_slot_lists")
+    range_operators = scan.get("block_operator_ids")
+    range_hosts = scan.get("block_endpoint_hosts")
+    range_finalized = scan.get("provider_finalized_slots")
     skips = scan.get("skipped_ranges")
     if (not all(isinstance(item, int) and not isinstance(item, bool) for item in
                 (start, end, anchor))
@@ -173,6 +176,14 @@ def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
             or not isinstance(slot_lists, dict) or providers is None
             or set(slot_lists) != set(providers)
             or any(slot_lists[item] != produced for item in providers)
+            or range_operators != sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+            or not isinstance(range_hosts, list) or len(range_hosts) != 2
+            or range_hosts != sorted(set(range_hosts))
+            or any(not isinstance(host, str) or not host for host in range_hosts)
+            or not isinstance(range_finalized, dict)
+            or set(range_finalized) != set(providers)
+            or any(not isinstance(value, int) or isinstance(value, bool) or value < end
+                   for value in range_finalized.values())
             or not isinstance(skips, list)):
         return None
     previous_slot, previous_hash = anchor, anchor_hash
@@ -181,6 +192,14 @@ def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
         if not isinstance(block, dict) or block.get("slot") != slot:
             return None
         if sorted(block.get("provider_ids") or []) != list(providers):
+            return None
+        if (block.get("operator_ids") != range_operators
+                or block.get("endpoint_hosts") != range_hosts):
+            return None
+        block_finalized = block.get("provider_finalized_slots")
+        if (not isinstance(block_finalized, dict) or set(block_finalized) != set(providers)
+                or any(not isinstance(value, int) or isinstance(value, bool) or value < slot
+                       for value in block_finalized.values())):
             return None
         lineage = advance_finalized_block_lineage(previous_slot, previous_hash, block)
         if not lineage.get("complete"):
