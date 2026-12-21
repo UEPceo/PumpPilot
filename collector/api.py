@@ -4838,6 +4838,18 @@ async def _internal_strategy_input_evidence_uncached(
                           floor(extract(epoch FROM r.raw_received_at)*1000)::bigint,
                         'transaction_fetched_at_ms',
                           floor(extract(epoch FROM r.transaction_fetched_at)*1000)::bigint,
+                        'raw_notification_count',COALESCE(r.raw_notification_count,0),
+                        'raw_persist_batch_us_max',r.raw_persist_batch_us_max,
+                        'raw_persist_batch_size_max',r.raw_persist_batch_size_max,
+                        'queue_dispatch_us_max',r.queue_dispatch_us_max,
+                        'queue_wait_us_max',r.queue_wait_us_max,
+                        'decode_semaphore_wait_us_max',r.decode_semaphore_wait_us_max,
+                        'hydration_us_max',r.hydration_us_max,
+                        'decode_persist_us_max',r.decode_persist_us_max,
+                        'decode_started_at_ms',
+                          floor(extract(epoch FROM r.decode_started_at)*1000)::bigint,
+                        'decode_completed_at_ms',
+                          floor(extract(epoch FROM r.decode_completed_at)*1000)::bigint,
                         'decode_statuses',COALESCE(r.decode_statuses,'[]'::jsonb)
                       ) ORDER BY s.provider_id) AS provider_observations
                FROM selected e
@@ -4848,6 +4860,21 @@ async def _internal_strategy_input_evidence_uncached(
                LEFT JOIN LATERAL (
                  SELECT MIN(received_at) AS raw_received_at,
                         MAX(transaction_fetched_at) AS transaction_fetched_at,
+                        COUNT(*)::integer AS raw_notification_count,
+                        MAX(yellowstone_raw_persist_batch_us)
+                          AS raw_persist_batch_us_max,
+                        MAX(yellowstone_raw_persist_batch_size)
+                          AS raw_persist_batch_size_max,
+                        MAX(yellowstone_queue_dispatch_us)
+                          AS queue_dispatch_us_max,
+                        MAX(yellowstone_queue_wait_us) AS queue_wait_us_max,
+                        MAX(yellowstone_decode_semaphore_wait_us)
+                          AS decode_semaphore_wait_us_max,
+                        MAX(yellowstone_hydration_us) AS hydration_us_max,
+                        MAX(yellowstone_decode_persist_us)
+                          AS decode_persist_us_max,
+                        MIN(yellowstone_decode_started_at) AS decode_started_at,
+                        MAX(yellowstone_decode_completed_at) AS decode_completed_at,
                         to_jsonb(array_agg(DISTINCT decode_status))
                           AS decode_statuses
                  FROM collector_raw_notifications r
