@@ -332,6 +332,94 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evidence_status, "trusted_anchor")
         self.assertEqual(epoch_count, 1)
 
+    async def test_research_epoch_rejects_pre_anchor_events_and_hides_unverified_mints(self):
+        runtime_id = "integration-runtime-research-epoch-api"
+        anchor_slot = 930000200
+        providers = tuple(sorted(configured_provider_ids()))
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "api-research-anchor-blockhash", "previous_blockhash": "api-research-parent",
+            "parent_slot": anchor_slot - 1, "provider_ids": list(providers),
+            "operator_ids": operators,
+            "endpoint_hosts": ["rpc-a.integration.example", "rpc-b.integration.example"],
+            "provider_finalized_slots": {item: anchor_slot + 2 for item in providers},
+            "signature_count": 0, "signature_digest": "c" * 64, "pump_transactions": [],
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+
+        path = "/internal/v1/runtime/trade-events/journal"
+        async def post_event(slot, signature):
+            event = {
+                "signature": signature, "event_index": 0, "slot": slot,
+                "transaction_index": 1, "mint": MINT, "user_wallet": WALLET,
+                "fee_recipient": WALLET, "is_buy": True, "sol_amount": "10",
+                "token_amount": "20", "virtual_sol_reserves": "100",
+                "virtual_token_reserves": "200", "real_sol_reserves": "90",
+                "real_token_reserves": "190", "fee_basis_points": 100, "fee": "1",
+                "creator": WALLET, "creator_fee_basis_points": 20, "creator_fee": "1",
+                "block0_fee": None, "quote_mint": None, "ix_name": "buy",
+                "event_timestamp": 1765000000, "provider_count": 2,
+            }
+            body = json.dumps({
+                "runtime_id": runtime_id, "events": [event],
+                "cursor": {"slot": slot, "transaction_index": 1, "event_index": 0},
+            }, separators=(",", ":")).encode()
+            timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+            nonce = uuid.uuid4().hex
+            signature_header = internal_request_signature(
+                self.internal_secret, timestamp, nonce, "POST", path, body,
+            )
+            return await self.client.post(path, data=body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": signature_header,
+            })
+
+        before = await post_event(anchor_slot, "6" * 64)
+        self.assertEqual(before.status, 409)
+        after = await post_event(anchor_slot + 1, "7" * 64)
+        self.assertEqual(after.status, 200)
+        async with self.pool.acquire() as conn:
+            journal_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
+                runtime_id,
+            )
+            state_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
+                runtime_id,
+            )
+        self.assertEqual(journal_count, 1)
+        self.assertEqual(state_count, 0, "pre-anchor or unverified launch mints never enter the epoch snapshot")
+
+        read_path = "/internal/v1/runtime/trade-events/mirror-state/read"
+        read_body = json.dumps({
+            "runtime_id": runtime_id, "after_mint": None, "limit": 50,
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        read_signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+        )
+        response = await self.client.post(read_path, data=read_body, headers={
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": read_signature,
+        })
+        self.assertEqual(response.status, 200)
+        snapshot = await response.json()
+        self.assertEqual(snapshot["events"], [])
+        self.assertEqual(snapshot["state_count"], 0)
+        self.assertFalse(snapshot["checkpoint"]["consumer_authorized"])
+        self.assertEqual(snapshot["checkpoint"]["epoch"]["status"], "active_research")
+        self.assertEqual(snapshot["checkpoint"]["epoch"]["anchor_slot"], anchor_slot)
+
     async def test_research_epoch_bootstrap_rejects_anchor_not_newer_than_journal(self):
         runtime_id = "integration-runtime-research-epoch-old-anchor"
         anchor_slot = 930000100
