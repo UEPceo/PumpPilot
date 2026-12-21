@@ -1324,13 +1324,18 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                             "end_slot": end_slot, "produced_slots": produced,
                             "skipped_ranges": skips}),
             )
+            published_generation = await conn.fetchval(
+                """SELECT snapshot_generation FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1""",
+                runtime_id,
+            )
             return {
                 "status": "safe_prefix_advanced",
                 "promoted": True,
                 "runtime_id": runtime_id,
                 "anchor_slot": int(scan["anchor_slot"]),
                 "safe_prefix_slot": end_slot,
-                "snapshot_generation": int(cursor["snapshot_generation"]),
+                "snapshot_generation": int(published_generation or 0),
                 "journal_event_count": len(journal_rows),
                 "verified_pump_transaction_count": len(transaction_index_by_signature),
             }
