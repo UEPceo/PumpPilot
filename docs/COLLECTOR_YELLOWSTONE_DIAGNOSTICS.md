@@ -48,7 +48,10 @@ El snapshot incluye:
 - `slot_update_range`: mínimo y máximo slot observados en la ventana.
 - `slot_gap_events` y `slot_skipped_slots`: saltos entre slot updates consecutivos dentro
   de una misma conexión.
-- `slot_duplicate_updates` y `slot_regressions`: updates repetidos o fuera de orden.
+- `slot_duplicate_updates` y `slot_regressions`: updates repetidos con el mismo estado
+  o fuera de orden. Cambios de estado del mismo slot (por ejemplo confirmed → finalized)
+  no se cuentan como duplicados. El detector conserva el high-water slot para que un update
+  atrasado no genere un falso gap posterior.
 - `reconnects` y `reconnect_downtime_latency`: reconexiones y duración observada de la
   interrupción entre el último disconnect y el siguiente primer update.
 - `reconnect_slot_jumps` y `reconnect_skipped_slots`: salto de slot entre épocas de stream,
