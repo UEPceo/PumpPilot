@@ -809,7 +809,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 return {"status": "anchor_checkpoint_or_research_epoch_not_trusted", "promoted": False}
             epoch = await conn.fetchrow(
                 """SELECT runtime_id,anchor_slot,anchor_blockhash,anchor_evidence_digest,
-                          mint_scope_policy,consumer_authorized,status
+                          mint_scope_policy,consumer_authorized,status,
+                          snapshot_generation_at_bootstrap
                    FROM collector_runtime_trade_event_epochs
                    WHERE epoch_id=$1 FOR SHARE""",
                 cursor["active_epoch_id"],
@@ -819,7 +820,9 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     or epoch["anchor_blockhash"] != cursor["epoch_anchor_blockhash"]
                     or epoch["mint_scope_policy"] != "post_anchor_verified_launches"
                     or bool(epoch["consumer_authorized"])
-                    or epoch["status"] != "active_research"):
+                    or epoch["status"] != "active_research"
+                    or int(cursor["snapshot_generation"])
+                       < int(epoch["snapshot_generation_at_bootstrap"])):
                 return {"status": "research_epoch_registry_mismatch", "promoted": False}
             anchor_evidence = await conn.fetchrow(
                 """SELECT blockhash,previous_blockhash,parent_slot,signature_count,
