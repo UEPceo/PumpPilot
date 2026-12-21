@@ -864,6 +864,106 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["checkpoint"]["invalidation_reason"],
                          "legacy_checkpoint_requires_verification")
 
+    async def test_research_epoch_fork_invalidation_revokes_epoch_and_preserves_journal(self):
+        runtime_id = "integration-runtime-epoch-invalidation-" + uuid.uuid4().hex
+        anchor_slot = 945000000
+        providers = ("publicnode", "solana-public")
+        operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+        hosts = ["rpc-a.epoch-invalidation.example", "rpc-b.epoch-invalidation.example"]
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "epoch-invalidation-anchor-" + uuid.uuid4().hex,
+            "previous_blockhash": "epoch-invalidation-parent",
+            "parent_slot": anchor_slot - 1, "provider_ids": list(providers),
+            "operator_ids": operators, "endpoint_hosts": hosts,
+            "provider_finalized_slots": {item: anchor_slot + 5 for item in providers},
+            "signature_count": 0, "signature_digest": "f" * 64,
+            "pump_transactions": [],
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            bootstrapped = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertTrue(bootstrapped["bootstrapped"])
+        mint = "5" * 43
+        event_slot = anchor_slot + 2
+        event_payload = {
+            "mint": mint, "slot": event_slot, "signature": "9" * 64,
+            "event_index": 0, "transaction_index": 1,
+        }
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_journal
+                   (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                   VALUES($1,$2,1,0,$3,$4::jsonb)""",
+                runtime_id, event_slot, event_payload["signature"], json.dumps(event_payload),
+            )
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_mirror_state
+                   (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                   VALUES($1,$2,$3,1,0,$4::jsonb)""",
+                runtime_id, mint, event_slot, json.dumps(event_payload),
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET mirror_state_count=1 WHERE runtime_id=$1""",
+                runtime_id,
+            )
+
+        path = "/internal/v1/runtime/trade-events/mirror-state/invalidate"
+        payload = json.dumps({
+            "runtime_id": runtime_id, "rollback_slot": event_slot,
+            "reason": "fork_rollback",
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", path, payload,
+        )
+        response = await self.client.post(path, data=payload, headers={
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result["removed_snapshot_mints"], 1)
+        self.assertFalse(result["safe_prefix_valid"])
+        async with self.pool.acquire() as conn:
+            cursor = await conn.fetchrow(
+                """SELECT checkpoint_invalidated,safe_prefix_valid,mirror_state_count,
+                          epoch_status,epoch_consumer_authorized
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            epoch = await conn.fetchrow(
+                """SELECT status,consumer_authorized,invalidation_reason
+                   FROM collector_runtime_trade_event_epochs WHERE epoch_id=$1""",
+                bootstrapped["epoch_id"],
+            )
+            journal_count = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            snapshot_count = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state
+                   WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertTrue(cursor["checkpoint_invalidated"])
+        self.assertFalse(cursor["safe_prefix_valid"])
+        self.assertEqual(cursor["mirror_state_count"], 0)
+        self.assertEqual(cursor["epoch_status"], "invalidated")
+        self.assertFalse(cursor["epoch_consumer_authorized"])
+        self.assertEqual(epoch["status"], "invalidated")
+        self.assertFalse(epoch["consumer_authorized"])
+        self.assertEqual(epoch["invalidation_reason"], "fork_rollback")
+        self.assertEqual(journal_count, 1)
+        self.assertEqual(snapshot_count, 0)
+
     async def test_trade_event_mirror_invalidation_rejects_unknown_reason(self):
         path = "/internal/v1/runtime/trade-events/mirror-state/invalidate"
         payload = json.dumps({
