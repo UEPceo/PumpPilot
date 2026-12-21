@@ -1,6 +1,9 @@
 import unittest
 
-from collector.global_slot_coverage_store import _decode_pair, _validate_range
+from collector.global_slot_coverage_store import (
+    _decode_pair, _normalized_trade_event, _raw_transaction_matches,
+    _valid_trade_event_payload, _validate_range,
+)
 
 
 class GlobalSlotCoverageStoreValidationTests(unittest.TestCase):
@@ -60,6 +63,34 @@ class GlobalSlotCoverageStoreValidationTests(unittest.TestCase):
         scan = self.valid_range()
         scan["skipped_ranges"] = []
         self.assertIsNone(_validate_range(scan))
+
+    def test_retained_transaction_must_match_signature_and_slot(self):
+        raw = {
+            "slot": 100,
+            "transaction": {"signatures": ["sig-1"], "message": {}},
+            "meta": {"innerInstructions": []},
+        }
+        self.assertTrue(_raw_transaction_matches(raw, "sig-1", 100))
+        self.assertFalse(_raw_transaction_matches(raw, "sig-2", 100))
+        self.assertFalse(_raw_transaction_matches(raw, "sig-1", 101))
+        self.assertFalse(_raw_transaction_matches({"_pruned": True}, "sig-1", 100))
+
+    def test_normalized_trade_event_matches_journal_contract(self):
+        decoded = {
+            "event_index": 0, "mint": "mint", "user": "wallet",
+            "fee_recipient": "recipient", "is_buy": True,
+            "sol_amount": 10, "token_amount": 20,
+            "virtual_sol_reserves": 30, "virtual_token_reserves": 40,
+            "real_sol_reserves": 50, "real_token_reserves": 60,
+            "fee_basis_points": 100, "fee": 1, "creator": "creator",
+            "creator_fee_basis_points": 20, "creator_fee": 2,
+            "block0_fee": None, "quote_mint": None, "ix_name": None,
+            "timestamp": 123,
+        }
+        payload = _normalized_trade_event(decoded, "sig-1", 100, 4)
+        self.assertTrue(_valid_trade_event_payload(payload, "sig-1", 100, 4))
+        payload["transaction_index"] = 5
+        self.assertFalse(_valid_trade_event_payload(payload, "sig-1", 100, 4))
 
     def test_decode_quorum_requires_two_distinct_reviewed_operators(self):
         self.assertEqual(_decode_pair(("publicnode", "solana-public")),
