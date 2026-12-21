@@ -6548,7 +6548,11 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                 runtime_id, after_mint, limit,
             )
             cursor = await conn.fetchrow(
-                """SELECT last_slot,last_transaction_index,last_event_index,mirror_state_count
+                """SELECT last_slot,last_transaction_index,last_event_index,mirror_state_count,
+                          checkpoint_version,snapshot_generation,safe_prefix_slot,
+                          safe_prefix_transaction_index,safe_prefix_event_index,
+                          safe_prefix_valid,checkpoint_invalidated,invalidation_reason,
+                          provider_quorum_state,slot_coverage_state,checkpoint_updated_at
                    FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
                 runtime_id,
             )
@@ -6566,6 +6570,72 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
             "transaction_index": cursor["last_transaction_index"],
             "event_index": cursor["last_event_index"],
         },
+        "checkpoint": {
+            "version": 1 if cursor is None else int(cursor["checkpoint_version"]),
+            "snapshot_generation": 0 if cursor is None else int(cursor["snapshot_generation"]),
+            "safe_prefix": None if cursor is None else {
+                "slot": int(cursor["safe_prefix_slot"]),
+                "transaction_index": int(cursor["safe_prefix_transaction_index"]),
+                "event_index": int(cursor["safe_prefix_event_index"]),
+            },
+            "safe_prefix_valid": False if cursor is None else bool(cursor["safe_prefix_valid"]),
+            "invalidated": True if cursor is None else bool(cursor["checkpoint_invalidated"]),
+            "invalidation_reason": "checkpoint_missing" if cursor is None else cursor["invalidation_reason"],
+            "provider_quorum_state": {} if cursor is None else cursor["provider_quorum_state"],
+            "slot_coverage_state": {} if cursor is None else cursor["slot_coverage_state"],
+            "updated_at": None if cursor is None else cursor["checkpoint_updated_at"].isoformat(),
+        },
+    })
+
+
+async def internal_trade_event_mirror_state_invalidate(request: web.Request) -> web.Response:
+    """Fail closed on rollback, provider disagreement, late hydration or coverage revision."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id")
+        rollback_slot = payload.get("rollback_slot")
+        reason = payload.get("reason")
+        allowed = {"fork_rollback", "provider_disagreement", "late_hydration",
+                   "slot_coverage_revision", "operator_invalidation"}
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or isinstance(rollback_slot, bool) or not isinstance(rollback_slot, int)
+                or rollback_slot < 0 or reason not in allowed):
+            raise ValueError
+    except (TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_mirror_invalidation")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            cursor = await conn.fetchrow(
+                """SELECT runtime_id FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
+            )
+            if cursor is None:
+                raise web.HTTPNotFound(text="trade_event_mirror_checkpoint_missing")
+            deleted = await conn.fetchval(
+                """WITH removed AS (
+                     DELETE FROM collector_runtime_trade_event_mirror_state
+                     WHERE runtime_id=$1 AND slot >= $2 RETURNING 1
+                   ) SELECT count(*) FROM removed""",
+                runtime_id, rollback_slot,
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET checkpoint_invalidated=TRUE,safe_prefix_valid=FALSE,
+                       invalidation_reason=$2,
+                       mirror_state_count=mirror_state_count-$3,
+                       checkpoint_updated_at=now()
+                   WHERE runtime_id=$1""",
+                runtime_id, reason, int(deleted or 0),
+            )
+    return web.json_response({
+        "status": "invalidated", "runtime_id": runtime_id,
+        "reason": reason, "rollback_slot": rollback_slot,
+        "removed_snapshot_mints": int(deleted or 0),
+        "safe_prefix_valid": False, "execution_authorized": False,
     })
 
 
@@ -7400,6 +7470,7 @@ def create_app(
     app.router.add_post("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_ingest)
     app.router.add_get("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_read)
     app.router.add_post("/internal/v1/runtime/trade-events/mirror-state/read", internal_trade_event_mirror_state_read)
+    app.router.add_post("/internal/v1/runtime/trade-events/mirror-state/invalidate", internal_trade_event_mirror_state_invalidate)
     app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
     app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
