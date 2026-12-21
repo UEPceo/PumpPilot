@@ -128,9 +128,10 @@ def _validated_net_quote(record: dict) -> dict | None:
     presence plus ``fee_schedule_complete`` is the transfer-fee proof.
     Chain costs must additionally be complete: signature + dual-RPC
     priority + explicit Jito policy-zero on both legs, with priority
-    provenance present and no priority error. Rent deposits must be
-    known (cash requirement); they are recoverable and therefore not
-    part of the round-trip cost, matching the PumpSwap assessment.
+    provenance present and no priority error. The wallet-agnostic quote
+    must carry a verified dual-RPC upper-bound ATA rent reserve for a
+    missing ATA. Actual deposits and refunds remain unknown and are not
+    treated as realized costs.
     """
     net = _json_object(record.get("net_quote_payload"))
     if net is None:
@@ -183,15 +184,57 @@ def _validated_net_quote(record: dict) -> dict | None:
         return None
     if not isinstance(chain.get("priority_fee_provenance"), dict):
         return None
-    for key in (
+    execution_keys = (
         "buy_network_fee_lamports", "sell_network_fee_lamports",
         "buy_priority_fee_lamports", "sell_priority_fee_lamports",
         "buy_jito_tip_lamports", "sell_jito_tip_lamports",
-        "buy_ata_rent_deposit_lamports", "sell_ata_rent_deposit_lamports",
-    ):
+    )
+    execution_values = []
+    for key in execution_keys:
         value = _whole(chain.get(key))
         if value is None or value < 0:
             return None
+        execution_values.append(value)
+
+    if chain.get("rent_reserve_complete") is not True:
+        return None
+    rent_keys = ("buy_ata_rent_reserve_lamports", "sell_ata_rent_reserve_lamports")
+    rent_values = [_whole(chain.get(key)) for key in rent_keys]
+    if any(value is None or value < 0 for value in rent_values):
+        return None
+    if rent_values[0] <= 0 or rent_values[1] != 0:
+        return None
+    provenance = chain.get("rent_reserve_provenance")
+    if not isinstance(provenance, dict) or (
+        provenance.get("status") != "verified_dual_rpc"
+        or provenance.get("provider_values_match") is not True
+        or provenance.get("ata_existence") != "unknown_assume_missing"
+        or provenance.get("reserve_semantics") != "maximum_required_if_ata_missing"
+        or provenance.get("rent_method") != "getMinimumBalanceForRentExemption"
+        or provenance.get("commitment") != "confirmed"
+        or not isinstance(provenance.get("account_data_len"), int)
+        or isinstance(provenance.get("account_data_len"), bool)
+        or provenance.get("account_data_len") <= 0
+        or not isinstance(provenance.get("provider_a_host"), str)
+        or not isinstance(provenance.get("provider_b_host"), str)
+        or not provenance.get("provider_a_host")
+        or not provenance.get("provider_b_host")
+        or provenance.get("provider_a_host") == provenance.get("provider_b_host")
+        or not isinstance(provenance.get("account_extensions"), list)
+    ):
+        return None
+    if (chain.get("buy_ata_rent_deposit_lamports") is not None
+            or chain.get("sell_ata_rent_deposit_lamports") is not None
+            or chain.get("rent_recoverable_if_closed_lamports") is not None
+            or chain.get("rent_recovered_actual_lamports") is not None
+            or chain.get("rent_actual_deposit_known") is not False):
+        return None
+    reserve_total = _whole(chain.get("rent_reserve_total_lamports"))
+    if reserve_total != sum(rent_values):
+        return None
+    cash_required = _whole(chain.get("cash_required_total_lamports"))
+    if cash_required != quote_input + sum(execution_values) + reserve_total:
+        return None
     return net
 
 
