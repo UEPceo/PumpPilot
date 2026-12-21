@@ -258,6 +258,25 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["checkpoint"]["invalidation_reason"],
                          "legacy_checkpoint_requires_verification")
 
+    async def test_trade_event_mirror_invalidation_rejects_unknown_reason(self):
+        path = "/internal/v1/runtime/trade-events/mirror-state/invalidate"
+        payload = json.dumps({
+            "runtime_id": "integration-runtime-invalid-reason",
+            "rollback_slot": 10, "reason": "unrecognized_reason",
+        }, separators=(",", ":")).encode()
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", path, payload,
+        )
+        response = await self.client.post(path, data=payload, headers={
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        })
+        self.assertEqual(response.status, 400)
+
     async def test_confirmed_trade_event_feed_requires_exact_dual_provider_agreement(self):
         now = datetime.now(timezone.utc)
         providers = ("trade-feed-provider-a", "trade-feed-provider-b")
