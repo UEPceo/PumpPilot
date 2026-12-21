@@ -2925,9 +2925,14 @@ def enqueue_persisted_notification(
     signature = str(notification[2])
     if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
         return True
-    # Capture the actual enqueue instant separately from stream receipt:
-    # queue wait must not include raw persistence or feed-hub dispatch time.
-    queued_notification = (*notification, time.monotonic())
+    # Preserve the fixed tuple slots: index 5 is Yellowstone stream receipt
+    # (or None for WSS), and index 6 is the actual decode-queue enqueue time.
+    if len(notification) == 5:
+        queued_notification = (*notification, None, time.monotonic())
+    elif len(notification) == 6:
+        queued_notification = (*notification, time.monotonic())
+    else:
+        raise ValueError("decode_notification_shape_invalid")
     try:
         decode_queue.put_nowait(queued_notification)
         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
