@@ -526,8 +526,8 @@ impl AdaptiveNetEdgeRuntime {
             },
         ];
 
-        let indicator_state = match analyze_indicators(&input.candles) {
-            None => GateState::Unknown,
+        let (indicator_state, indicator_reason) = match analyze_indicators(&input.candles) {
+            None => (GateState::Unknown, "indicator_history_missing_or_invalid"),
             Some(indicators) => {
                 let indicator_key = SetupKey {
                     regime: indicators.regime as u8,
@@ -536,23 +536,14 @@ impl AdaptiveNetEdgeRuntime {
                 let assessment = self.indicator_learner.assess(
                     indicator_key, &indicators.values,
                 );
-                if assessment.allow_validated {
+                let state = if assessment.allow_validated {
                     GateState::Pass
                 } else if assessment.research_only {
                     GateState::Unknown
                 } else {
                     GateState::Fail
-                }
-            }
-        };
-        let indicator_reason = match analyze_indicators(&input.candles) {
-            None => "indicator_history_missing_or_invalid",
-            Some(indicators) => {
-                let indicator_key = SetupKey {
-                    regime: indicators.regime as u8,
-                    setup: key.setup,
                 };
-                self.indicator_learner.assess(indicator_key, &indicators.values).reason
+                (state, assessment.reason)
             }
         };
         diagnostics.push(EntryGateDiagnostic {
