@@ -365,6 +365,25 @@ impl PaperLedgerClient {
         )
     }
 
+    /// Permanently invalidate a durable mirror checkpoint after fork/provider evidence changes.
+    pub fn invalidate_trade_event_mirror_checkpoint(
+        &self, runtime_id: &str, rollback_slot: u64, reason: &str,
+    ) -> Result<String, PaperLedgerClientError> {
+        if runtime_id.is_empty() || runtime_id.len() > 96
+            || !runtime_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            || !matches!(reason, "fork_rollback" | "provider_disagreement"
+                | "late_hydration" | "slot_coverage_revision" | "operator_invalidation") {
+            return Err(PaperLedgerClientError("invalid TradeEvent checkpoint invalidation".into()));
+        }
+        let body = format!(
+            "{{\"runtime_id\":\"{}\",\"rollback_slot\":{},\"reason\":\"{}\"}}",
+            runtime_id, rollback_slot, reason,
+        );
+        self.send(
+            "POST", "/internal/v1/runtime/trade-events/mirror-state/invalidate", body.as_bytes(),
+        )
+    }
+
     pub fn account_snapshot(&self, account_id: &str) -> Result<String, PaperLedgerClientError> {
         if account_id.is_empty() || account_id.len() > 64 {
             return Err(PaperLedgerClientError("invalid paper account id".into()));
