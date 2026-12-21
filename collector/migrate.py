@@ -141,6 +141,12 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_raw_notifications", "yellowstone_decode_persist_us"),
     ("collector_raw_notifications", "yellowstone_decode_started_at"),
     ("collector_raw_notifications", "yellowstone_decode_completed_at"),
+    # Global finalized slot evidence persistence (migration 140).
+    ("collector_global_finalized_slot_scans", "range_digest"),
+    ("collector_global_finalized_slot_scans", "produced_slots"),
+    ("collector_global_finalized_slot_evidence", "evidence_digest"),
+    ("collector_global_finalized_slot_evidence", "terminal_outcomes"),
+    ("collector_global_finalized_slot_skips", "after_blockhash"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"
