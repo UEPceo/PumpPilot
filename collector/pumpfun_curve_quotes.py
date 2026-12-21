@@ -1052,6 +1052,7 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                 if fee_evidence is None:
                     if rent_task is not None:
                         rent_task.cancel()
+                        await asyncio.gather(rent_task, return_exceptions=True)
                         rent_task = None
                     priority_error = (
                         "priority_fee_skipped_fee_evidence_unavailable"
