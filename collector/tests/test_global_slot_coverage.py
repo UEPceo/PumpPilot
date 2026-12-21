@@ -79,6 +79,16 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         self.assertEqual(result["pump_transaction_count"], 1)
         self.assertEqual(result["pump_transactions"][0]["signature"], "sig-v0")
 
+    def test_duplicate_block_signatures_fail_closed(self):
+        value = block(transactions=[
+            tx("duplicate-signature", [PROGRAM]),
+            tx("duplicate-signature", ["wallet"]),
+        ])
+        self.assertIsNone(build_finalized_provider_witness(
+            101, "publicnode", "https://rpc.publicnode.example",
+            110, value, {PROGRAM},
+        ))
+
     def test_provider_signature_order_disagreement_fails_closed(self):
         left = block(transactions=[
             tx("sig-pump", [PROGRAM]), tx("sig-other", ["wallet"]),
