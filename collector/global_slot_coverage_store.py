@@ -281,7 +281,7 @@ async def persist_terminal_decode_outcomes(
     async with pool.acquire() as conn:
         async with conn.transaction(isolation="repeatable_read"):
             evidence_row = await conn.fetchrow(
-                """SELECT slot,blockhash,pump_transactions,status
+                """SELECT slot,blockhash,pump_transactions,status,decode_provider_ids,terminal_outcomes
                    FROM collector_global_finalized_slot_evidence
                    WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
                 slot, blockhash,
@@ -348,6 +348,33 @@ async def persist_terminal_decode_outcomes(
             result = attach_terminal_decode_outcomes(
                 reconciled, outcomes, decode_provider_ids=providers,
             )
+            previous_outcomes = _json_value(evidence_row.get("terminal_outcomes", {}))
+            previous_providers = tuple(evidence_row.get("decode_provider_ids") or ())
+            revised_terminal_proof = (
+                evidence_row["status"] == "complete"
+                and (previous_providers != providers
+                     or _canonical(previous_outcomes or {})
+                        != _canonical(result.get("terminal_outcomes", {})))
+            )
+            if revised_terminal_proof:
+                await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
+                           invalidation_reason='late_hydration_or_decode_revision',
+                           checkpoint_updated_at=now()
+                       WHERE safe_prefix_slot >= $1""",
+                    slot,
+                )
+            next_status = (
+                "terminal_decode_gap" if revised_terminal_proof
+                else "complete" if result.get("complete")
+                else "terminal_decode_gap"
+            )
+            next_reason = (
+                "terminal_outcome_revision_requires_reverification" if revised_terminal_proof
+                else None if result.get("complete")
+                else "terminal_decode_outcomes_missing_or_nonterminal"
+            )
             await conn.execute(
                 """UPDATE collector_global_finalized_slot_evidence
                    SET decode_provider_ids=$3::text[],
@@ -357,9 +384,13 @@ async def persist_terminal_decode_outcomes(
                        updated_at=now()
                    WHERE slot=$1 AND blockhash=$2""",
                 slot, blockhash, list(providers), _canonical(result.get("terminal_outcomes", {})),
-                "complete" if result.get("complete") else "terminal_decode_gap",
-                None if result.get("complete") else "terminal_decode_outcomes_missing_or_nonterminal",
+                next_status, next_reason,
             )
+            if revised_terminal_proof:
+                return {"status": "terminal_outcome_revision_requires_reverification",
+                        "complete": False, "checkpoint_invalidated": True}
+            result["status"] = next_status
+            result["complete"] = next_status == "complete"
             return result
 
 
