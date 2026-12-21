@@ -257,87 +257,88 @@ async def persist_terminal_decode_outcomes(
             or not isinstance(blockhash, str) or not blockhash or providers is None):
         return {"status": "invalid_decode_request", "complete": False}
     async with pool.acquire() as conn:
-        evidence_row = await conn.fetchrow(
-            """SELECT slot,blockhash,pump_transactions,status
-               FROM collector_global_finalized_slot_evidence
-               WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
-            slot, blockhash,
-        )
-        if evidence_row is None:
-            return {"status": "slot_evidence_missing", "complete": False}
-        if evidence_row["status"] in {
-            "provider_disagreement", "evidence_conflict", "invalidated",
-        }:
-            return {"status": evidence_row["status"], "complete": False}
-        transactions = _json_value(evidence_row["pump_transactions"])
-        if not isinstance(transactions, list):
-            return {"status": "stored_pump_transaction_set_invalid", "complete": False}
-        signatures = [item.get("signature") for item in transactions
-                      if isinstance(item, dict)]
-        programs = sorted({
-            program for item in transactions
-            for program in (item.get("program_ids") or [])
-            if isinstance(program, str) and program
-        })
-        if len(signatures) != len(transactions) or len(signatures) != len(set(signatures)):
-            return {"status": "stored_pump_transaction_set_invalid", "complete": False}
-        rows = []
-        if signatures and programs:
-            rows = await conn.fetch(
-                """SELECT provider_id,signature,program_id,decode_status
-                   FROM collector_raw_notifications
-                   WHERE signature=ANY($1::text[])
-                     AND provider_id=ANY($2::text[])
-                     AND program_id=ANY($3::text[])""",
-                signatures, list(providers), programs,
+        async with conn.transaction(isolation="repeatable_read"):
+            evidence_row = await conn.fetchrow(
+                """SELECT slot,blockhash,pump_transactions,status
+                   FROM collector_global_finalized_slot_evidence
+                   WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
+                slot, blockhash,
             )
-        by_key = {
-            (row["signature"], row["provider_id"], row["program_id"]): row["decode_status"]
-            for row in rows
-        }
-        outcomes: dict[str, dict[str, str]] = {}
-        for item in transactions:
-            signature = item["signature"]
-            expected_programs = item.get("program_ids")
-            if not isinstance(expected_programs, list) or not expected_programs:
-                return {"status": "stored_pump_program_set_invalid", "complete": False}
-            outcomes[signature] = {}
-            for provider_id in providers:
-                statuses = [
-                    by_key.get((signature, provider_id, program_id))
-                    for program_id in expected_programs
-                ]
-                if any(status not in TERMINAL_DECODE_STATUSES for status in statuses):
-                    outcomes[signature][provider_id] = "pending"
-                elif "decoded" in statuses:
-                    outcomes[signature][provider_id] = "decoded"
-                elif all(status == "failed_transaction" for status in statuses):
-                    outcomes[signature][provider_id] = "failed_transaction"
-                else:
-                    outcomes[signature][provider_id] = "no_matching_instruction"
-        reconciled = {
-            "status": "enumerated",
-            "complete": False,
-            "slot": slot,
-            "provider_ids": sorted(providers),
-            "pump_transactions": transactions,
-        }
-        result = attach_terminal_decode_outcomes(
-            reconciled, outcomes, decode_provider_ids=providers,
-        )
-        await conn.execute(
-            """UPDATE collector_global_finalized_slot_evidence
-               SET decode_provider_ids=$3::text[],
-                   terminal_outcomes=$4::jsonb,
-                   status=$5,
-                   gap_reason=$6,
-                   updated_at=now()
-               WHERE slot=$1 AND blockhash=$2""",
-            slot, blockhash, list(providers), _canonical(result.get("terminal_outcomes", {})),
-            "complete" if result.get("complete") else "terminal_decode_gap",
-            None if result.get("complete") else "terminal_decode_outcomes_missing_or_nonterminal",
-        )
-        return result
+            if evidence_row is None:
+                return {"status": "slot_evidence_missing", "complete": False}
+            if evidence_row["status"] in {
+                "provider_disagreement", "evidence_conflict", "invalidated",
+            }:
+                return {"status": evidence_row["status"], "complete": False}
+            transactions = _json_value(evidence_row["pump_transactions"])
+            if not isinstance(transactions, list):
+                return {"status": "stored_pump_transaction_set_invalid", "complete": False}
+            signatures = [item.get("signature") for item in transactions
+                          if isinstance(item, dict)]
+            programs = sorted({
+                program for item in transactions
+                for program in (item.get("program_ids") or [])
+                if isinstance(program, str) and program
+            })
+            if len(signatures) != len(transactions) or len(signatures) != len(set(signatures)):
+                return {"status": "stored_pump_transaction_set_invalid", "complete": False}
+            rows = []
+            if signatures and programs:
+                rows = await conn.fetch(
+                    """SELECT provider_id,signature,program_id,decode_status
+                       FROM collector_raw_notifications
+                       WHERE signature=ANY($1::text[])
+                         AND provider_id=ANY($2::text[])
+                         AND program_id=ANY($3::text[])""",
+                    signatures, list(providers), programs,
+                )
+            by_key = {
+                (row["signature"], row["provider_id"], row["program_id"]): row["decode_status"]
+                for row in rows
+            }
+            outcomes: dict[str, dict[str, str]] = {}
+            for item in transactions:
+                signature = item["signature"]
+                expected_programs = item.get("program_ids")
+                if not isinstance(expected_programs, list) or not expected_programs:
+                    return {"status": "stored_pump_program_set_invalid", "complete": False}
+                outcomes[signature] = {}
+                for provider_id in providers:
+                    statuses = [
+                        by_key.get((signature, provider_id, program_id))
+                        for program_id in expected_programs
+                    ]
+                    if any(status not in TERMINAL_DECODE_STATUSES for status in statuses):
+                        outcomes[signature][provider_id] = "pending"
+                    elif "decoded" in statuses:
+                        outcomes[signature][provider_id] = "decoded"
+                    elif all(status == "failed_transaction" for status in statuses):
+                        outcomes[signature][provider_id] = "failed_transaction"
+                    else:
+                        outcomes[signature][provider_id] = "no_matching_instruction"
+            reconciled = {
+                "status": "enumerated",
+                "complete": False,
+                "slot": slot,
+                "provider_ids": sorted(providers),
+                "pump_transactions": transactions,
+            }
+            result = attach_terminal_decode_outcomes(
+                reconciled, outcomes, decode_provider_ids=providers,
+            )
+            await conn.execute(
+                """UPDATE collector_global_finalized_slot_evidence
+                   SET decode_provider_ids=$3::text[],
+                       terminal_outcomes=$4::jsonb,
+                       status=$5,
+                       gap_reason=$6,
+                       updated_at=now()
+                   WHERE slot=$1 AND blockhash=$2""",
+                slot, blockhash, list(providers), _canonical(result.get("terminal_outcomes", {})),
+                "complete" if result.get("complete") else "terminal_decode_gap",
+                None if result.get("complete") else "terminal_decode_outcomes_missing_or_nonterminal",
+            )
+            return result
 
 
 def _event_payload(row: Any) -> dict:
