@@ -57,8 +57,3 @@ CREATE TABLE IF NOT EXISTS collector_global_finalized_slot_skips (
   CHECK (end_slot=after_slot-1)
 );
 
--- Supports bounded latest-per-mint snapshot verification against the append-only
--- journal. This is additive and is not used by normal ingestion paths.
-CREATE INDEX IF NOT EXISTS collector_runtime_trade_event_journal_mint_latest_idx
-  ON collector_runtime_trade_event_journal
-    (runtime_id,(event_payload->>'mint'),slot DESC,transaction_index DESC,event_index DESC);
