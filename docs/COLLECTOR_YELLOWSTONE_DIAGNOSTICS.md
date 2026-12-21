@@ -113,7 +113,9 @@ La migración 138 añade spans por raw notification:
 - `yellowstone_queue_dispatch_us`, `yellowstone_queue_wait_us` y
   `yellowstone_decode_semaphore_wait_us`: spans locales por raw row.
 - `yellowstone_hydration_us` y `yellowstone_decode_persist_us`: hydration RPC y
-  decode/persist posteriores, medidos con reloj monotónico del Collector.
+  decode más persistencia de eventos, medidos con reloj monotónico del Collector. La duración
+  excluye la actualización final del estado raw; `yellowstone_decode_completed_at` marca ese
+  límite final en el reloj UTC de PostgreSQL.
 - `yellowstone_decode_started_at` y `yellowstone_decode_completed_at`: timestamps UTC
   del reloj PostgreSQL para situar el intento, no para restarlos de un reloj monotónico.
 
