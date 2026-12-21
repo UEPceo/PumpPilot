@@ -1210,4 +1210,4 @@ def test_launch_slot_coverage_without_created_slot_is_unavailable() -> None:
     assert coverage["status"] == "unavailable_no_created_slot"
     assert coverage["created_slot"] is None
     assert coverage["slots"] == []
-    assert coverage["missing_count"] == 3
+    assert coverage["missing_count"] is None
