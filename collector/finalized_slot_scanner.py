@@ -54,8 +54,8 @@ def _provider_is_valid(provider: Any) -> bool:
         and (provider.bearer_token is None
              or (isinstance(provider.bearer_token, str)
                  and bool(provider.bearer_token)
-                 and "\\r" not in provider.bearer_token
-                 and "\\n" not in provider.bearer_token))
+                 and "\r" not in provider.bearer_token
+                 and "\n" not in provider.bearer_token))
     )
 
 
