@@ -493,7 +493,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_research_epoch_bootstrap_rejects_anchor_not_newer_than_journal(self):
         runtime_id = "integration-runtime-research-epoch-old-anchor"
         anchor_slot = 930000100
-        providers = tuple(sorted(configured_provider_ids()))
+        providers = ("publicnode", "solana-public")
         operators = sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
         anchor = {
             "status": "enumerated", "slot": anchor_slot,
