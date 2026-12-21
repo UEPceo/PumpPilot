@@ -655,6 +655,17 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                      invalidation_reason='integration_trusted_anchor',mirror_state_count=0""",
                 runtime_id, anchor_slot,
             )
+            await conn.execute(
+                """INSERT INTO collector_global_finalized_slot_evidence
+                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                    signature_digest,pump_transactions,block_provider_ids,evidence_digest,status)
+                   VALUES($1,$2,$3,$4,0,$5,'[]'::jsonb,$6::text[],$7,'complete')
+                   ON CONFLICT(slot,blockhash) DO UPDATE SET
+                     evidence_digest=EXCLUDED.evidence_digest,status='complete'""",
+                anchor_slot, "global-slot-hash-" + str(anchor_slot),
+                "global-slot-hash-anchor-prev", anchor_slot - 1,
+                "b" * 64, list(providers), "c" * 64,
+            )
         block = {
             "status": "enumerated", "complete": False, "slot": end_slot,
             "blockhash": "global-slot-hash-" + str(end_slot),
