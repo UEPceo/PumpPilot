@@ -2672,7 +2672,7 @@ fn process_candidate_preselection(
                     route_binding.quote_input_raw, &pumpswap_assessment_json,
                 ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
                 pumpswap_intent_queued = true;
-                decision_funnel.record_stage(FunnelStage::EntryAuthorized);
+                decision_funnel.record_stage(FunnelStage::LocalnetIntentQueued);
                 eprintln!("paper_runtime_localnet_intent_queued venue=pumpswap mint={} pool={} observation_id={}",
                     &mint[..mint.len().min(10)], route_binding.pool, observation_id);
             }
@@ -2687,7 +2687,7 @@ fn process_candidate_preselection(
                         account_id, mint, &observation_id, &source_envelope,
                         "pump", &curve, slot, observed_at_ms, quote_input, &assessment_json,
                     ).map_err(|error| format!("pump_curve_localnet_intent_persist:{error}"))?;
-                    decision_funnel.record_stage(FunnelStage::EntryAuthorized);
+                    decision_funnel.record_stage(FunnelStage::LocalnetIntentQueued);
                     eprintln!("paper_runtime_localnet_intent_queued venue=pump mint={} curve={} observation_id={}",
                         &mint[..mint.len().min(10)], curve, observation_id);
                 }
@@ -2768,15 +2768,14 @@ fn process_candidate_preselection(
         cycle_funnel.snapshot_json(), hot_funnel.snapshot_json(),
     );
     eprintln!(
-        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"hot_prefetch_ms\":{},\"nonhot_prefetch_ms\":{},\"watch_prepersist_ms\":{},\"hot_processing_ms\":{},\"deferred_persist_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"intents_queued\":{},\"entry_authorized\":{}}}",
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"hot_prefetch_ms\":{},\"nonhot_prefetch_ms\":{},\"watch_prepersist_ms\":{},\"hot_processing_ms\":{},\"deferred_persist_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"localnet_intents_queued\":{},\"live_execution_authorized\":false}}",
         candidate_mints.len(), persisted, queue_fetch_ms,
         hot_prefetch_ms + nonhot_prefetch_ms,
         hot_prefetch_ms, nonhot_prefetch_ms, watch_prepersist_ms,
         hot_processing_ms, deferred_persist_ms,
         candidate_processing_started.elapsed().as_millis(), intake_started.elapsed().as_millis(),
         strategy_input_concurrency,
-        cycle_funnel.stage_count(FunnelStage::EntryAuthorized),
-        cycle_funnel.stage_count(FunnelStage::EntryAuthorized) > 0,
+        cycle_funnel.stage_count(FunnelStage::LocalnetIntentQueued),
     );
     Ok((persisted, first_error))
 }
