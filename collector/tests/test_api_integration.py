@@ -696,9 +696,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.pool, end_slot, block["blockhash"], providers,
             )
         self.assertTrue(terminal["complete"])
-        advanced = await verify_and_advance_runtime_checkpoint(
-            self.pool, runtime_id, persisted["scan_id"],
-        )
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            advanced = await verify_and_advance_runtime_checkpoint(
+                self.pool, runtime_id, persisted["scan_id"],
+            )
         self.assertEqual(advanced["status"], "safe_prefix_advanced")
         self.assertTrue(advanced["promoted"])
         async with self.pool.acquire() as conn:
