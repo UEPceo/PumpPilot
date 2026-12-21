@@ -120,6 +120,7 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_raw_notifications", "yellowstone_queue_dispatch_us"),
     ("collector_raw_notifications", "yellowstone_queue_wait_us"),
     ("collector_raw_notifications", "yellowstone_decode_semaphore_wait_us"),
+    ("collector_raw_notifications", "yellowstone_pre_hydration_setup_us"),
     ("collector_raw_notifications", "yellowstone_hydration_us"),
     ("collector_raw_notifications", "yellowstone_decode_persist_us"),
     ("collector_raw_notifications", "yellowstone_decode_started_at"),
