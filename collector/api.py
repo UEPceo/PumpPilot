@@ -6612,11 +6612,28 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                     runtime_id, after_mint, limit, PUMP_PROGRAM_ID,
                     int(cursor["epoch_anchor_slot"]), providers[0], providers[1],
                 )
+                eligibility_count = """EXISTS (
+                    SELECT 1
+                    FROM token_launches l
+                    JOIN collector_decoded_events d
+                      ON d.mint=l.mint AND d.slot=l.created_slot
+                     AND d.relation='created' AND d.program_id=$3
+                    JOIN collector_global_finalized_slot_evidence e
+                      ON e.slot=l.created_slot AND e.status='complete'
+                    WHERE l.mint=s.mint AND l.created_slot>$2
+                      AND l.completeness='complete' AND l.program_id=$3
+                      AND EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                        WHERE tx->>'signature'=d.signature
+                      )
+                      AND e.terminal_outcomes->d.signature->>$4='decoded'
+                      AND e.terminal_outcomes->d.signature->>$5='decoded'
+                )"""
                 state_count = await conn.fetchval(
                     f"""SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state s
-                        WHERE s.runtime_id=$1 AND {eligibility}""",
-                    runtime_id, after_mint, limit, PUMP_PROGRAM_ID,
-                    int(cursor["epoch_anchor_slot"]), providers[0], providers[1],
+                        WHERE s.runtime_id=$1 AND {eligibility_count}""",
+                    runtime_id, int(cursor["epoch_anchor_slot"]), PUMP_PROGRAM_ID,
+                    providers[0], providers[1],
                 )
             elif cursor is not None and cursor["epoch_status"] == "invalidated":
                 rows = []
