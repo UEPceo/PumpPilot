@@ -6574,13 +6574,6 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
         async with conn.transaction(isolation="repeatable_read"):
-            rows = await conn.fetch(
-                """SELECT mint,event_payload
-                   FROM collector_runtime_trade_event_mirror_state
-                   WHERE runtime_id=$1 AND mint>$2
-                   ORDER BY mint LIMIT $3""",
-                runtime_id, after_mint, limit,
-            )
             cursor = await conn.fetchrow(
                 """SELECT last_slot,last_transaction_index,last_event_index,mirror_state_count,
                           checkpoint_version,snapshot_generation,safe_prefix_slot,
@@ -6592,7 +6585,51 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                    FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
                 runtime_id,
             )
-            state_count = 0 if cursor is None else int(cursor["mirror_state_count"])
+            if cursor is not None and cursor["epoch_status"] == "active_research":
+                providers = configured_provider_ids()
+                eligibility = """EXISTS (
+                    SELECT 1
+                    FROM token_launches l
+                    JOIN collector_decoded_events d
+                      ON d.mint=l.mint AND d.slot=l.created_slot
+                     AND d.relation='created' AND d.program_id=$4
+                    JOIN collector_global_finalized_slot_evidence e
+                      ON e.slot=l.created_slot AND e.status='complete'
+                    WHERE l.mint=s.mint AND l.created_slot>$5
+                      AND l.completeness='complete' AND l.program_id=$4
+                      AND EXISTS (
+                        SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                        WHERE tx->>'signature'=d.signature
+                      )
+                      AND e.terminal_outcomes->d.signature->>$6='decoded'
+                      AND e.terminal_outcomes->d.signature->>$7='decoded'
+                )"""
+                rows = await conn.fetch(
+                    f"""SELECT s.mint,s.event_payload
+                        FROM collector_runtime_trade_event_mirror_state s
+                        WHERE s.runtime_id=$1 AND s.mint>$2 AND {eligibility}
+                        ORDER BY s.mint LIMIT $3""",
+                    runtime_id, after_mint, limit, PUMP_PROGRAM_ID,
+                    int(cursor["epoch_anchor_slot"]), providers[0], providers[1],
+                )
+                state_count = await conn.fetchval(
+                    f"""SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state s
+                        WHERE s.runtime_id=$1 AND {eligibility}""",
+                    runtime_id, after_mint, limit, PUMP_PROGRAM_ID,
+                    int(cursor["epoch_anchor_slot"]), providers[0], providers[1],
+                )
+            elif cursor is not None and cursor["epoch_status"] == "invalidated":
+                rows = []
+                state_count = 0
+            else:
+                rows = await conn.fetch(
+                    """SELECT mint,event_payload
+                       FROM collector_runtime_trade_event_mirror_state
+                       WHERE runtime_id=$1 AND mint>$2
+                       ORDER BY mint LIMIT $3""",
+                    runtime_id, after_mint, limit,
+                )
+                state_count = 0 if cursor is None else int(cursor["mirror_state_count"])
     events = [
         json.loads(row["event_payload"]) if isinstance(row["event_payload"], str)
         else row["event_payload"] for row in rows
