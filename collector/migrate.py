@@ -147,6 +147,8 @@ REQUIRED_SCHEMA_COLUMNS = (
     # Global finalized slot evidence persistence (migration 140).
     ("collector_global_finalized_slot_scans", "range_digest"),
     ("collector_global_finalized_slot_scans", "produced_slots"),
+    ("collector_global_finalized_slot_scans", "gap_reason"),
+    ("collector_global_finalized_slot_scans", "diagnostics"),
     ("collector_global_finalized_slot_evidence", "evidence_digest"),
     ("collector_global_finalized_slot_evidence", "terminal_outcomes"),
     ("collector_global_finalized_slot_evidence", "provider_event_sets"),
