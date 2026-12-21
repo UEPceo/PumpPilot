@@ -95,3 +95,35 @@ cuando falte un extremo o no se pueda validar el reloj.
 - No se infiere que un feed esté completo por tener heartbeat o slots crecientes.
 - La validación CI con mocks comprueba semántica y regresiones; sólo una observación sostenida
   en VPS con los proveedores reales permite establecer p50/p95/p99 de producción.
+
+
+## Traza correlacionada por firma hasta la decisión Rust
+
+El envelope interno de StrategyInput añade un `trace_id` de petición, duración total
+monotónica del proceso API, tiempos de sus secciones y un `event_trace` acotado a las
+12 transacciones dual-provider más recientes del mint dentro de cinco minutos. Cada
+elemento conserva signature, slot, event index, timestamps de observación/recepción y
+observaciones independientes de ambos proveedores. El conjunto lleva su propio
+`event_trace_digest`; no altera el digest de los componentes tipados ni ningún gate.
+
+La migración 138 añade spans por raw notification:
+- `yellowstone_raw_persist_batch_us` y `yellowstone_raw_persist_batch_size`: duración
+  del INSERT compartido y número de filas incluidas. Es una medida de lote, no un coste
+  exclusivo de una firma.
+- `yellowstone_queue_dispatch_us`, `yellowstone_queue_wait_us` y
+  `yellowstone_decode_semaphore_wait_us`: spans locales por raw row.
+- `yellowstone_hydration_us` y `yellowstone_decode_persist_us`: hydration RPC y
+  decode/persist posteriores, medidos con reloj monotónico del Collector.
+- `yellowstone_decode_started_at` y `yellowstone_decode_completed_at`: timestamps UTC
+  del reloj PostgreSQL para situar el intento, no para restarlos de un reloj monotónico.
+
+El runtime Rust conserva el mismo `trace_id` y persiste en la observación los tiempos
+individuales de fetch, decode, adaptación inicial, quote de decisión, evaluación,
+market-context, round-trip quote y risk budget. La persistencia final se mide y emite
+como span correlacionado en el log del runtime.
+
+**Modelo de reloj:** todos los intervalos `*_us` se calculan dentro del proceso que los
+produce. Los timestamps `*_at_ms` son UTC de su fuente. No se calcula una latencia
+Collector→Rust restando timestamps de hosts distintos. El `trace_id` une la petición
+API con la observación Rust; las signatures unen el envelope con los eventos on-chain.
+Si falta una muestra o una fuente, el campo queda null/UNKNOWN, nunca cero inventado.
