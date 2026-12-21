@@ -35,6 +35,7 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
         })
         self.assertEqual(result["queue_dispatch_latency"]["max_ms"], 0.2)
         self.assertEqual(result["latency_sample_count"], 2)
+        self.assertEqual(result["latency_sample_counts"]["queue_dispatch"], 2)
         metrics.interval_seconds = 1.0
         metrics.record_processed_lead(12.0)
         metrics.record_processed_lead(18.0)
@@ -92,6 +93,18 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
                 persisted_raw_rows=1, prefiltered_raw_rows=0, queue_accepted_raw_rows=1,
                 slot_offset=-1,
             )
+
+    def test_missing_dispatch_sample_is_not_reported_as_zero_latency(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
+        metrics.record(
+            protobuf_bytes=1, complete=True, program_match_confirmed=False,
+            persisted_raw_rows=1, prefiltered_raw_rows=1,
+            queue_accepted_raw_rows=0, queue_dispatch_ms=None,
+        )
+        result = metrics.snapshot_if_due(
+            queue_depth=0, queue_capacity=1, now=1.0)
+        self.assertEqual(result["queue_dispatch_latency"]["p50_ms"], 0.0)
+        self.assertEqual(result["latency_sample_counts"]["queue_dispatch"], 0)
 
     def test_rejects_invalid_counts_and_queue_state(self):
         metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
