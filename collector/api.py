@@ -6347,10 +6347,18 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                 runtime_id,
             )
             current = await conn.fetchrow(
-                """SELECT last_slot,last_transaction_index,last_event_index
+                """SELECT last_slot,last_transaction_index,last_event_index,
+                          epoch_anchor_slot,epoch_status,epoch_mint_scope_policy
                    FROM collector_runtime_trade_event_cursors
                    WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
             )
+            if current["epoch_status"] == "invalidated":
+                raise web.HTTPConflict(text="trade_event_research_epoch_invalidated")
+            if current["epoch_status"] == "active_research" and (
+                current["epoch_mint_scope_policy"] != "post_anchor_verified_launches"
+                or any(event["slot"] <= int(current["epoch_anchor_slot"]) for event in events)
+            ):
+                raise web.HTTPConflict(text="trade_event_outside_research_epoch_scope")
             current_key = (current["last_slot"], current["last_transaction_index"],
                            current["last_event_index"])
             if last <= current_key:
@@ -6396,32 +6404,57 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                       else stored["event_payload"])
                     if stored["signature"] != event["signature"] or stored_payload != event:
                         raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
-                    inserted = await conn.fetchval(
-                        """INSERT INTO collector_runtime_trade_event_mirror_state
-                           (runtime_id,mint,slot,transaction_index,event_index,event_payload)
-                           VALUES($1,$2,$3,$4,$5,$6::jsonb)
-                           ON CONFLICT(runtime_id,mint) DO NOTHING
-                           RETURNING 1""",
-                        runtime_id, event["mint"], event["slot"], event["transaction_index"],
-                        event["event_index"], event_payload,
-                    )
-                    if inserted:
-                        await conn.execute(
-                            """UPDATE collector_runtime_trade_event_cursors
-                               SET mirror_state_count=mirror_state_count+1
-                               WHERE runtime_id=$1""",
-                            runtime_id,
-                        )
-                    else:
-                        await conn.execute(
-                            """UPDATE collector_runtime_trade_event_mirror_state
-                               SET slot=$3,transaction_index=$4,event_index=$5,
-                                   event_payload=$6::jsonb,updated_at=now()
-                               WHERE runtime_id=$1 AND mint=$2
-                                 AND (slot,transaction_index,event_index)<($3,$4,$5)""",
+                    epoch_mint_eligible = True
+                    if current["epoch_status"] == "active_research":
+                        providers = configured_provider_ids()
+                        epoch_mint_eligible = bool(await conn.fetchval(
+                            """SELECT EXISTS(
+                                 SELECT 1
+                                 FROM token_launches l
+                                 JOIN collector_decoded_events d
+                                   ON d.mint=l.mint AND d.slot=l.created_slot
+                                  AND d.relation='created' AND d.program_id=$3
+                                 JOIN collector_global_finalized_slot_evidence e
+                                   ON e.slot=l.created_slot AND e.status='complete'
+                                 WHERE l.mint=$1 AND l.created_slot>$2
+                                   AND l.completeness='complete' AND l.program_id=$3
+                                   AND EXISTS (
+                                     SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                                     WHERE tx->>'signature'=d.signature
+                                   )
+                                   AND e.terminal_outcomes->d.signature->>$4='decoded'
+                                   AND e.terminal_outcomes->d.signature->>$5='decoded'
+                               )""",
+                            event["mint"], int(current["epoch_anchor_slot"]),
+                            PUMP_PROGRAM_ID, providers[0], providers[1],
+                        ))
+                    if epoch_mint_eligible:
+                        inserted = await conn.fetchval(
+                            """INSERT INTO collector_runtime_trade_event_mirror_state
+                               (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                               VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                               ON CONFLICT(runtime_id,mint) DO NOTHING
+                               RETURNING 1""",
                             runtime_id, event["mint"], event["slot"], event["transaction_index"],
                             event["event_index"], event_payload,
                         )
+                        if inserted:
+                            await conn.execute(
+                                """UPDATE collector_runtime_trade_event_cursors
+                                   SET mirror_state_count=mirror_state_count+1
+                                   WHERE runtime_id=$1""",
+                                runtime_id,
+                            )
+                        else:
+                            await conn.execute(
+                                """UPDATE collector_runtime_trade_event_mirror_state
+                                   SET slot=$3,transaction_index=$4,event_index=$5,
+                                       event_payload=$6::jsonb,updated_at=now()
+                                   WHERE runtime_id=$1 AND mint=$2
+                                     AND (slot,transaction_index,event_index)<($3,$4,$5)""",
+                                runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                                event["event_index"], event_payload,
+                            )
                 # Prune only when a newly-seen mint pushes the durable snapshot
                 # beyond 50k. The eviction index supplies the oldest excess keys.
                 state_count = await conn.fetchval(
