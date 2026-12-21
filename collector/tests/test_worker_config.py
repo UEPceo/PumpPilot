@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 from collector.worker import (
     is_slot_regression, provider_log_delivery_stale,
+    provider_slot_delivery_stale,
     load_providers, fetch_transaction, Provider,
     process_pending_retry_batch, drain_decode_queue, reprocess_pending,
     fetch_transactions_from_providers, decoded_event_fingerprint,
@@ -342,6 +343,17 @@ class ProviderConfigTests(unittest.TestCase):
         self.assertTrue(provider_log_delivery_stale(1000.0, 5000.0))
         # A fresh log resets the clock.
         self.assertFalse(provider_log_delivery_stale(1299.0, 1300.0))
+
+    def test_slot_delivery_stale_after_threshold(self):
+        # 2026-12-21: publicnode logs flowed while slotSubscribe went
+        # silent; the heartbeat froze 17+ minutes with connected=true
+        # and dual_feeds_healthy stayed false until a manual restart.
+        self.assertFalse(provider_slot_delivery_stale(1000.0, 1029.0))
+        self.assertFalse(provider_slot_delivery_stale(1000.0, 1030.0))
+        self.assertTrue(provider_slot_delivery_stale(1000.0, 1030.1))
+        self.assertTrue(provider_slot_delivery_stale(1000.0, 5000.0))
+        # A fresh slot notification resets the clock.
+        self.assertFalse(provider_slot_delivery_stale(1029.0, 1030.0))
 
     def test_rejects_insecure_transport(self):
         env = {
