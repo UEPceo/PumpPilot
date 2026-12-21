@@ -780,8 +780,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 """SELECT last_slot,last_transaction_index,last_event_index,
                           checkpoint_version,snapshot_generation,mirror_state_count,
                           safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
-                          active_epoch_id,epoch_anchor_slot,epoch_mint_scope_policy,
-                          epoch_consumer_authorized,epoch_status
+                          active_epoch_id,epoch_anchor_slot,epoch_anchor_blockhash,
+                          epoch_mint_scope_policy,epoch_consumer_authorized,epoch_status
                    FROM collector_runtime_trade_event_cursors
                    WHERE runtime_id=$1 FOR UPDATE""",
                 runtime_id,
