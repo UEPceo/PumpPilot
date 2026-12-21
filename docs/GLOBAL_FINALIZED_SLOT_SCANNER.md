@@ -20,7 +20,7 @@ Block-witness providers and terminal-decode providers are independent roles. The
 Migrations 140 and 141 add:
 
 - range records with anchor, exact produced-slot list, dual provider slot lists, digest and skipped intervals; unresolved ranges retain bounded gap reason and provider diagnostics instead of inferring empty slots;
-- per-slot immutable block identity, full signature digest, Pump transaction set, block/decode provider IDs, terminal outcomes and normalized dual-provider TradeEvent sets;
+- per-slot immutable block identity, full signature digest, Pump transaction set, block/decode provider IDs, canonical operator IDs, normalized endpoint hosts, per-provider finalized watermarks, terminal outcomes and normalized dual-provider TradeEvent sets;
 - an expression index built concurrently for bounded latest-per-mint snapshot verification against the append-only runtime journal.
 
 `persist_finalized_range` revalidates the range and parent chain before an idempotent transaction. `persist_unresolved_range` durably records bounded failures and provider disagreements. Replays with changed slot lists, changed evidence for the same block identity, or a different blockhash for an already observed slot mark evidence conflicted and invalidate affected runtime checkpoints. Transient timeouts remain unresolved without being misclassified as provider disagreement. Evidence is never silently overwritten.
