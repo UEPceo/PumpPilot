@@ -64,6 +64,21 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         self.assertEqual(result["pump_transaction_count"], 1)
         self.assertEqual(result["pump_transactions"][0]["transaction_index"], 0)
 
+    def test_versioned_pump_program_in_loaded_address_table_is_enumerated(self):
+        value = block(transactions=[
+            tx("sig-v0", ["wallet"]),
+        ])
+        message = value["transactions"][0]["transaction"]["message"]
+        message["addressTableLookups"] = [{"accountKey": "lookup-table"}]
+        value["transactions"][0]["meta"]["loadedAddresses"] = {
+            "writable": [PROGRAM],
+            "readonly": [],
+        }
+        result = reconcile_finalized_provider_witnesses(witnesses(value))
+        self.assertEqual(result["status"], "enumerated")
+        self.assertEqual(result["pump_transaction_count"], 1)
+        self.assertEqual(result["pump_transactions"][0]["signature"], "sig-v0")
+
     def test_provider_signature_order_disagreement_fails_closed(self):
         left = block(transactions=[
             tx("sig-pump", [PROGRAM]), tx("sig-other", ["wallet"]),
