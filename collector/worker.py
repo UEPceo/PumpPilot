@@ -855,7 +855,7 @@ class FeedPersistenceHub:
             item = row["item"]
             stats = per_item.setdefault(id(item), {
                 "persisted": 0, "prefiltered": 0, "accepted": 0,
-                "queue_dispatch_ms": 0.0})
+                "queue_dispatch_ms": None})
             raw_id = ids.get((row["provider"].provider_id,
                               row["signature"], row["program_id"]))
             if raw_id is None:
@@ -877,8 +877,9 @@ class FeedPersistenceHub:
             dispatch_started = time.monotonic()
             accepted = enqueue_persisted_notification(
                 item["decode_queue"], notification, provider.provider_id)
-            stats["queue_dispatch_ms"] += (
-                time.monotonic() - dispatch_started) * 1000.0
+            dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
+            stats["queue_dispatch_ms"] = (
+                (stats["queue_dispatch_ms"] or 0.0) + dispatch_ms)
             if accepted:
                 stats["accepted"] += 1
         for item in batch:
@@ -886,7 +887,7 @@ class FeedPersistenceHub:
                 continue
             stats = per_item.get(id(item), {
                 "persisted": 0, "prefiltered": 0, "accepted": 0,
-                "queue_dispatch_ms": 0.0})
+                "queue_dispatch_ms": None})
             provider = item["provider"]
             metrics = YELLOWSTONE_STREAM_METRICS
             metrics.record(
@@ -944,7 +945,7 @@ class FeedPersistenceHub:
         decode_queue = item["decode_queue"]
         received_at = item["received_at"]
         persisted_rows = prefiltered_rows = queue_accepted_rows = 0
-        queue_dispatch_ms = 0.0
+        queue_dispatch_ms = None
         persist_started = time.monotonic()
         prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
@@ -977,7 +978,8 @@ class FeedPersistenceHub:
                 (provider, raw_id, item["signature"], item["slot"],
                  received_at, item["stream_received_monotonic"]),
                 provider.provider_id)
-            queue_dispatch_ms += (time.monotonic() - dispatch_started) * 1000.0
+            dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
+            queue_dispatch_ms = (queue_dispatch_ms or 0.0) + dispatch_ms
             if accepted:
                 queue_accepted_rows += 1
         metrics = YELLOWSTONE_STREAM_METRICS
