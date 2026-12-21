@@ -6599,6 +6599,8 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
             )
             if cursor is not None and cursor["epoch_status"] == "active_research":
                 providers = configured_provider_ids()
+                if len(providers) != 2:
+                    providers = ("", "")
                 eligibility = """EXISTS (
                     SELECT 1
                     FROM token_launches l
