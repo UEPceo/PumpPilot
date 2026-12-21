@@ -13,6 +13,7 @@ from typing import Any, Iterable
 from uuid import NAMESPACE_URL, uuid5
 
 from .provider_pair import configured_provider_ids
+from .pump_trade_events import PUMP_PROGRAM_ID, decode_transaction_trade_events
 from .global_slot_coverage import (
     PROVIDER_OPERATOR_BY_ID,
     TERMINAL_DECODE_STATUSES,
@@ -40,6 +41,40 @@ def _canonical(value: Any) -> str:
 
 def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _normalized_trade_event(
+    event: dict, signature: str, slot: int, transaction_index: int,
+) -> dict:
+    def amount(name: str) -> str | None:
+        value = event.get(name)
+        return None if value is None else str(value)
+    return {
+        "signature": signature,
+        "event_index": int(event["event_index"]),
+        "slot": slot,
+        "transaction_index": transaction_index,
+        "mint": event["mint"],
+        "user_wallet": event["user"],
+        "fee_recipient": event["fee_recipient"],
+        "is_buy": bool(event["is_buy"]),
+        "sol_amount": amount("sol_amount"),
+        "token_amount": amount("token_amount"),
+        "virtual_sol_reserves": amount("virtual_sol_reserves"),
+        "virtual_token_reserves": amount("virtual_token_reserves"),
+        "real_sol_reserves": amount("real_sol_reserves"),
+        "real_token_reserves": amount("real_token_reserves"),
+        "fee_basis_points": int(event["fee_basis_points"]),
+        "fee": amount("fee"),
+        "creator": event["creator"],
+        "creator_fee_basis_points": int(event["creator_fee_basis_points"]),
+        "creator_fee": amount("creator_fee"),
+        "block0_fee": amount("block0_fee"),
+        "quote_mint": event.get("quote_mint"),
+        "ix_name": event.get("ix_name"),
+        "event_timestamp": int(event["timestamp"]),
+        "provider_count": 2,
+    }
 
 
 def _decode_pair(provider_ids: Iterable[str]) -> tuple[str, str] | None:
