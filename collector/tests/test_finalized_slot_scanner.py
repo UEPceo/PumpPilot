@@ -107,6 +107,10 @@ class FinalizedSlotScannerTests(unittest.IsolatedAsyncioTestCase):
             "start_slot": 101, "end_slot": 101, "before_slot": 100,
             "after_slot": 102, "before_blockhash": "hash-100",
             "after_blockhash": "hash-102",
+        }, {
+            "start_slot": 103, "end_slot": 103, "before_slot": 102,
+            "after_slot": 104, "before_blockhash": "hash-102",
+            "after_blockhash": "hash-104",
         }])
 
     async def test_range_slot_list_disagreement_fails_closed(self):
