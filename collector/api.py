@@ -6603,78 +6603,61 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                 providers = configured_provider_ids()
                 if len(providers) != 2:
                     providers = ("", "")
-                eligibility = """EXISTS (
-                    SELECT 1
-                    FROM token_launches l
-                    JOIN collector_decoded_events d
-                      ON d.mint=l.mint AND d.slot=l.created_slot
-                     AND d.relation='created' AND d.program_id=$4
-                    JOIN collector_global_finalized_slot_evidence e
-                      ON e.slot=l.created_slot AND e.status='complete'
-                    WHERE l.mint=s.mint AND l.created_slot>$5
-                      AND l.completeness='complete' AND l.program_id=$4
-                      AND EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
-                        WHERE tx->>'signature'=d.signature
-                      )
-                      AND e.block_provider_ids @> ARRAY[$6::text,$7::text]
-                      AND cardinality(e.block_provider_ids)=2
-                      AND cardinality(e.block_operator_ids)=2
-                      AND e.block_operator_ids[1]<>e.block_operator_ids[2]
-                      AND cardinality(e.block_endpoint_hosts)=2
-                      AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
-                      AND e.decode_provider_ids @> ARRAY[$6::text,$7::text]
-                      AND cardinality(e.decode_provider_ids)=2
-                      AND (e.provider_finalized_slots->>$6)::bigint>=l.created_slot
-                      AND (e.provider_finalized_slots->>$7)::bigint>=l.created_slot
-                      AND e.terminal_outcomes->d.signature->>$6='decoded'
-                      AND e.terminal_outcomes->d.signature->>$7='decoded'
-                      AND jsonb_extract_path(e.provider_event_sets,d.signature,$6::text)='[]'::jsonb
-                      AND jsonb_extract_path(e.provider_event_sets,d.signature,$7::text)='[]'::jsonb
-                      AND s.slot>=l.created_slot
-                )"""
+                # The append-only journal is authoritative for recovery. A
+                # trade can be journaled before its launch/decode evidence is
+                # complete; when that evidence arrives later, derive the
+                # latest-per-mint snapshot from the journal instead of silently
+                # losing that earlier trade because no snapshot row existed.
+                eligible_latest = """
+                    WITH eligible_latest AS (
+                        SELECT DISTINCT ON (j.event_payload->>'mint')
+                               j.event_payload->>'mint' AS mint,
+                               j.event_payload
+                        FROM collector_runtime_trade_event_journal j
+                        JOIN token_launches l
+                          ON l.mint=j.event_payload->>'mint'
+                        JOIN collector_decoded_events d
+                          ON d.mint=l.mint AND d.slot=l.created_slot
+                         AND d.relation='created' AND d.program_id=$2
+                        JOIN collector_global_finalized_slot_evidence e
+                          ON e.slot=l.created_slot AND e.status='complete'
+                        WHERE j.runtime_id=$1
+                          AND l.created_slot>$3
+                          AND l.completeness='complete' AND l.program_id=$2
+                          AND EXISTS (
+                              SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                              WHERE tx->>'signature'=d.signature
+                          )
+                          AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                          AND cardinality(e.block_provider_ids)=2
+                          AND cardinality(e.block_operator_ids)=2
+                          AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                          AND cardinality(e.block_endpoint_hosts)=2
+                          AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                          AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                          AND cardinality(e.decode_provider_ids)=2
+                          AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                          AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
+                          AND e.terminal_outcomes->d.signature->>$4='decoded'
+                          AND e.terminal_outcomes->d.signature->>$5='decoded'
+                          AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
+                          AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
+                          AND j.slot>=l.created_slot
+                        ORDER BY j.event_payload->>'mint',
+                                 j.slot DESC,j.transaction_index DESC,j.event_index DESC
+                    )
+                """
                 rows = await conn.fetch(
-                    f"""SELECT s.mint,s.event_payload
-                        FROM collector_runtime_trade_event_mirror_state s
-                        WHERE s.runtime_id=$1 AND s.mint>$2 AND {eligibility}
-                        ORDER BY s.mint LIMIT $3""",
-                    runtime_id, after_mint, limit, PUMP_PROGRAM_ID,
-                    int(cursor["epoch_anchor_slot"]), providers[0], providers[1],
+                    eligible_latest + """
+                    SELECT mint,event_payload FROM eligible_latest
+                    WHERE mint>$6 ORDER BY mint LIMIT $7
+                    """,
+                    runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
+                    providers[0], providers[1], after_mint, limit,
                 )
-                eligibility_count = """EXISTS (
-                    SELECT 1
-                    FROM token_launches l
-                    JOIN collector_decoded_events d
-                      ON d.mint=l.mint AND d.slot=l.created_slot
-                     AND d.relation='created' AND d.program_id=$3
-                    JOIN collector_global_finalized_slot_evidence e
-                      ON e.slot=l.created_slot AND e.status='complete'
-                    WHERE l.mint=s.mint AND l.created_slot>$2
-                      AND l.completeness='complete' AND l.program_id=$3
-                      AND EXISTS (
-                        SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
-                        WHERE tx->>'signature'=d.signature
-                      )
-                      AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
-                      AND cardinality(e.block_provider_ids)=2
-                      AND cardinality(e.block_operator_ids)=2
-                      AND e.block_operator_ids[1]<>e.block_operator_ids[2]
-                      AND cardinality(e.block_endpoint_hosts)=2
-                      AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
-                      AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
-                      AND cardinality(e.decode_provider_ids)=2
-                      AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
-                      AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
-                      AND e.terminal_outcomes->d.signature->>$4='decoded'
-                      AND e.terminal_outcomes->d.signature->>$5='decoded'
-                      AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
-                      AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
-                      AND s.slot>=l.created_slot
-                )"""
                 state_count = await conn.fetchval(
-                    f"""SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state s
-                        WHERE s.runtime_id=$1 AND {eligibility_count}""",
-                    runtime_id, int(cursor["epoch_anchor_slot"]), PUMP_PROGRAM_ID,
+                    eligible_latest + "SELECT COUNT(*) FROM eligible_latest",
+                    runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
                     providers[0], providers[1],
                 )
             elif cursor is not None and cursor["epoch_status"] == "invalidated":
