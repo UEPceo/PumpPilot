@@ -2035,6 +2035,7 @@ fn process_candidate_preselection(
                         // the 1.5 s freshness budget.
                         let venue_quote_first = pumpfun_pumpswap_quote != "null"
                             || pumpfun_curve_quote != "null";
+                        decision_funnel.record_quote_attempt();
                         let fresh_quote = match adapt_retry_fresh_quote.take() {
                             Some(carried) => Some(carried),
                             None => fetch_fresh_decision_quote(
@@ -2050,8 +2051,12 @@ fn process_candidate_preselection(
                                 let age_ms = quote_age_with_elapsed_ms(fresh.age_ms, received_at);
                                 let fresh = FreshDecisionQuote { age_ms, ..fresh };
                                 decision_quote_usable = fresh.usable();
-                                decision_quote_tuple_validates =
-                                    fresh.tuple_validates();
+                                decision_quote_tuple_validates = fresh.tuple_validates();
+                                if !decision_quote_usable {
+                                    decision_funnel.record_quote_unusable();
+                                } else if !decision_quote_tuple_validates {
+                                    decision_funnel.record_quote_tuple_invalid();
+                                }
                                 build.refresh_rugpull_sell_quote_tuple(
                                     sell_output_lamports,
                                     age_ms,
@@ -2082,6 +2087,7 @@ fn process_candidate_preselection(
                                 }
                             }
                             None => {
+                                decision_funnel.record_quote_unavailable();
                                 eprintln!("paper_runtime_preselection_rugpull_quote_unavailable mint={}",
                                     &mint[..mint.len().min(10)]);
                             }

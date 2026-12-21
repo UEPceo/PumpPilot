@@ -23,6 +23,12 @@ pub struct DecisionFunnel {
     /// Non-empty blocker observations omitted from the bounded map.
     /// This makes cardinality pressure and malformed reason keys visible.
     dropped_blocker_count: u64,
+    /// Decision-time quote requests, including unavailable results.
+    decision_quote_attempts: u64,
+    decision_quote_observed: u64,
+    decision_quote_unavailable: u64,
+    decision_quote_unusable: u64,
+    decision_quote_tuple_invalid: u64,
     quote_age_buckets: [u64; 6],
     decision_ms_buckets: [u64; 6],
 }
@@ -77,6 +83,16 @@ impl DecisionFunnel {
         }
         self.dropped_blocker_count = self.dropped_blocker_count
             .saturating_add(other.dropped_blocker_count);
+        self.decision_quote_attempts = self.decision_quote_attempts
+            .saturating_add(other.decision_quote_attempts);
+        self.decision_quote_observed = self.decision_quote_observed
+            .saturating_add(other.decision_quote_observed);
+        self.decision_quote_unavailable = self.decision_quote_unavailable
+            .saturating_add(other.decision_quote_unavailable);
+        self.decision_quote_unusable = self.decision_quote_unusable
+            .saturating_add(other.decision_quote_unusable);
+        self.decision_quote_tuple_invalid = self.decision_quote_tuple_invalid
+            .saturating_add(other.decision_quote_tuple_invalid);
         for (name, count) in &other.blockers {
             if let Some(entry) = self.blockers.get_mut(name) {
                 *entry = entry.saturating_add(*count);
@@ -94,7 +110,24 @@ impl DecisionFunnel {
         }
     }
 
+    pub fn record_quote_attempt(&mut self) {
+        self.decision_quote_attempts = self.decision_quote_attempts.saturating_add(1);
+    }
+
+    pub fn record_quote_unavailable(&mut self) {
+        self.decision_quote_unavailable = self.decision_quote_unavailable.saturating_add(1);
+    }
+
+    pub fn record_quote_unusable(&mut self) {
+        self.decision_quote_unusable = self.decision_quote_unusable.saturating_add(1);
+    }
+
+    pub fn record_quote_tuple_invalid(&mut self) {
+        self.decision_quote_tuple_invalid = self.decision_quote_tuple_invalid.saturating_add(1);
+    }
+
     pub fn record_quote_age_ms(&mut self, age_ms: u64) {
+        self.decision_quote_observed = self.decision_quote_observed.saturating_add(1);
         let index = bucket(&QUOTE_AGE_BUCKET_BOUNDS_MS, age_ms);
         self.quote_age_buckets[index] = self.quote_age_buckets[index].saturating_add(1);
     }
@@ -148,12 +181,24 @@ impl DecisionFunnel {
         } else {
             "null".to_string()
         };
+        let quote_observed_pct = if self.decision_quote_attempts > 0 {
+            format!("{:.2}", 100.0 * self.decision_quote_observed as f64
+                / self.decision_quote_attempts as f64)
+        } else {
+            "null".to_string()
+        };
         format!(
-            "{{\"stages\":{{{}}},\"blockers\":{{{}}},\"unique_blockers\":{},\"dropped_blocker_count\":{},\"quote_age_ms_histogram\":{},\"decision_ms_histogram\":{},\"pct_quote_age_le_1500ms\":{}}}",
+            "{{\"stages\":{{{}}},\"blockers\":{{{}}},\"unique_blockers\":{},\"dropped_blocker_count\":{},\"decision_quote_attempts\":{},\"decision_quote_observed\":{},\"decision_quote_unavailable\":{},\"decision_quote_unusable\":{},\"decision_quote_tuple_invalid\":{},\"decision_quote_observed_pct\":{},\"quote_age_ms_histogram\":{},\"decision_ms_histogram\":{},\"pct_quote_age_le_1500ms\":{}}}",
             stage_json,
             blocker_json,
             self.unique_blockers(),
             self.dropped_blocker_count,
+            self.decision_quote_attempts,
+            self.decision_quote_observed,
+            self.decision_quote_unavailable,
+            self.decision_quote_unusable,
+            self.decision_quote_tuple_invalid,
+            quote_observed_pct,
             buckets_json(&QUOTE_AGE_BUCKET_BOUNDS_MS, &self.quote_age_buckets),
             buckets_json(&DECISION_MS_BUCKET_BOUNDS, &self.decision_ms_buckets),
             pct,
@@ -232,6 +277,51 @@ mod tests {
         let mut merged = DecisionFunnel::default();
         merged.merge(&funnel);
         assert_eq!(merged.quote_age_le_1500(), (2, 3));
+    }
+
+    #[test]
+    fn quote_coverage_counts_unavailable_results_separately_from_freshness() {
+        let mut funnel = DecisionFunnel::default();
+        funnel.record_quote_attempt();
+        funnel.record_quote_age_ms(700);
+        funnel.record_quote_attempt();
+        funnel.record_quote_unavailable();
+        let json = funnel.snapshot_json();
+        assert!(json.contains("\"decision_quote_attempts\":2"));
+        assert!(json.contains("\"decision_quote_observed\":1"));
+        assert!(json.contains("\"decision_quote_unavailable\":1"));
+        assert!(json.contains("\"decision_quote_unusable\":0"));
+        assert!(json.contains("\"decision_quote_tuple_invalid\":0"));
+        assert!(json.contains("\"decision_quote_observed_pct\":50.00"));
+        assert!(json.contains("\"pct_quote_age_le_1500ms\":100.00"));
+
+        let mut merged = DecisionFunnel::default();
+        merged.merge(&funnel);
+        assert!(merged.snapshot_json().contains("\"decision_quote_attempts\":2"));
+    }
+
+    #[test]
+    fn quote_quality_failures_are_distinct_and_aggregated() {
+        let mut funnel = DecisionFunnel::default();
+        funnel.record_quote_attempt();
+        funnel.record_quote_age_ms(1800);
+        funnel.record_quote_unusable();
+        funnel.record_quote_attempt();
+        funnel.record_quote_age_ms(800);
+        funnel.record_quote_tuple_invalid();
+        let json = funnel.snapshot_json();
+        assert!(json.contains("\"decision_quote_unusable\":1"));
+        assert!(json.contains("\"decision_quote_tuple_invalid\":1"));
+        let mut merged = DecisionFunnel::default();
+        merged.merge(&funnel);
+        assert!(merged.snapshot_json().contains("\"decision_quote_unusable\":1"));
+        assert!(merged.snapshot_json().contains("\"decision_quote_tuple_invalid\":1"));
+    }
+
+    #[test]
+    fn quote_coverage_is_unknown_when_no_attempt_was_made() {
+        let funnel = DecisionFunnel::default();
+        assert!(funnel.snapshot_json().contains("\"decision_quote_observed_pct\":null"));
     }
 
     #[test]
