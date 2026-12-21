@@ -6406,40 +6406,41 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                     epoch_mint_eligible = current["epoch_status"] == "active_research"
                     if current["epoch_status"] == "active_research":
                         providers = configured_provider_ids()
-                        epoch_mint_eligible = bool(await conn.fetchval(
-                            """SELECT EXISTS(
-                                 SELECT 1
-                                 FROM token_launches l
-                                 JOIN collector_decoded_events d
-                                   ON d.mint=l.mint AND d.slot=l.created_slot
-                                  AND d.relation='created' AND d.program_id=$3
-                                 JOIN collector_global_finalized_slot_evidence e
-                                   ON e.slot=l.created_slot AND e.status='complete'
-                                 WHERE l.mint=$1 AND l.created_slot>$2
-                                   AND l.completeness='complete' AND l.program_id=$3
-                                   AND EXISTS (
-                                     SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
-                                     WHERE tx->>'signature'=d.signature
-                                   )
-                                   AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
-                                   AND cardinality(e.block_provider_ids)=2
-                                   AND cardinality(e.block_operator_ids)=2
-                                   AND e.block_operator_ids[1]<>e.block_operator_ids[2]
-                                   AND cardinality(e.block_endpoint_hosts)=2
-                                   AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
-                                   AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
-                                   AND cardinality(e.decode_provider_ids)=2
-                                   AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
-                                   AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
-                                   AND e.terminal_outcomes->d.signature->>$4='decoded'
-                                   AND e.terminal_outcomes->d.signature->>$5='decoded'
-                                   AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
-                                   AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
-                                   AND $6::bigint>=l.created_slot
-                               )""",
-                            event["mint"], int(current["epoch_anchor_slot"]),
-                            PUMP_PROGRAM_ID, providers[0], providers[1], event["slot"],
-                        ))
+                        if len(providers) == 2:
+                            epoch_mint_eligible = bool(await conn.fetchval(
+                                """SELECT EXISTS(
+                                     SELECT 1
+                                     FROM token_launches l
+                                     JOIN collector_decoded_events d
+                                       ON d.mint=l.mint AND d.slot=l.created_slot
+                                      AND d.relation='created' AND d.program_id=$3
+                                     JOIN collector_global_finalized_slot_evidence e
+                                       ON e.slot=l.created_slot AND e.status='complete'
+                                     WHERE l.mint=$1 AND l.created_slot>$2
+                                       AND l.completeness='complete' AND l.program_id=$3
+                                       AND EXISTS (
+                                         SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                                         WHERE tx->>'signature'=d.signature
+                                       )
+                                       AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                                       AND cardinality(e.block_provider_ids)=2
+                                       AND cardinality(e.block_operator_ids)=2
+                                       AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                                       AND cardinality(e.block_endpoint_hosts)=2
+                                       AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                                       AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                                       AND cardinality(e.decode_provider_ids)=2
+                                       AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                                       AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
+                                       AND e.terminal_outcomes->d.signature->>$4='decoded'
+                                       AND e.terminal_outcomes->d.signature->>$5='decoded'
+                                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
+                                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
+                                       AND $6::bigint>=l.created_slot
+                                   )""",
+                                event["mint"], int(current["epoch_anchor_slot"]),
+                                PUMP_PROGRAM_ID, providers[0], providers[1], event["slot"],
+                            ))
                     if epoch_mint_eligible:
                         inserted = await conn.fetchval(
                             """INSERT INTO collector_runtime_trade_event_mirror_state
