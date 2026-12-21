@@ -432,11 +432,15 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
             await conn.execute(
                 """INSERT INTO collector_global_finalized_slot_scans
                    (scan_id,range_digest,anchor_slot,anchor_blockhash,start_slot,end_slot,
-                    produced_slots,block_provider_ids,provider_slot_lists,skipped_ranges,status)
-                   VALUES($1,$2,$3,$4,$5,$6,$7::bigint[],$8::text[],$9::jsonb,$10::jsonb,$11)
+                    produced_slots,block_provider_ids,block_operator_ids,block_endpoint_hosts,
+                    provider_finalized_slots,provider_slot_lists,skipped_ranges,status)
+                   VALUES($1,$2,$3,$4,$5,$6,$7::bigint[],$8::text[],$9::text[],$10::text[],
+                          $11::jsonb,$12::jsonb,$13::jsonb,$14)
                    ON CONFLICT(range_digest) DO NOTHING""",
                 scan_id, range_digest, scan["anchor_slot"], scan["anchor_blockhash"],
                 scan["start_slot"], scan["end_slot"], scan["produced_slots"], providers,
+                scan["block_operator_ids"], scan["block_endpoint_hosts"],
+                _canonical(scan["provider_finalized_slots"]),
                 _canonical(scan["provider_slot_lists"]), _canonical(skips),
                 "conflicted" if range_revision else "enumerated",
             )
@@ -478,9 +482,10 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                 await conn.execute(
                     """INSERT INTO collector_global_finalized_slot_evidence
                        (slot,blockhash,previous_blockhash,parent_slot,signature_count,
-                        signature_digest,pump_transactions,block_provider_ids,evidence_digest,
-                        status,gap_reason)
-                       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::text[],$9,$10,$11)
+                        signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                        block_endpoint_hosts,provider_finalized_slots,evidence_digest,status,gap_reason)
+                       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::text[],$9::text[],$10::text[],
+                              $11::jsonb,$12,$13,$14)
                        ON CONFLICT(slot,blockhash) DO UPDATE SET
                          status=CASE
                            WHEN collector_global_finalized_slot_evidence.evidence_digest
@@ -496,6 +501,8 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                     item["slot"], item["blockhash"], item["previous_blockhash"],
                     item["parent_slot"], item["signature_count"], item["signature_digest"],
                     _canonical(item["pump_transactions"]), providers,
+                    item["block_operator_ids"], item["block_endpoint_hosts"],
+                    _canonical(item["provider_finalized_slots"]),
                     item["evidence_digest"], status, reason,
                 )
                 persisted_digest = await conn.fetchval(
