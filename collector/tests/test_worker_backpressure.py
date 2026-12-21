@@ -29,7 +29,18 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         self.assertEqual(queue.qsize(), 1)
         queued = queue.get_nowait()
         self.assertEqual(queued[:5], first)
-        self.assertIsInstance(queued[5], float)
+        self.assertIsNone(queued[5])
+        self.assertIsInstance(queued[6], float)
+
+    def test_yellowstone_receipt_and_queue_enqueue_clocks_keep_distinct_slots(self):
+        queue = asyncio.Queue(maxsize=1)
+        received_monotonic = 123.5
+        item = ("provider", 99, "signature-99", 1099, None, received_monotonic)
+        self.assertTrue(enqueue_persisted_notification(queue, item, "provider-a"))
+        queued = queue.get_nowait()
+        self.assertEqual(queued[:6], item)
+        self.assertIsInstance(queued[6], float)
+        self.assertGreaterEqual(queued[6], received_monotonic)
 
     def test_available_capacity_enqueues_after_prior_saturation(self):
         queue = asyncio.Queue(maxsize=1)
