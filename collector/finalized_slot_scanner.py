@@ -50,8 +50,12 @@ def _provider_is_valid(provider: Any) -> bool:
         and bool(parsed.hostname)
         and not parsed.username
         and not parsed.password
-        and parsed.query == ""
         and parsed.fragment == ""
+        and (provider.bearer_token is None
+             or (isinstance(provider.bearer_token, str)
+                 and bool(provider.bearer_token)
+                 and "\\r" not in provider.bearer_token
+                 and "\\n" not in provider.bearer_token))
     )
 
 
@@ -199,7 +203,8 @@ async def scan_finalized_slot(
             or providers[0].provider_id == providers[1].provider_id
             or PROVIDER_OPERATOR_BY_ID[providers[0].provider_id]
                == PROVIDER_OPERATOR_BY_ID[providers[1].provider_id]
-            or urlsplit(providers[0].http_url).hostname == urlsplit(providers[1].http_url).hostname
+            or (urlsplit(providers[0].http_url).hostname or "").lower().rstrip(".")
+               == (urlsplit(providers[1].http_url).hostname or "").lower().rstrip(".")
             or not 1.0 <= timeout_seconds <= 30.0
             or not 1024 <= max_response_bytes <= 32 * 1024 * 1024):
         return {"status": "invalid_scan_request", "complete": False, "slot": slot}
