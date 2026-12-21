@@ -84,7 +84,7 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
             reconcile_finalized_provider_witnesses(items)["status"],
             "non_independent_provider_witnesses")
 
-    def test_empty_pump_slot_is_explicitly_enumerated_but_not_implicitly_finalized(self):
+    def test_empty_pump_block_requires_dual_full_finalized_witnesses(self):
         result = reconcile_finalized_provider_witnesses(witnesses(
             block(transactions=[tx("sig-other", ["wallet"])])))
         self.assertEqual(result["status"], "enumerated")
