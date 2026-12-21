@@ -622,10 +622,10 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
                 return self
             async def __aexit__(self, *args):
                 return False
-            async def fetchval(self, sql, *args):
+            async def fetchrow(self, sql, *args):
                 self.sql = sql
                 self.args = args
-                return 1
+                return {"decode_attempts": 1, "yellowstone_trace": True}
 
         class FakePool:
             def __init__(self):
@@ -634,14 +634,25 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
                 return self.connection
 
         pool = FakePool()
-        attempt = await mark_decode_attempt_started(pool, 42)
-        self.assertEqual(attempt, 1)
+        attempt = await mark_decode_attempt_started(
+            pool, 42, queue_dispatch_us=12, queue_wait_us=34,
+            decode_semaphore_wait_us=5, yellowstone_trace=True,
+            received_monotonic_ns=123456, host_boot_id="boot-1",
+            time_namespace_id="time:[42]")
+        self.assertEqual(attempt, (1, True))
         self.assertIn("decode_attempts=decode_attempts+1", pool.connection.sql)
         self.assertIn("retry_exhausted=(decode_attempts+1 >= 20)", pool.connection.sql)
         self.assertIn("retry_exhaustion_reason=CASE", pool.connection.sql)
         self.assertIn("'max_decode_attempts'", pool.connection.sql)
         self.assertIn("decoder_version IS DISTINCT FROM $2", pool.connection.sql)
-        self.assertEqual(pool.connection.args, (42, DECODER_VERSION))
+        self.assertIn("yellowstone_queue_wait_us", pool.connection.sql)
+        self.assertIn("yellowstone_decode_started_at", pool.connection.sql)
+        self.assertIn("yellowstone_stream_received_monotonic_ns", pool.connection.sql)
+        self.assertIn("yellowstone_time_namespace_id", pool.connection.sql)
+        self.assertIn("yellowstone_raw_persist_batch_us IS NOT NULL", pool.connection.sql)
+        self.assertEqual(
+            pool.connection.args,
+            (42, DECODER_VERSION, 12, 34, 5, True, 123456, "boot-1", "time:[42]"))
 
     async def test_concurrent_notifications_share_one_signature_hydration(self):
         from collector.worker import _SIGNATURE_HYDRATION_TASKS

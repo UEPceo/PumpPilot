@@ -30,7 +30,10 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         queued = queue.get_nowait()
         self.assertEqual(queued[:5], first)
         self.assertIsNone(queued[5])
-        self.assertIsInstance(queued[6], float)
+        self.assertIsNone(queued[6])
+        self.assertIsInstance(queued[7], float)
+        self.assertIsInstance(queued[8], dict)
+        self.assertGreaterEqual(queued[8]["duration_us"], 0)
 
     def test_yellowstone_receipt_and_queue_enqueue_clocks_keep_distinct_slots(self):
         queue = asyncio.Queue(maxsize=1)
@@ -39,7 +42,19 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         self.assertTrue(enqueue_persisted_notification(queue, item, "provider-a"))
         queued = queue.get_nowait()
         self.assertEqual(queued[:6], item)
-        self.assertIsInstance(queued[6], float)
+        self.assertIsNone(queued[6])
+        self.assertIsInstance(queued[7], float)
+        self.assertIsInstance(queued[8], dict)
+        self.assertGreaterEqual(queued[8]["duration_us"], 0)
+
+    def test_yellowstone_monotonic_ns_anchor_is_preserved(self):
+        queue = asyncio.Queue(maxsize=1)
+        item = ("provider", 101, "signature-101", 1101, None, 123.5, 123500000000)
+        self.assertTrue(enqueue_persisted_notification(queue, item, "provider-a"))
+        queued = queue.get_nowait()
+        self.assertEqual(queued[:7], item)
+        self.assertIsInstance(queued[7], float)
+        self.assertIsInstance(queued[8], dict)
 
     def test_available_capacity_enqueues_after_prior_saturation(self):
         queue = asyncio.Queue(maxsize=1)

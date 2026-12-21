@@ -321,3 +321,78 @@ def test_ohlcv_provenance_is_newest_fetch_with_per_row_bounds() -> None:
     assert "min(int(row[\"fetched_at\"].timestamp() * 1000) for row in ordered_candles)" not in API
     assert "0 <= (now - row[\"fetched_at\"]).total_seconds() <= 900" in API
     assert "0 <= (now - ordered_candles[-1][\"candle_opened_at\"]).total_seconds() <= 240" in API
+
+
+
+def test_strategy_input_envelope_exposes_bounded_signature_trace_and_clock_domains() -> None:
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
+    handler = handler.split("\nasync def ", 1)[0]
+    assert 'trace_id = uuid.uuid4().hex' in handler
+    assert '"trace_clock_domain": "collector_process_monotonic_for_durations_utc_wall_for_timestamps"' in handler
+    assert '"server_duration_ms": evidence_total_ms' in handler
+    assert '"server_timings_ms": timings' in handler
+    assert '"event_trace": event_trace' in handler
+    assert 'LIMIT 12' in handler
+    assert 'collector_decoded_event_sources' in handler
+    assert 'collector_event_balance_deltas' in handler
+    assert 'd.direction_consistent=TRUE' in handler
+    assert 'collector_raw_notifications' in handler
+    assert "'collector_received_at_ms'" in handler
+    assert "'transaction_fetched_at_ms'" in handler
+    assert 'COUNT(DISTINCT s.provider_id)=cardinality($2::text[])' in handler
+
+
+def test_strategy_input_trace_declares_verified_clock_domains() -> None:
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
+    handler = handler.split("\nasync def ", 1)[0]
+    assert 'time.monotonic()' in handler
+    assert 'request_received_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)' in handler
+    assert 'generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)' in handler
+    assert 'trace_clock_domain' in handler
+    assert '"trace_timestamp_clock_domains"' in handler
+    assert '"transaction_fetched_at_ms": "postgres_utc_wall"' in handler
+    assert '"monotonic_clock_host_boot_id": API_HOST_BOOT_ID' in handler
+    assert '"monotonic_clock_time_namespace_id": API_TIME_NAMESPACE_ID' in handler
+    assert '"request_received_monotonic_ns": request_received_monotonic_ns' in handler
+    assert '"stream_received_monotonic_ns": "collector_linux_clock_monotonic"' in handler
+    assert '"time_namespace_id": "linux_time_namespace_id"' in handler
+    assert '"collector_received_at_ms": "collector_host_utc_wall"' in handler
+    assert 'strategy_input_trace trace_id=%s' in handler
+
+
+
+def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
+    migration = ROOT / "migrations" / "138_yellowstone_per_signature_pipeline_timing.sql"
+    assert migration.exists()
+    sql = migration.read_text(encoding="utf-8")
+    for column in (
+        "yellowstone_raw_persist_batch_us",
+        "yellowstone_raw_persist_batch_size",
+        "yellowstone_slot_offset",
+        "yellowstone_stream_received_monotonic_ns",
+        "yellowstone_host_boot_id",
+        "yellowstone_time_namespace_id",
+        "yellowstone_queue_dispatch_us",
+        "yellowstone_queue_wait_us",
+        "yellowstone_decode_semaphore_wait_us",
+        "yellowstone_pre_hydration_setup_us",
+        "yellowstone_hydration_us",
+        "yellowstone_decode_persist_us",
+        "yellowstone_decode_started_at",
+        "yellowstone_decode_completed_at",
+    ):
+        assert column in sql
+        assert column in API
+    assert '"event_trace_digest": event_trace_digest' in API
+    assert "'slot_offset_max'" in API
+    assert "'stream_received_monotonic_ns'" in API
+    assert "'time_namespace_id'" in API
+    assert "'decode_attempts_max'" in API
+    assert '"event_indices": _json_value(row["event_indices"])' in API
+    assert '"program_ids": _json_value(row["program_ids"])' in API
+    assert "'queue_wait_us_max'" in API
+    assert "'decode_semaphore_wait_us_max'" in API
+    assert "'pre_hydration_setup_us_max'" in API
+    assert "'decode_attempt_db_elapsed_ms_max'" in API
+    assert "'hydration_us_max'" in API
+    assert "'decode_persist_us_max'" in API
