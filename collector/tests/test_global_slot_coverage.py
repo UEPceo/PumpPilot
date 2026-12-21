@@ -134,7 +134,10 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         current = reconcile_finalized_provider_witnesses(pair)
         result = advance_finalized_block_lineage(100, "hash-100", current)
         self.assertEqual(result["status"], "lineage_verified")
-        self.assertEqual(result["skipped_slots"], [101, 102, 103, 104])
+        self.assertEqual(result["skipped_slot_start"], 101)
+        self.assertEqual(result["skipped_slot_end"], 104)
+        self.assertEqual(result["skipped_slot_count"], 4)
+        self.assertNotIn("skipped_slots", result)
 
     def test_parent_gap_without_matching_parent_identity_is_not_accepted(self):
         current = reconcile_finalized_provider_witnesses(witnesses())
