@@ -4805,6 +4805,13 @@ async def _internal_strategy_input_evidence_uncached(
                  SELECT e.signature,e.slot,e.event_index,e.program_id,e.relation,
                         e.observed_at,e.received_at
                  FROM collector_decoded_events e
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
                  WHERE e.mint=$1 AND e.relation IN ('bought','sold')
                    AND COALESCE(e.observed_at,e.received_at)
                          >= now()-interval '5 minutes'
