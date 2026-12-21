@@ -45,6 +45,7 @@ from .provider_pair import (
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
+from .latency_aggregation import aggregate_latency_traces
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, build_launch_slot_coverage,
     compute_strategy_evidence, execution_quorum_and_costs, fetch_strategy_evidence_rows,
@@ -2579,6 +2580,56 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
         "intent_id": str(intent["intent_id"]), "status": intent["status"],
         "route_fingerprint_sha256": route_fingerprint,
     }, status=201)
+
+MAX_LATENCY_DIAGNOSTIC_ROWS = 1000
+MAX_LATENCY_DIAGNOSTIC_WINDOW_MS = 7 * 24 * 60 * 60 * 1000
+
+
+async def internal_paper_latency_diagnostics(request: web.Request) -> web.Response:
+    """Bounded, aggregate-only latency diagnostics for one PAPER account."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.query.get("account_id", ""))
+        start_ms = int(request.query.get("start_ms", ""))
+        end_ms = int(request.query.get("end_ms", ""))
+        limit = int(request.query.get("limit", "500"))
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        if (start_ms <= 0 or end_ms < start_ms or end_ms > now_ms
+                or end_ms - start_ms > MAX_LATENCY_DIAGNOSTIC_WINDOW_MS
+                or not 1 <= limit <= MAX_LATENCY_DIAGNOSTIC_ROWS):
+            raise ValueError
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_latency_diagnostics_window") from None
+
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT observation_id,observed_at_ms,evidence->'latency_trace' AS latency_trace
+               FROM paper_strategy_observations
+               WHERE account_id=$1 AND observed_at_ms >= $2 AND observed_at_ms <= $3
+               ORDER BY observed_at_ms DESC,observation_id DESC
+               LIMIT $4""",
+            account_id, start_ms, end_ms, limit + 1,
+        )
+    traces = []
+    for row in rows[:limit + 1]:
+        trace = row["latency_trace"]
+        if isinstance(trace, str):
+            try:
+                trace = json.loads(trace)
+            except (ValueError, TypeError):
+                trace = None
+        traces.append(trace)
+    result = aggregate_latency_traces(
+        traces, generated_at_ms=int(datetime.now(timezone.utc).timestamp() * 1000),
+        window_start_ms=start_ms, window_end_ms=end_ms, max_rows=limit,
+    )
+    result["account_id"] = str(account_id)
+    result["rows_scanned"] = min(len(rows), limit + 1)
+    result["partial"] = bool(result["truncated"])
+    result["has_more"] = bool(result["truncated"])
+    return web.json_response(result)
+
 
 async def internal_paper_candidate_diagnostics(request: web.Request) -> web.Response:
     """Read immutable candidate evidence with the separately persisted localnet-intent lifecycle."""
@@ -7335,6 +7386,7 @@ def create_app(
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
     app.router.add_get("/internal/v1/paper/candidate-diagnostics", internal_paper_candidate_diagnostics)
+    app.router.add_get("/internal/v1/paper/latency-diagnostics", internal_paper_latency_diagnostics)
     app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)

@@ -244,6 +244,8 @@ jobs:
         run: python -m pytest collector/tests/test_strategy_evidence_fields.py -q
       - name: Run latency aggregation tests
         run: python -m pytest collector/tests/test_latency_aggregation.py -q
+      - name: Run persisted latency diagnostics API tests
+        run: python -m pytest collector/tests/test_latency_diagnostics_api.py -q
       - name: Run closed-ledger OOS walk-forward tests
         run: python -m pytest collector/tests/test_closed_trade_walk_forward.py -q
 
