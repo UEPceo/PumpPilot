@@ -551,11 +551,21 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 providers = set(decode_pair)
                 decode_providers.update(providers)
                 for item in transactions:
-                    signature = item["signature"]
+                    if not isinstance(item, dict):
+                        return {"status": "pump_transaction_identity_invalid", "promoted": False}
+                    signature = item.get("signature")
+                    transaction_index = item.get("transaction_index")
+                    program_ids = item.get("program_ids")
+                    if (not isinstance(signature, str) or not signature
+                            or not isinstance(transaction_index, int)
+                            or isinstance(transaction_index, bool) or transaction_index < 0
+                            or not isinstance(program_ids, list) or not program_ids
+                            or any(not isinstance(program, str) or not program for program in program_ids)):
+                        return {"status": "pump_transaction_identity_invalid", "promoted": False}
                     if signature in transaction_index_by_signature:
                         return {"status": "duplicate_signature_in_prefix", "promoted": False}
                     transaction_index_by_signature[signature] = (
-                        int(row["slot"]), int(item["transaction_index"]),
+                        int(row["slot"]), transaction_index,
                     )
                     provider_map = outcomes.get(signature)
                     if (not isinstance(provider_map, dict) or set(provider_map) != providers
@@ -564,15 +574,6 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                             or len(set(provider_map.values())) != 1):
                         return {"status": "terminal_outcome_gap_or_provider_disagreement",
                                 "promoted": False}
-                    if (not isinstance(signature, str) or not signature
-                            or not isinstance(item.get("transaction_index"), int)
-                            or isinstance(item.get("transaction_index"), bool)
-                            or item["transaction_index"] < 0
-                            or not isinstance(item.get("program_ids"), list)
-                            or not item["program_ids"]
-                            or any(not isinstance(program, str) or not program
-                                   for program in item["program_ids"])):
-                        return {"status": "pump_transaction_identity_invalid", "promoted": False}
                     outcomes_by_signature[signature] = provider_map
                     all_signatures.append(signature)
             if len(decode_providers) != 2:
