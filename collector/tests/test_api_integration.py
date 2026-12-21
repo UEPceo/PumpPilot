@@ -681,6 +681,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "previous_blockhash": "global-slot-hash-" + str(anchor_slot),
             "parent_slot": anchor_slot,
             "provider_ids": list(providers),
+            "operator_ids": ["publicnode", "solana-foundation"],
+            "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": end_slot + 10, "solana-public": end_slot + 10,
+            },
             "signature_count": 1, "signature_digest": "a" * 64,
             "pump_transactions": [{
                 "signature": signature, "transaction_index": 0,
@@ -694,6 +699,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "start_slot": anchor_slot + 1, "end_slot": end_slot,
             "produced_slots": [end_slot],
             "block_witness_provider_ids": list(providers),
+            "block_operator_ids": ["publicnode", "solana-foundation"],
+            "block_endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": end_slot + 10, "solana-public": end_slot + 10,
+            },
             "provider_slot_lists": {
                 providers[0]: [end_slot], providers[1]: [end_slot],
             },
