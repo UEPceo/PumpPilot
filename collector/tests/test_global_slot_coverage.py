@@ -84,13 +84,13 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
             reconcile_finalized_provider_witnesses(items)["status"],
             "non_independent_provider_witnesses")
 
-    def test_same_operator_aliases_are_not_independent(self):
+    def test_forged_operator_identity_fails_closed(self):
         items = witnesses()
         items[1]["provider_id"] = "helius"
         items[1]["operator_id"] = "publicnode"
         self.assertEqual(
             reconcile_finalized_provider_witnesses(items)["status"],
-            "non_independent_provider_witnesses")
+            "invalid_provider_identity")
 
     def test_same_endpoint_aliases_are_not_independent(self):
         items = witnesses()
