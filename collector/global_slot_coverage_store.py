@@ -1326,10 +1326,6 @@ async def bootstrap_research_epoch(pool, runtime_id: str, anchor: dict) -> dict:
         async with _SessionAdvisoryLock(conn, f"curve-mirror-epoch-bootstrap:{runtime_id}"):
             async with conn.transaction(isolation="serializable"):
                 await conn.execute(
-                 "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
-                    f"curve-mirror-epoch-bootstrap:{runtime_id}",
-                )
-                await conn.execute(
                     """INSERT INTO collector_runtime_trade_event_cursors(runtime_id)
                        VALUES($1) ON CONFLICT(runtime_id) DO NOTHING""",
                     runtime_id,
