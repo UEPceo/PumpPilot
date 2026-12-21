@@ -4857,7 +4857,8 @@ async def _internal_strategy_input_evidence_uncached(
                GROUP BY e.signature,e.slot,e.event_index,e.program_id,e.relation,
                         e.observed_at,e.received_at
                HAVING COUNT(DISTINCT s.provider_id)=cardinality($2::text[])
-               ORDER BY e.event_received_at_ms DESC,e.slot DESC,e.event_index DESC""",
+               ORDER BY floor(extract(epoch FROM e.received_at)*1000)::bigint DESC,
+                        e.slot DESC,e.event_index DESC""",
             mint, list(provider_ids),
         )
 
