@@ -190,7 +190,7 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                        )""",
                     item["slot"], item["blockhash"],
                 )
-                conflict = bool(other_hash) or (
+                conflict = range_revision or bool(other_hash) or (
                     existing is not None and existing["evidence_digest"] != item["evidence_digest"]
                 )
                 status = "provider_disagreement" if conflict else "enumerated"
