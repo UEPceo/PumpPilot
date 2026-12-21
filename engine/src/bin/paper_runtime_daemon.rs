@@ -2147,6 +2147,7 @@ fn process_candidate_preselection(
         let mut collector_event_trace_status = "unknown".to_string();
         let mut collector_event_trace_digest = "none".to_string();
         let mut collector_event_trace_json = "[]".to_string();
+        let mut collector_launch_slot_coverage_json = "{}".to_string();
         let candidate_compute_started = Instant::now();
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
@@ -2186,6 +2187,10 @@ fn process_candidate_preselection(
             collector_event_trace_json = json_raw_value(&source_envelope, "event_trace")
                 .filter(|value| value.starts_with('[') && value.ends_with(']'))
                 .unwrap_or("[]").to_string();
+            collector_launch_slot_coverage_json = json_raw_value(
+                &source_envelope, "launch_slot_coverage")
+                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                .unwrap_or("{}").to_string();
             collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
                 .filter(|value| value.starts_with('{') && value.ends_with('}'))
                 .unwrap_or("{}")
