@@ -39,6 +39,24 @@ Migrations 140 and 141 add:
 
 The cursor row is locked in a repeatable-read transaction while snapshot generation and content are checked. Only then can the verifier atomically advance the safe prefix. A late terminal-classification revision invalidates any checkpoint that covered the affected slot. Provider or block evidence conflicts invalidate checkpoints as well.
 
+## Operator invocation
+
+The one-shot entry point is `python -m collector.global_slot_coverage_cli`. It is not imported by the normal worker and is never scheduled. It requires a valid existing checkpoint and the matching completed block evidence at that anchor.
+
+- Without flags it performs a bounded read-only scan and writes nothing.
+- `--persist` stores the range and terminal A/B decode summaries.
+- `--advance-checkpoint` is a separate explicit opt-in, requires `--persist`, and runs the full journal/snapshot verifier.
+
+Example shape (values must come from the trusted runtime checkpoint and an intended finalized endpoint):
+
+```bash
+python -m collector.global_slot_coverage_cli \
+  --runtime-id <runtime-id> \
+  --end-slot <finalized-produced-slot>
+```
+
+Adding `--persist --advance-checkpoint` explicitly requests the corresponding database writes. The CLI refuses to start from an invalidated or untrusted anchor.
+
 ## Bootstrap limitation — not solved by this change
 
 Migration 139 deliberately invalidated legacy snapshots. This verifier does not bless an arbitrary anchor, nor does it reconstruct a missing trusted prefix from incomplete historical data. Existing invalidated deployments therefore cannot promote a safe prefix merely by scanning forward. A separate, reviewed bootstrap procedure must establish a trustworthy initial anchor and rebuild the mirror from a complete journal prefix (or a new empty research epoch with explicitly bounded mint scope) before this extension path can be used.
