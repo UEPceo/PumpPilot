@@ -172,6 +172,9 @@ def reconcile_finalized_provider_witnesses(witnesses: Iterable[dict]) -> dict:
         "provider_ids": sorted([left["provider_id"], right["provider_id"]]),
         "operator_ids": sorted([left["operator_id"], right["operator_id"]]),
         "endpoint_hosts": sorted([left["endpoint_host"], right["endpoint_host"]]),
+        "provider_finalized_slots": {
+            item["provider_id"]: item["finalized_slot"] for item in items
+        },
         "signature_count": left["signature_count"],
         "signature_digest": left["signature_digest"],
         "pump_transactions": left["pump_transactions"],
