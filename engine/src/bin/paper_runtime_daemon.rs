@@ -1392,9 +1392,15 @@ fn open_candidate_paper_position(
     }
 }
 
+#[derive(Clone, Debug)]
+struct TimedStrategyInputFetch {
+    result: Result<String, String>,
+    elapsed_us: u64,
+}
+
 fn load_candidate_strategy_inputs<F>(
     mints: &[String], concurrency: usize, fetch: F,
-) -> HashMap<String, Result<String, String>>
+) -> HashMap<String, TimedStrategyInputFetch>
 where
     F: Fn(&str) -> Result<String, String> + Sync,
 {
@@ -1410,15 +1416,26 @@ where
             let handles = batch.iter().map(|mint| {
                 let mint = mint.clone();
                 let fetch = &fetch;
-                scope.spawn(move || (mint.clone(), fetch(&mint)))
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    let result = fetch(&mint);
+                    (mint, result, started.elapsed().as_micros().min(u64::MAX as u128) as u64)
+                })
             }).collect::<Vec<_>>();
             handles.into_iter().map(|handle| handle.join()).collect::<Vec<_>>()
         });
         for (index, result) in fetched.into_iter().enumerate() {
             match result {
-                Ok((mint, envelope)) => { results.insert(mint, envelope); }
+                Ok((mint, envelope, elapsed_us)) => {
+                    results.insert(mint, TimedStrategyInputFetch {
+                        result: envelope, elapsed_us,
+                    });
+                }
                 Err(_) => {
-                    results.insert(batch[index].clone(), Err("strategy_input_fetch_worker_panicked".into()));
+                    results.insert(batch[index].clone(), TimedStrategyInputFetch {
+                        result: Err("strategy_input_fetch_worker_panicked".into()),
+                        elapsed_us: 0,
+                    });
                 }
             }
         }
@@ -1911,15 +1928,55 @@ fn process_candidate_preselection(
         // A single malformed/missing candidate envelope must not abort the whole
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
+        let mut trace_id = "trace_unavailable".to_string();
+        let mut strategy_input_fetch_us = 0u64;
+        let mut collector_server_duration_ms: Option<u64> = None;
+        let mut collector_server_timings = "{}".to_string();
+        let mut rust_decode_us = 0u64;
+        let mut rust_adapter_initial_us = 0u64;
+        let mut decision_quote_fetch_us = 0u64;
+        let mut rust_decision_eval_us = 0u64;
+        let mut rust_market_context_us = 0u64;
+        let mut rust_round_trip_quote_us = 0u64;
+        let mut rust_risk_budget_us = 0u64;
+        let mut rust_strategy_input_refresh_us = 0u64;
+        let mut refresh_trace_id = "none".to_string();
+        let mut collector_request_received_at_ms: Option<u64> = None;
+        let mut collector_generated_at_ms: Option<u64> = None;
+        let mut collector_event_trace_status = "unknown".to_string();
+        let candidate_compute_started = Instant::now();
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
-            let mut source_envelope = source_envelopes.get(mint).cloned()
-                .unwrap_or_else(|| Err("candidate_strategy_input_prefetch_missing".into()))
+            let fetch_result = source_envelopes.get(mint).cloned()
+                .unwrap_or_else(|| TimedStrategyInputFetch {
+                    result: Err("candidate_strategy_input_prefetch_missing".into()),
+                    elapsed_us: 0,
+                });
+            strategy_input_fetch_us = fetch_result.elapsed_us;
+            let mut source_envelope = fetch_result.result
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+            trace_id = json_field(&source_envelope, "trace_id")
+                .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("trace_unavailable")
+                .to_string();
+            collector_server_duration_ms = json_field(&source_envelope, "server_duration_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_request_received_at_ms = json_field(&source_envelope, "request_received_at_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_generated_at_ms = json_field(&source_envelope, "generated_at_ms")
+                .and_then(|value| value.parse::<u64>().ok());
+            collector_event_trace_status = json_field(&source_envelope, "event_trace_status")
+                .unwrap_or("unknown").to_string();
+            collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
+                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                .unwrap_or("{}")
+                .to_string();
             // Do not spend Jupiter rate-limit capacity on candidates that the
             // typed StrategyInput and on-chain flow gates already reject.
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
+            let decode_started = Instant::now();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
+            rust_decode_us = decode_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
             // Circularity break: execution_readiness missing only
             // because the quote is stale made adapt Err, and the
             // spend lived inside Ok, so nothing ever refreshed it.
@@ -1928,8 +1985,11 @@ fn process_candidate_preselection(
             // original Err (fail-closed).
             let mut decision_quote_already_spent = false;
             let mut adapt_retry_fresh_quote: Option<FreshDecisionQuote> = None;
+            let adapter_started = Instant::now();
             let mut adapted = adapt_collector_strategy_input(
                 decoded.clone(), mint, now_ms());
+            rust_adapter_initial_us = adapter_started.elapsed().as_micros()
+                .min(u64::MAX as u128) as u64;
             if let Err(CollectorAdapterError::MissingComponents(missing)) =
                 &adapted
             {
@@ -1952,9 +2012,12 @@ fn process_candidate_preselection(
                     let venue_quote_first =
                         pumpfun_pumpswap_quote != "null"
                         || pumpfun_curve_quote != "null";
+                    let quote_fetch_started = Instant::now();
                     let adapt_retry_quote = fetch_fresh_decision_quote(
                         client, mint, quote_size_lamports,
                         venue_quote_first);
+                    decision_quote_fetch_us = decision_quote_fetch_us.saturating_add(
+                        quote_fetch_started.elapsed().as_micros().min(u64::MAX as u128) as u64);
                     if adapt_retry_quote.is_some()
                     {
                         decision_quote_already_spent = true;
@@ -1963,9 +2026,16 @@ fn process_candidate_preselection(
                         // re-adapted envelope aged past 1.5 s and
                         // stayed SellQuoteStale despite the spend).
                         adapt_retry_fresh_quote = adapt_retry_quote;
-                        if let Ok(refreshed) =
-                            client.strategy_input_evidence(mint, account_id)
-                        {
+                        let refresh_started = Instant::now();
+                        let refreshed_result =
+                            client.strategy_input_evidence(mint, account_id);
+                        rust_strategy_input_refresh_us = refresh_started.elapsed()
+                            .as_micros().min(u64::MAX as u128) as u64;
+                        if let Ok(refreshed) = refreshed_result {
+                            refresh_trace_id = json_field(&refreshed, "trace_id")
+                                .filter(|value| value.len() == 32
+                                    && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                                .unwrap_or("trace_unavailable").to_string();
                             if let Ok(redecoded) =
                                 decode_collector_strategy_input_json(
                                     refreshed.as_bytes(), mint)
@@ -2036,12 +2106,15 @@ fn process_candidate_preselection(
                         let venue_quote_first = pumpfun_pumpswap_quote != "null"
                             || pumpfun_curve_quote != "null";
                         decision_funnel.record_quote_attempt();
+                        let quote_fetch_started = Instant::now();
                         let fresh_quote = match adapt_retry_fresh_quote.take() {
                             Some(carried) => Some(carried),
                             None => fetch_fresh_decision_quote(
                                 client, mint, quote_size_lamports,
                                 venue_quote_first),
                         };
+                        decision_quote_fetch_us = decision_quote_fetch_us.saturating_add(
+                            quote_fetch_started.elapsed().as_micros().min(u64::MAX as u128) as u64);
                         match fresh_quote {
                             Some(fresh) => {
                                 let sell_output_lamports = fresh.sell_output_lamports;
@@ -2112,8 +2185,10 @@ fn process_candidate_preselection(
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let decision_started = Instant::now();
                     let base_decision = build.evaluate();
+                    rust_decision_eval_us = decision_started.elapsed().as_micros()
+                        .min(u64::MAX as u128) as u64;
                     decision_funnel.record_decision_ms(
-                        decision_started.elapsed().as_millis() as u64);
+                        rust_decision_eval_us / 1000);
                     decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
                     let decision = if matches!(
                         base_decision.action,
@@ -2123,7 +2198,10 @@ fn process_candidate_preselection(
                         // Candidate decisions must consume the same fresh, dual-provider
                         // on-chain flow gate used by the persisted PAPER entry boundary.
                         // A failed context fetch becomes an unhealthy snapshot and therefore WATCH.
+                        let context_started = Instant::now();
                         let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
+                        rust_market_context_us = context_started.elapsed().as_micros()
+                            .min(u64::MAX as u128) as u64;
                         let flow = OnchainFlowEvidence {
                             age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
                             provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
@@ -2177,6 +2255,7 @@ fn process_candidate_preselection(
                         // Only strategy-approved candidates pay for a fresh exact-notional
                         // Jupiter pair. This keeps quote traffic bounded and preserves the
                         // three-second freshness budget for candidates that may enter.
+                        let round_trip_quote_started = Instant::now();
                         quote_assessment_json = match client.paper_round_trip_quote(
                             mint, quote_size_lamports, 3,
                         ) {
@@ -2210,6 +2289,8 @@ fn process_candidate_preselection(
                             }
                             Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
                         };
+                        rust_round_trip_quote_us = round_trip_quote_started.elapsed()
+                            .as_micros().min(u64::MAX as u128) as u64;
                     }
                     // The Jupiter quote above is retained as independent diagnostic
                     // evidence only. A PumpSwap localnet intent must be gated by the
@@ -2579,6 +2660,7 @@ fn process_candidate_preselection(
             json_field(&decision_json, "action"),
             Some("EnterPaper") | Some("EnterPaperResearch")
         );
+        let risk_budget_started = Instant::now();
         let (paper_risk_budget_allowed, paper_risk_budget_json) = if strategy_entry_candidate {
             match client.account_snapshot(account_id) {
                 Ok(snapshot) => match assess_paper_risk_budget(&snapshot, quote_size_lamports) {
@@ -2603,6 +2685,8 @@ fn process_candidate_preselection(
         } else {
             (false, "{\"status\":\"not_applicable\",\"mark_to_market_used\":false}".to_string())
         };
+        rust_risk_budget_us = risk_budget_started.elapsed().as_micros()
+            .min(u64::MAX as u128) as u64;
         if paper_risk_budget_allowed { decision_funnel.record_stage(FunnelStage::RiskBudgetPassed); }
         else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
         let decision_funnel_json = decision_funnel.snapshot_json();
@@ -2616,11 +2700,26 @@ fn process_candidate_preselection(
         // Candidate observations preserve the learner's actual decision and whether a
         // quote-only simulated entry was durably recorded. No live authorization is emitted.
         let audit_source_envelope = audit_safe_collector_envelope(&source_envelope);
+        let candidate_compute_us = candidate_compute_started.elapsed()
+            .as_micros().min(u64::MAX as u128) as u64;
+        let latency_trace_json = format!(
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"candidate_compute_us\":{}}}",
+            trace_id,
+            collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_event_trace_status,
+            collector_server_duration_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            collector_server_timings,
+            strategy_input_fetch_us, rust_decode_us, rust_adapter_initial_us,
+            decision_quote_fetch_us, rust_decision_eval_us, rust_market_context_us,
+            rust_round_trip_quote_us, rust_risk_budget_us,
+            rust_strategy_input_refresh_us, refresh_trace_id, candidate_compute_us,
+        );
         let mut evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"latency_trace\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            readiness_evidence, adapter_status, audit_source_envelope, missing_evidence, pumpfun_curve_quote,
+            readiness_evidence, adapter_status, audit_source_envelope, latency_trace_json, missing_evidence, pumpfun_curve_quote,
             pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
             curve_mirror_observation_json, curve_mirror_round_trip_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
@@ -2653,11 +2752,15 @@ fn process_candidate_preselection(
             // creation depends on the durable decision.
             deferred_decision_persists.borrow_mut().push((
                 mint.to_owned(), observation_id.clone(),
-                decision_json.clone(), evidence_json.clone(), now_ms()));
+                decision_json.clone(), evidence_json.clone(), now_ms(), trace_id.clone()));
         } else {
+            let persist_started = Instant::now();
             client.record_candidate_strategy_decision(
                 account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
             ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
+            eprintln!(
+                "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={} observation_id={}",
+                trace_id, persist_started.elapsed().as_micros(), observation_id);
         }
         let mut pumpswap_intent_queued = false;
         if strategy_entry_candidate && !paper_risk_budget_allowed {
@@ -2735,18 +2838,27 @@ fn process_candidate_preselection(
         let results = thread::scope(|scope| {
             let handles = batch.iter().map(|job| {
                 scope.spawn(move || {
-                    client.record_candidate_strategy_decision(
+                    let persist_started = Instant::now();
+                    let result = client.record_candidate_strategy_decision(
                         account_id, &job.0, &job.1, &job.2, &job.3, job.4)
                         .map_err(|error| format!(
-                            "candidate_decision_persist:{error}"))
+                            "candidate_decision_persist:{error}"));
+                    (job.5.clone(), persist_started.elapsed().as_micros(), result)
                 })
             }).collect::<Vec<_>>();
             handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
         });
         for result in results {
             match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+                Ok((trace_id, duration_us, Ok(()))) => {
+                    eprintln!(
+                        "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={}",
+                        trace_id, duration_us);
+                }
+                Ok((trace_id, duration_us, Err(error))) => {
+                    eprintln!(
+                        "paper_runtime_trace_stage trace_id={} stage=observation_persist_failed duration_us={}",
+                        trace_id, duration_us);
                     eprintln!(
                         "paper_runtime_candidate_persist_failed error={}",
                         safe_heartbeat_error(&error));
@@ -3966,7 +4078,8 @@ mod tests {
         assert_eq!(results.len(), 7);
         assert!(maximum.load(Ordering::SeqCst) > 1);
         assert!(maximum.load(Ordering::SeqCst) <= 3);
-        assert_eq!(results["mint-1"].as_deref(), Ok("mint-1-evidence"));
+        assert_eq!(results["mint-1"].result.as_deref(), Ok("mint-1-evidence"));
+        assert!(results["mint-1"].elapsed_us > 0);
     }
 
     #[test]
