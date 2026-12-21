@@ -149,6 +149,8 @@ async def fetch_dual_rpc_ata_rent_reserve(
     requirement, not an observed deposit or realized expense.
     """
     _validate_rpc_pair(rpc_a, rpc_b)
+    host_a = urlparse(rpc_a).hostname
+    host_b = urlparse(rpc_b).hostname
     data_len, account_extensions = token_account_data_len_for_mint(mint_owner, mint_data)
     rent_a, rent_b = await asyncio.gather(
         _rent_minimum(session, rpc_a, bearer_a, data_len, priority=priority),
@@ -167,4 +169,8 @@ async def fetch_dual_rpc_ata_rent_reserve(
         "actual_deposit_lamports": None,
         "recoverable_rent_lamports": None,
         "provider_values_match": True,
+        "provider_a_host": host_a,
+        "provider_b_host": host_b,
+        "rent_method": "getMinimumBalanceForRentExemption",
+        "commitment": "confirmed",
     }
