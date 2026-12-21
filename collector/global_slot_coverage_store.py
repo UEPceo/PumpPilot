@@ -272,6 +272,7 @@ async def persist_unresolved_range(
                    FROM collector_global_finalized_slot_scans
                    WHERE anchor_slot=$1 AND anchor_blockhash=$2
                      AND start_slot=$3 AND end_slot=$4
+                     AND status IN ('enumerated','conflicted')
                    FOR UPDATE""",
                 anchor_slot, anchor_blockhash, start_slot, end_slot,
             )
