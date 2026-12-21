@@ -822,8 +822,9 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     or epoch["status"] != "active_research"):
                 return {"status": "research_epoch_registry_mismatch", "promoted": False}
             anchor_evidence = await conn.fetchrow(
-                """SELECT blockhash,block_provider_ids,block_operator_ids,
-                          block_endpoint_hosts,provider_finalized_slots
+                """SELECT blockhash,previous_blockhash,parent_slot,signature_count,
+                          signature_digest,pump_transactions,block_provider_ids,
+                          block_operator_ids,block_endpoint_hosts,provider_finalized_slots
                    FROM collector_global_finalized_slot_evidence
                    WHERE slot=$1 AND status IN ('complete','trusted_anchor')
                    ORDER BY updated_at DESC LIMIT 1""",
@@ -849,6 +850,21 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                            or value < int(scan["anchor_slot"])
                            for value in anchor_finalized.values())):
                 return {"status": "anchor_block_provenance_invalid", "promoted": False}
+            anchor_stable = {
+                "slot": int(scan["anchor_slot"]),
+                "blockhash": anchor_evidence["blockhash"],
+                "previous_blockhash": anchor_evidence["previous_blockhash"],
+                "parent_slot": int(anchor_evidence["parent_slot"]),
+                "signature_count": int(anchor_evidence["signature_count"]),
+                "signature_digest": anchor_evidence["signature_digest"],
+                "pump_transactions": _json_value(anchor_evidence["pump_transactions"]),
+                "provider_ids": list(anchor_providers or ()),
+                "operator_ids": list(anchor_evidence["block_operator_ids"] or []),
+                "endpoint_hosts": anchor_hosts,
+                "provider_finalized_slots": anchor_finalized,
+            }
+            if _digest(anchor_stable) != epoch["anchor_evidence_digest"]:
+                return {"status": "anchor_evidence_digest_mismatch", "promoted": False}
             start_slot, end_slot = int(scan["start_slot"]), int(scan["end_slot"])
             if start_slot != int(scan["anchor_slot"]) + 1:
                 return {"status": "journal_cursor_outside_anchor", "promoted": False}
