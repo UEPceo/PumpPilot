@@ -1986,7 +1986,7 @@ fn process_candidate_preselection(
     let mut prepersisted_watch: HashSet<String> = HashSet::new();
     let mut watch_prepersist_ms = 0u128;
     let deferred_decision_persists: std::cell::RefCell<Vec<(
-        String, String, String, String, u64)>> =
+        String, String, String, String, u64, String)>> =
         std::cell::RefCell::new(Vec::new());
     let mut hot_processing_ms = 0u128;
     let candidate_processing_started = Instant::now();
