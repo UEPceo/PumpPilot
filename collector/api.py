@@ -6423,6 +6423,16 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                      SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
                                      WHERE tx->>'signature'=d.signature
                                    )
+                                   AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                                   AND cardinality(e.block_provider_ids)=2
+                                   AND cardinality(e.block_operator_ids)=2
+                                   AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                                   AND cardinality(e.block_endpoint_hosts)=2
+                                   AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                                   AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                                   AND cardinality(e.decode_provider_ids)=2
+                                   AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                                   AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
                                    AND e.terminal_outcomes->d.signature->>$4='decoded'
                                    AND e.terminal_outcomes->d.signature->>$5='decoded'
                                    AND e.provider_event_sets->d.signature->($4::text)='[]'::jsonb
@@ -6603,6 +6613,16 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                         SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
                         WHERE tx->>'signature'=d.signature
                       )
+                      AND e.block_provider_ids @> ARRAY[$6::text,$7::text]
+                      AND cardinality(e.block_provider_ids)=2
+                      AND cardinality(e.block_operator_ids)=2
+                      AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                      AND cardinality(e.block_endpoint_hosts)=2
+                      AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                      AND e.decode_provider_ids @> ARRAY[$6::text,$7::text]
+                      AND cardinality(e.decode_provider_ids)=2
+                      AND (e.provider_finalized_slots->>$6)::bigint>=l.created_slot
+                      AND (e.provider_finalized_slots->>$7)::bigint>=l.created_slot
                       AND e.terminal_outcomes->d.signature->>$6='decoded'
                       AND e.terminal_outcomes->d.signature->>$7='decoded'
                       AND e.provider_event_sets->d.signature->($6::text)='[]'::jsonb
@@ -6630,6 +6650,16 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                         SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
                         WHERE tx->>'signature'=d.signature
                       )
+                      AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                      AND cardinality(e.block_provider_ids)=2
+                      AND cardinality(e.block_operator_ids)=2
+                      AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                      AND cardinality(e.block_endpoint_hosts)=2
+                      AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                      AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                      AND cardinality(e.decode_provider_ids)=2
+                      AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                      AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
                       AND e.terminal_outcomes->d.signature->>$4='decoded'
                       AND e.terminal_outcomes->d.signature->>$5='decoded'
                       AND e.provider_event_sets->d.signature->($4::text)='[]'::jsonb
