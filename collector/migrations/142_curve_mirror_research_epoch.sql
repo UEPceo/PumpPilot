@@ -62,7 +62,7 @@ ALTER TABLE collector_global_finalized_slot_evidence
 -- dual-provider decode completion. Mutations to those facts must fence paged
 -- snapshot restore even when the mirror-state rows themselves do not change.
 CREATE OR REPLACE FUNCTION collector_bump_trade_event_epoch_scope_generation()
-RETURNS TRIGGER LANGUAGE plpgsql AS $
+RETURNS TRIGGER LANGUAGE plpgsql AS $$
 DECLARE evidence_slot BIGINT;
 BEGIN
   IF TG_TABLE_NAME='token_launches' THEN
@@ -97,7 +97,7 @@ BEGIN
   IF TG_OP='DELETE' THEN RETURN OLD; END IF;
   RETURN NEW;
 END;
-$;
+$$;
 
 DROP TRIGGER IF EXISTS collector_trade_event_epoch_launch_scope_insert
   ON token_launches;
