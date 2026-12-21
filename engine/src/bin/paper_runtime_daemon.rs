@@ -1944,6 +1944,7 @@ fn process_candidate_preselection(
         let mut collector_request_received_at_ms: Option<u64> = None;
         let mut collector_generated_at_ms: Option<u64> = None;
         let mut collector_event_trace_status = "unknown".to_string();
+        let mut collector_event_trace_digest = "none".to_string();
         let candidate_compute_started = Instant::now();
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
@@ -1966,6 +1967,9 @@ fn process_candidate_preselection(
                 .and_then(|value| value.parse::<u64>().ok());
             collector_event_trace_status = json_field(&source_envelope, "event_trace_status")
                 .unwrap_or("unknown").to_string();
+            collector_event_trace_digest = json_field(&source_envelope, "event_trace_digest")
+                .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+                .unwrap_or("none").to_string();
             collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
                 .filter(|value| value.starts_with('{') && value.ends_with('}'))
                 .unwrap_or("{}")
@@ -2707,7 +2711,7 @@ fn process_candidate_preselection(
             trace_id,
             collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
-            collector_event_trace_status,
+            collector_event_trace_status, collector_event_trace_digest,
             collector_server_duration_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_server_timings,
             strategy_input_fetch_us, rust_decode_us, rust_adapter_initial_us,
