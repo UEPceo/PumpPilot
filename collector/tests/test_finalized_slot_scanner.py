@@ -87,11 +87,17 @@ class FinalizedSlotScannerTests(unittest.IsolatedAsyncioTestCase):
                 "status": "enumerated", "complete": False, "slot": 102,
                 "parent_slot": 100, "previous_blockhash": "hash-100",
                 "blockhash": "hash-102",
+                "operator_ids": ["publicnode", "solana-foundation"],
+                "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+                "provider_finalized_slots": {"publicnode": 120, "solana-public": 120},
             },
             104: {
                 "status": "enumerated", "complete": False, "slot": 104,
                 "parent_slot": 102, "previous_blockhash": "hash-102",
                 "blockhash": "hash-104",
+                "operator_ids": ["publicnode", "solana-foundation"],
+                "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+                "provider_finalized_slots": {"publicnode": 120, "solana-public": 120},
             },
         }
         with patch("collector.finalized_slot_scanner._rpc_call", new=AsyncMock(side_effect=rpc)):
@@ -103,6 +109,10 @@ class FinalizedSlotScannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "range_enumerated")
         self.assertFalse(result["complete"])
         self.assertEqual(result["produced_slots"], [102, 104])
+        self.assertEqual(result["block_operator_ids"],
+                         ["publicnode", "solana-foundation"])
+        self.assertEqual(result["provider_finalized_slots"],
+                         {"publicnode": 120, "solana-public": 120})
         self.assertEqual(result["skipped_ranges"], [{
             "start_slot": 101, "end_slot": 101, "before_slot": 100,
             "after_slot": 102, "before_blockhash": "hash-100",
