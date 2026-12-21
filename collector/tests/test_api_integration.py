@@ -422,6 +422,76 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(snapshot["checkpoint"]["epoch"]["status"], "active_research")
         self.assertEqual(snapshot["checkpoint"]["epoch"]["anchor_slot"], anchor_slot)
 
+        # A mint becomes eligible only after its complete post-anchor launch
+        # record is tied to a globally finalized block and dual terminal decode.
+        create_slot = anchor_slot + 2
+        create_signature = "8" * 64
+        now = datetime.now(timezone.utc)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO token_launches
+                   (mint,creator,created_slot,created_at,program_id,decoder_version,
+                    completeness,first_seen_provider)
+                   VALUES($1,$2,$3,$4,$5,'research-epoch-test','complete',$6)
+                   ON CONFLICT(mint) DO UPDATE SET creator=EXCLUDED.creator,
+                     created_slot=EXCLUDED.created_slot,created_at=EXCLUDED.created_at,
+                     program_id=EXCLUDED.program_id,completeness='complete'""",
+                MINT, WALLET, create_slot, now, PROGRAM, providers[0],
+            )
+            await conn.execute(
+                """INSERT INTO collector_decoded_events
+                   (signature,slot,event_index,program_id,instruction_name,relation,
+                    actor_wallet,mint,provider_id,observed_at,decoder_version,account_map)
+                   VALUES($1,$2,0,$3,'create','created',$4,$5,$6,$7,
+                          'research-epoch-test','{}'::jsonb)
+                   ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
+                     slot=EXCLUDED.slot,relation='created',mint=EXCLUDED.mint""",
+                create_signature, create_slot, PROGRAM, WALLET, MINT, providers[0], now,
+            )
+            await conn.execute(
+                """INSERT INTO collector_global_finalized_slot_evidence
+                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                    block_endpoint_hosts,provider_finalized_slots,decode_provider_ids,
+                    terminal_outcomes,provider_event_sets,evidence_digest,status)
+                   VALUES($1,$2,$3,$4,1,$5,$6::jsonb,$7::text[],$8::text[],$9::text[],
+                          $10::jsonb,$7::text[],$11::jsonb,$12::jsonb,$13,'complete')
+                   ON CONFLICT(slot,blockhash) DO UPDATE SET status='complete',
+                     terminal_outcomes=EXCLUDED.terminal_outcomes,
+                     provider_event_sets=EXCLUDED.provider_event_sets""",
+                create_slot, "verified-create-blockhash", "verified-create-parent",
+                create_slot - 1, "d" * 64,
+                json.dumps([{"signature": create_signature, "transaction_index": 0,
+                             "program_ids": [PROGRAM]}]),
+                list(providers), operators,
+                ["rpc-a.integration.example", "rpc-b.integration.example"],
+                json.dumps({item: create_slot + 5 for item in providers}),
+                json.dumps({create_signature: {item: "decoded" for item in providers}}),
+                json.dumps({create_signature: {item: [] for item in providers}}),
+                "e" * 64,
+            )
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            eligible_trade = await post_event(anchor_slot + 3, "9" * 64)
+        self.assertEqual(eligible_trade.status, 200)
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+            nonce = uuid.uuid4().hex
+            read_signature = internal_request_signature(
+                self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+            )
+            response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
+        self.assertEqual(response.status, 200)
+        eligible_snapshot = await response.json()
+        self.assertEqual(eligible_snapshot["state_count"], 1)
+        self.assertEqual(len(eligible_snapshot["events"]), 1)
+        self.assertEqual(eligible_snapshot["events"][0]["mint"], MINT)
+        self.assertFalse(eligible_snapshot["checkpoint"]["consumer_authorized"])
+
     async def test_research_epoch_bootstrap_rejects_anchor_not_newer_than_journal(self):
         runtime_id = "integration-runtime-research-epoch-old-anchor"
         anchor_slot = 930000100
