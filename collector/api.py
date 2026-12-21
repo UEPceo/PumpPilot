@@ -6353,8 +6353,6 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                    FROM collector_runtime_trade_event_cursors
                    WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
             )
-            if current["epoch_status"] == "invalidated":
-                raise web.HTTPConflict(text="trade_event_research_epoch_invalidated")
             if current["epoch_status"] == "active_research" and (
                 current["epoch_mint_scope_policy"] != "post_anchor_verified_launches"
                 or any(event["slot"] <= int(current["epoch_anchor_slot"]) for event in events)
@@ -6405,7 +6403,7 @@ async def internal_trade_event_journal_ingest(request: web.Request) -> web.Respo
                                       else stored["event_payload"])
                     if stored["signature"] != event["signature"] or stored_payload != event:
                         raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
-                    epoch_mint_eligible = True
+                    epoch_mint_eligible = current["epoch_status"] != "invalidated"
                     if current["epoch_status"] == "active_research":
                         providers = configured_provider_ids()
                         epoch_mint_eligible = bool(await conn.fetchval(
