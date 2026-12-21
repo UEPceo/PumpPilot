@@ -46,11 +46,11 @@ def _state(**overrides):
     return CurveState(**fields)
 
 
-def _net_quote(state=None, **chain):
+def _net_quote(state=None, token_program=TokenProgram.LEGACY, **chain):
     state = state or _state()
     schedule = FeeScheduleEvidence(
         protocol_fee_bps=100, creator_fee_bps=50, lp_fee_bps=20,
-        block0_fee_bps=0, token_program=TokenProgram.LEGACY,
+        block0_fee_bps=0, token_program=token_program,
         token_transfer_fee_complete=True, fee_epoch=None,
         source_slot=99, observed_slot=100, max_slot_age=32,
     )
@@ -180,6 +180,26 @@ class CurveExecutionDataTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(curve_execution_data(
                     _row(**override), now=NOW, quorum_fields=_quorum()))
+
+    def test_token2022_account_extensions_match_rent_size_provenance(self):
+        provenance = {
+            "status": "verified_dual_rpc", "provider_values_match": True,
+            "account_data_len": 182,
+            "token_program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            "account_extensions": [2, 7],
+            "ata_existence": "unknown_assume_missing",
+            "reserve_semantics": "maximum_required_if_ata_missing",
+            "provider_a_host": "rpc-a.example", "provider_b_host": "rpc-b.example",
+            "rent_method": "getMinimumBalanceForRentExemption",
+            "commitment": "confirmed",
+        }
+        net = _net_quote(
+            token_program=TokenProgram.TOKEN_2022,
+            rent_reserve_provenance=provenance,
+        )
+        data = curve_execution_data(
+            _row(net_quote_payload=net), now=NOW, quorum_fields=_quorum())
+        self.assertIsNotNone(data)
 
     def test_missing_ata_rent_reserve_fails_closed(self):
         net = _net_quote(
