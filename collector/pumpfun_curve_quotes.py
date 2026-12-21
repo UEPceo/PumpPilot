@@ -224,10 +224,12 @@ def quote_curve_net_round_trip(
     sell_priority_fee_lamports: int | None = None,
     buy_jito_tip_lamports: int | None = None,
     sell_jito_tip_lamports: int | None = None,
+    buy_ata_rent_deposit_lamports: int | None = None,
+    sell_ata_rent_deposit_lamports: int | None = None,
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
 ) -> dict[str, Any]:
-    """Fee-aware round trip. Rent is a separate refundable cash requirement."""
+    """Fee-aware round trip; ATA rent is unknown until measured for the exact account."""
     from .pump_account_decoders import TransferFee, calculate_transfer_fee
     schedule, rates, provenance = fee_evidence
     if not schedule.token_transfer_fee_complete:
@@ -306,6 +308,15 @@ def quote_curve_net_round_trip(
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
             raise ValueError("pump_net_quote_chain_cost_invalid")
     execution_costs_complete = all(value is not None for value in chain_fee_values)
+    rent_values = (buy_ata_rent_deposit_lamports, sell_ata_rent_deposit_lamports)
+    for value in rent_values:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise ValueError("pump_net_quote_rent_cost_invalid")
+    rent_costs_complete = all(value is not None for value in rent_values)
+    cash_requirements_complete = execution_costs_complete and rent_costs_complete
+    rent_recoverable_if_closed = sum(rent_values) if rent_costs_complete else None
     chain_fee_total = sum(chain_fee_values) if execution_costs_complete else None
     all_in_pnl = pnl - chain_fee_total if chain_fee_total is not None else None
     return {
@@ -327,20 +338,21 @@ def quote_curve_net_round_trip(
             "sell_network_fee_lamports": sell_network_fee_lamports,
             "buy_priority_fee_lamports": buy_priority_fee_lamports,
             "sell_priority_fee_lamports": sell_priority_fee_lamports,
-            "buy_ata_rent_deposit_lamports": 2_039_280,
-            "sell_ata_rent_deposit_lamports": 0,
-            "rent_recoverable_if_closed_lamports": 2_039_280,
+            "buy_ata_rent_deposit_lamports": buy_ata_rent_deposit_lamports,
+            "sell_ata_rent_deposit_lamports": sell_ata_rent_deposit_lamports,
+            "rent_recoverable_if_closed_lamports": rent_recoverable_if_closed,
             "rent_recovered_actual_lamports": None,
             "buy_jito_tip_lamports": buy_jito_tip_lamports,
             "sell_jito_tip_lamports": sell_jito_tip_lamports,
-            "rent_recoverable_lamports": 2_039_280,
+            "rent_recoverable_lamports": rent_recoverable_if_closed,
             "all_in_net_pnl_lamports": all_in_pnl,
             "all_in_net_return_bps": (
                 (all_in_pnl * 10_000) // quote_lamports
                 if all_in_pnl is not None else None
             ),
             "execution_costs_complete": execution_costs_complete,
-            "cash_requirements_complete": execution_costs_complete,
+            "rent_costs_complete": rent_costs_complete,
+            "cash_requirements_complete": cash_requirements_complete,
             "priority_fee_provenance": priority_fee_provenance,
             "priority_fee_error": priority_fee_error,
             "jito_tip_policy": "not_routed_in_paper",
