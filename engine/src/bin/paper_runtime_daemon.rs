@@ -4997,7 +4997,7 @@ fn restore_trade_event_mirror_state(
     client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
 ) -> Result<Option<(u64, u64, u32)>, String> {
     let mut after_mint: Option<String> = None;
-    let mut snapshot_meta: Option<(Option<(u64, u64, u32)>, usize)> = None;
+    let mut snapshot_meta: Option<(Option<(u64, u64, u32)>, usize, u64, u64, (u64, u64, u32))> = None;
     let mut restored = 0usize;
     loop {
         let body = client.trade_event_mirror_state_page(
@@ -5018,18 +5018,45 @@ fn restore_trade_event_mirror_state(
                     .map_err(|_| "trade_event_mirror_snapshot_cursor_overflow")?,
             ))
         };
+        let checkpoint = json_raw_value(&body, "checkpoint")
+            .ok_or("trade_event_mirror_snapshot_missing_checkpoint")?;
+        let checkpoint_version = trade_event_u64(checkpoint, "version")?;
+        let snapshot_generation = trade_event_u64(checkpoint, "snapshot_generation")?;
+        let invalidated = json_raw_value(checkpoint, "invalidated")
+            .map(|value| value.trim() == "true").unwrap_or(true);
+        let safe_prefix_valid = json_raw_value(checkpoint, "safe_prefix_valid")
+            .map(|value| value.trim() == "true").unwrap_or(false);
+        if checkpoint_version != 1 || invalidated || !safe_prefix_valid {
+            return Err("trade_event_mirror_checkpoint_not_verified".into());
+        }
+        let safe_prefix_raw = json_raw_value(checkpoint, "safe_prefix")
+            .ok_or("trade_event_mirror_checkpoint_missing_safe_prefix")?;
+        let safe_prefix = (
+            trade_event_u64(safe_prefix_raw, "slot")?,
+            trade_event_u64(safe_prefix_raw, "transaction_index")?,
+            u32::try_from(trade_event_u64(safe_prefix_raw, "event_index")?)
+                .map_err(|_| "trade_event_mirror_checkpoint_safe_prefix_overflow")?,
+        );
+        if cursor.map(|value| safe_prefix < value).unwrap_or(false) {
+            return Err("trade_event_mirror_checkpoint_cursor_beyond_safe_prefix".into());
+        }
         let state_count = usize::try_from(trade_event_u64(&body, "state_count")?)
             .map_err(|_| "trade_event_mirror_snapshot_count_overflow")?;
         if state_count > pumppilot_engine::curve_mirror::MAX_CURVES {
             return Err("trade_event_mirror_snapshot_exceeds_capacity".into());
         }
         match snapshot_meta {
-            Some((expected_cursor, expected_count))
-                if expected_cursor != cursor || expected_count != state_count =>
+            Some((expected_cursor, expected_count, expected_version, expected_generation, expected_safe_prefix))
+                if expected_cursor != cursor || expected_count != state_count
+                    || expected_version != checkpoint_version
+                    || expected_generation != snapshot_generation
+                    || expected_safe_prefix != safe_prefix =>
             {
                 return Err("trade_event_mirror_snapshot_changed_during_restore".into());
             }
-            None => snapshot_meta = Some((cursor, state_count)),
+            None => snapshot_meta = Some((
+                cursor, state_count, checkpoint_version, snapshot_generation, safe_prefix,
+            )),
             _ => {}
         }
         let array = json_raw_value(&body, "events")
@@ -5050,7 +5077,7 @@ fn restore_trade_event_mirror_state(
         }
         if objects.len() < 500 { break; }
     }
-    let (cursor, expected_count) = snapshot_meta
+    let (cursor, expected_count, _version, _generation, _safe_prefix) = snapshot_meta
         .ok_or("trade_event_mirror_snapshot_missing_metadata")?;
     if restored != expected_count || mirror.len() != expected_count {
         return Err("trade_event_mirror_snapshot_count_mismatch".into());
