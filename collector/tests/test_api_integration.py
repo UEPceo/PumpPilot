@@ -381,10 +381,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "X-PumpPilot-Signature": signature_header,
             })
 
-        before = await post_event(anchor_slot, "6" * 64)
-        self.assertEqual(before.status, 409)
-        after = await post_event(anchor_slot + 1, "7" * 64)
-        self.assertEqual(after.status, 200)
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            before = await post_event(anchor_slot, "6" * 64)
+            self.assertEqual(before.status, 409)
+            after = await post_event(anchor_slot + 1, "7" * 64)
+            self.assertEqual(after.status, 200)
         async with self.pool.acquire() as conn:
             journal_count = await conn.fetchval(
                 "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
@@ -406,12 +407,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         read_signature = internal_request_signature(
             self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
         )
-        response = await self.client.post(read_path, data=read_body, headers={
-            "Content-Type": "application/json",
-            "X-PumpPilot-Timestamp": timestamp,
-            "X-PumpPilot-Nonce": nonce,
-            "X-PumpPilot-Signature": read_signature,
-        })
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
         self.assertEqual(response.status, 200)
         snapshot = await response.json()
         self.assertEqual(snapshot["events"], [])
