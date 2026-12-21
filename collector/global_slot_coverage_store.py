@@ -465,6 +465,14 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     or not cursor["safe_prefix_valid"] or cursor["checkpoint_invalidated"]
                     or int(cursor["safe_prefix_slot"]) != int(scan["anchor_slot"])):
                 return {"status": "anchor_checkpoint_not_trusted", "promoted": False}
+            anchor_blockhash = await conn.fetchval(
+                """SELECT blockhash FROM collector_global_finalized_slot_evidence
+                   WHERE slot=$1 AND status='complete'
+                   ORDER BY updated_at DESC LIMIT 1""",
+                int(scan["anchor_slot"]),
+            )
+            if anchor_blockhash != scan["anchor_blockhash"]:
+                return {"status": "anchor_block_evidence_missing_or_mismatched", "promoted": False}
             start_slot, end_slot = int(scan["start_slot"]), int(scan["end_slot"])
             if (start_slot != int(scan["anchor_slot"]) + 1
                     or int(cursor["last_slot"]) > int(scan["anchor_slot"])):
