@@ -149,9 +149,9 @@ def reconcile_finalized_provider_witnesses(witnesses: Iterable[dict]) -> dict:
 
 def attach_terminal_decode_outcomes(
     reconciled: dict,
-    outcomes: dict[str, str],
+    outcomes: dict[str, dict[str, str]],
 ) -> dict:
-    """Complete only after every enumerated Pump transaction has a terminal result."""
+    """Complete only after both providers terminally classify every Pump transaction."""
     if not isinstance(reconciled, dict) or reconciled.get("status") != "enumerated":
         return {"status": "coverage_not_enumerated", "complete": False}
     if not isinstance(outcomes, dict):
@@ -159,27 +159,34 @@ def attach_terminal_decode_outcomes(
     required = {
         item["signature"] for item in reconciled["pump_transactions"]
     }
-    if any(not isinstance(key, str) or not isinstance(value, str)
-           for key, value in outcomes.items()):
-        return {"status": "invalid_terminal_outcomes", "complete": False}
-    if set(outcomes) - required:
+    provider_ids = set(reconciled.get("provider_ids") or [])
+    if len(provider_ids) != 2 or set(outcomes) - required:
         return {"status": "unexpected_terminal_outcome", "complete": False}
-    gaps = sorted(
-        signature for signature in required
-        if outcomes.get(signature) not in TERMINAL_DECODE_STATUSES
-    )
+    if any(not isinstance(signature, str) or not isinstance(provider_map, dict)
+           for signature, provider_map in outcomes.items()):
+        return {"status": "invalid_terminal_outcomes", "complete": False}
+    gaps = []
+    accepted: dict[str, dict[str, str]] = {}
+    for signature in sorted(required):
+        provider_map = outcomes.get(signature)
+        if not isinstance(provider_map, dict) or set(provider_map) != provider_ids:
+            gaps.append(signature)
+            continue
+        if any(not isinstance(status, str) or status not in TERMINAL_DECODE_STATUSES
+               for status in provider_map.values()):
+            gaps.append(signature)
+            continue
+        accepted[signature] = {
+            provider_id: provider_map[provider_id]
+            for provider_id in sorted(provider_ids)
+        }
     result = dict(reconciled)
     result["terminal_transaction_count"] = len(required) - len(gaps)
     result["decode_gap_signatures"] = gaps
     result["complete"] = not gaps
     result["status"] = "complete" if not gaps else "terminal_decode_gap"
-    result["terminal_outcomes"] = {
-        signature: outcomes[signature]
-        for signature in sorted(required)
-        if signature in outcomes and outcomes[signature] in TERMINAL_DECODE_STATUSES
-    }
+    result["terminal_outcomes"] = accepted
     return result
-
 
 def advance_finalized_block_lineage(
     previous_slot: int,
