@@ -880,36 +880,27 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     provider_id, signature, end_slot, PROGRAM,
                     json.dumps(raw_transaction),
                 )
-            await conn.execute(
-                """INSERT INTO collector_runtime_trade_event_cursors
-                   (runtime_id,last_slot,last_transaction_index,last_event_index,
-                    safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
-                    invalidation_reason,mirror_state_count)
-                   VALUES($1,0,0,0,$2,TRUE,FALSE,'integration_trusted_anchor',0)
-                   ON CONFLICT(runtime_id) DO UPDATE SET
-                     last_slot=0,last_transaction_index=0,last_event_index=0,
-                     safe_prefix_slot=EXCLUDED.safe_prefix_slot,
-                     safe_prefix_valid=TRUE,checkpoint_invalidated=FALSE,
-                     invalidation_reason='integration_trusted_anchor',mirror_state_count=0""",
-                runtime_id, anchor_slot,
-            )
-            await conn.execute(
-                """INSERT INTO collector_global_finalized_slot_evidence
-                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
-                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
-                    block_endpoint_hosts,provider_finalized_slots,evidence_digest,status)
-                   VALUES($1,$2,$3,$4,0,$5,'[]'::jsonb,$6::text[],$7::text[],$8::text[],
-                          $9::jsonb,$10,'complete')
-                   ON CONFLICT(slot,blockhash) DO UPDATE SET
-                     evidence_digest=EXCLUDED.evidence_digest,status='complete'""",
-                anchor_slot, "global-slot-hash-" + str(anchor_slot),
-                "global-slot-hash-anchor-prev", anchor_slot - 1,
-                "b" * 64, list(providers),
-                ["publicnode", "solana-foundation"],
-                ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
-                json.dumps({"publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10}),
-                "c" * 64,
-            )
+        anchor = {
+            "status": "enumerated", "slot": anchor_slot,
+            "blockhash": "global-slot-hash-" + str(anchor_slot),
+            "previous_blockhash": "global-slot-hash-anchor-prev",
+            "parent_slot": anchor_slot - 1,
+            "provider_ids": list(providers),
+            "operator_ids": ["publicnode", "solana-foundation"],
+            "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10,
+            },
+            "signature_count": 0, "signature_digest": "b" * 64,
+            "pump_transactions": [],
+        }
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            bootstrapped = await bootstrap_research_epoch(self.pool, runtime_id, anchor)
+        self.assertTrue(bootstrapped["bootstrapped"])
+        self.assertFalse(bootstrapped["consumer_authorized"])
         block = {
             "status": "enumerated", "complete": False, "slot": end_slot,
             "blockhash": "global-slot-hash-" + str(end_slot),
