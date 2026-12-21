@@ -89,14 +89,15 @@ def _event_samples(trace: dict[str, Any], exclusions: Counter) -> list[float]:
 
 
 def _nested_timing_samples(trace: dict[str, Any], field: str, prefix: str,
-                          values: dict[str, list[float]], exclusions: Counter) -> None:
+                          values: dict[str, list[float]], exclusions: Counter) -> bool:
     raw = trace.get(field)
     if raw is None:
         exclusions[f"{prefix}_missing"] += 1
-        return
+        return False
     if not isinstance(raw, dict):
         exclusions[f"{prefix}_malformed"] += 1
-        return
+        return False
+    eligible = False
     for name, duration in raw.items():
         if not isinstance(name, str) or not name or len(name) > 64:
             exclusions[f"{prefix}_invalid_stage_name"] += 1
@@ -106,11 +107,13 @@ def _nested_timing_samples(trace: dict[str, Any], field: str, prefix: str,
         if value is None:
             exclusions[f"{stage}_invalid"] += 1
             continue
+        eligible = True
         bucket = values.setdefault(stage, [])
         if len(bucket) < MAX_SAMPLES_PER_STAGE:
             bucket.append(value)
         else:
             exclusions[f"{stage}_sample_cap_reached"] += 1
+    return eligible
 
 
 def _coverage(trace: dict[str, Any], counts: dict[str, Counter]) -> None:
@@ -172,6 +175,8 @@ def aggregate_latency_traces(
         coverage[f"offset_{offset}_global"] = Counter()
         coverage[f"offset_{offset}_all"] = Counter()
     trace_count = 0
+    eligible_trace_count = 0
+    excluded_trace_count = 0
     truncated = False
 
     for trace in traces:
@@ -181,7 +186,9 @@ def aggregate_latency_traces(
         trace_count += 1
         if not isinstance(trace, dict):
             exclusions["trace_malformed"] += 1
+            excluded_trace_count += 1
             continue
+        trace_eligible = False
         if trace.get("trace_id") is None:
             exclusions["trace_id_missing"] += 1
         for stage, (field, _unit) in STAGES.items():
@@ -193,6 +200,7 @@ def aggregate_latency_traces(
             if value is None:
                 exclusions[f"{stage}_invalid"] += 1
                 continue
+            trace_eligible = True
             if len(values[stage]) < MAX_SAMPLES_PER_STAGE:
                 values[stage].append(value)
             else:
@@ -201,7 +209,7 @@ def aggregate_latency_traces(
             ("collector_server_timings_ms", "collector_server_timing_ms"),
             ("refresh_server_timings_ms", "refresh_server_timing_ms"),
         ):
-            _nested_timing_samples(trace, nested_field, prefix, values, exclusions)
+            trace_eligible = _nested_timing_samples(trace, nested_field, prefix, values, exclusions) or trace_eligible
         for event_field, stage_name in (
             ("event_receive_to_decision", "event_receive_to_decision"),
             ("refresh_event_receive_to_decision", "refresh_event_receive_to_decision"),
@@ -210,9 +218,14 @@ def aggregate_latency_traces(
             event_trace["event_receive_to_decision"] = trace.get(event_field)
             event_values = _event_samples(event_trace, exclusions)
             event_room = max(0, MAX_SAMPLES_PER_STAGE - len(values.setdefault(stage_name, [])))
+            trace_eligible = bool(event_values) or trace_eligible
             values[stage_name].extend(event_values[:event_room])
             if len(event_values) > event_room:
                 exclusions[f"{stage_name}_sample_cap_reached"] += len(event_values) - event_room
+        if trace_eligible:
+            eligible_trace_count += 1
+        else:
+            excluded_trace_count += 1
         _coverage(trace, coverage)
 
     stages = {}
@@ -243,6 +256,8 @@ def aggregate_latency_traces(
         "generated_at_ms": generated_at_ms,
         "window": {"start_ms": window_start_ms, "end_ms": window_end_ms},
         "trace_count": trace_count,
+        "eligible_trace_count": eligible_trace_count,
+        "excluded_trace_count": excluded_trace_count,
         "trace_limit": max_rows,
         "truncated": truncated,
         "stages": stages,
