@@ -622,10 +622,10 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
                 return self
             async def __aexit__(self, *args):
                 return False
-            async def fetchval(self, sql, *args):
+            async def fetchrow(self, sql, *args):
                 self.sql = sql
                 self.args = args
-                return 1
+                return {"decode_attempts": 1, "yellowstone_trace": True}
 
         class FakePool:
             def __init__(self):
@@ -637,7 +637,7 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         attempt = await mark_decode_attempt_started(
             pool, 42, queue_dispatch_us=12, queue_wait_us=34,
             decode_semaphore_wait_us=5, yellowstone_trace=True)
-        self.assertEqual(attempt, 1)
+        self.assertEqual(attempt, (1, True))
         self.assertIn("decode_attempts=decode_attempts+1", pool.connection.sql)
         self.assertIn("retry_exhausted=(decode_attempts+1 >= 20)", pool.connection.sql)
         self.assertIn("retry_exhaustion_reason=CASE", pool.connection.sql)
@@ -645,6 +645,7 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("decoder_version IS DISTINCT FROM $2", pool.connection.sql)
         self.assertIn("yellowstone_queue_wait_us", pool.connection.sql)
         self.assertIn("yellowstone_decode_started_at", pool.connection.sql)
+        self.assertIn("yellowstone_raw_persist_batch_us IS NOT NULL", pool.connection.sql)
         self.assertEqual(
             pool.connection.args, (42, DECODER_VERSION, 12, 34, 5, True))
 
