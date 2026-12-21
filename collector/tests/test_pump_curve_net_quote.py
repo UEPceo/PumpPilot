@@ -52,7 +52,7 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
             buy_network_fee_lamports=5_000, sell_network_fee_lamports=5_000,
             buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
             buy_jito_tip_lamports=0, sell_jito_tip_lamports=0,
-            buy_ata_rent_reserve_lamports=2_039_280,
+            buy_ata_rent_reserve_lamports=2_100_000,
             sell_ata_rent_reserve_lamports=0,
             priority_fee_provenance={"source": "dual_rpc_p90", "common_samples": 10},
         )
@@ -69,11 +69,11 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
         # already exists merely because the round-trip model reuses it.
         self.assertTrue(chain["cash_requirements_complete"])
         self.assertTrue(chain["rent_reserve_complete"])
-        self.assertEqual(chain["buy_ata_rent_reserve_lamports"], 2_039_280)
+        self.assertEqual(chain["buy_ata_rent_reserve_lamports"], 2_100_000)
         self.assertEqual(chain["sell_ata_rent_reserve_lamports"], 0)
         self.assertEqual(
             chain["cash_required_total_lamports"],
-            100_000_000 + 14_000 + 2_039_280,
+            100_000_000 + 14_000 + 2_100_000,
         )
         self.assertIsNone(chain["buy_ata_rent_deposit_lamports"])
         self.assertIsNone(chain["rent_recoverable_if_closed_lamports"])
