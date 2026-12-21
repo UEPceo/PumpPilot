@@ -149,6 +149,7 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_global_finalized_slot_scans", "produced_slots"),
     ("collector_global_finalized_slot_evidence", "evidence_digest"),
     ("collector_global_finalized_slot_evidence", "terminal_outcomes"),
+    ("collector_global_finalized_slot_evidence", "provider_event_sets"),
     ("collector_global_finalized_slot_skips", "after_blockhash"),
 )
 
