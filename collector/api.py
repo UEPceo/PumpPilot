@@ -4846,6 +4846,7 @@ async def _internal_strategy_input_evidence_uncached(
                         'transaction_fetched_at_ms',
                           floor(extract(epoch FROM r.transaction_fetched_at)*1000)::bigint,
                         'raw_notification_count',COALESCE(r.raw_notification_count,0),
+                        'decode_attempts_max',r.decode_attempts_max,
                         'raw_persist_batch_us_max',r.raw_persist_batch_us_max,
                         'raw_persist_batch_size_max',r.raw_persist_batch_size_max,
                         'slot_offset_max',r.slot_offset_max,
@@ -4871,6 +4872,7 @@ async def _internal_strategy_input_evidence_uncached(
                  SELECT MIN(received_at) AS raw_received_at,
                         MAX(transaction_fetched_at) AS transaction_fetched_at,
                         COUNT(*)::integer AS raw_notification_count,
+                        MAX(decode_attempts) AS decode_attempts_max,
                         MAX(yellowstone_raw_persist_batch_us)
                           AS raw_persist_batch_us_max,
                         MAX(yellowstone_raw_persist_batch_size)
