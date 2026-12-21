@@ -122,7 +122,15 @@ FOR EACH ROW EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation(
 DROP TRIGGER IF EXISTS collector_trade_event_epoch_create_decode_generation
   ON collector_decoded_events;
 CREATE TRIGGER collector_trade_event_epoch_create_decode_generation
-AFTER INSERT OR UPDATE OF mint,slot,relation,program_id ON collector_decoded_events
+AFTER INSERT ON collector_decoded_events
+FOR EACH ROW
+WHEN (NEW.relation='created')
+EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
+DROP TRIGGER IF EXISTS collector_trade_event_epoch_create_decode_update_generation
+  ON collector_decoded_events;
+CREATE TRIGGER collector_trade_event_epoch_create_decode_update_generation
+AFTER UPDATE OF mint,slot,relation,program_id ON collector_decoded_events
 FOR EACH ROW
 WHEN (OLD.relation='created' OR NEW.relation='created')
 EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
