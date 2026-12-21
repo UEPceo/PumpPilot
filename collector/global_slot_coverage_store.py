@@ -767,14 +767,34 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     or not cursor["safe_prefix_valid"] or cursor["checkpoint_invalidated"]
                     or int(cursor["safe_prefix_slot"]) != int(scan["anchor_slot"])):
                 return {"status": "anchor_checkpoint_not_trusted", "promoted": False}
-            anchor_blockhash = await conn.fetchval(
-                """SELECT blockhash FROM collector_global_finalized_slot_evidence
+            anchor_evidence = await conn.fetchrow(
+                """SELECT blockhash,block_provider_ids,block_operator_ids,
+                          block_endpoint_hosts,provider_finalized_slots
+                   FROM collector_global_finalized_slot_evidence
                    WHERE slot=$1 AND status='complete'
                    ORDER BY updated_at DESC LIMIT 1""",
                 int(scan["anchor_slot"]),
             )
-            if anchor_blockhash != scan["anchor_blockhash"]:
+            if (anchor_evidence is None
+                    or anchor_evidence["blockhash"] != scan["anchor_blockhash"]):
                 return {"status": "anchor_block_evidence_missing_or_mismatched", "promoted": False}
+            anchor_providers = _decode_pair(anchor_evidence["block_provider_ids"] or ())
+            anchor_operators = sorted(
+                PROVIDER_OPERATOR_BY_ID[item] for item in anchor_providers or ()
+            )
+            anchor_hosts = list(anchor_evidence["block_endpoint_hosts"] or [])
+            anchor_finalized = _json_value(anchor_evidence["provider_finalized_slots"])
+            if (anchor_providers is None
+                    or list(anchor_evidence["block_operator_ids"] or []) != anchor_operators
+                    or len(anchor_hosts) != 2
+                    or any(not isinstance(host, str) or not host for host in anchor_hosts)
+                    or anchor_hosts != sorted(set(anchor_hosts))
+                    or not isinstance(anchor_finalized, dict)
+                    or set(anchor_finalized) != set(anchor_providers)
+                    or any(not isinstance(value, int) or isinstance(value, bool)
+                           or value < int(scan["anchor_slot"])
+                           for value in anchor_finalized.values())):
+                return {"status": "anchor_block_provenance_invalid", "promoted": False}
             start_slot, end_slot = int(scan["start_slot"]), int(scan["end_slot"])
             if (start_slot != int(scan["anchor_slot"]) + 1
                     or int(cursor["last_slot"]) > int(scan["anchor_slot"])):
