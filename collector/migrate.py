@@ -117,6 +117,7 @@ REQUIRED_SCHEMA_COLUMNS = (
     # Signature-correlated Yellowstone latency diagnostics (migration 138).
     ("collector_raw_notifications", "yellowstone_raw_persist_batch_us"),
     ("collector_raw_notifications", "yellowstone_raw_persist_batch_size"),
+    ("collector_raw_notifications", "yellowstone_slot_offset"),
     ("collector_raw_notifications", "yellowstone_queue_dispatch_us"),
     ("collector_raw_notifications", "yellowstone_queue_wait_us"),
     ("collector_raw_notifications", "yellowstone_decode_semaphore_wait_us"),
