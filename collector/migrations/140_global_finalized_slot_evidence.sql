@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS collector_global_finalized_slot_scans (
   provider_slot_lists JSONB NOT NULL,
   skipped_ranges JSONB NOT NULL DEFAULT '[]'::jsonb,
   status TEXT NOT NULL DEFAULT 'enumerated'
-    CHECK (status IN ('enumerated','conflicted','invalidated')),
+    CHECK (status IN ('enumerated','unresolved','conflicted','invalidated')),
+  gap_reason TEXT,
+  diagnostics JSONB NOT NULL DEFAULT '{}'::jsonb,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   CHECK (start_slot=anchor_slot+1)
