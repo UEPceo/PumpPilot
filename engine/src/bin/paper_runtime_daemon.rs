@@ -5077,8 +5077,56 @@ fn restore_trade_event_mirror_state(
         }
         if objects.len() < 500 { break; }
     }
-    let (cursor, expected_count, _version, _generation, _safe_prefix) = snapshot_meta
+    let (cursor, expected_count, expected_version, expected_generation, expected_safe_prefix) = snapshot_meta
         .ok_or("trade_event_mirror_snapshot_missing_metadata")?;
+    // Fence the final page boundary: a writer may append/update/prune after a
+    // short final page, so every page agreeing is not sufficient by itself.
+    let final_body = client.trade_event_mirror_state_page(
+        runtime_id, after_mint.as_deref(), 1,
+    ).map_err(|error| format!("trade_event_mirror_snapshot_final_fence_failed:{error}"))?;
+    if json_field(&final_body, "status") != Some("ok") {
+        return Err("trade_event_mirror_snapshot_final_fence_degraded".into());
+    }
+    let final_rows = json_raw_value(&final_body, "events")
+        .ok_or("trade_event_mirror_snapshot_final_fence_missing_events")?;
+    if !trade_event_array_objects(final_rows)?.is_empty() {
+        return Err("trade_event_mirror_snapshot_changed_during_restore".into());
+    }
+    let final_cursor_raw = json_raw_value(&final_body, "ingest_cursor")
+        .ok_or("trade_event_mirror_snapshot_final_fence_missing_cursor")?;
+    let final_cursor = if final_cursor_raw.trim() == "null" {
+        None
+    } else {
+        Some((
+            trade_event_u64(final_cursor_raw, "slot")?,
+            trade_event_u64(final_cursor_raw, "transaction_index")?,
+            u32::try_from(trade_event_u64(final_cursor_raw, "event_index")?)
+                .map_err(|_| "trade_event_mirror_snapshot_final_cursor_overflow")?,
+        ))
+    };
+    let final_checkpoint = json_raw_value(&final_body, "checkpoint")
+        .ok_or("trade_event_mirror_snapshot_final_fence_missing_checkpoint")?;
+    let final_version = trade_event_u64(final_checkpoint, "version")?;
+    let final_generation = trade_event_u64(final_checkpoint, "snapshot_generation")?;
+    let final_safe_raw = json_raw_value(final_checkpoint, "safe_prefix")
+        .ok_or("trade_event_mirror_snapshot_final_fence_missing_safe_prefix")?;
+    let final_safe_prefix = (
+        trade_event_u64(final_safe_raw, "slot")?,
+        trade_event_u64(final_safe_raw, "transaction_index")?,
+        u32::try_from(trade_event_u64(final_safe_raw, "event_index")?)
+            .map_err(|_| "trade_event_mirror_snapshot_final_safe_prefix_overflow")?,
+    );
+    let final_count = usize::try_from(trade_event_u64(&final_body, "state_count")?)
+        .map_err(|_| "trade_event_mirror_snapshot_final_count_overflow")?;
+    if final_cursor != cursor || final_count != expected_count
+        || final_version != expected_version || final_generation != expected_generation
+        || final_safe_prefix != expected_safe_prefix
+        || json_raw_value(final_checkpoint, "invalidated")
+            .map(|value| value.trim() == "true").unwrap_or(true)
+        || json_raw_value(final_checkpoint, "safe_prefix_valid")
+            .map(|value| value.trim() == "true").unwrap_or(false) == false {
+        return Err("trade_event_mirror_snapshot_changed_during_restore".into());
+    }
     if restored != expected_count || mirror.len() != expected_count {
         return Err("trade_event_mirror_snapshot_count_mismatch".into());
     }
