@@ -849,13 +849,15 @@ class FeedPersistenceHub:
         ids = await store_raw_notifications_batch(self.pool, rows)
         persist_batch_ms = (time.monotonic() - persist_batch_started) * 1000.0
         persist_batch_us = max(0, int(persist_batch_ms * 1000.0))
-        yellowstone_trace_rows = sorted({
-            (raw_id, int(row["item"]["slot_offset"]))
-            for row in rows if row["item"]["kind"] == "yellowstone"
-            for raw_id in [ids.get((row["provider"].provider_id,
-                                    row["signature"], row["program_id"]))]
-            if raw_id is not None and row["item"].get("slot_offset") is not None
-        })
+        yellowstone_trace_by_id = {}
+        for row in rows:
+            if row["item"]["kind"] != "yellowstone":
+                continue
+            raw_id = ids.get((row["provider"].provider_id,
+                              row["signature"], row["program_id"]))
+            if raw_id is not None:
+                yellowstone_trace_by_id[int(raw_id)] = row["item"].get("slot_offset")
+        yellowstone_trace_rows = sorted(yellowstone_trace_by_id.items())
         if yellowstone_trace_rows:
             async with self.pool.acquire() as conn:
                 await conn.execute(
@@ -1018,7 +1020,7 @@ class FeedPersistenceHub:
                            yellowstone_slot_offset=$4
                        WHERE id=ANY($1::bigint[])""",
                     raw_ids, raw_persist_batch_us, len(raw_ids),
-                    item["slot_offset"],
+                    item.get("slot_offset"),
                 )
         metrics = YELLOWSTONE_STREAM_METRICS
         metrics.record(
