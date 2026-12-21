@@ -150,7 +150,7 @@ if __name__ == "__main__":
         metrics.record_stream_connected(now=100.0)
         metrics.record_slot_update(100, 1, now=101.0)
         metrics.record_slot_update(102, 1, now=102.0)
-        metrics.record_slot_update(101, 1, now=103.0)
+        metrics.record_slot_update(102, 1, now=103.0)
         metrics.record_slot_update(101, 1, now=104.0)
         metrics.record_stream_disconnected(now=110.0)
         metrics.record_stream_connected(now=120.0)
@@ -169,7 +169,7 @@ if __name__ == "__main__":
         self.assertEqual(result["slot_duplicate_updates"], 1)
         self.assertEqual(result["reconnects"], 1)
         self.assertEqual(result["reconnect_slot_jumps"], 1)
-        self.assertEqual(result["reconnect_skipped_slots"], 8)
+        self.assertEqual(result["reconnect_skipped_slots"], 7)
         self.assertEqual(
             result["reconnect_downtime_latency"]["p50_ms"], 10000.0)
         self.assertEqual(result["slot_update_range"], {
@@ -177,6 +177,22 @@ if __name__ == "__main__":
         })
         self.assertIn("do not prove missing transaction updates",
                       result["slot_gap_semantics"])
+
+    def test_slot_status_transitions_are_not_counted_as_duplicates(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
+        metrics.record_stream_connected(now=0.0)
+        metrics.record_slot_update(10, 1, now=0.1)
+        metrics.record_slot_update(10, 2, now=0.2)
+        metrics.record_slot_update(10, 2, now=0.3)
+        metrics.record_slot_update(12, 1, now=0.4)
+        metrics.record_slot_update(11, 1, now=0.5)
+        metrics.record_slot_update(13, 1, now=0.6)
+        result = metrics.snapshot_if_due(
+            queue_depth=0, queue_capacity=1, now=1.0)
+        self.assertEqual(result["slot_duplicate_updates"], 1)
+        self.assertEqual(result["slot_regressions"], 1)
+        self.assertEqual(result["slot_gap_events"], 1)
+        self.assertEqual(result["slot_skipped_slots"], 1)
 
     def test_slot_status_and_clock_validation(self):
         metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
