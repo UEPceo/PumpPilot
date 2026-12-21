@@ -1,8 +1,6 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
-import aiohttp
-
 from collector.pump_ata_rent import (
     AtaRentEvidenceError,
     fetch_dual_rpc_ata_rent_reserve,
@@ -103,7 +101,7 @@ class DualRpcAtaRentTests(unittest.IsolatedAsyncioTestCase):
                 await fetch_dual_rpc_ata_rent_reserve(
                     object(),
                     mint_owner=TOKEN_PROGRAM_ID,
-                    mint_data=bytes(bytearray(82)),
+                    mint_data=(lambda raw: (raw.__setitem__(45, 1), bytes(raw))[1])(bytearray(82)),
                     rpc_a="https://rpc-a.example",
                     rpc_b="https://rpc-b.example",
                 )
