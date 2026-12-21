@@ -478,8 +478,15 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     or int(cursor["last_slot"]) > int(scan["anchor_slot"])):
                 return {"status": "journal_cursor_outside_anchor", "promoted": False}
             produced = list(scan["produced_slots"])
-            if not produced or produced[-1] != end_slot:
+            if (not produced or produced[-1] != end_slot
+                    or produced != sorted(set(produced))):
                 return {"status": "range_end_not_verified", "promoted": False}
+            provider_slot_lists = _json_value(scan["provider_slot_lists"])
+            if (not isinstance(provider_slot_lists, dict)
+                    or set(provider_slot_lists) != set(scan["block_provider_ids"])
+                    or any(provider_slot_lists[item] != produced
+                           for item in provider_slot_lists)):
+                return {"status": "provider_slot_list_persistence_mismatch", "promoted": False}
             expected_block_providers = _decode_pair(scan["block_provider_ids"])
             if expected_block_providers is None:
                 return {"status": "block_provider_pair_invalid", "promoted": False}
@@ -491,11 +498,28 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                    WHERE slot=ANY($1::bigint[]) ORDER BY slot""",
                 produced,
             )
-            if len(evidence_rows) != len(produced) or any(
-                row["status"] != "complete" for row in evidence_rows
-            ):
+            if (len(evidence_rows) != len(produced)
+                    or [int(row["slot"]) for row in evidence_rows] != produced
+                    or any(row["status"] != "complete" for row in evidence_rows)):
                 return {"status": "terminal_or_block_evidence_gap", "promoted": False}
             skips = _json_value(scan["skipped_ranges"])
+            persisted_skips = await conn.fetch(
+                """SELECT start_slot,end_slot,before_slot,after_slot,
+                          before_blockhash,after_blockhash
+                   FROM collector_global_finalized_slot_skips
+                   WHERE scan_id=$1::uuid ORDER BY start_slot,end_slot""",
+                scan_id,
+            )
+            persisted_skip_values = [{
+                "start_slot": int(row["start_slot"]),
+                "end_slot": int(row["end_slot"]),
+                "before_slot": int(row["before_slot"]),
+                "after_slot": int(row["after_slot"]),
+                "before_blockhash": row["before_blockhash"],
+                "after_blockhash": row["after_blockhash"],
+            } for row in persisted_skips]
+            if _canonical(persisted_skip_values) != _canonical(skips):
+                return {"status": "persisted_skip_interval_mismatch", "promoted": False}
             previous_slot = int(scan["anchor_slot"])
             previous_hash = scan["anchor_blockhash"]
             transaction_index_by_signature: dict[str, tuple[int, int]] = {}
@@ -534,8 +558,21 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                         int(row["slot"]), int(item["transaction_index"]),
                     )
                     provider_map = outcomes.get(signature)
-                    if not isinstance(provider_map, dict) or set(provider_map) != providers:
-                        return {"status": "terminal_outcome_gap", "promoted": False}
+                    if (not isinstance(provider_map, dict) or set(provider_map) != providers
+                            or any(status not in TERMINAL_DECODE_STATUSES
+                                   for status in provider_map.values())
+                            or len(set(provider_map.values())) != 1):
+                        return {"status": "terminal_outcome_gap_or_provider_disagreement",
+                                "promoted": False}
+                    if (not isinstance(signature, str) or not signature
+                            or not isinstance(item.get("transaction_index"), int)
+                            or isinstance(item.get("transaction_index"), bool)
+                            or item["transaction_index"] < 0
+                            or not isinstance(item.get("program_ids"), list)
+                            or not item["program_ids"]
+                            or any(not isinstance(program, str) or not program
+                                   for program in item["program_ids"])):
+                        return {"status": "pump_transaction_identity_invalid", "promoted": False}
                     outcomes_by_signature[signature] = provider_map
                     all_signatures.append(signature)
             if len(decode_providers) != 2:
