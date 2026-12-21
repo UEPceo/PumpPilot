@@ -634,13 +634,22 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                        ON CONFLICT(provider_id) DO NOTHING""",
                     provider_id,
                 )
+                raw_transaction = {
+                    "slot": end_slot,
+                    "transaction": {
+                        "signatures": [signature],
+                        "message": {"accountKeys": [PROGRAM], "instructions": []},
+                    },
+                    "meta": {"err": None, "innerInstructions": []},
+                }
                 await conn.execute(
                     """INSERT INTO collector_raw_notifications
-                       (provider_id,signature,slot,program_id,decode_status,raw_payload)
-                       VALUES($1,$2,$3,$4,'no_matching_instruction','{}'::jsonb)
+                       (provider_id,signature,slot,program_id,decode_status,raw_payload,raw_transaction)
+                       VALUES($1,$2,$3,$4,'decoded','{}'::jsonb,$5::jsonb)
                        ON CONFLICT(provider_id,signature,program_id) DO UPDATE
-                         SET decode_status='no_matching_instruction'""",
+                         SET decode_status='decoded',raw_transaction=EXCLUDED.raw_transaction""",
                     provider_id, signature, end_slot, PROGRAM,
+                    json.dumps(raw_transaction),
                 )
             await conn.execute(
                 """INSERT INTO collector_runtime_trade_event_cursors
@@ -733,7 +742,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         # that already covered this slot; it cannot silently rewrite history.
         async with self.pool.acquire() as conn:
             await conn.execute(
-                """UPDATE collector_raw_notifications SET decode_status='decoded'
+                """UPDATE collector_raw_notifications SET decode_status='no_matching_instruction'
                    WHERE signature=$1 AND provider_id=ANY($2::text[])""",
                 signature, list(providers),
             )
