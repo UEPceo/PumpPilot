@@ -125,3 +125,41 @@ class YellowstoneStreamWindowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_tracks_slot_progression_and_separates_reconnect_jumps(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=10, started_at=100.0)
+        metrics.record_stream_connected(now=100.0)
+        metrics.record_slot_update(100, 1, now=101.0)
+        metrics.record_slot_update(102, 1, now=102.0)
+        metrics.record_slot_update(101, 1, now=103.0)
+        metrics.record_slot_update(101, 1, now=104.0)
+        metrics.record_stream_disconnected(now=110.0)
+        metrics.record_stream_connected(now=120.0)
+        metrics.record_slot_update(110, 1, now=121.0)
+
+        result = metrics.snapshot_if_due(
+            queue_depth=0, queue_capacity=10, now=130.0)
+        self.assertEqual(result["slot_updates"], 5)
+        self.assertEqual(result["slot_gap_events"], 1)
+        self.assertEqual(result["slot_skipped_slots"], 1)
+        self.assertEqual(result["slot_regressions"], 1)
+        self.assertEqual(result["slot_duplicate_updates"], 1)
+        self.assertEqual(result["reconnects"], 1)
+        self.assertEqual(result["reconnect_slot_jumps"], 1)
+        self.assertEqual(result["reconnect_skipped_slots"], 8)
+        self.assertEqual(
+            result["reconnect_downtime_latency"]["p50_ms"], 10000.0)
+        self.assertEqual(result["slot_update_range"], {
+            "first_slot": 100, "last_slot": 110,
+        })
+        self.assertIn("do not prove missing transaction updates",
+                      result["slot_gap_semantics"])
+
+    def test_slot_status_and_clock_validation(self):
+        metrics = YellowstoneStreamWindow(interval_seconds=1, started_at=0.0)
+        with self.assertRaisesRegex(ValueError, "slot_status_invalid"):
+            metrics.record_slot_update(1, 7, now=0.0)
+        with self.assertRaisesRegex(ValueError, "slot_invalid"):
+            metrics.record_slot_update(0, 1, now=0.0)
+        with self.assertRaisesRegex(ValueError, "stream_clock_invalid"):
+            metrics.record_stream_connected(now=float("nan"))

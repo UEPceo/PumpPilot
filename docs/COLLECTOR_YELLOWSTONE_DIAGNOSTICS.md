@@ -1,0 +1,86 @@
+# Diagnóstico de latencia y progresión de slots de Yellowstone
+
+## Alcance
+
+Esta instrumentación es observacional. No cambia filtros, commitment, quorum dual-provider,
+backpressure, reintentos, política de quotes, decisiones PAPER ni autorización LIVE.
+
+Las muestras de duración usan `time.monotonic()` dentro del proceso Collector. No se restan
+timestamps monotónicos de procesos u hosts distintos. Los campos UTC persistidos sirven para
+correlación histórica, pero no sustituyen a una traza monotónica distribuida.
+
+## Log de capacidad
+
+El Collector emite `yellowstone_stream_capacity` con una ventana acotada de muestras. El
+snapshot se comprueba tanto al recibir slot updates como al persistir transacciones, de modo
+que el diagnóstico sigue avanzando durante periodos con pocos trades.
+
+Campos de latencia:
+
+- `receive_to_queue_latency`: recepción Yellowstone hasta completar persistencia y despacho
+  a la cola de decode. No es latencia de red pura.
+- `raw_persist_latency`: duración de la escritura raw. En la ruta batch representa la
+  duración de la operación batch y se asocia a cada evento del batch; no es una medición
+  independiente por fila.
+- `queue_dispatch_latency`: tiempo local de insertar la notificación en la cola.
+- `queue_wait_latency`: desde el instante real de enqueue hasta que un decode worker retira
+  el elemento Yellowstone. No incluye persistencia raw ni mezcla muestras de WSS.
+- `hydration_latency`: tiempo empleado en obtener/corroborar las vistas de transacción de
+  los proveedores.
+- `decode_persist_latency`: duración del trabajo de decode y persistencia de eventos.
+- `advisory_lock_wait_latency`: espera por el lock transaccional de persistencia ordenada.
+- `processed_to_confirmed_lead_latency`: adelanto observado entre la señal advisory processed
+  y su transacción confirmed correlacionada por signature, slot e índice.
+
+Cada resumen contiene p50/p95/p99 y máximo. Las muestras se limitan en memoria; no se guardan
+firmas ni payloads en las métricas. Las ventanas se reinician tras publicar el snapshot.
+
+## Progresión de slots
+
+El snapshot incluye:
+
+- `slot_updates` y `slot_status_counts`: updates recibidos por estado protobuf.
+- `slot_update_range`: mínimo y máximo slot observados en la ventana.
+- `slot_gap_events` y `slot_skipped_slots`: saltos entre slot updates consecutivos dentro
+  de una misma conexión.
+- `slot_duplicate_updates` y `slot_regressions`: updates repetidos o fuera de orden.
+- `reconnects` y `reconnect_downtime_latency`: reconexiones y duración observada de la
+  interrupción entre el último disconnect y el siguiente primer update.
+- `reconnect_slot_jumps` y `reconnect_skipped_slots`: salto de slot entre épocas de stream,
+  separado de la progresión observada dentro de una conexión.
+- `slot_update_age_ms`: edad local del último slot update al publicar la ventana.
+- `slot_offset`: diferencia entre el último slot update observado en la conexión actual y
+  el slot de la transacción al entrar en persistencia. Es un indicador de desfase del stream,
+  no una estimación de slots perdidos ni de latencia global de red.
+
+**Interpretación obligatoria:** un salto de slot no prueba que falten transacciones. Solana
+puede tener slots sin bloque producido, y Yellowstone no promete que cada slot contenga una
+transacción relevante. Estos contadores describen la progresión del stream de slot updates;
+no certifican completitud de transacciones ni sustituyen el quorum independiente.
+
+El salto a través de una reconexión se contabiliza aparte porque el intervalo estuvo sin
+observación. No se mezcla con gaps intra-conexión ni se atribuye automáticamente a pérdida.
+
+## Diagnóstico end-to-end: límites actuales
+
+La telemetría Collector mide ahora desde la recepción del update hasta la persistencia raw,
+la cola, hydration y decode/persist. La API ya expone `audit_observability.stage_latency`
+para los tramos persistidos event → decoded → evidence → decision → quote. Ese informe se
+agrega por mint a partir de timestamps UTC mínimos; es útil como señal de etapa, pero no es
+una traza exacta por signature/slot y no debe presentarse como una latencia end-to-end
+individual ni como una medición monotónica distribuida.
+
+El siguiente incremento debe propagar una clave de correlación estable
+(signature + slot + transaction_index cuando exista) desde el raw notification hasta la
+evidencia y la observación Rust, conservando timestamps de cada proceso por separado y
+midiendo skew antes de calcular diferencias cross-host. No se debe fabricar una duración
+cuando falte un extremo o no se pueda validar el reloj.
+
+## Límites operativos
+
+- No se habilita replay histórico: el endpoint Yellowstone usado no acredita una ventana
+  `from_slot` ni una garantía de replay.
+- No se convierte un gap en una señal de entrada ni se reduce el commitment confirmed.
+- No se infiere que un feed esté completo por tener heartbeat o slots crecientes.
+- La validación CI con mocks comprueba semántica y regresiones; sólo una observación sostenida
+  en VPS con los proveedores reales permite establecer p50/p95/p99 de producción.

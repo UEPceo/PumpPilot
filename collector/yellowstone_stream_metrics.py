@@ -29,6 +29,27 @@ class YellowstoneStreamWindow:
     advisory_lock_wait_ms: list[float] = field(default_factory=list)
     slot_offset_samples: list[float] = field(default_factory=list)
     processed_to_confirmed_ms: list[float] = field(default_factory=list)
+    # Slot-update continuity is diagnostic only: skipped Solana slots are not
+    # evidence that transaction updates were dropped.
+    slot_updates: int = 0
+    slot_status_counts: dict[str, int] = field(default_factory=dict)
+    slot_gap_events: int = 0
+    slot_skipped_slots: int = 0
+    slot_duplicate_updates: int = 0
+    slot_regressions: int = 0
+    reconnects: int = 0
+    reconnect_downtime_ms: list[float] = field(default_factory=list)
+    reconnect_slot_jumps: int = 0
+    reconnect_skipped_slots: int = 0
+    _last_slot: int | None = field(default=None, repr=False)
+    _last_slot_epoch: int = field(default=0, repr=False)
+    _stream_epoch: int = field(default=0, repr=False)
+    _connected: bool = field(default=False, repr=False)
+    _ever_connected: bool = field(default=False, repr=False)
+    _disconnected_at: float | None = field(default=None, repr=False)
+    _last_slot_update_at: float | None = field(default=None, repr=False)
+    _slot_min: int | None = field(default=None, repr=False)
+    _slot_max: int | None = field(default=None, repr=False)
     max_latency_samples: int = 2048
 
     def __post_init__(self) -> None:
@@ -103,6 +124,66 @@ class YellowstoneStreamWindow:
             if len(samples) > self.max_latency_samples:
                 del samples[:len(samples) - self.max_latency_samples]
 
+    def record_stream_connected(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        if isinstance(current, bool) or not isinstance(current, (int, float)) or not math.isfinite(current):
+            raise ValueError("yellowstone_stream_clock_invalid")
+        if self._connected:
+            return
+        if self._ever_connected:
+            self.reconnects += 1
+            if self._disconnected_at is not None:
+                downtime = max(0.0, (current - self._disconnected_at) * 1000.0)
+                self.reconnect_downtime_ms.append(downtime)
+                if len(self.reconnect_downtime_ms) > self.max_latency_samples:
+                    del self.reconnect_downtime_ms[:len(self.reconnect_downtime_ms) - self.max_latency_samples]
+        self._stream_epoch += 1
+        self._connected = True
+        self._ever_connected = True
+        self._disconnected_at = None
+
+    def record_stream_disconnected(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        if isinstance(current, bool) or not isinstance(current, (int, float)) or not math.isfinite(current):
+            raise ValueError("yellowstone_stream_clock_invalid")
+        if self._connected:
+            self._connected = False
+            self._disconnected_at = float(current)
+
+    def record_slot_update(self, slot: int, status: int, now: float | None = None) -> None:
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+            raise ValueError("yellowstone_slot_invalid")
+        if isinstance(status, bool) or not isinstance(status, int) or status < 0 or status > 6:
+            raise ValueError("yellowstone_slot_status_invalid")
+        current = time.monotonic() if now is None else now
+        if isinstance(current, bool) or not isinstance(current, (int, float)) or not math.isfinite(current):
+            raise ValueError("yellowstone_slot_clock_invalid")
+        self.slot_updates += 1
+        status_name = {
+            0: "processed", 1: "confirmed", 2: "finalized",
+            3: "first_shred_received", 4: "completed",
+            5: "created_bank", 6: "dead",
+        }[status]
+        self.slot_status_counts[status_name] = self.slot_status_counts.get(status_name, 0) + 1
+        self._last_slot_update_at = float(current)
+        self._slot_min = slot if self._slot_min is None else min(self._slot_min, slot)
+        self._slot_max = slot if self._slot_max is None else max(self._slot_max, slot)
+        if self._last_slot is not None:
+            delta = slot - self._last_slot
+            if self._last_slot_epoch != self._stream_epoch:
+                if delta > 1:
+                    self.reconnect_slot_jumps += 1
+                    self.reconnect_skipped_slots += delta - 1
+            elif delta == 0:
+                self.slot_duplicate_updates += 1
+            elif delta < 0:
+                self.slot_regressions += 1
+            elif delta > 1:
+                self.slot_gap_events += 1
+                self.slot_skipped_slots += delta - 1
+        self._last_slot = slot
+        self._last_slot_epoch = self._stream_epoch
+
     def record_processed_lead(self, lead_ms: float) -> None:
         if isinstance(lead_ms, bool) or not isinstance(lead_ms, (int, float)) or not math.isfinite(lead_ms) or lead_ms < 0:
             raise ValueError("yellowstone_processed_lead_latency_invalid")
@@ -172,6 +253,23 @@ class YellowstoneStreamWindow:
                 if elapsed > 0 else 0,
             "slot_offset": self._slot_offset_summary(self.slot_offset_samples),
             "slot_offset_sample_count": len(self.slot_offset_samples),
+            "slot_updates": self.slot_updates,
+            "slot_status_counts": dict(self.slot_status_counts),
+            "slot_update_range": {
+                "first_slot": self._slot_min,
+                "last_slot": self._slot_max,
+            },
+            "slot_gap_events": self.slot_gap_events,
+            "slot_skipped_slots": self.slot_skipped_slots,
+            "slot_duplicate_updates": self.slot_duplicate_updates,
+            "slot_regressions": self.slot_regressions,
+            "reconnects": self.reconnects,
+            "reconnect_downtime_latency": self._latency_summary(self.reconnect_downtime_ms),
+            "reconnect_slot_jumps": self.reconnect_slot_jumps,
+            "reconnect_skipped_slots": self.reconnect_skipped_slots,
+            "slot_update_age_ms": round(max(0.0, (current - self._last_slot_update_at) * 1000.0), 3)
+                if self._last_slot_update_at is not None else None,
+            "slot_gap_semantics": "slot progression only; skipped slots do not prove missing transaction updates",
             "processed_to_confirmed_lead_latency": self._latency_summary(self.processed_to_confirmed_ms),
             "processed_signal_match_count": len(self.processed_to_confirmed_ms),
             "persisted_raw_rows": self.persisted_raw_rows,
@@ -206,6 +304,18 @@ class YellowstoneStreamWindow:
         self.advisory_lock_wait_ms.clear()
         self.slot_offset_samples.clear()
         self.processed_to_confirmed_ms.clear()
+        self.slot_updates = 0
+        self.slot_status_counts.clear()
+        self.slot_gap_events = 0
+        self.slot_skipped_slots = 0
+        self.slot_duplicate_updates = 0
+        self.slot_regressions = 0
+        self.reconnects = 0
+        self.reconnect_downtime_ms.clear()
+        self.reconnect_slot_jumps = 0
+        self.reconnect_skipped_slots = 0
+        self._slot_min = None
+        self._slot_max = None
         return snapshot
 
 
