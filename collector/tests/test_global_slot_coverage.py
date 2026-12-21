@@ -101,16 +101,22 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
     def test_each_pump_transaction_requires_a_terminal_outcome(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
         terminal = attach_terminal_decode_outcomes(
-            result, {"sig-pump": "decoded"})
+            result, {"sig-pump": {"provider-a": "decoded", "provider-b": "decoded"}})
         self.assertTrue(terminal["complete"])
         self.assertEqual(terminal["terminal_transaction_count"], 1)
+        self.assertEqual(set(terminal["terminal_outcomes"]["sig-pump"]),
+                         {"provider-a", "provider-b"})
 
     def test_non_terminal_and_unexpected_outcomes_fail_closed(self):
         result = reconcile_finalized_provider_witnesses(witnesses())
         self.assertFalse(attach_terminal_decode_outcomes(
-            result, {"sig-pump": "pending"})["complete"])
+            result, {"sig-pump": {"provider-a": "decoded"}})["complete"])
+        self.assertFalse(attach_terminal_decode_outcomes(
+            result, {"sig-pump": {"provider-a": "decoded",
+                                  "provider-b": "pending"}})["complete"])
         self.assertEqual(attach_terminal_decode_outcomes(
-            result, {"other": "decoded"})["status"],
+            result, {"other": {"provider-a": "decoded",
+                               "provider-b": "decoded"}})["status"],
             "unexpected_terminal_outcome")
 
     def test_lineage_requires_parent_slot_and_previous_blockhash(self):
