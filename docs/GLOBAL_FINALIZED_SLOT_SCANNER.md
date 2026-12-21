@@ -19,11 +19,11 @@ Block-witness providers and terminal-decode providers are independent roles. The
 
 Migrations 140 and 141 add:
 
-- range records with anchor, exact produced-slot list, dual provider slot lists, digest and skipped intervals;
+- range records with anchor, exact produced-slot list, dual provider slot lists, digest and skipped intervals; unresolved ranges retain bounded gap reason and provider diagnostics instead of inferring empty slots;
 - per-slot immutable block identity, full signature digest, Pump transaction set, block/decode provider IDs, terminal outcomes and normalized dual-provider TradeEvent sets;
 - an expression index built concurrently for bounded latest-per-mint snapshot verification against the append-only runtime journal.
 
-`persist_finalized_range` revalidates the range and parent chain before an idempotent transaction. Replays with changed slot lists, changed evidence for the same block identity, or a different blockhash for an already observed slot mark evidence conflicted and invalidate affected runtime checkpoints. It never silently overwrites evidence.
+`persist_finalized_range` revalidates the range and parent chain before an idempotent transaction. `persist_unresolved_range` durably records bounded failures and provider disagreements. Replays with changed slot lists, changed evidence for the same block identity, or a different blockhash for an already observed slot mark evidence conflicted and invalidate affected runtime checkpoints. Transient timeouts remain unresolved without being misclassified as provider disagreement. Evidence is never silently overwritten.
 
 `persist_terminal_decode_outcomes` reads each expected (signature, program, provider) raw notification. Every expected A/B row must exist and be terminal; mixed program-level statuses fail closed. For `decoded` rows it requires the retained hydrated `raw_transaction`, verifies its signature and slot, decodes Pump TradeEvent CPIs independently for each provider, and persists only normalized event summaries. The full raw payload is not copied. Both providers must agree on the exact event set.
 
@@ -44,7 +44,7 @@ The cursor row is locked in a repeatable-read transaction while snapshot generat
 The one-shot entry point is `python -m collector.global_slot_coverage_cli`. It is not imported by the normal worker and is never scheduled. It requires a valid existing checkpoint and the matching completed block evidence at that anchor.
 
 - Without flags it performs a bounded read-only scan and writes nothing.
-- `--persist` stores the range and terminal A/B decode summaries.
+- `--persist` stores successful range evidence and terminal A/B decode summaries; if acquisition is unresolved, it stores the gap diagnostics without advancing a checkpoint.
 - `--advance-checkpoint` is a separate explicit opt-in, requires `--persist`, and runs the full journal/snapshot verifier.
 
 Example shape (values must come from the trusted runtime checkpoint and an intended finalized endpoint):
