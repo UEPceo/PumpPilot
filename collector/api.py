@@ -4504,6 +4504,8 @@ async def _internal_strategy_input_evidence_uncached(
         request: web.Request, *, authenticated: bool = False) -> web.Response:
     """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
     evidence_started = time.monotonic()
+    request_received_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    trace_id = uuid.uuid4().hex
     timings: dict[str, int] = {}
     raw = await request.read()
     if not authenticated:
@@ -4794,6 +4796,71 @@ async def _internal_strategy_input_evidence_uncached(
                ORDER BY provider_id""",
             list(provider_ids),
         )
+    async def _sec_event_trace(conn):
+        # Bounded provenance for the exact dual-provider events contributing to
+        # this mint's recent flow. Wall-clock values are UTC observations; no
+        # cross-host duration is inferred from them.
+        return await conn.fetch(
+            """WITH selected AS (
+                 SELECT e.signature,e.slot,e.event_index,e.program_id,e.relation,
+                        e.observed_at,e.received_at
+                 FROM collector_decoded_events e
+                 WHERE e.mint=$1 AND e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+                   AND EXISTS (
+                     SELECT 1 FROM collector_decoded_event_sources s
+                     WHERE s.signature=e.signature AND s.slot=e.slot
+                       AND s.event_index=e.event_index AND s.program_id=e.program_id
+                       AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                       AND s.relation=e.relation
+                       AND s.provider_id=ANY($2::text[])
+                     GROUP BY s.signature,s.slot,s.event_index,s.program_id
+                     HAVING COUNT(DISTINCT s.provider_id)=cardinality($2::text[])
+                   )
+                 ORDER BY COALESCE(e.observed_at,e.received_at) DESC,
+                          e.slot DESC,e.event_index DESC
+                 LIMIT 12
+               )
+               SELECT e.signature,e.slot,e.event_index,e.program_id,e.relation,
+                      floor(extract(epoch FROM e.observed_at)*1000)::bigint
+                        AS event_observed_at_ms,
+                      floor(extract(epoch FROM e.received_at)*1000)::bigint
+                        AS event_received_at_ms,
+                      jsonb_agg(jsonb_build_object(
+                        'provider_id',s.provider_id,
+                        'source_observed_at_ms',
+                          floor(extract(epoch FROM s.observed_at)*1000)::bigint,
+                        'source_received_at_ms',
+                          floor(extract(epoch FROM s.received_at)*1000)::bigint,
+                        'raw_received_at_ms',
+                          floor(extract(epoch FROM r.raw_received_at)*1000)::bigint,
+                        'transaction_fetched_at_ms',
+                          floor(extract(epoch FROM r.transaction_fetched_at)*1000)::bigint,
+                        'decode_statuses',COALESCE(r.decode_statuses,'[]'::jsonb)
+                      ) ORDER BY s.provider_id) AS provider_observations
+               FROM selected e
+               JOIN collector_decoded_event_sources s
+                 ON s.signature=e.signature AND s.slot=e.slot
+                AND s.event_index=e.event_index AND s.program_id=e.program_id
+                AND s.provider_id=ANY($2::text[])
+               LEFT JOIN LATERAL (
+                 SELECT MIN(received_at) AS raw_received_at,
+                        MAX(transaction_fetched_at) AS transaction_fetched_at,
+                        to_jsonb(array_agg(DISTINCT decode_status))
+                          AS decode_statuses
+                 FROM collector_raw_notifications r
+                 WHERE r.signature=s.signature AND r.slot=s.slot
+                   AND r.provider_id=s.provider_id
+               ) r ON TRUE
+               GROUP BY e.signature,e.slot,e.event_index,e.program_id,e.relation,
+                        e.observed_at,e.received_at
+               HAVING COUNT(DISTINCT s.provider_id)=cardinality($2::text[])
+               ORDER BY e.event_received_at_ms DESC,e.slot DESC,e.event_index DESC""",
+            mint, list(provider_ids),
+        )
+
     async def _sec_launch_flow(conn):
         # Counts from dual-provider decoded events with
         # direction-consistent token deltas, not quote-notional
@@ -4917,9 +4984,10 @@ async def _internal_strategy_input_evidence_uncached(
         finally:
             timings["evidence_rows"] = round((time.monotonic() - started) * 1000)
 
-    launch_flow, evidence_rows = await asyncio.gather(
+    launch_flow, evidence_rows, event_trace_rows = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch_flow", _sec_launch_flow),
         _evidence_rows_timed(),
+        _evidence_section(pool, slots, timings, "event_trace", _sec_event_trace),
     )
     # Feed health is judged on one fresh single-statement read of
     # both provider rows taken at component-build time, not on the
@@ -5622,6 +5690,22 @@ async def _internal_strategy_input_evidence_uncached(
     # sell-depth ladder: the previous log sat before the ladder, so the
     # section that actually hung envelopes never appeared in it.
     evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
+    event_trace = [{
+        "signature": row["signature"],
+        "slot": int(row["slot"]),
+        "event_index": int(row["event_index"]),
+        "program_id": row["program_id"],
+        "relation": row["relation"],
+        "event_observed_at_ms": (
+            int(row["event_observed_at_ms"])
+            if row["event_observed_at_ms"] is not None else None),
+        "event_received_at_ms": (
+            int(row["event_received_at_ms"])
+            if row["event_received_at_ms"] is not None else None),
+        "provider_observations": (
+            _json_value(row["provider_observations"])
+            if row["provider_observations"] is not None else []),
+    } for row in event_trace_rows]
     if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
         LOG.warning(
             "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s pending=%s",
@@ -5728,6 +5812,13 @@ async def _internal_strategy_input_evidence_uncached(
         "schema_version": 1,
         "contract_id": "pumppilot.strategy-input.v1",
         "mint": mint,
+        "trace_id": trace_id,
+        "trace_clock_domain": "collector_process_monotonic_for_durations_utc_wall_for_timestamps",
+        "request_received_at_ms": request_received_at_ms,
+        "server_duration_ms": evidence_total_ms,
+        "server_timings_ms": timings,
+        "event_trace_status": "available" if event_trace else "unknown",
+        "event_trace": event_trace,
         "generated_at_ms": generated_at_ms,
         "evidence_digest": evidence_digest,
         "component_statuses": component_statuses,
