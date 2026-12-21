@@ -435,3 +435,26 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs 
 The GiB/day figure is a projection from observed protobuf message sizes, not a provider invoice estimate: TLS/HTTP2 framing, compression, retransmission, and provider-specific billable-byte rules may differ. Use the provider's usage dashboard as the billing source of truth. The telemetry does not alter filtering, retry, quorum, or request pacing.
 
 Provider-B HTTP capacity remains separately visible through `rpc_capacity` slot grants, decode wait, and cooldown. A second independent transaction stream should not be selected or budgeted until the VPS has produced a representative Yellowstone byte-rate sample and provider-B backlog/429 measurements.
+
+
+## Launch-slot coverage in decision traces
+
+The strategy-input envelope now includes `launch_slot_coverage` for the
+launch slot and its next two slots. Each slot is reported independently as
+`complete`, `incomplete`, or `missing_row`, with its numeric slot, offset,
+coverage scope (`mint` or `global`), provider observations, and gap reason.
+Mint-scoped coverage takes precedence over global coverage for the same slot.
+
+`complete` is the existing coverage worker's persisted verdict; it is not
+recomputed from event counts or inferred from provider heartbeats. A missing
+row remains `missing_row`, not complete and not an assumed provider gap.
+When the launch slot itself is unavailable, the summary reports
+`unavailable_no_created_slot`.
+
+Rust carries this object unchanged into the candidate's latency trace so the
+decision can be inspected alongside signature-level receive-to-decision
+measurements. The summary is not a chain-wide slot-continuity proof: it covers
+only offsets 0, 1, and 2 around the launch slot. Signature-level monotonic
+latency remains null unless boot ID and Linux time namespace match and the
+monotonic ordering is valid. UTC timestamps and database wall-clock times are
+never subtracted from monotonic values.
