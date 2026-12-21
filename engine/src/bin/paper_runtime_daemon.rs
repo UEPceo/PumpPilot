@@ -127,6 +127,23 @@ fn quote_age_with_elapsed_ms(age_ms: u64, received_at: Instant) -> u64 {
     age_ms.saturating_add(received_at.elapsed().as_millis().min(u64::MAX as u128) as u64)
 }
 
+fn json_string_literal(value: &str) -> String {
+    let mut out = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if character.is_control() => out.push_str(&format!("\\u{:04x}", character as u32)),
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
@@ -2830,9 +2847,20 @@ fn process_candidate_preselection(
                                 GateState::Fail => "FAIL",
                                 GateState::Unknown => "UNKNOWN",
                             };
+                            let evidence = build.gate_provenance(gate.gate, now_ms()).iter()
+                                .map(|item| format!(
+                                    "{{\"component\":\"{}\",\"status\":\"{}\",\"source\":{},\"observed_at_ms\":{},\"age_ms\":{},\"field_path\":{},\"slot\":{}}}",
+                                    item.component, item.status,
+                                    item.source.as_deref().map(json_string_literal).unwrap_or_else(|| "null".into()),
+                                    item.observed_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                                    item.age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                                    item.field_path.as_deref().map(json_string_literal).unwrap_or_else(|| "null".into()),
+                                    item.slot.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+                                ))
+                                .collect::<Vec<_>>().join(",");
                             format!(
-                                "{{\"gate\":\"{}\",\"state\":\"{}\",\"reason\":\"{}\"}}",
-                                gate.gate, state, gate.reason
+                                "{{\"gate\":\"{}\",\"state\":\"{}\",\"reason\":\"{}\",\"evidence\":[{}]}}",
+                                gate.gate, state, gate.reason, evidence
                             )
                         })
                         .collect::<Vec<_>>().join(",");
@@ -2865,7 +2893,7 @@ fn process_candidate_preselection(
                         None => "{\"status\":\"not_evaluated_upstream_block\",\"counts\":{\"pass\":0,\"fail\":0,\"unknown\":0,\"not_evaluated\":2,\"total\":2},\"gates\":[{\"gate\":\"net_edge_learner\",\"state\":\"NOT_EVALUATED\"},{\"gate\":\"adaptive_indicator_learner\",\"state\":\"NOT_EVALUATED\"}]}".to_string(),
                     };
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"evidence_generated_at_ms\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, build.evidence_generated_at_ms, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
