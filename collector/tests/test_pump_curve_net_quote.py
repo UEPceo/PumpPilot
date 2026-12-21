@@ -52,6 +52,8 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
             buy_network_fee_lamports=5_000, sell_network_fee_lamports=5_000,
             buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
             buy_jito_tip_lamports=0, sell_jito_tip_lamports=0,
+            buy_ata_rent_deposit_lamports=2_039_280,
+            sell_ata_rent_deposit_lamports=0,
             priority_fee_provenance={"source": "dual_rpc_p90", "common_samples": 10},
         )
         chain = payload["chain_costs"]
@@ -62,13 +64,37 @@ class PumpCurveNetQuoteTests(unittest.TestCase):
             chain["all_in_net_pnl_lamports"],
             payload["trading_net_pnl_lamports"] - 14_000,
         )
-        # ATA rent is reserved at the rent-exempt minimum (buy) / zero
-        # (sell reuses the ATA), so cash requirements are complete while
-        # execution readiness still requires simulation evidence.
+        # This test supplies explicit rent evidence. Production quote
+        # observations must not infer a fixed rent amount or assume an ATA
+        # already exists merely because the round-trip model reuses it.
         self.assertTrue(chain["cash_requirements_complete"])
         self.assertEqual(chain["buy_ata_rent_deposit_lamports"], 2_039_280)
         self.assertEqual(chain["sell_ata_rent_deposit_lamports"], 0)
         self.assertFalse(chain["complete"])
+        self.assertFalse(payload["execution_ready"])
+
+    def test_unknown_ata_rent_is_not_assumed_and_blocks_cash_completeness(self):
+        schedule = FeeScheduleEvidence(
+            protocol_fee_bps=100, creator_fee_bps=50, lp_fee_bps=20,
+            block0_fee_bps=0, token_program=TokenProgram.LEGACY,
+            token_transfer_fee_complete=True, fee_epoch=None,
+            source_slot=99, observed_slot=100, max_slot_age=2,
+        )
+        rates = PumpFeeRates(100, 50, 20)
+        payload = quote_curve_net_round_trip(
+            self.state, 100_000_000, (schedule, rates, {}),
+            buy_network_fee_lamports=5_000, sell_network_fee_lamports=5_000,
+            buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
+            buy_jito_tip_lamports=0, sell_jito_tip_lamports=0,
+            priority_fee_provenance={"source": "dual_rpc_p90", "common_samples": 10},
+        )
+        chain = payload["chain_costs"]
+        self.assertTrue(chain["execution_costs_complete"])
+        self.assertFalse(chain["rent_costs_complete"])
+        self.assertFalse(chain["cash_requirements_complete"])
+        self.assertIsNone(chain["buy_ata_rent_deposit_lamports"])
+        self.assertIsNone(chain["sell_ata_rent_deposit_lamports"])
+        self.assertIsNone(chain["rent_recoverable_if_closed_lamports"])
         self.assertFalse(payload["execution_ready"])
 
     def test_unobserved_network_and_tip_costs_are_never_assumed(self):
