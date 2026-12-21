@@ -1938,6 +1938,7 @@ fn process_candidate_preselection(
         let mut rust_decision_eval_us = 0u64;
         let mut rust_market_context_us = 0u64;
         let mut rust_round_trip_quote_us = 0u64;
+        let mut rust_risk_budget_us = 0u64;
         let mut collector_request_received_at_ms: Option<u64> = None;
         let mut collector_generated_at_ms: Option<u64> = None;
         let mut collector_event_trace_status = "unknown".to_string();
@@ -2651,6 +2652,7 @@ fn process_candidate_preselection(
             json_field(&decision_json, "action"),
             Some("EnterPaper") | Some("EnterPaperResearch")
         );
+        let risk_budget_started = Instant::now();
         let (paper_risk_budget_allowed, paper_risk_budget_json) = if strategy_entry_candidate {
             match client.account_snapshot(account_id) {
                 Ok(snapshot) => match assess_paper_risk_budget(&snapshot, quote_size_lamports) {
@@ -2675,6 +2677,8 @@ fn process_candidate_preselection(
         } else {
             (false, "{\"status\":\"not_applicable\",\"mark_to_market_used\":false}".to_string())
         };
+        rust_risk_budget_us = risk_budget_started.elapsed().as_micros()
+            .min(u64::MAX as u128) as u64;
         if paper_risk_budget_allowed { decision_funnel.record_stage(FunnelStage::RiskBudgetPassed); }
         else if strategy_entry_candidate { decision_funnel.record_blocker("paper_account_risk_budget_blocked"); }
         let decision_funnel_json = decision_funnel.snapshot_json();
@@ -2691,7 +2695,7 @@ fn process_candidate_preselection(
         let candidate_compute_us = candidate_compute_started.elapsed()
             .as_micros().min(u64::MAX as u128) as u64;
         let mut latency_trace_json = format!(
-            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"candidate_compute_us\":{}}}",
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"candidate_compute_us\":{}}}",
             trace_id,
             collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
@@ -2700,7 +2704,7 @@ fn process_candidate_preselection(
             collector_server_timings,
             strategy_input_fetch_us, rust_decode_us, rust_adapter_initial_us,
             decision_quote_fetch_us, rust_decision_eval_us, rust_market_context_us,
-            rust_round_trip_quote_us, candidate_compute_us,
+            rust_round_trip_quote_us, rust_risk_budget_us, candidate_compute_us,
         );
         let mut evidence_json = format!(
             "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"latency_trace\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
@@ -2739,11 +2743,15 @@ fn process_candidate_preselection(
             // creation depends on the durable decision.
             deferred_decision_persists.borrow_mut().push((
                 mint.to_owned(), observation_id.clone(),
-                decision_json.clone(), evidence_json.clone(), now_ms()));
+                decision_json.clone(), evidence_json.clone(), now_ms(), trace_id.clone()));
         } else {
+            let persist_started = Instant::now();
             client.record_candidate_strategy_decision(
                 account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
             ).map_err(|error| format!("candidate_decision_persist:{error}"))?;
+            eprintln!(
+                "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={} observation_id={}",
+                trace_id, persist_started.elapsed().as_micros(), observation_id);
         }
         let mut pumpswap_intent_queued = false;
         if strategy_entry_candidate && !paper_risk_budget_allowed {
@@ -2821,18 +2829,27 @@ fn process_candidate_preselection(
         let results = thread::scope(|scope| {
             let handles = batch.iter().map(|job| {
                 scope.spawn(move || {
-                    client.record_candidate_strategy_decision(
+                    let persist_started = Instant::now();
+                    let result = client.record_candidate_strategy_decision(
                         account_id, &job.0, &job.1, &job.2, &job.3, job.4)
                         .map_err(|error| format!(
-                            "candidate_decision_persist:{error}"))
+                            "candidate_decision_persist:{error}"));
+                    (job.5.clone(), persist_started.elapsed().as_micros(), result)
                 })
             }).collect::<Vec<_>>();
             handles.into_iter().map(|h| h.join()).collect::<Vec<_>>()
         });
         for result in results {
             match result {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
+                Ok((trace_id, duration_us, Ok(()))) => {
+                    eprintln!(
+                        "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={}",
+                        trace_id, duration_us);
+                }
+                Ok((trace_id, duration_us, Err(error))) => {
+                    eprintln!(
+                        "paper_runtime_trace_stage trace_id={} stage=observation_persist_failed duration_us={}",
+                        trace_id, duration_us);
                     eprintln!(
                         "paper_runtime_candidate_persist_failed error={}",
                         safe_heartbeat_error(&error));
