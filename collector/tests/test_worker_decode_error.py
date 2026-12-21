@@ -24,6 +24,11 @@ class FakeConnection:
     async def fetchval(self, sql, *args):
         return self.fetchval_result
 
+    async def fetchrow(self, sql, *args):
+        if "RETURNING decode_attempts" in sql:
+            return {"decode_attempts": self.fetchval_result, "yellowstone_trace": bool(args[5])}
+        return None
+
     async def execute(self, sql, *args):
         self.executes.append((sql, args))
         return "UPDATE 1"
