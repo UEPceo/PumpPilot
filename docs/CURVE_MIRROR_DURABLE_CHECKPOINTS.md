@@ -9,3 +9,24 @@ The authenticated invalidation endpoint accepts only named reasons (fork rollbac
 **Important limitation:** this is the durable invalidation and restore-rejection half of recovery, not a complete automatic rebuild. No code in this change advances `safe_prefix_valid` to true. A snapshot therefore remains unusable until a separately validated journal-prefix verifier can prove contiguous ordering, provider quorum and slot coverage, then atomically publish a safe prefix and rebuilt generation. This deliberate fail-closed state is preferable to silently restoring unverifiable history. The feed remains opt-in/disabled by default; do not enable it as a result of this change.
 
 CurveMirror remains research-only. It is not a fill, does not alter StrategyInput, gates, quotes, sizing, PAPER fills or LIVE authorization. No deployed migration or database operation is performed by this PR.
+
+
+## Fresh research epoch bootstrap (migration 142)
+
+Migration 139 intentionally invalidated every legacy checkpoint because the old snapshot has no verifiable fork lineage. Migration 142 adds a separate research-epoch boundary; it does not restore trust to the old snapshot.
+
+An epoch can be initialized only from a freshly acquired dual-provider finalized block witness. The bootstrap rejects a slot that is not strictly newer than the existing durable cursor and maximum journal slot. It persists the full anchor identity and provider provenance, retains the append-only journal, deletes the legacy latest-per-mint snapshot, and moves the cursor to (anchor_slot, 0, 0) in one serializable transaction. Exact retries are idempotent; another active epoch or changed anchor evidence is rejected.
+
+The new epoch has a strict mint scope: post_anchor_verified_launches. A mint is eligible only when its Pump launch record is complete, created_slot is strictly greater than the anchor, the matching decoded create instruction exists, and the create transaction is present in a complete finalized slot witness with terminal decoded outcomes from both configured A/B providers. The anchor slot itself is excluded. Unknown, incomplete, pre-anchor and unverifiable mints are never inserted into the epoch snapshot. The append-only journal is retained for audit and range reconciliation even when an event's mint is outside the snapshot scope.
+
+Snapshot reads independently re-check mint eligibility. Launch metadata, create-decode evidence or finalized evidence changes bump snapshot_generation, fencing multi-page restore. Evidence conflicts, late hydration and rollback invalidate both the checkpoint and epoch. The Rust daemon additionally requires consumer_authorized=true before restore; migration 142 enforces false for every research epoch. Therefore a bootstrapped epoch is an empty, valid research boundary, not a CurveMirror consumer and not a StrategyInput/PAPER/LIVE source.
+
+The one-shot CLI is read-only unless --persist is explicitly supplied:
+
+    python -m collector.global_slot_coverage_cli \
+      --runtime-id <runtime-id> \
+      --bootstrap-research-epoch \
+      --anchor-slot <finalized-slot> \
+      --persist
+
+This command is not scheduled or wired into the Collector worker. No migration execution, VPS/database operation, feed activation or consumer authorization is performed by this change.
