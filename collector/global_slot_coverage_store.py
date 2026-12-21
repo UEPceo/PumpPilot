@@ -330,9 +330,10 @@ async def persist_terminal_decode_outcomes(
                         by_key.get((signature, provider_id, program_id))
                         for program_id in expected_programs
                     ]
-                    if any(status not in TERMINAL_DECODE_STATUSES for status in statuses):
+                    if (any(status not in TERMINAL_DECODE_STATUSES for status in statuses)
+                            or len(set(statuses)) != 1):
                         outcomes[signature][provider_id] = "pending"
-                    elif "decoded" in statuses:
+                    elif statuses[0] == "decoded":
                         outcomes[signature][provider_id] = "decoded"
                     elif all(status == "failed_transaction" for status in statuses):
                         outcomes[signature][provider_id] = "failed_transaction"
