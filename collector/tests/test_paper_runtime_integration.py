@@ -366,6 +366,32 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(row["route_fingerprint_sha256"].strip()), 64)
         self.assertEqual((fills, positions, decisions), (0, 0, 0))
 
+        # The observation is immutable and predates intent creation. The
+        # diagnostic read model must join the durable, later-changing intent row.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE paper_localnet_candidate_intents
+                   SET status='failed',last_error='fixture_worker_failure'
+                   WHERE intent_id=$1""",
+                uuid.UUID(created["intent_id"]),
+            )
+        diagnostics_path = "/internal/v1/paper/candidate-diagnostics"
+        diagnostics_headers = self.signed_headers("GET", diagnostics_path, b"")
+        diagnostics_response = await self.client.get(
+            diagnostics_path + f"?account_id={self.account_id}&mint={mint}&limit=5",
+            headers=diagnostics_headers,
+        )
+        self.assertEqual(diagnostics_response.status, 200, await diagnostics_response.text())
+        diagnostics = await diagnostics_response.json()
+        self.assertEqual(diagnostics["count"], 1)
+        item = diagnostics["items"][0]
+        self.assertEqual(item["observation_id"], observation_id)
+        self.assertTrue(item["localnet_intent"]["queued"])
+        self.assertEqual(item["localnet_intent"]["status"], "failed")
+        self.assertTrue(item["localnet_intent"]["has_error"])
+        self.assertFalse(item["localnet_intent"]["is_fill"])
+        self.assertFalse(item["live_execution_authorized"])
+
     async def test_pump_curve_localnet_intent_is_persisted_with_typed_route(self):
         mint = b58encode(uuid.uuid4().bytes * 2)
         curve_address = b58encode(uuid.uuid4().bytes * 2)
