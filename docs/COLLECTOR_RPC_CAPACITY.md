@@ -449,7 +449,8 @@ Mint-scoped coverage takes precedence over global coverage for the same slot.
 recomputed from event counts or inferred from provider heartbeats. A missing
 row remains `missing_row`, not complete and not an assumed provider gap.
 When the launch slot itself is unavailable, the summary reports
-`unavailable_no_created_slot`.
+`unavailable_no_created_slot`; per-slot counts remain null because no
+concrete slot numbers can be evaluated.
 
 Rust carries this object unchanged into the candidate's latency trace so the
 decision can be inspected alongside signature-level receive-to-decision
