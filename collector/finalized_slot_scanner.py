@@ -399,6 +399,13 @@ async def scan_finalized_range(
                 "before_blockhash": previous_hash,
                 "after_blockhash": evidence["blockhash"],
             })
+        if blocks and (
+            evidence.get("operator_ids") != blocks[0].get("operator_ids")
+            or evidence.get("endpoint_hosts") != blocks[0].get("endpoint_hosts")
+        ):
+            return {"status": "block_provider_identity_changed_within_range",
+                    "complete": False, "failed_slot": slot,
+                    "verified_blocks": blocks, "skipped_ranges": skipped_ranges}
         blocks.append(evidence)
         previous_slot = slot
         previous_hash = evidence["blockhash"]
@@ -423,6 +430,12 @@ async def scan_finalized_range(
         "verified_blocks": blocks,
         "skipped_ranges": skipped_ranges,
         "block_witness_provider_ids": sorted([providers[0].provider_id, providers[1].provider_id]),
+        "block_operator_ids": blocks[0]["operator_ids"],
+        "block_endpoint_hosts": blocks[0]["endpoint_hosts"],
+        "provider_finalized_slots": {
+            left["provider_id"]: left["finalized_slot"],
+            right["provider_id"]: right["finalized_slot"],
+        },
         "provider_slot_lists": {
             left["provider_id"]: left["slots"],
             right["provider_id"]: right["slots"],
