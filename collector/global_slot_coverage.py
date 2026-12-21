@@ -10,9 +10,22 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
 from .slot_coverage import block_evidence
 
+
+# Provider IDs are deployment identities, not arbitrary labels. Unknown IDs fail
+# closed until their operator ownership is reviewed and added here.
+PROVIDER_OPERATOR_BY_ID = {
+    "publicnode": "publicnode",
+    "solana-public": "solana-foundation",
+    "helius": "helius",
+    "alchemy": "alchemy",
+    "orbitflare": "orbitflare",
+    "solanatracker": "solanatracker",
+    "ankr": "ankr",
+}
 
 TERMINAL_DECODE_STATUSES = frozenset({
     "decoded",
@@ -56,6 +69,7 @@ def _signature_digest(signatures: Iterable[str]) -> str:
 def build_finalized_provider_witness(
     slot: int,
     provider_id: str,
+    endpoint_url: str,
     finalized_slot: int,
     block: Any,
     program_ids: set[str],
@@ -65,9 +79,16 @@ def build_finalized_provider_witness(
     The caller must have requested getBlock at finalized commitment. The
     finalized_slot watermark is independently fetched from the same provider.
     """
-    if (not _valid_slot(slot) or not isinstance(provider_id, str) or not provider_id
+    if (not _valid_slot(slot) or not isinstance(provider_id, str)
+            or provider_id not in PROVIDER_OPERATOR_BY_ID
+            or not isinstance(endpoint_url, str)
             or not _valid_slot(finalized_slot) or finalized_slot < slot
             or not isinstance(program_ids, set) or not program_ids):
+        return None
+    parsed_endpoint = urlsplit(endpoint_url)
+    endpoint_host = (parsed_endpoint.hostname or "").lower().rstrip(".")
+    if (parsed_endpoint.scheme != "https" or not endpoint_host
+            or parsed_endpoint.username or parsed_endpoint.password):
         return None
     if not isinstance(block, dict):
         return None
@@ -91,6 +112,8 @@ def build_finalized_provider_witness(
     return {
         "slot": slot,
         "provider_id": provider_id,
+        "operator_id": PROVIDER_OPERATOR_BY_ID[provider_id],
+        "endpoint_host": endpoint_host,
         "finalized_slot": finalized_slot,
         "blockhash": evidence["blockhash"],
         "previous_blockhash": previous_blockhash,
@@ -109,7 +132,11 @@ def reconcile_finalized_provider_witnesses(witnesses: Iterable[dict]) -> dict:
         return {"status": "incomplete_provider_witnesses", "complete": False}
     left, right = items
     if (not left.get("provider_id") or not right.get("provider_id")
-            or left["provider_id"] == right["provider_id"]):
+            or left["provider_id"] == right["provider_id"]
+            or not left.get("operator_id") or not right.get("operator_id")
+            or left["operator_id"] == right["operator_id"]
+            or not left.get("endpoint_host") or not right.get("endpoint_host")
+            or left["endpoint_host"] == right["endpoint_host"]):
         return {"status": "non_independent_provider_witnesses", "complete": False}
     fields = (
         "slot", "blockhash", "previous_blockhash", "parent_slot",
@@ -136,6 +163,8 @@ def reconcile_finalized_provider_witnesses(witnesses: Iterable[dict]) -> dict:
         "previous_blockhash": left["previous_blockhash"],
         "parent_slot": left["parent_slot"],
         "provider_ids": sorted([left["provider_id"], right["provider_id"]]),
+        "operator_ids": sorted([left["operator_id"], right["operator_id"]]),
+        "endpoint_hosts": sorted([left["endpoint_host"], right["endpoint_host"]]),
         "signature_count": left["signature_count"],
         "signature_digest": left["signature_digest"],
         "pump_transactions": left["pump_transactions"],
