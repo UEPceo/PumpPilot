@@ -89,12 +89,22 @@ WHEN (OLD.created_slot IS DISTINCT FROM NEW.created_slot
       OR OLD.program_id IS DISTINCT FROM NEW.program_id)
 EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
 
+CREATE TRIGGER collector_trade_event_epoch_launch_scope_delete
+AFTER DELETE ON token_launches
+FOR EACH ROW EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
 DROP TRIGGER IF EXISTS collector_trade_event_epoch_create_decode_generation
   ON collector_decoded_events;
 CREATE TRIGGER collector_trade_event_epoch_create_decode_generation
 AFTER INSERT OR UPDATE OF mint,slot,relation,program_id ON collector_decoded_events
 FOR EACH ROW
 WHEN (NEW.relation='created')
+EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
+CREATE TRIGGER collector_trade_event_epoch_create_decode_delete_generation
+AFTER DELETE ON collector_decoded_events
+FOR EACH ROW
+WHEN (OLD.relation='created')
 EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
 
 DROP TRIGGER IF EXISTS collector_trade_event_epoch_finalized_evidence_generation
@@ -104,5 +114,11 @@ AFTER INSERT OR UPDATE OF status,terminal_outcomes,pump_transactions
 ON collector_global_finalized_slot_evidence
 FOR EACH ROW
 WHEN (NEW.status='complete')
+EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
+
+CREATE TRIGGER collector_trade_event_epoch_finalized_evidence_delete_generation
+AFTER DELETE ON collector_global_finalized_slot_evidence
+FOR EACH ROW
+WHEN (OLD.status='complete')
 EXECUTE FUNCTION collector_bump_trade_event_epoch_scope_generation();
 
