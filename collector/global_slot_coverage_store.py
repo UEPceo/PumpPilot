@@ -1253,16 +1253,21 @@ async def bootstrap_research_epoch(pool, runtime_id: str, anchor: dict) -> dict:
                 }
 
             existing_anchor = await conn.fetchrow(
-                """SELECT blockhash,evidence_digest,status,block_provider_ids,
+                """SELECT blockhash,previous_blockhash,parent_slot,signature_count,
+                          signature_digest,pump_transactions,status,block_provider_ids,
                           block_operator_ids,block_endpoint_hosts,provider_finalized_slots
                    FROM collector_global_finalized_slot_evidence
                    WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
                 slot, blockhash,
             )
             if existing_anchor is not None:
-                if (existing_anchor["status"] in {
-                        "provider_disagreement", "evidence_conflict", "invalidated"
-                    } or existing_anchor["evidence_digest"] != evidence_digest
+                if (existing_anchor["status"] not in {
+                        "enumerated", "terminal_decode_gap", "complete", "trusted_anchor"
+                    } or existing_anchor["previous_blockhash"] != previous_blockhash
+                    or int(existing_anchor["parent_slot"]) != parent_slot
+                    or int(existing_anchor["signature_count"]) != signature_count
+                    or existing_anchor["signature_digest"] != signature_digest
+                    or _json_value(existing_anchor["pump_transactions"]) != pump_transactions
                     or sorted(existing_anchor["block_provider_ids"] or []) != list(providers)
                     or list(existing_anchor["block_operator_ids"] or []) != operators
                     or list(existing_anchor["block_endpoint_hosts"] or []) != hosts
