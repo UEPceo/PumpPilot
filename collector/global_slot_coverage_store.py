@@ -514,8 +514,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 decode_pair = _decode_pair(row["decode_provider_ids"] or ())
                 if block_pair is None or block_pair != expected_block_providers:
                     return {"status": "block_provider_pair_mismatch", "promoted": False}
-                if decode_pair is None:
-                    return {"status": "decode_quorum_missing", "promoted": False}
+                if decode_pair is None or decode_pair != _decode_pair(configured_provider_ids()):
+                    return {"status": "decode_quorum_not_configured_ab_pair", "promoted": False}
                 providers = set(decode_pair)
                 decode_providers.update(providers)
                 for item in transactions:
