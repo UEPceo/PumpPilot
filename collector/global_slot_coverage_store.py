@@ -26,6 +26,31 @@ MAX_PG_BIGINT = 2**63 - 1
 MAX_PG_INTEGER = 2**31 - 1
 
 
+
+class _SessionAdvisoryLock:
+    """Serialize an operation before its transaction snapshot is established."""
+
+    def __init__(self, conn, key: str):
+        self.conn = conn
+        self.key = key
+
+    async def __aenter__(self):
+        await self.conn.fetchval(
+            "SELECT pg_advisory_lock(hashtextextended($1,0))", self.key,
+        )
+        return self
+
+    async def __aexit__(self, exc_type, exc, traceback):
+        # A broken connection releases PostgreSQL session locks automatically.
+        if self.conn.is_closed():
+            return False
+        released = await self.conn.fetchval(
+            "SELECT pg_advisory_unlock(hashtextextended($1,0))", self.key,
+        )
+        if not released and exc is None:
+            raise RuntimeError("CurveMirror bootstrap advisory lock was not held")
+        return False
+
 def _json_value(value: Any) -> Any:
     if isinstance(value, str):
         try:
@@ -1298,154 +1323,155 @@ async def bootstrap_research_epoch(pool, runtime_id: str, anchor: dict) -> dict:
     )
 
     async with pool.acquire() as conn:
-        async with conn.transaction(isolation="serializable"):
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
-                f"curve-mirror-epoch-bootstrap:{runtime_id}",
-            )
-            await conn.execute(
-                """INSERT INTO collector_runtime_trade_event_cursors(runtime_id)
-                   VALUES($1) ON CONFLICT(runtime_id) DO NOTHING""",
-                runtime_id,
-            )
-            cursor = await conn.fetchrow(
-                """SELECT last_slot,last_transaction_index,last_event_index,
-                          safe_prefix_slot,snapshot_generation,active_epoch_id,epoch_status
-                   FROM collector_runtime_trade_event_cursors
-                   WHERE runtime_id=$1 FOR UPDATE""",
-                runtime_id,
-            )
-            existing = await conn.fetchrow(
-                """SELECT epoch_id,anchor_evidence_digest,status,
-                          snapshot_generation_at_bootstrap
-                   FROM collector_runtime_trade_event_epochs
-                   WHERE runtime_id=$1 AND anchor_slot=$2 AND anchor_blockhash=$3
-                   FOR UPDATE""",
-                runtime_id, slot, blockhash,
-            )
-            if existing is not None:
-                if (str(existing["epoch_id"]) == str(epoch_id)
-                        and existing["anchor_evidence_digest"] == evidence_digest
-                        and existing["status"] == "active_research"
-                        and str(cursor["active_epoch_id"]) == str(epoch_id)):
-                    return {
-                        "status": "research_epoch_already_bootstrapped",
-                        "bootstrapped": True, "idempotent": True,
-                        "epoch_id": str(epoch_id), "anchor_slot": slot,
-                        "consumer_authorized": False,
-                    }
-                return {"status": "research_epoch_anchor_conflict", "bootstrapped": False}
-
-            if cursor["active_epoch_id"] is not None and cursor["epoch_status"] == "active_research":
-                return {"status": "active_research_epoch_already_exists", "bootstrapped": False}
-
-            max_journal_slot = await conn.fetchval(
-                """SELECT COALESCE(MAX(slot),0)
-                   FROM collector_runtime_trade_event_journal WHERE runtime_id=$1""",
-                runtime_id,
-            )
-            floor = max(
-                int(cursor["last_slot"]), int(cursor["safe_prefix_slot"]),
-                int(max_journal_slot or 0),
-            )
-            if slot <= floor:
-                return {
-                    "status": "anchor_not_newer_than_existing_history",
-                    "bootstrapped": False, "required_slot_gt": floor,
-                }
-
-            existing_anchor = await conn.fetchrow(
-                """SELECT blockhash,previous_blockhash,parent_slot,signature_count,
-                          signature_digest,pump_transactions,status,block_provider_ids,
-                          block_operator_ids,block_endpoint_hosts,provider_finalized_slots
-                   FROM collector_global_finalized_slot_evidence
-                   WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
-                slot, blockhash,
-            )
-            if existing_anchor is not None:
-                if (existing_anchor["status"] not in {
-                        "enumerated", "terminal_decode_gap", "complete", "trusted_anchor"
-                    } or existing_anchor["previous_blockhash"] != previous_blockhash
-                    or int(existing_anchor["parent_slot"]) != parent_slot
-                    or int(existing_anchor["signature_count"]) != signature_count
-                    or existing_anchor["signature_digest"] != signature_digest
-                    or _json_value(existing_anchor["pump_transactions"]) != pump_transactions
-                    or sorted(existing_anchor["block_provider_ids"] or []) != list(providers)
-                    or list(existing_anchor["block_operator_ids"] or []) != operators
-                    or list(existing_anchor["block_endpoint_hosts"] or []) != hosts
-                    or _json_value(existing_anchor["provider_finalized_slots"]) != finalized):
-                    return {"status": "anchor_evidence_conflict", "bootstrapped": False}
-                if existing_anchor["status"] in {"enumerated", "terminal_decode_gap"}:
-                    await conn.execute(
-                        """UPDATE collector_global_finalized_slot_evidence
-                           SET status='trusted_anchor',updated_at=now()
-                           WHERE slot=$1 AND blockhash=$2""",
-                        slot, blockhash,
-                    )
-            else:
+        async with _SessionAdvisoryLock(conn, f"curve-mirror-epoch-bootstrap:{runtime_id}"):
+            async with conn.transaction(isolation="serializable"):
                 await conn.execute(
-                    """INSERT INTO collector_global_finalized_slot_evidence
-                       (slot,blockhash,previous_blockhash,parent_slot,signature_count,
-                        signature_digest,pump_transactions,block_provider_ids,
-                        block_operator_ids,block_endpoint_hosts,provider_finalized_slots,
-                        evidence_digest,status,gap_reason)
-                       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::text[],$9::text[],$10::text[],
-                              $11::jsonb,$12,'trusted_anchor',NULL)""",
-                    slot, blockhash, previous_blockhash, parent_slot, signature_count,
-                    signature_digest, _canonical(pump_transactions), list(providers),
-                    operators, hosts, _canonical(finalized), evidence_digest,
+                 "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                    f"curve-mirror-epoch-bootstrap:{runtime_id}",
                 )
-
-            removed = await conn.fetchval(
-                """WITH deleted AS (
-                     DELETE FROM collector_runtime_trade_event_mirror_state
-                     WHERE runtime_id=$1 RETURNING 1
-                   ) SELECT count(*) FROM deleted""",
-                runtime_id,
-            )
-            await conn.execute(
-                """INSERT INTO collector_runtime_trade_event_epochs
-                   (epoch_id,runtime_id,anchor_slot,anchor_blockhash,anchor_evidence_digest,
-                    anchor_signature_count,anchor_signature_digest,anchor_pump_transactions,
-                    block_provider_ids,block_operator_ids,block_endpoint_hosts,
-                    provider_finalized_slots,mint_scope_policy,consumer_authorized,status,
-                    snapshot_generation_at_bootstrap)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::text[],$10::text[],$11::text[],
-                          $12::jsonb,'post_anchor_verified_launches',FALSE,'active_research',$13)""",
-                epoch_id, runtime_id, slot, blockhash, evidence_digest, signature_count,
-                signature_digest, _canonical(pump_transactions), list(providers), operators,
-                hosts, _canonical(finalized), int(cursor["snapshot_generation"]) + int(removed or 0),
-            )
-            await conn.execute(
-                """UPDATE collector_runtime_trade_event_cursors
-                   SET last_slot=$2,last_transaction_index=0,last_event_index=0,
-                       mirror_state_count=0,
-                       safe_prefix_slot=$2,safe_prefix_transaction_index=0,
-                       safe_prefix_event_index=0,safe_prefix_valid=TRUE,
-                       checkpoint_invalidated=FALSE,
-                       invalidation_reason='verified_empty_research_epoch_bootstrap',
-                       provider_quorum_state=$3::jsonb,
-                       slot_coverage_state=$4::jsonb,
-                       active_epoch_id=$5,epoch_anchor_slot=$2,epoch_anchor_blockhash=$6,
-                       epoch_mint_scope_policy='post_anchor_verified_launches',
-                       epoch_consumer_authorized=FALSE,epoch_status='active_research',
-                       checkpoint_updated_at=now()
-                   WHERE runtime_id=$1""",
-                runtime_id, slot,
-                _canonical({"block_provider_ids": list(providers),
-                            "operator_ids": operators, "endpoint_hosts": hosts,
-                            "provider_finalized_slots": finalized}),
-                _canonical({"anchor_slot": slot, "anchor_blockhash": blockhash,
-                            "mint_scope": "post_anchor_verified_launches",
-                            "scope_start_slot": slot + 1}),
-                epoch_id, blockhash,
-            )
-            generation = await conn.fetchval(
-                """SELECT snapshot_generation FROM collector_runtime_trade_event_cursors
-                   WHERE runtime_id=$1""",
-                runtime_id,
-            )
-    return {
+                await conn.execute(
+                    """INSERT INTO collector_runtime_trade_event_cursors(runtime_id)
+                       VALUES($1) ON CONFLICT(runtime_id) DO NOTHING""",
+                    runtime_id,
+                )
+                cursor = await conn.fetchrow(
+                    """SELECT last_slot,last_transaction_index,last_event_index,
+                              safe_prefix_slot,snapshot_generation,active_epoch_id,epoch_status
+                       FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1 FOR UPDATE""",
+                    runtime_id,
+                )
+                existing = await conn.fetchrow(
+                    """SELECT epoch_id,anchor_evidence_digest,status,
+                              snapshot_generation_at_bootstrap
+                       FROM collector_runtime_trade_event_epochs
+                       WHERE runtime_id=$1 AND anchor_slot=$2 AND anchor_blockhash=$3
+                       FOR UPDATE""",
+                    runtime_id, slot, blockhash,
+                )
+                if existing is not None:
+                    if (str(existing["epoch_id"]) == str(epoch_id)
+                            and existing["anchor_evidence_digest"] == evidence_digest
+                            and existing["status"] == "active_research"
+                            and str(cursor["active_epoch_id"]) == str(epoch_id)):
+                        return {
+                            "status": "research_epoch_already_bootstrapped",
+                            "bootstrapped": True, "idempotent": True,
+                            "epoch_id": str(epoch_id), "anchor_slot": slot,
+                            "consumer_authorized": False,
+                        }
+                    return {"status": "research_epoch_anchor_conflict", "bootstrapped": False}
+    
+                if cursor["active_epoch_id"] is not None and cursor["epoch_status"] == "active_research":
+                    return {"status": "active_research_epoch_already_exists", "bootstrapped": False}
+    
+                max_journal_slot = await conn.fetchval(
+                    """SELECT COALESCE(MAX(slot),0)
+                       FROM collector_runtime_trade_event_journal WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+                floor = max(
+                    int(cursor["last_slot"]), int(cursor["safe_prefix_slot"]),
+                    int(max_journal_slot or 0),
+                )
+                if slot <= floor:
+                    return {
+                        "status": "anchor_not_newer_than_existing_history",
+                        "bootstrapped": False, "required_slot_gt": floor,
+                    }
+    
+                existing_anchor = await conn.fetchrow(
+                    """SELECT blockhash,previous_blockhash,parent_slot,signature_count,
+                              signature_digest,pump_transactions,status,block_provider_ids,
+                              block_operator_ids,block_endpoint_hosts,provider_finalized_slots
+                       FROM collector_global_finalized_slot_evidence
+                       WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
+                    slot, blockhash,
+                )
+                if existing_anchor is not None:
+                    if (existing_anchor["status"] not in {
+                            "enumerated", "terminal_decode_gap", "complete", "trusted_anchor"
+                        } or existing_anchor["previous_blockhash"] != previous_blockhash
+                        or int(existing_anchor["parent_slot"]) != parent_slot
+                        or int(existing_anchor["signature_count"]) != signature_count
+                        or existing_anchor["signature_digest"] != signature_digest
+                        or _json_value(existing_anchor["pump_transactions"]) != pump_transactions
+                        or sorted(existing_anchor["block_provider_ids"] or []) != list(providers)
+                        or list(existing_anchor["block_operator_ids"] or []) != operators
+                        or list(existing_anchor["block_endpoint_hosts"] or []) != hosts
+                        or _json_value(existing_anchor["provider_finalized_slots"]) != finalized):
+                        return {"status": "anchor_evidence_conflict", "bootstrapped": False}
+                    if existing_anchor["status"] in {"enumerated", "terminal_decode_gap"}:
+                        await conn.execute(
+                            """UPDATE collector_global_finalized_slot_evidence
+                               SET status='trusted_anchor',updated_at=now()
+                               WHERE slot=$1 AND blockhash=$2""",
+                            slot, blockhash,
+                        )
+                else:
+                    await conn.execute(
+                        """INSERT INTO collector_global_finalized_slot_evidence
+                           (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                            signature_digest,pump_transactions,block_provider_ids,
+                            block_operator_ids,block_endpoint_hosts,provider_finalized_slots,
+                            evidence_digest,status,gap_reason)
+                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::text[],$9::text[],$10::text[],
+                                  $11::jsonb,$12,'trusted_anchor',NULL)""",
+                        slot, blockhash, previous_blockhash, parent_slot, signature_count,
+                        signature_digest, _canonical(pump_transactions), list(providers),
+                        operators, hosts, _canonical(finalized), evidence_digest,
+                    )
+    
+                removed = await conn.fetchval(
+                    """WITH deleted AS (
+                         DELETE FROM collector_runtime_trade_event_mirror_state
+                         WHERE runtime_id=$1 RETURNING 1
+                       ) SELECT count(*) FROM deleted""",
+                    runtime_id,
+                )
+                await conn.execute(
+                    """INSERT INTO collector_runtime_trade_event_epochs
+                       (epoch_id,runtime_id,anchor_slot,anchor_blockhash,anchor_evidence_digest,
+                        anchor_signature_count,anchor_signature_digest,anchor_pump_transactions,
+                        block_provider_ids,block_operator_ids,block_endpoint_hosts,
+                        provider_finalized_slots,mint_scope_policy,consumer_authorized,status,
+                        snapshot_generation_at_bootstrap)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::text[],$10::text[],$11::text[],
+                              $12::jsonb,'post_anchor_verified_launches',FALSE,'active_research',$13)""",
+                    epoch_id, runtime_id, slot, blockhash, evidence_digest, signature_count,
+                    signature_digest, _canonical(pump_transactions), list(providers), operators,
+                    hosts, _canonical(finalized), int(cursor["snapshot_generation"]) + int(removed or 0),
+                )
+                await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET last_slot=$2,last_transaction_index=0,last_event_index=0,
+                           mirror_state_count=0,
+                           safe_prefix_slot=$2,safe_prefix_transaction_index=0,
+                           safe_prefix_event_index=0,safe_prefix_valid=TRUE,
+                           checkpoint_invalidated=FALSE,
+                           invalidation_reason='verified_empty_research_epoch_bootstrap',
+                           provider_quorum_state=$3::jsonb,
+                           slot_coverage_state=$4::jsonb,
+                           active_epoch_id=$5,epoch_anchor_slot=$2,epoch_anchor_blockhash=$6,
+                           epoch_mint_scope_policy='post_anchor_verified_launches',
+                           epoch_consumer_authorized=FALSE,epoch_status='active_research',
+                           checkpoint_updated_at=now()
+                       WHERE runtime_id=$1""",
+                    runtime_id, slot,
+                    _canonical({"block_provider_ids": list(providers),
+                                "operator_ids": operators, "endpoint_hosts": hosts,
+                                "provider_finalized_slots": finalized}),
+                    _canonical({"anchor_slot": slot, "anchor_blockhash": blockhash,
+                                "mint_scope": "post_anchor_verified_launches",
+                                "scope_start_slot": slot + 1}),
+                    epoch_id, blockhash,
+                )
+                generation = await conn.fetchval(
+                    """SELECT snapshot_generation FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+        return {
         "status": "research_epoch_bootstrapped",
         "bootstrapped": True, "idempotent": False,
         "epoch_id": str(epoch_id), "anchor_slot": slot,
