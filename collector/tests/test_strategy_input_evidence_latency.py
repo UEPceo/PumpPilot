@@ -374,6 +374,7 @@ def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
         assert column in API
     assert '"event_trace_digest": event_trace_digest' in API
     assert "'slot_offset_max'" in API
+    assert "'decode_attempts_max'" in API
     assert "'queue_wait_us_max'" in API
     assert "'decode_semaphore_wait_us_max'" in API
     assert "'pre_hydration_setup_us_max'" in API
