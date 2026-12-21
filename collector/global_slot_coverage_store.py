@@ -43,6 +43,28 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
 
 
+def _raw_transaction_matches(raw_transaction: Any, signature: str, slot: int) -> bool:
+    value = _json_value(raw_transaction)
+    if not isinstance(value, dict):
+        return False
+    result = value.get("result") or value
+    if not isinstance(result, dict):
+        return False
+    transaction = result.get("transaction")
+    if not isinstance(transaction, dict):
+        return False
+    signatures = transaction.get("signatures")
+    if not isinstance(signatures, list) or not signatures or signatures[0] != signature:
+        return False
+    transaction_slot = result.get("slot")
+    if transaction_slot is not None and (
+        not isinstance(transaction_slot, int) or isinstance(transaction_slot, bool)
+        or transaction_slot != slot
+    ):
+        return False
+    return True
+
+
 def _normalized_trade_event(
     event: dict, signature: str, slot: int, transaction_index: int,
 ) -> dict:
@@ -400,7 +422,7 @@ async def persist_terminal_decode_outcomes(
             rows = []
             if signatures:
                 rows = await conn.fetch(
-                    """SELECT provider_id,signature,program_id,decode_status,
+                    """SELECT provider_id,signature,slot,program_id,decode_status,
                               raw_transaction,transaction_index
                        FROM collector_raw_notifications
                        WHERE signature=ANY($1::text[])
@@ -434,7 +456,8 @@ async def persist_terminal_decode_outcomes(
                         continue
                     if status == "decoded":
                         raw_transaction = _json_value(raw_row["raw_transaction"])
-                        if not isinstance(raw_transaction, dict):
+                        if (int(raw_row["slot"]) != slot
+                                or not _raw_transaction_matches(raw_transaction, signature, slot)):
                             outcomes[signature][provider_id] = "pending"
                             provider_event_sets[signature][provider_id] = []
                             continue
