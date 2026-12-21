@@ -189,6 +189,12 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         self.assertEqual(result["status"], "invalid_decode_quorum")
         self.assertFalse(result["complete"])
 
+    def test_missing_decode_quorum_fails_closed(self):
+        enumerated = reconcile_finalized_provider_witnesses(witnesses())
+        result = attach_terminal_decode_outcomes(enumerated, {}, decode_provider_ids=None)
+        self.assertEqual(result["status"], "invalid_decode_quorum")
+        self.assertFalse(result["complete"])
+
     def test_lineage_requires_parent_slot_and_previous_blockhash(self):
         current = reconcile_finalized_provider_witnesses(witnesses())
         result = advance_finalized_block_lineage(100, "hash-100", current)
