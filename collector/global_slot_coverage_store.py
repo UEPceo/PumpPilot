@@ -1151,6 +1151,96 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             decode_ids = _decode_pair(configured_provider_ids())
             if decode_ids is None:
                 return {"status": "configured_decode_provider_pair_missing", "promoted": False}
+            # The journal is authoritative. If launch/finalized evidence
+            # arrived after a trade was appended, the legacy materialized
+            # latest-per-mint table can legitimately be behind. Rebuild that
+            # bounded projection only after the full slot range and journal
+            # have passed the checks above, in this same transaction.
+            await conn.execute(
+                """CREATE TEMP TABLE curve_mirror_expected_snapshot
+                   ON COMMIT DROP AS
+                   WITH eligible_mints AS (
+                     SELECT DISTINCT l.mint,l.created_slot
+                     FROM token_launches l
+                     JOIN collector_decoded_events d
+                       ON d.mint=l.mint AND d.slot=l.created_slot
+                      AND d.relation='created' AND d.program_id=$3
+                     JOIN collector_global_finalized_slot_evidence e
+                       ON e.slot=l.created_slot AND e.status='complete'
+                     WHERE l.created_slot>$2 AND l.completeness='complete'
+                       AND l.program_id=$3
+                       AND EXISTS (
+                         SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                         WHERE tx->>'signature'=d.signature
+                       )
+                       AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                       AND cardinality(e.block_provider_ids)=2
+                       AND cardinality(e.block_operator_ids)=2
+                       AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                       AND cardinality(e.block_endpoint_hosts)=2
+                       AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                       AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                       AND cardinality(e.decode_provider_ids)=2
+                       AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                       AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
+                       AND e.terminal_outcomes->d.signature->>$4='decoded'
+                       AND e.terminal_outcomes->d.signature->>$5='decoded'
+                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
+                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
+                   ), latest AS (
+                     SELECT DISTINCT ON (j.event_payload->>'mint')
+                       j.event_payload->>'mint' AS mint,j.slot,j.transaction_index,
+                       j.event_index,j.event_payload
+                     FROM collector_runtime_trade_event_journal j
+                     JOIN eligible_mints em
+                       ON em.mint=j.event_payload->>'mint' AND j.slot>=em.created_slot
+                     WHERE j.runtime_id=$1 AND j.slot>$2
+                     ORDER BY j.event_payload->>'mint',j.slot DESC,
+                              j.transaction_index DESC,j.event_index DESC
+                   )
+                   SELECT mint,slot,transaction_index,event_index,event_payload
+                   FROM latest
+                   ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
+                   LIMIT $6""",
+                runtime_id, int(cursor["epoch_anchor_slot"]), PUMP_PROGRAM_ID,
+                decode_ids[0], decode_ids[1], MAX_MIRROR_STATE,
+            )
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_mirror_state
+                   (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                   SELECT $1,mint,slot,transaction_index,event_index,event_payload
+                   FROM curve_mirror_expected_snapshot
+                   ON CONFLICT(runtime_id,mint) DO UPDATE
+                   SET slot=EXCLUDED.slot,
+                       transaction_index=EXCLUDED.transaction_index,
+                       event_index=EXCLUDED.event_index,
+                       event_payload=EXCLUDED.event_payload,updated_at=now()
+                   WHERE ROW(collector_runtime_trade_event_mirror_state.slot,
+                             collector_runtime_trade_event_mirror_state.transaction_index,
+                             collector_runtime_trade_event_mirror_state.event_index,
+                             collector_runtime_trade_event_mirror_state.event_payload)
+                     IS DISTINCT FROM
+                         ROW(EXCLUDED.slot,EXCLUDED.transaction_index,
+                             EXCLUDED.event_index,EXCLUDED.event_payload)""",
+                runtime_id,
+            )
+            await conn.execute(
+                """DELETE FROM collector_runtime_trade_event_mirror_state a
+                   WHERE a.runtime_id=$1
+                     AND NOT EXISTS (
+                       SELECT 1 FROM curve_mirror_expected_snapshot e WHERE e.mint=a.mint
+                     )""",
+                runtime_id,
+            )
+            rebuilt_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM curve_mirror_expected_snapshot"
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET mirror_state_count=$2 WHERE runtime_id=$1""",
+                runtime_id, int(rebuilt_count or 0),
+            )
+
             snapshot_diff = await conn.fetchval(
                 """WITH eligible_mints AS (
                      SELECT DISTINCT l.mint,l.created_slot
