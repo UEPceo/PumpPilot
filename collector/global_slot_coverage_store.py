@@ -358,8 +358,8 @@ async def persist_terminal_decode_outcomes(
             result = attach_terminal_decode_outcomes(
                 reconciled, outcomes, decode_provider_ids=providers,
             )
-            previous_outcomes = _json_value(evidence_row.get("terminal_outcomes", {}))
-            previous_providers = tuple(evidence_row.get("decode_provider_ids") or ())
+            previous_outcomes = _json_value(evidence_row["terminal_outcomes"])
+            previous_providers = tuple(evidence_row["decode_provider_ids"] or ())
             revised_terminal_proof = (
                 evidence_row["status"] == "complete"
                 and (previous_providers != providers
