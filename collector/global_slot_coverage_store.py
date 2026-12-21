@@ -299,6 +299,7 @@ async def persist_unresolved_range(
                            WHERE slot=ANY($1::bigint[])""",
                         prior_slots,
                     )
+                invalid_from_slot = min(prior_slots) if prior_slots else start_slot
                 result = await conn.execute(
                     """UPDATE collector_runtime_trade_event_cursors
                        SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
@@ -306,7 +307,7 @@ async def persist_unresolved_range(
                            checkpoint_updated_at=now()
                        WHERE safe_prefix_slot >= $1
                          AND (safe_prefix_valid OR NOT checkpoint_invalidated)""",
-                    end_slot,
+                    invalid_from_slot,
                 )
                 try:
                     invalidated_runtime_count = int(result.rsplit(" ", 1)[-1])
