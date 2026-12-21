@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import aiohttp
 
 from .global_slot_coverage import (
+    PROVIDER_OPERATOR_BY_ID,
     build_finalized_provider_witness,
     reconcile_finalized_provider_witnesses,
 )
@@ -23,10 +24,7 @@ from .global_slot_coverage import (
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 8.0
 MAX_SUPPORTED_TRANSACTION_VERSION = 1
-REVIEWED_BLOCK_PROVIDER_IDS = frozenset({
-    "publicnode", "solana-public", "helius", "alchemy",
-    "orbitflare", "solanatracker", "ankr",
-})
+REVIEWED_BLOCK_PROVIDER_IDS = frozenset(PROVIDER_OPERATOR_BY_ID)
 
 
 @dataclass(frozen=True)
@@ -184,6 +182,9 @@ async def scan_finalized_slot(
             or not isinstance(providers, tuple) or len(providers) != 2
             or any(not _provider_is_valid(item) for item in providers)
             or providers[0].provider_id == providers[1].provider_id
+            or PROVIDER_OPERATOR_BY_ID[providers[0].provider_id]
+               == PROVIDER_OPERATOR_BY_ID[providers[1].provider_id]
+            or urlsplit(providers[0].http_url).hostname == urlsplit(providers[1].http_url).hostname
             or not 1.0 <= timeout_seconds <= 30.0
             or not 1024 <= max_response_bytes <= 32 * 1024 * 1024):
         return {"status": "invalid_scan_request", "complete": False, "slot": slot}
