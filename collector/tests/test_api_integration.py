@@ -426,6 +426,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         create_signature = "8" * 64
         now = datetime.now(timezone.utc)
         async with self.pool.acquire() as conn:
+            for provider_id in providers:
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                       VALUES($1,'research-epoch-scope-test',TRUE)
+                       ON CONFLICT(provider_id) DO NOTHING""",
+                    provider_id,
+                )
             await conn.execute(
                 """INSERT INTO token_launches
                    (mint,creator,created_slot,created_at,program_id,decoder_version,
