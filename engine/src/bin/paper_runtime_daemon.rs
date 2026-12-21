@@ -128,12 +128,20 @@ fn quote_age_with_elapsed_ms(age_ms: u64, received_at: Instant) -> u64 {
 }
 
 fn json_string_literal(value: &str) -> String {
-    let escaped = value.replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r")
-        .replace('\t', "\\t");
-    format!("\"{}\" ", escaped).trim_end().to_owned()
+    let mut out = String::from("\"");
+    for character in value.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            character if character.is_control() => out.push_str(&format!("\\u{:04x}", character as u32)),
+            character => out.push(character),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn now_ms() -> u64 {
@@ -2885,7 +2893,7 @@ fn process_candidate_preselection(
                         None => "{\"status\":\"not_evaluated_upstream_block\",\"counts\":{\"pass\":0,\"fail\":0,\"unknown\":0,\"not_evaluated\":2,\"total\":2},\"gates\":[{\"gate\":\"net_edge_learner\",\"state\":\"NOT_EVALUATED\"},{\"gate\":\"adaptive_indicator_learner\",\"state\":\"NOT_EVALUATED\"}]}".to_string(),
                     };
                     (
-                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
+                        format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"evidence_generated_at_ms\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, build.evidence_generated_at_ms, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
                         decision_json,
                         pumpswap_assessment_json,
                     )
