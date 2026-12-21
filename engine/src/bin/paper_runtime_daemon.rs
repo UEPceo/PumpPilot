@@ -1951,8 +1951,10 @@ fn process_candidate_preselection(
             // Do not spend Jupiter rate-limit capacity on candidates that the
             // typed StrategyInput and on-chain flow gates already reject.
             let mut quote_assessment_json = "{\"status\":\"not_requested_strategy_watch\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".to_string();
+            let decode_started = Instant::now();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
+            let rust_decode_us = decode_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
             // Circularity break: execution_readiness missing only
             // because the quote is stale made adapt Err, and the
             // spend lived inside Ok, so nothing ever refreshed it.
@@ -1961,8 +1963,12 @@ fn process_candidate_preselection(
             // original Err (fail-closed).
             let mut decision_quote_already_spent = false;
             let mut adapt_retry_fresh_quote: Option<FreshDecisionQuote> = None;
+            let adapter_started = Instant::now();
             let mut adapted = adapt_collector_strategy_input(
                 decoded.clone(), mint, now_ms());
+            let rust_adapter_initial_us = adapter_started.elapsed().as_micros()
+                .min(u64::MAX as u128) as u64;
+            let mut decision_quote_fetch_us = 0u64;
             if let Err(CollectorAdapterError::MissingComponents(missing)) =
                 &adapted
             {
@@ -1985,9 +1991,12 @@ fn process_candidate_preselection(
                     let venue_quote_first =
                         pumpfun_pumpswap_quote != "null"
                         || pumpfun_curve_quote != "null";
+                    let quote_fetch_started = Instant::now();
                     let adapt_retry_quote = fetch_fresh_decision_quote(
                         client, mint, quote_size_lamports,
                         venue_quote_first);
+                    decision_quote_fetch_us = decision_quote_fetch_us.saturating_add(
+                        quote_fetch_started.elapsed().as_micros().min(u64::MAX as u128) as u64);
                     if adapt_retry_quote.is_some()
                     {
                         decision_quote_already_spent = true;
@@ -2069,12 +2078,15 @@ fn process_candidate_preselection(
                         let venue_quote_first = pumpfun_pumpswap_quote != "null"
                             || pumpfun_curve_quote != "null";
                         decision_funnel.record_quote_attempt();
+                        let quote_fetch_started = Instant::now();
                         let fresh_quote = match adapt_retry_fresh_quote.take() {
                             Some(carried) => Some(carried),
                             None => fetch_fresh_decision_quote(
                                 client, mint, quote_size_lamports,
                                 venue_quote_first),
                         };
+                        decision_quote_fetch_us = decision_quote_fetch_us.saturating_add(
+                            quote_fetch_started.elapsed().as_micros().min(u64::MAX as u128) as u64);
                         match fresh_quote {
                             Some(fresh) => {
                                 let sell_output_lamports = fresh.sell_output_lamports;
@@ -2145,8 +2157,10 @@ fn process_candidate_preselection(
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let decision_started = Instant::now();
                     let base_decision = build.evaluate();
+                    let rust_decision_eval_us = decision_started.elapsed().as_micros()
+                        .min(u64::MAX as u128) as u64;
                     decision_funnel.record_decision_ms(
-                        decision_started.elapsed().as_millis() as u64);
+                        rust_decision_eval_us / 1000);
                     decision_funnel.record_stage(FunnelStage::StrategyEvaluated);
                     let decision = if matches!(
                         base_decision.action,
@@ -2156,7 +2170,10 @@ fn process_candidate_preselection(
                         // Candidate decisions must consume the same fresh, dual-provider
                         // on-chain flow gate used by the persisted PAPER entry boundary.
                         // A failed context fetch becomes an unhealthy snapshot and therefore WATCH.
+                        let context_started = Instant::now();
                         let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
+                        let rust_market_context_us = context_started.elapsed().as_micros()
+                            .min(u64::MAX as u128) as u64;
                         let flow = OnchainFlowEvidence {
                             age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
                             provider_coverage_pct: context.onchain_provider_agreement_coverage_pct,
@@ -2210,6 +2227,7 @@ fn process_candidate_preselection(
                         // Only strategy-approved candidates pay for a fresh exact-notional
                         // Jupiter pair. This keeps quote traffic bounded and preserves the
                         // three-second freshness budget for candidates that may enter.
+                        let round_trip_quote_started = Instant::now();
                         quote_assessment_json = match client.paper_round_trip_quote(
                             mint, quote_size_lamports, 3,
                         ) {
@@ -2243,6 +2261,8 @@ fn process_candidate_preselection(
                             }
                             Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
                         };
+                        let rust_round_trip_quote_us = round_trip_quote_started.elapsed()
+                            .as_micros().min(u64::MAX as u128) as u64;
                     }
                     // The Jupiter quote above is retained as independent diagnostic
                     // evidence only. A PumpSwap localnet intent must be gated by the
