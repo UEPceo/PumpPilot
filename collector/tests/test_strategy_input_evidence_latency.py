@@ -348,3 +348,28 @@ def test_strategy_input_trace_never_subtracts_cross_host_wall_clocks() -> None:
     assert 'generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)' in handler
     assert 'trace_clock_domain' in handler
     assert 'strategy_input_trace trace_id=%s' in handler
+
+
+
+def test_signature_trace_includes_per_notification_pipeline_spans() -> None:
+    migration = ROOT / "migrations" / "138_yellowstone_per_signature_pipeline_timing.sql"
+    assert migration.exists()
+    sql = migration.read_text(encoding="utf-8")
+    for column in (
+        "yellowstone_raw_persist_batch_us",
+        "yellowstone_raw_persist_batch_size",
+        "yellowstone_queue_dispatch_us",
+        "yellowstone_queue_wait_us",
+        "yellowstone_decode_semaphore_wait_us",
+        "yellowstone_hydration_us",
+        "yellowstone_decode_persist_us",
+        "yellowstone_decode_started_at",
+        "yellowstone_decode_completed_at",
+    ):
+        assert column in sql
+        assert column in API
+    assert '"event_trace_digest": event_trace_digest' in API
+    assert "'queue_wait_us_max'" in API
+    assert "'decode_semaphore_wait_us_max'" in API
+    assert "'hydration_us_max'" in API
+    assert "'decode_persist_us_max'" in API
