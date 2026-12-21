@@ -1,0 +1,113 @@
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import aiohttp
+
+from collector.pump_ata_rent import (
+    AtaRentEvidenceError,
+    fetch_dual_rpc_ata_rent_reserve,
+    token_account_data_len_for_mint,
+)
+from collector.pump_account_decoders import TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID
+
+
+def mint_with_extensions(*extensions):
+    raw = bytearray(166)
+    raw[44] = 6
+    raw[45] = 1
+    raw[165] = 1
+    for extension_type, payload in extensions:
+        raw.extend(extension_type.to_bytes(2, "little"))
+        raw.extend(len(payload).to_bytes(2, "little"))
+        raw.extend(payload)
+    return bytes(raw)
+
+
+class PumpAtaRentTests(unittest.TestCase):
+    def test_spl_mint_uses_legacy_token_account_size(self):
+        raw = bytearray(82)
+        raw[44] = 6
+        raw[45] = 1
+        self.assertEqual(
+            token_account_data_len_for_mint(TOKEN_PROGRAM_ID, bytes(raw)),
+            (165, ()),
+        )
+
+    def test_token2022_without_mint_extensions_still_adds_immutable_owner(self):
+        self.assertEqual(
+            token_account_data_len_for_mint(
+                TOKEN_2022_PROGRAM_ID, bytes(mint_with_extensions())
+            ),
+            (170, (7,)),
+        )
+
+    def test_transfer_fee_mint_accounts_for_transfer_fee_amount_extension(self):
+        size, extensions = token_account_data_len_for_mint(
+            TOKEN_2022_PROGRAM_ID,
+            mint_with_extensions((1, bytes(108))),
+        )
+        self.assertEqual(size, 182)
+        self.assertEqual(extensions, (2, 7))
+
+    def test_non_transferable_and_transfer_hook_account_extensions_are_sized(self):
+        size, extensions = token_account_data_len_for_mint(
+            TOKEN_2022_PROGRAM_ID,
+            mint_with_extensions((9, b""), (14, bytes(64))),
+        )
+        self.assertEqual(size, 175)
+        self.assertEqual(extensions, (7, 13, 15))
+
+    def test_unknown_token2022_extension_fails_closed(self):
+        with self.assertRaisesRegex(AtaRentEvidenceError, "unrecognized"):
+            token_account_data_len_for_mint(
+                TOKEN_2022_PROGRAM_ID,
+                mint_with_extensions((99, bytes(8))),
+            )
+
+    def test_malformed_tlv_fails_closed(self):
+        raw = bytearray(mint_with_extensions((1, bytes(108),)))
+        raw[168:170] = (109).to_bytes(2, "little")
+        with self.assertRaises(AtaRentEvidenceError):
+            token_account_data_len_for_mint(TOKEN_2022_PROGRAM_ID, bytes(raw))
+
+
+class DualRpcAtaRentTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dual_provider_rent_is_returned_as_missing_ata_reserve(self):
+        session = object()
+        with patch(
+            "collector.pump_ata_rent._post_rpc_json",
+            new=AsyncMock(return_value={"result": 2_100_000}),
+        ) as rpc:
+            evidence = await fetch_dual_rpc_ata_rent_reserve(
+                session,
+                mint_owner=TOKEN_2022_PROGRAM_ID,
+                mint_data=mint_with_extensions((1, bytes(108))),
+                rpc_a="https://rpc-a.example",
+                rpc_b="https://rpc-b.example",
+            )
+        self.assertEqual(evidence["rent_reserve_lamports"], 2_100_000)
+        self.assertEqual(evidence["account_data_len"], 182)
+        self.assertEqual(evidence["ata_existence"], "unknown_assume_missing")
+        self.assertIsNone(evidence["actual_deposit_lamports"])
+        self.assertIsNone(evidence["recoverable_rent_lamports"])
+        self.assertEqual(rpc.await_count, 2)
+
+    async def test_provider_rent_disagreement_is_rejected(self):
+        with patch(
+            "collector.pump_ata_rent._post_rpc_json",
+            new=AsyncMock(side_effect=[
+                {"result": 2_100_000}, {"result": 2_039_280},
+            ]),
+        ):
+            with self.assertRaisesRegex(AtaRentEvidenceError, "provider_value_conflict"):
+                await fetch_dual_rpc_ata_rent_reserve(
+                    object(),
+                    mint_owner=TOKEN_PROGRAM_ID,
+                    mint_data=bytes(bytearray(82)),
+                    rpc_a="https://rpc-a.example",
+                    rpc_b="https://rpc-b.example",
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
