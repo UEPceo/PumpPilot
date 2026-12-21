@@ -493,6 +493,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                     events_by_key.get((signature, provider_id), [])
                     for provider_id in sorted(decode_providers)
                 ]
+                if len(set(status_map.values())) != 1:
+                    return {"status": "provider_decode_status_disagreement", "promoted": False}
                 if any(status == "decoded" for status in status_map.values()):
                     if (not provider_events[0] or _canonical(provider_events[0])
                             != _canonical(provider_events[1])):
