@@ -1053,7 +1053,9 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             )
             if observed_journal_key != cursor_key:
                 return {"status": "journal_cursor_row_mismatch", "promoted": False}
-            decode_ids = sorted(configured_provider_ids())
+            decode_ids = _decode_pair(configured_provider_ids())
+            if decode_ids is None:
+                return {"status": "configured_decode_provider_pair_missing", "promoted": False}
             snapshot_diff = await conn.fetchval(
                 """WITH eligible_mints AS (
                      SELECT DISTINCT l.mint,l.created_slot
