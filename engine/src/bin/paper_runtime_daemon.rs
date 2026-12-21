@@ -2843,6 +2843,9 @@ fn process_candidate_preselection(
                     );
                     let runtime_gate_diagnostics_json = match runtime_gate_diagnostics.as_ref() {
                         Some(gates) => {
+                            let pass = gates.iter().filter(|gate| gate.state == GateState::Pass).count();
+                            let fail = gates.iter().filter(|gate| gate.state == GateState::Fail).count();
+                            let unknown = gates.iter().filter(|gate| gate.state == GateState::Unknown).count();
                             let entries = gates.iter().map(|gate| {
                                 let state = match gate.state {
                                     GateState::Pass => "PASS",
@@ -2854,9 +2857,12 @@ fn process_candidate_preselection(
                                     gate.gate, state, gate.reason
                                 )
                             }).collect::<Vec<_>>().join(",");
-                            format!("{{\"status\":\"evaluated\",\"gates\":[{}]}}", entries)
+                            format!(
+                                "{{\"status\":\"evaluated\",\"counts\":{{\"pass\":{},\"fail\":{},\"unknown\":{},\"not_evaluated\":0,\"total\":{}}},\"gates\":[{}]}}",
+                                pass, fail, unknown, gates.len(), entries
+                            )
                         }
-                        None => "{\"status\":\"not_evaluated_upstream_block\",\"gates\":[{\"gate\":\"net_edge_learner\",\"state\":\"NOT_EVALUATED\"},{\"gate\":\"adaptive_indicator_learner\",\"state\":\"NOT_EVALUATED\"}]}".to_string(),
+                        None => "{\"status\":\"not_evaluated_upstream_block\",\"counts\":{\"pass\":0,\"fail\":0,\"unknown\":0,\"not_evaluated\":2,\"total\":2},\"gates\":[{\"gate\":\"net_edge_learner\",\"state\":\"NOT_EVALUATED\"},{\"gate\":\"adaptive_indicator_learner\",\"state\":\"NOT_EVALUATED\"}]}".to_string(),
                     };
                     (
                         format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
