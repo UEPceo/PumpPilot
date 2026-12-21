@@ -7,7 +7,8 @@ ALTER TABLE collector_runtime_trade_event_cursors
   ADD COLUMN IF NOT EXISTS epoch_anchor_blockhash TEXT,
   ADD COLUMN IF NOT EXISTS epoch_mint_scope_policy TEXT NOT NULL DEFAULT 'legacy_unscoped'
     CHECK (epoch_mint_scope_policy IN ('legacy_unscoped','post_anchor_verified_launches')),
-  ADD COLUMN IF NOT EXISTS epoch_consumer_authorized BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN IF NOT EXISTS epoch_consumer_authorized BOOLEAN NOT NULL DEFAULT FALSE
+    CHECK (epoch_consumer_authorized=FALSE),
   ADD COLUMN IF NOT EXISTS epoch_status TEXT NOT NULL DEFAULT 'legacy_invalidated'
     CHECK (epoch_status IN ('legacy_invalidated','active_research','invalidated'));
 
