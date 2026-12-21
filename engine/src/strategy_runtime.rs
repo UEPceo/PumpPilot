@@ -7,7 +7,7 @@ use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::paper_snapshot::{field, integer_field, object, parse_json_value_large, Value};
 use crate::strategy::{evaluate_entry, EntryAction, EntryGateDiagnostic, GateState, StrategyDecision, StrategyInput};
-use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner, IndicatorTrainingSample};
+use crate::indicator_intelligence::{analyze as analyze_indicators, AdaptiveIndicatorLearner, IndicatorAssessment, IndicatorTrainingSample};
 use crate::ftrl_proximal::{FtrlConfig, FtrlFeature, FtrlOutcome, FtrlProximal, hash_feature};
 use crate::discounted_bandit::{DiscountedThompson, ReconciledOutcome as BanditOutcome};
 use crate::change_detector::{BucketDriftMonitor, DriftConfig};
@@ -20,6 +20,24 @@ use std::collections::{HashMap, HashSet};
 /// Outcome of a learner-history restore: how many closed outcomes the
 /// runtime now represents, whether they came from the durable snapshot,
 /// and how many outcomes the keyset catch-up refresh added after it.
+fn edge_diagnostic_state(action: EdgeAction) -> GateState {
+    match action {
+        EdgeAction::AllowValidated => GateState::Pass,
+        EdgeAction::ReduceResearchOnly => GateState::Unknown,
+        EdgeAction::Block => GateState::Fail,
+    }
+}
+
+fn indicator_diagnostic_state(assessment: &IndicatorAssessment) -> GateState {
+    if assessment.allow_validated {
+        GateState::Pass
+    } else if assessment.research_only {
+        GateState::Unknown
+    } else {
+        GateState::Fail
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LearnerRestoreOutcome {
     pub restored_count: usize,
@@ -513,11 +531,7 @@ impl AdaptiveNetEdgeRuntime {
         &self, input: &StrategyInput, key: SetupKey,
     ) -> Vec<EntryGateDiagnostic> {
         let edge = self.learner.assess(key);
-        let edge_state = match edge.action {
-            EdgeAction::AllowValidated => GateState::Pass,
-            EdgeAction::ReduceResearchOnly => GateState::Unknown,
-            EdgeAction::Block => GateState::Fail,
-        };
+        let edge_state = edge_diagnostic_state(edge.action);
         let mut diagnostics = vec![
             EntryGateDiagnostic {
                 gate: "net_edge_learner",
@@ -536,14 +550,7 @@ impl AdaptiveNetEdgeRuntime {
                 let assessment = self.indicator_learner.assess(
                     indicator_key, &indicators.values,
                 );
-                let state = if assessment.allow_validated {
-                    GateState::Pass
-                } else if assessment.research_only {
-                    GateState::Unknown
-                } else {
-                    GateState::Fail
-                };
-                (state, assessment.reason)
+                (indicator_diagnostic_state(&assessment), assessment.reason)
             }
         };
         diagnostics.push(EntryGateDiagnostic {
@@ -918,6 +925,32 @@ impl AdaptiveNetEdgeRuntime {
 mod tests {
     use super::*;
     use crate::market::Pattern;
+
+    #[test]
+    fn learner_gate_diagnostic_states_preserve_research_uncertainty() {
+        assert_eq!(edge_diagnostic_state(EdgeAction::AllowValidated), GateState::Pass);
+        assert_eq!(edge_diagnostic_state(EdgeAction::ReduceResearchOnly), GateState::Unknown);
+        assert_eq!(edge_diagnostic_state(EdgeAction::Block), GateState::Fail);
+
+        let untrained = IndicatorAssessment {
+            expected_net_return: None, lower_bound: None, samples: 0,
+            allow_validated: false, research_only: true,
+            reason: "indicator_model_untrained",
+        };
+        let validated = IndicatorAssessment {
+            expected_net_return: Some(0.02), lower_bound: Some(0.01), samples: 30,
+            allow_validated: true, research_only: false,
+            reason: "indicator_model_positive_net_edge",
+        };
+        let adverse = IndicatorAssessment {
+            expected_net_return: Some(-0.01), lower_bound: Some(-0.02), samples: 30,
+            allow_validated: false, research_only: false,
+            reason: "indicator_model_negative_net_edge",
+        };
+        assert_eq!(indicator_diagnostic_state(&untrained), GateState::Unknown);
+        assert_eq!(indicator_diagnostic_state(&validated), GateState::Pass);
+        assert_eq!(indicator_diagnostic_state(&adverse), GateState::Fail);
+    }
 
     fn paper_decision() -> StrategyDecision {
         StrategyDecision {
