@@ -457,7 +457,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             )
             if scan is None or scan["status"] != "enumerated":
                 return {"status": "scan_missing_or_invalidated", "promoted": False}
-            if (not cursor["safe_prefix_valid"] or cursor["checkpoint_invalidated"]
+            if (int(cursor["checkpoint_version"]) != 1
+                    or not cursor["safe_prefix_valid"] or cursor["checkpoint_invalidated"]
                     or int(cursor["safe_prefix_slot"]) != int(scan["anchor_slot"])):
                 return {"status": "anchor_checkpoint_not_trusted", "promoted": False}
             start_slot, end_slot = int(scan["start_slot"]), int(scan["end_slot"])
@@ -467,9 +468,13 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             produced = list(scan["produced_slots"])
             if not produced or produced[-1] != end_slot:
                 return {"status": "range_end_not_verified", "promoted": False}
+            expected_block_providers = _decode_pair(scan["block_provider_ids"])
+            if expected_block_providers is None:
+                return {"status": "block_provider_pair_invalid", "promoted": False}
             evidence_rows = await conn.fetch(
                 """SELECT slot,blockhash,previous_blockhash,parent_slot,
-                          pump_transactions,decode_provider_ids,terminal_outcomes,status
+                          pump_transactions,block_provider_ids,decode_provider_ids,
+                          terminal_outcomes,status
                    FROM collector_global_finalized_slot_evidence
                    WHERE slot=ANY($1::bigint[]) ORDER BY slot""",
                 produced,
@@ -501,9 +506,13 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 outcomes = _json_value(row["terminal_outcomes"])
                 if not isinstance(transactions, list) or not isinstance(outcomes, dict):
                     return {"status": "persisted_terminal_evidence_invalid", "promoted": False}
-                providers = set(row["decode_provider_ids"] or [])
-                if len(providers) != 2:
+                block_pair = _decode_pair(row["block_provider_ids"] or ())
+                decode_pair = _decode_pair(row["decode_provider_ids"] or ())
+                if block_pair is None or block_pair != expected_block_providers:
+                    return {"status": "block_provider_pair_mismatch", "promoted": False}
+                if decode_pair is None:
                     return {"status": "decode_quorum_missing", "promoted": False}
+                providers = set(decode_pair)
                 decode_providers.update(providers)
                 for item in transactions:
                     signature = item["signature"]
@@ -538,6 +547,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 )
             events_by_key: dict[tuple[str, str], list[dict]] = {}
             for row in event_rows:
+                if row["transaction_index"] is None:
+                    return {"status": "trade_event_transaction_index_missing", "promoted": False}
                 events_by_key.setdefault((row["signature"], row["provider_id"]), []).append(
                     _event_payload(row)
                 )
@@ -558,6 +569,8 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                         if event["slot"] != slot or event["transaction_index"] != tx_index:
                             return {"status": "trade_event_position_mismatch", "promoted": False}
                         key = (slot, tx_index, event["event_index"])
+                        if key in expected_journal:
+                            return {"status": "duplicate_trade_event_position", "promoted": False}
                         expected_journal[key] = event
                 elif any(provider_events):
                     return {"status": "unexpected_trade_event_for_terminal_nontrade", "promoted": False}
