@@ -114,6 +114,16 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("live_executions", "last_valid_block_height"),
     ("live_executions", "recent_blockhash"),
     ("live_closed_trade_outcomes", "rent_still_locked_lamports"),
+    # Signature-correlated Yellowstone latency diagnostics (migration 138).
+    ("collector_raw_notifications", "yellowstone_raw_persist_batch_us"),
+    ("collector_raw_notifications", "yellowstone_raw_persist_batch_size"),
+    ("collector_raw_notifications", "yellowstone_queue_dispatch_us"),
+    ("collector_raw_notifications", "yellowstone_queue_wait_us"),
+    ("collector_raw_notifications", "yellowstone_decode_semaphore_wait_us"),
+    ("collector_raw_notifications", "yellowstone_hydration_us"),
+    ("collector_raw_notifications", "yellowstone_decode_persist_us"),
+    ("collector_raw_notifications", "yellowstone_decode_started_at"),
+    ("collector_raw_notifications", "yellowstone_decode_completed_at"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"
