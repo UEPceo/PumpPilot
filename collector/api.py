@@ -4848,6 +4848,7 @@ async def _internal_strategy_input_evidence_uncached(
                         'raw_notification_count',COALESCE(r.raw_notification_count,0),
                         'raw_persist_batch_us_max',r.raw_persist_batch_us_max,
                         'raw_persist_batch_size_max',r.raw_persist_batch_size_max,
+                        'slot_offset_max',r.slot_offset_max,
                         'queue_dispatch_us_max',r.queue_dispatch_us_max,
                         'queue_wait_us_max',r.queue_wait_us_max,
                         'decode_semaphore_wait_us_max',r.decode_semaphore_wait_us_max,
@@ -4874,6 +4875,7 @@ async def _internal_strategy_input_evidence_uncached(
                           AS raw_persist_batch_us_max,
                         MAX(yellowstone_raw_persist_batch_size)
                           AS raw_persist_batch_size_max,
+                        MAX(yellowstone_slot_offset) AS slot_offset_max,
                         MAX(yellowstone_queue_dispatch_us)
                           AS queue_dispatch_us_max,
                         MAX(yellowstone_queue_wait_us) AS queue_wait_us_max,
