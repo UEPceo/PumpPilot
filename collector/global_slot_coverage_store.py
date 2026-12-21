@@ -200,6 +200,143 @@ def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
     return blocks, expected_skips
 
 
+async def persist_unresolved_range(
+    pool,
+    *,
+    anchor_slot: int,
+    anchor_blockhash: str,
+    start_slot: int,
+    end_slot: int,
+    block_provider_ids: Iterable[str],
+    scan_result: dict,
+) -> dict:
+    """Persist bounded unresolved diagnostics without treating gaps as empty."""
+    providers = _decode_pair(block_provider_ids)
+    if (providers is None or not isinstance(scan_result, dict)
+            or not isinstance(scan_result.get("status"), str)
+            or not isinstance(anchor_slot, int) or isinstance(anchor_slot, bool) or anchor_slot <= 0
+            or not isinstance(start_slot, int) or isinstance(start_slot, bool)
+            or start_slot != anchor_slot + 1
+            or not isinstance(end_slot, int) or isinstance(end_slot, bool)
+            or end_slot < start_slot
+            or not isinstance(anchor_blockhash, str) or not anchor_blockhash):
+        return {"status": "invalid_unresolved_scan", "persisted": False}
+    produced = scan_result.get("produced_slots") or []
+    if (not isinstance(produced, list)
+            or any(not isinstance(item, int) or isinstance(item, bool)
+                   or item < start_slot or item > end_slot for item in produced)
+            or produced != sorted(set(produced))):
+        produced = []
+    slot_lists = (
+        scan_result.get("provider_slot_lists")
+        or scan_result.get("provider_slots")
+        or {}
+    )
+    if not isinstance(slot_lists, dict):
+        slot_lists = {}
+    skips = scan_result.get("skipped_ranges") or []
+    if not isinstance(skips, list):
+        skips = []
+    diagnostics = scan_result
+    range_identity = {
+        "anchor_slot": anchor_slot,
+        "anchor_blockhash": anchor_blockhash,
+        "start_slot": start_slot,
+        "end_slot": end_slot,
+        "provider_ids": list(providers),
+        "status": scan_result["status"],
+        "produced_slots": produced,
+        "diagnostics": diagnostics,
+    }
+    range_digest = _digest(range_identity)
+    scan_id = uuid5(NAMESPACE_URL, "pumppilot-global-slot-unresolved:" + range_digest)
+    nested_block = scan_result.get("block_evidence")
+    provider_conflict = (
+        scan_result["status"] in {
+            "provider_slot_list_disagreement",
+            "block_lineage_gap",
+        }
+        or isinstance(nested_block, dict)
+           and nested_block.get("status") == "provider_disagreement"
+    )
+    invalidated_runtime_count = 0
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.fetchval(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                f"global-range:{anchor_slot}:{anchor_blockhash}:{start_slot}:{end_slot}",
+            )
+            prior_ranges = await conn.fetch(
+                """SELECT scan_id,produced_slots,status
+                   FROM collector_global_finalized_slot_scans
+                   WHERE anchor_slot=$1 AND anchor_blockhash=$2
+                     AND start_slot=$3 AND end_slot=$4
+                   FOR UPDATE""",
+                anchor_slot, anchor_blockhash, start_slot, end_slot,
+            )
+            prior_conflict = any(row["status"] == "conflicted" for row in prior_ranges)
+            if provider_conflict or prior_conflict:
+                prior_slots = sorted({
+                    int(slot)
+                    for row in prior_ranges
+                    for slot in (row["produced_slots"] or [])
+                })
+                await conn.execute(
+                    """UPDATE collector_global_finalized_slot_scans
+                       SET status='conflicted',
+                           gap_reason=$5,diagnostics=$6::jsonb,updated_at=now()
+                       WHERE anchor_slot=$1 AND anchor_blockhash=$2
+                         AND start_slot=$3 AND end_slot=$4""",
+                    anchor_slot, anchor_blockhash, start_slot, end_slot,
+                    scan_result["status"], _canonical(diagnostics),
+                )
+                if prior_slots:
+                    await conn.execute(
+                        """UPDATE collector_global_finalized_slot_evidence
+                           SET status='provider_disagreement',
+                               gap_reason='revised_finalized_range_conflict',updated_at=now()
+                           WHERE slot=ANY($1::bigint[])""",
+                        prior_slots,
+                    )
+                result = await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
+                           invalidation_reason='global_finalized_range_conflict',
+                           checkpoint_updated_at=now()
+                       WHERE safe_prefix_slot >= $1
+                         AND (safe_prefix_valid OR NOT checkpoint_invalidated)""",
+                    end_slot,
+                )
+                try:
+                    invalidated_runtime_count = int(result.rsplit(" ", 1)[-1])
+                except (TypeError, ValueError):
+                    invalidated_runtime_count = 0
+            await conn.execute(
+                """INSERT INTO collector_global_finalized_slot_scans
+                   (scan_id,range_digest,anchor_slot,anchor_blockhash,start_slot,end_slot,
+                    produced_slots,block_provider_ids,provider_slot_lists,skipped_ranges,
+                    status,gap_reason,diagnostics)
+                   VALUES($1,$2,$3,$4,$5,$6,$7::bigint[],$8::text[],$9::jsonb,
+                          $10::jsonb,'unresolved',$11,$12::jsonb)
+                   ON CONFLICT(range_digest) DO NOTHING""",
+                scan_id, range_digest, anchor_slot, anchor_blockhash,
+                start_slot, end_slot, produced, list(providers),
+                _canonical(slot_lists), _canonical(skips), scan_result["status"],
+                _canonical(diagnostics),
+            )
+    return {
+        "status": "unresolved_evidence_persisted",
+        "persisted": True,
+        "scan_id": str(scan_id),
+        "range_digest": range_digest,
+        "gap_reason": scan_result["status"],
+        "provider_conflict": bool(provider_conflict or prior_conflict),
+        "invalidated_runtime_count": invalidated_runtime_count,
+        "safe_prefix_promoted": False,
+    }
+
+
 async def persist_finalized_range(pool, scan: dict) -> dict:
     """Persist a verified range idempotently; conflicts invalidate checkpoints."""
     validated = _validate_range(scan)
