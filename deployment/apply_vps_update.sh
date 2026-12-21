@@ -372,7 +372,8 @@ FROM (VALUES
   ('074_raw_notification_autovacuum_tuning.sql'),
   ('075_localnet_stateful_round_trip_event.sql'),
   ('072_paper_localnet_candidate_intents.sql'),
-  ('073_paper_localnet_pump_curve_intents.sql')
+  ('073_paper_localnet_pump_curve_intents.sql'),
+  ('137_candidate_diagnostic_lifecycle_view.sql')
 ) AS expected(version)
 LEFT JOIN schema_migrations applied ON applied.version=expected.version
 WHERE applied.version IS NULL;
@@ -599,7 +600,7 @@ fi
 echo
 echo "=== VPS update verification ==="
 "${COMPOSE[@]}" ps
-echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063, 065, 067, 072, 073 and 074: applied"
+echo "Required schema migrations, including 057, 058, 059, 060, 061, 062, 063, 065, 067, 072, 073, 074 and 137: applied"
 echo "Retry fairness index: valid"
 echo "Raw received_at index: valid"
 echo "Decoded observed_at index: valid"
