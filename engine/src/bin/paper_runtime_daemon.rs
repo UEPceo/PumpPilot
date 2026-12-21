@@ -1943,6 +1943,8 @@ fn process_candidate_preselection(
         let mut refresh_trace_id = "none".to_string();
         let mut refresh_event_trace_digest = "none".to_string();
         let mut refresh_event_trace_json = "[]".to_string();
+        let mut refresh_server_duration_ms: Option<u64> = None;
+        let mut refresh_server_timings = "{}".to_string();
         let mut collector_request_received_at_ms: Option<u64> = None;
         let mut collector_generated_at_ms: Option<u64> = None;
         let mut collector_event_trace_status = "unknown".to_string();
@@ -2059,6 +2061,13 @@ fn process_candidate_preselection(
                                 &refreshed, "event_trace")
                                 .filter(|value| value.starts_with('[') && value.ends_with(']'))
                                 .unwrap_or("[]").to_string();
+                            refresh_server_duration_ms = json_field(
+                                &refreshed, "server_duration_ms")
+                                .and_then(|value| value.parse::<u64>().ok());
+                            refresh_server_timings = json_raw_value(
+                                &refreshed, "server_timings_ms")
+                                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                                .unwrap_or("{}").to_string();
                             if let Ok(redecoded) =
                                 decode_collector_strategy_input_json(
                                     refreshed.as_bytes(), mint)
@@ -2728,7 +2737,7 @@ fn process_candidate_preselection(
         let candidate_compute_us = candidate_compute_started.elapsed()
             .as_micros().min(u64::MAX as u128) as u64;
         let latency_trace_json = format!(
-            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_event_trace\":{},\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"refresh_event_trace_digest\":\"{}\",\"refresh_event_trace\":{},\"candidate_compute_us\":{}}}",
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_event_trace\":{},\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"refresh_event_trace_digest\":\"{}\",\"refresh_event_trace\":{},\"refresh_server_duration_ms\":{},\"refresh_server_timings_ms\":{},\"candidate_compute_us\":{}}}",
             trace_id,
             collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
@@ -2746,7 +2755,9 @@ fn process_candidate_preselection(
             rust_risk_budget_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             rust_strategy_input_refresh_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             refresh_trace_id, refresh_event_trace_digest,
-            refresh_event_trace_json, candidate_compute_us,
+            refresh_event_trace_json,
+            refresh_server_duration_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            refresh_server_timings, candidate_compute_us,
         );
         let mut evidence_json = format!(
             "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"latency_trace\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
