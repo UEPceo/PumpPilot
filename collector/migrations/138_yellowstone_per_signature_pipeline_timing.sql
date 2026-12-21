@@ -8,6 +8,7 @@ ALTER TABLE collector_raw_notifications
   ADD COLUMN IF NOT EXISTS yellowstone_queue_dispatch_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_queue_wait_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_decode_semaphore_wait_us BIGINT,
+  ADD COLUMN IF NOT EXISTS yellowstone_pre_hydration_setup_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_hydration_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_decode_persist_us BIGINT,
   ADD COLUMN IF NOT EXISTS yellowstone_decode_started_at TIMESTAMPTZ,
