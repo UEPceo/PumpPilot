@@ -4832,9 +4832,9 @@ async def _internal_strategy_input_evidence_uncached(
                         'provider_id',s.provider_id,
                         'source_observed_at_ms',
                           floor(extract(epoch FROM s.observed_at)*1000)::bigint,
-                        'source_received_at_ms',
+                        'collector_received_at_ms',
                           floor(extract(epoch FROM s.received_at)*1000)::bigint,
-                        'raw_received_at_ms',
+                        'raw_notification_received_at_ms',
                           floor(extract(epoch FROM r.raw_received_at)*1000)::bigint,
                         'transaction_fetched_at_ms',
                           floor(extract(epoch FROM r.transaction_fetched_at)*1000)::bigint,
@@ -5727,9 +5727,9 @@ async def _internal_strategy_input_evidence_uncached(
         "event_observed_at_ms": (
             int(row["event_observed_at_ms"])
             if row["event_observed_at_ms"] is not None else None),
-        "event_received_at_ms": (
-            int(row["event_received_at_ms"])
-            if row["event_received_at_ms"] is not None else None),
+        "canonical_received_at_ms": (
+            int(row["canonical_received_at_ms"])
+            if row["canonical_received_at_ms"] is not None else None),
         "provider_observations": (
             _json_value(row["provider_observations"])
             if row["provider_observations"] is not None else []),
