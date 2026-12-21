@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -38,20 +39,26 @@ class FinalizedRpcProvider:
 
 
 def _provider_is_valid(provider: Any) -> bool:
-    if not isinstance(provider, FinalizedRpcProvider):
+    if (not isinstance(provider, FinalizedRpcProvider)
+            or not isinstance(provider.provider_id, str)
+            or provider.provider_id not in REVIEWED_BLOCK_PROVIDER_IDS
+            or not isinstance(provider.http_url, str)):
         return False
-    if provider.provider_id not in REVIEWED_BLOCK_PROVIDER_IDS:
+    try:
+        parsed = urlsplit(provider.http_url)
+    except ValueError:
         return False
-    if not isinstance(provider.http_url, str):
-        return False
-    parsed = urlsplit(provider.http_url)
     return (
         parsed.scheme == "https"
         and bool(parsed.hostname)
         and not parsed.username
         and not parsed.password
-        and parsed.query == ""
         and parsed.fragment == ""
+        and (provider.bearer_token is None
+             or (isinstance(provider.bearer_token, str)
+                 and bool(provider.bearer_token)
+                 and "\r" not in provider.bearer_token
+                 and "\n" not in provider.bearer_token))
     )
 
 
@@ -194,12 +201,20 @@ async def scan_finalized_slot(
     """
     if (not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0
             or not isinstance(program_ids, set) or not program_ids
+            or any(not isinstance(program_id, str) or not program_id for program_id in program_ids)
+            or isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds) or not 1.0 <= timeout_seconds <= 30.0
+            or isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or not 1024 <= max_response_bytes <= 32 * 1024 * 1024
             or not isinstance(providers, tuple) or len(providers) != 2
             or any(not _provider_is_valid(item) for item in providers)
             or providers[0].provider_id == providers[1].provider_id
             or PROVIDER_OPERATOR_BY_ID[providers[0].provider_id]
                == PROVIDER_OPERATOR_BY_ID[providers[1].provider_id]
-            or urlsplit(providers[0].http_url).hostname == urlsplit(providers[1].http_url).hostname
+            or (urlsplit(providers[0].http_url).hostname or "").lower().rstrip(".")
+               == (urlsplit(providers[1].http_url).hostname or "").lower().rstrip(".")
             or not 1.0 <= timeout_seconds <= 30.0
             or not 1024 <= max_response_bytes <= 32 * 1024 * 1024):
         return {"status": "invalid_scan_request", "complete": False, "slot": slot}
@@ -302,6 +317,7 @@ async def scan_finalized_range(
             or not isinstance(start_slot, int) or isinstance(start_slot, bool)
             or start_slot != anchor_slot + 1
             or not isinstance(end_slot, int) or isinstance(end_slot, bool)
+            or not isinstance(max_slot_span, int) or isinstance(max_slot_span, bool)
             or end_slot < start_slot or end_slot - start_slot + 1 > max_slot_span
             or not isinstance(anchor_blockhash, str) or not anchor_blockhash
             or not isinstance(max_produced_blocks, int) or isinstance(max_produced_blocks, bool)
@@ -313,9 +329,15 @@ async def scan_finalized_range(
             or providers[0].provider_id == providers[1].provider_id
             or PROVIDER_OPERATOR_BY_ID[providers[0].provider_id]
                == PROVIDER_OPERATOR_BY_ID[providers[1].provider_id]
-            or urlsplit(providers[0].http_url).hostname == urlsplit(providers[1].http_url).hostname
+            or (urlsplit(providers[0].http_url).hostname or "").lower().rstrip(".")
+               == (urlsplit(providers[1].http_url).hostname or "").lower().rstrip(".")
             or not isinstance(program_ids, set) or not program_ids
-            or not 1.0 <= timeout_seconds <= 30.0
+            or any(not isinstance(program_id, str) or not program_id for program_id in program_ids)
+            or isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds) or not 1.0 <= timeout_seconds <= 30.0
+            or isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
             or not 1024 <= max_response_bytes <= 32 * 1024 * 1024):
         return {"status": "invalid_scan_range", "complete": False}
 
@@ -377,9 +399,22 @@ async def scan_finalized_range(
                 "before_blockhash": previous_hash,
                 "after_blockhash": evidence["blockhash"],
             })
+        if blocks and (
+            evidence.get("operator_ids") != blocks[0].get("operator_ids")
+            or evidence.get("endpoint_hosts") != blocks[0].get("endpoint_hosts")
+        ):
+            return {"status": "block_provider_identity_changed_within_range",
+                    "complete": False, "failed_slot": slot,
+                    "verified_blocks": blocks, "skipped_ranges": skipped_ranges}
         blocks.append(evidence)
         previous_slot = slot
         previous_hash = evidence["blockhash"]
+
+    if previous_slot != end_slot:
+        return {"status": "range_end_not_produced_or_parent_linked", "complete": False,
+                "start_slot": start_slot, "end_slot": end_slot,
+                "last_verified_slot": previous_slot,
+                "verified_blocks": blocks, "skipped_ranges": skipped_ranges}
 
     return {
         "status": "range_enumerated",
@@ -395,6 +430,12 @@ async def scan_finalized_range(
         "verified_blocks": blocks,
         "skipped_ranges": skipped_ranges,
         "block_witness_provider_ids": sorted([providers[0].provider_id, providers[1].provider_id]),
+        "block_operator_ids": blocks[0]["operator_ids"],
+        "block_endpoint_hosts": blocks[0]["endpoint_hosts"],
+        "provider_finalized_slots": {
+            left["provider_id"]: left["finalized_slot"],
+            right["provider_id"]: right["finalized_slot"],
+        },
         "provider_slot_lists": {
             left["provider_id"]: left["slots"],
             right["provider_id"]: right["slots"],
