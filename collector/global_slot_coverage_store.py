@@ -323,6 +323,7 @@ async def persist_unresolved_range(
                     """UPDATE collector_runtime_trade_event_cursors
                        SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
                            invalidation_reason='global_finalized_range_conflict',
+                           epoch_status='invalidated',epoch_consumer_authorized=FALSE,
                            checkpoint_updated_at=now()
                        WHERE safe_prefix_slot >= $1
                          AND (safe_prefix_valid OR NOT checkpoint_invalidated)""",
@@ -536,6 +537,7 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                     """UPDATE collector_runtime_trade_event_cursors
                        SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
                            invalidation_reason='global_finalized_slot_evidence_conflict',
+                           epoch_status='invalidated',epoch_consumer_authorized=FALSE,
                            checkpoint_updated_at=now()
                        WHERE safe_prefix_slot >= $1
                          AND (safe_prefix_valid OR NOT checkpoint_invalidated)""",
@@ -698,6 +700,7 @@ async def persist_terminal_decode_outcomes(
                     """UPDATE collector_runtime_trade_event_cursors
                        SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
                            invalidation_reason='late_hydration_or_decode_revision',
+                           epoch_status='invalidated',epoch_consumer_authorized=FALSE,
                            checkpoint_updated_at=now()
                        WHERE safe_prefix_slot >= $1""",
                     slot,
