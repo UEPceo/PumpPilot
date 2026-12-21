@@ -44,6 +44,7 @@ class YellowstoneStreamWindow:
     reconnect_slot_jumps: int = 0
     reconnect_skipped_slots: int = 0
     _last_slot: int | None = field(default=None, repr=False)
+    _last_slot_status: int | None = field(default=None, repr=False)
     _last_slot_epoch: int = field(default=0, repr=False)
     _stream_epoch: int = field(default=0, repr=False)
     _connected: bool = field(default=False, repr=False)
@@ -183,21 +184,33 @@ class YellowstoneStreamWindow:
         self._last_slot_update_epoch = self._stream_epoch
         self._slot_min = slot if self._slot_min is None else min(self._slot_min, slot)
         self._slot_max = slot if self._slot_max is None else max(self._slot_max, slot)
-        if self._last_slot is not None:
-            delta = slot - self._last_slot
-            if self._last_slot_epoch != self._stream_epoch:
+        if self._last_slot is None or self._last_slot_epoch != self._stream_epoch:
+            if self._last_slot is not None:
+                delta = slot - self._last_slot
                 if delta > 1:
                     self.reconnect_slot_jumps += 1
                     self.reconnect_skipped_slots += delta - 1
-            elif delta == 0:
-                self.slot_duplicate_updates += 1
+            self._last_slot = slot
+            self._last_slot_status = status
+            self._last_slot_epoch = self._stream_epoch
+        else:
+            delta = slot - self._last_slot
+            if delta == 0:
+                if status == self._last_slot_status:
+                    self.slot_duplicate_updates += 1
+                else:
+                    # Multiple status transitions for one slot are not duplicates.
+                    self._last_slot_status = status
             elif delta < 0:
                 self.slot_regressions += 1
-            elif delta > 1:
-                self.slot_gap_events += 1
-                self.slot_skipped_slots += delta - 1
-        self._last_slot = slot
-        self._last_slot_epoch = self._stream_epoch
+                # Keep the high-water slot so an out-of-order update cannot
+                # manufacture a later gap in the progression counter.
+            else:
+                if delta > 1:
+                    self.slot_gap_events += 1
+                    self.slot_skipped_slots += delta - 1
+                self._last_slot = slot
+                self._last_slot_status = status
 
     def record_processed_lead(self, lead_ms: float) -> None:
         if isinstance(lead_ms, bool) or not isinstance(lead_ms, (int, float)) or not math.isfinite(lead_ms) or lead_ms < 0:
