@@ -1928,23 +1928,34 @@ fn process_candidate_preselection(
         // A single malformed/missing candidate envelope must not abort the whole
         // batch before any WATCH decisions reach Neon. Convert source/adapter errors
         // into durable, explicitly blocked observations; never promote them to entries.
+        let mut trace_id = "trace_unavailable".to_string();
+        let mut strategy_input_fetch_us = 0u64;
+        let mut collector_server_duration_ms: Option<u64> = None;
+        let mut collector_server_timings = "{}".to_string();
+        let mut rust_decode_us = 0u64;
+        let mut rust_adapter_initial_us = 0u64;
+        let mut decision_quote_fetch_us = 0u64;
+        let mut rust_decision_eval_us = 0u64;
+        let mut rust_market_context_us = 0u64;
+        let mut rust_round_trip_quote_us = 0u64;
+        let candidate_compute_started = Instant::now();
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
                 .unwrap_or_else(|| TimedStrategyInputFetch {
                     result: Err("candidate_strategy_input_prefetch_missing".into()),
                     elapsed_us: 0,
                 });
-            let strategy_input_fetch_us = fetch_result.elapsed_us;
+            strategy_input_fetch_us = fetch_result.elapsed_us;
             let mut source_envelope = fetch_result.result
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
             let candidate_compute_started = Instant::now();
-            let trace_id = json_field(&source_envelope, "trace_id")
+            trace_id = json_field(&source_envelope, "trace_id")
                 .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
                 .unwrap_or("trace_unavailable")
                 .to_string();
-            let collector_server_duration_ms = json_field(&source_envelope, "server_duration_ms")
+            collector_server_duration_ms = json_field(&source_envelope, "server_duration_ms")
                 .and_then(|value| value.parse::<u64>().ok());
-            let collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
+            collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
                 .filter(|value| value.starts_with('{') && value.ends_with('}'))
                 .unwrap_or("{}")
                 .to_string();
@@ -1954,7 +1965,7 @@ fn process_candidate_preselection(
             let decode_started = Instant::now();
             let decoded = decode_collector_strategy_input_json(source_envelope.as_bytes(), mint)
                 .map_err(|error| format!("strategy_input_evidence_decode:{error:?}"))?;
-            let rust_decode_us = decode_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            rust_decode_us = decode_started.elapsed().as_micros().min(u64::MAX as u128) as u64;
             // Circularity break: execution_readiness missing only
             // because the quote is stale made adapt Err, and the
             // spend lived inside Ok, so nothing ever refreshed it.
@@ -1966,9 +1977,8 @@ fn process_candidate_preselection(
             let adapter_started = Instant::now();
             let mut adapted = adapt_collector_strategy_input(
                 decoded.clone(), mint, now_ms());
-            let rust_adapter_initial_us = adapter_started.elapsed().as_micros()
+            rust_adapter_initial_us = adapter_started.elapsed().as_micros()
                 .min(u64::MAX as u128) as u64;
-            let mut decision_quote_fetch_us = 0u64;
             if let Err(CollectorAdapterError::MissingComponents(missing)) =
                 &adapted
             {
@@ -2157,7 +2167,7 @@ fn process_candidate_preselection(
                     // by invoking the learner directly on a partially populated StrategyInput.
                     let decision_started = Instant::now();
                     let base_decision = build.evaluate();
-                    let rust_decision_eval_us = decision_started.elapsed().as_micros()
+                    rust_decision_eval_us = decision_started.elapsed().as_micros()
                         .min(u64::MAX as u128) as u64;
                     decision_funnel.record_decision_ms(
                         rust_decision_eval_us / 1000);
@@ -2172,7 +2182,7 @@ fn process_candidate_preselection(
                         // A failed context fetch becomes an unhealthy snapshot and therefore WATCH.
                         let context_started = Instant::now();
                         let context = client.market_context(mint).unwrap_or_else(|_| unhealthy_context());
-                        let rust_market_context_us = context_started.elapsed().as_micros()
+                        rust_market_context_us = context_started.elapsed().as_micros()
                             .min(u64::MAX as u128) as u64;
                         let flow = OnchainFlowEvidence {
                             age_ms: if context.onchain_evidence_fresh { 0 } else { u64::MAX },
@@ -2261,7 +2271,7 @@ fn process_candidate_preselection(
                             }
                             Err(_) => "{\"status\":\"quote_unavailable\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into(),
                         };
-                        let rust_round_trip_quote_us = round_trip_quote_started.elapsed()
+                        rust_round_trip_quote_us = round_trip_quote_started.elapsed()
                             .as_micros().min(u64::MAX as u128) as u64;
                     }
                     // The Jupiter quote above is retained as independent diagnostic
