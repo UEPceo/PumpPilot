@@ -964,7 +964,6 @@ class FeedPersistenceHub:
         queue_dispatch_ms = None
         raw_persist_batch_us = 0
         raw_ids: list[int] = []
-        persist_started = time.monotonic()
         prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
             if program_id in prefilter_by_program:
@@ -1024,7 +1023,7 @@ class FeedPersistenceHub:
             receive_to_queue_ms=(
                 time.monotonic() - item["stream_received_monotonic"]) * 1000.0,
             slot_offset=item["slot_offset"],
-            persist_ms=(time.monotonic() - persist_started) * 1000.0,
+            persist_ms=raw_persist_batch_us / 1000.0,
             queue_dispatch_ms=queue_dispatch_ms,
         )
         capacity = metrics.snapshot_if_due(
