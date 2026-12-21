@@ -885,7 +885,8 @@ class FeedPersistenceHub:
             if item["kind"] != "yellowstone":
                 continue
             stats = per_item.get(id(item), {
-                "persisted": 0, "prefiltered": 0, "accepted": 0})
+                "persisted": 0, "prefiltered": 0, "accepted": 0,
+                "queue_dispatch_ms": 0.0})
             provider = item["provider"]
             metrics = YELLOWSTONE_STREAM_METRICS
             metrics.record(
@@ -943,6 +944,7 @@ class FeedPersistenceHub:
         decode_queue = item["decode_queue"]
         received_at = item["received_at"]
         persisted_rows = prefiltered_rows = queue_accepted_rows = 0
+        queue_dispatch_ms = 0.0
         persist_started = time.monotonic()
         prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
@@ -975,7 +977,7 @@ class FeedPersistenceHub:
                 (provider, raw_id, item["signature"], item["slot"],
                  received_at, item["stream_received_monotonic"]),
                 provider.provider_id)
-            queue_dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
+            queue_dispatch_ms += (time.monotonic() - dispatch_started) * 1000.0
             if accepted:
                 queue_accepted_rows += 1
         metrics = YELLOWSTONE_STREAM_METRICS
