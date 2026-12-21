@@ -1,0 +1,591 @@
+"""Durable global finalized-slot evidence and CurveMirror prefix verification.
+
+This module is deliberately opt-in. It persists only evidence already produced
+by the read-only scanner, records terminal decode provenance from the A/B raw
+notification table, and advances an existing trusted checkpoint only after
+journal + bounded snapshot reconciliation. It never schedules RPC or workers.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any, Iterable
+from uuid import NAMESPACE_URL, uuid5
+
+from .global_slot_coverage import (
+    PROVIDER_OPERATOR_BY_ID,
+    TERMINAL_DECODE_STATUSES,
+    advance_finalized_block_lineage,
+    attach_terminal_decode_outcomes,
+)
+
+MAX_MIRROR_STATE = 50_000
+MAX_PG_BIGINT = 2**63 - 1
+MAX_PG_INTEGER = 2**31 - 1
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except (TypeError, ValueError):
+            return value
+    return value
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(_canonical(value).encode("utf-8")).hexdigest()
+
+
+def _decode_pair(provider_ids: Iterable[str]) -> tuple[str, str] | None:
+    try:
+        values = tuple(provider_ids)
+    except TypeError:
+        return None
+    if (len(values) != 2 or len(set(values)) != 2
+            or any(item not in PROVIDER_OPERATOR_BY_ID for item in values)
+            or PROVIDER_OPERATOR_BY_ID[values[0]] == PROVIDER_OPERATOR_BY_ID[values[1]]):
+        return None
+    return tuple(sorted(values))
+
+
+def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
+    if not isinstance(scan, dict) or scan.get("status") != "range_enumerated":
+        return None
+    start = scan.get("start_slot")
+    end = scan.get("end_slot")
+    anchor = scan.get("anchor_slot")
+    anchor_hash = scan.get("anchor_blockhash")
+    produced = scan.get("produced_slots")
+    blocks = scan.get("verified_blocks")
+    providers = _decode_pair(scan.get("block_witness_provider_ids") or ())
+    slot_lists = scan.get("provider_slot_lists")
+    skips = scan.get("skipped_ranges")
+    if (not all(isinstance(item, int) and not isinstance(item, bool) for item in
+                (start, end, anchor))
+            or anchor <= 0 or start != anchor + 1 or end < start
+            or not isinstance(anchor_hash, str) or not anchor_hash
+            or not isinstance(produced, list) or not produced
+            or produced != sorted(set(produced))
+            or produced[-1] != end
+            or not isinstance(blocks, list) or len(blocks) != len(produced)
+            or not isinstance(slot_lists, dict) or providers is None
+            or set(slot_lists) != set(providers)
+            or any(slot_lists[item] != produced for item in providers)
+            or not isinstance(skips, list)):
+        return None
+    previous_slot, previous_hash = anchor, anchor_hash
+    expected_skips = []
+    for slot, block in zip(produced, blocks):
+        if not isinstance(block, dict) or block.get("slot") != slot:
+            return None
+        if sorted(block.get("provider_ids") or []) != list(providers):
+            return None
+        lineage = advance_finalized_block_lineage(previous_slot, previous_hash, block)
+        if not lineage.get("complete"):
+            return None
+        if lineage["skipped_slot_count"]:
+            expected_skips.append({
+                "start_slot": lineage["skipped_slot_start"],
+                "end_slot": lineage["skipped_slot_end"],
+                "before_slot": previous_slot,
+                "after_slot": slot,
+                "before_blockhash": previous_hash,
+                "after_blockhash": block["blockhash"],
+            })
+        previous_slot, previous_hash = slot, block["blockhash"]
+    if _canonical(expected_skips) != _canonical(skips):
+        return None
+    return blocks, expected_skips
+
+
+async def persist_finalized_range(pool, scan: dict) -> dict:
+    """Persist a verified range idempotently; conflicts invalidate checkpoints."""
+    validated = _validate_range(scan)
+    if validated is None:
+        return {"status": "invalid_range_evidence", "persisted": False}
+    blocks, skips = validated
+    providers = sorted(scan["block_witness_provider_ids"])
+    evidence_items = []
+    for block in blocks:
+        stable = {
+            "slot": block["slot"],
+            "blockhash": block["blockhash"],
+            "previous_blockhash": block["previous_blockhash"],
+            "parent_slot": block["parent_slot"],
+            "signature_count": block["signature_count"],
+            "signature_digest": block["signature_digest"],
+            "pump_transactions": block["pump_transactions"],
+            "block_provider_ids": providers,
+        }
+        evidence_items.append({**stable, "evidence_digest": _digest(stable)})
+    range_identity = {
+        "anchor_slot": scan["anchor_slot"],
+        "anchor_blockhash": scan["anchor_blockhash"],
+        "start_slot": scan["start_slot"],
+        "end_slot": scan["end_slot"],
+        "produced_slots": scan["produced_slots"],
+        "provider_ids": providers,
+        "evidence_digests": [item["evidence_digest"] for item in evidence_items],
+        "skipped_ranges": skips,
+    }
+    range_digest = _digest(range_identity)
+    scan_id = uuid5(NAMESPACE_URL, "pumppilot-global-slot:" + range_digest)
+    conflict_slots: list[int] = []
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO collector_global_finalized_slot_scans
+                   (scan_id,range_digest,anchor_slot,anchor_blockhash,start_slot,end_slot,
+                    produced_slots,block_provider_ids,provider_slot_lists,skipped_ranges,status)
+                   VALUES($1,$2,$3,$4,$5,$6,$7::bigint[],$8::text[],$9::jsonb,$10::jsonb,'enumerated')
+                   ON CONFLICT(range_digest) DO NOTHING""",
+                scan_id, range_digest, scan["anchor_slot"], scan["anchor_blockhash"],
+                scan["start_slot"], scan["end_slot"], scan["produced_slots"], providers,
+                _canonical(scan["provider_slot_lists"]), _canonical(skips),
+            )
+            stored_scan_id = await conn.fetchval(
+                "SELECT scan_id FROM collector_global_finalized_slot_scans WHERE range_digest=$1",
+                range_digest,
+            )
+            for item in evidence_items:
+                existing = await conn.fetchrow(
+                    """SELECT evidence_digest FROM collector_global_finalized_slot_evidence
+                       WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
+                    item["slot"], item["blockhash"],
+                )
+                other_hash = await conn.fetchval(
+                    """SELECT EXISTS(
+                         SELECT 1 FROM collector_global_finalized_slot_evidence
+                         WHERE slot=$1 AND blockhash<>$2
+                       )""",
+                    item["slot"], item["blockhash"],
+                )
+                conflict = bool(other_hash) or (
+                    existing is not None and existing["evidence_digest"] != item["evidence_digest"]
+                )
+                status = "provider_disagreement" if conflict else "enumerated"
+                reason = "finalized_slot_evidence_conflict" if conflict else None
+                if conflict:
+                    conflict_slots.append(item["slot"])
+                    await conn.execute(
+                        """UPDATE collector_global_finalized_slot_evidence
+                           SET status='provider_disagreement',
+                               gap_reason='finalized_slot_evidence_conflict',updated_at=now()
+                           WHERE slot=$1""",
+                        item["slot"],
+                    )
+                await conn.execute(
+                    """INSERT INTO collector_global_finalized_slot_evidence
+                       (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                        signature_digest,pump_transactions,block_provider_ids,evidence_digest,
+                        status,gap_reason)
+                       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::text[],$9,$10,$11)
+                       ON CONFLICT(slot,blockhash) DO UPDATE SET
+                         status=CASE
+                           WHEN collector_global_finalized_slot_evidence.evidence_digest
+                                <> EXCLUDED.evidence_digest THEN 'evidence_conflict'
+                           WHEN collector_global_finalized_slot_evidence.status='complete'
+                                THEN 'complete'
+                           ELSE EXCLUDED.status END,
+                         gap_reason=CASE
+                           WHEN collector_global_finalized_slot_evidence.evidence_digest
+                                <> EXCLUDED.evidence_digest THEN 'same_blockhash_evidence_changed'
+                           ELSE collector_global_finalized_slot_evidence.gap_reason END,
+                         updated_at=now()""",
+                    item["slot"], item["blockhash"], item["previous_blockhash"],
+                    item["parent_slot"], item["signature_count"], item["signature_digest"],
+                    _canonical(item["pump_transactions"]), providers,
+                    item["evidence_digest"], status, reason,
+                )
+                persisted_digest = await conn.fetchval(
+                    """SELECT evidence_digest FROM collector_global_finalized_slot_evidence
+                       WHERE slot=$1 AND blockhash=$2""",
+                    item["slot"], item["blockhash"],
+                )
+                if persisted_digest != item["evidence_digest"]:
+                    conflict_slots.append(item["slot"])
+            for skip in skips:
+                await conn.execute(
+                    """INSERT INTO collector_global_finalized_slot_skips
+                       (scan_id,start_slot,end_slot,before_slot,after_slot,
+                        before_blockhash,after_blockhash)
+                       VALUES($1,$2,$3,$4,$5,$6,$7)
+                       ON CONFLICT(scan_id,start_slot,end_slot) DO NOTHING""",
+                    stored_scan_id, skip["start_slot"], skip["end_slot"],
+                    skip["before_slot"], skip["after_slot"],
+                    skip["before_blockhash"], skip["after_blockhash"],
+                )
+            if conflict_slots:
+                await conn.execute(
+                    """UPDATE collector_global_finalized_slot_scans
+                       SET status='conflicted',updated_at=now() WHERE scan_id=$1""",
+                    stored_scan_id,
+                )
+                await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
+                           invalidation_reason='global_finalized_slot_evidence_conflict',
+                           checkpoint_updated_at=now()
+                       WHERE safe_prefix_valid OR NOT checkpoint_invalidated""",
+                )
+    return {
+        "status": "evidence_conflict" if conflict_slots else "persisted",
+        "persisted": True,
+        "scan_id": str(scan_id),
+        "range_digest": range_digest,
+        "block_count": len(evidence_items),
+        "skipped_range_count": len(skips),
+        "conflict_slots": sorted(set(conflict_slots)),
+        "safe_prefix_promoted": False,
+    }
+
+
+async def persist_terminal_decode_outcomes(
+    pool, slot: int, blockhash: str, decode_provider_ids: Iterable[str],
+) -> dict:
+    """Attach explicit terminal A/B raw-notification outcomes to one block."""
+    providers = _decode_pair(decode_provider_ids)
+    if (not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0
+            or not isinstance(blockhash, str) or not blockhash or providers is None):
+        return {"status": "invalid_decode_request", "complete": False}
+    async with pool.acquire() as conn:
+        evidence_row = await conn.fetchrow(
+            """SELECT slot,blockhash,pump_transactions,status
+               FROM collector_global_finalized_slot_evidence
+               WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
+            slot, blockhash,
+        )
+        if evidence_row is None:
+            return {"status": "slot_evidence_missing", "complete": False}
+        if evidence_row["status"] in {
+            "provider_disagreement", "evidence_conflict", "invalidated",
+        }:
+            return {"status": evidence_row["status"], "complete": False}
+        transactions = _json_value(evidence_row["pump_transactions"])
+        if not isinstance(transactions, list):
+            return {"status": "stored_pump_transaction_set_invalid", "complete": False}
+        signatures = [item.get("signature") for item in transactions
+                      if isinstance(item, dict)]
+        programs = sorted({
+            program for item in transactions
+            for program in (item.get("program_ids") or [])
+            if isinstance(program, str) and program
+        })
+        if len(signatures) != len(transactions) or len(signatures) != len(set(signatures)):
+            return {"status": "stored_pump_transaction_set_invalid", "complete": False}
+        rows = []
+        if signatures and programs:
+            rows = await conn.fetch(
+                """SELECT provider_id,signature,program_id,decode_status
+                   FROM collector_raw_notifications
+                   WHERE signature=ANY($1::text[])
+                     AND provider_id=ANY($2::text[])
+                     AND program_id=ANY($3::text[])""",
+                signatures, list(providers), programs,
+            )
+        by_key = {
+            (row["signature"], row["provider_id"], row["program_id"]): row["decode_status"]
+            for row in rows
+        }
+        outcomes: dict[str, dict[str, str]] = {}
+        for item in transactions:
+            signature = item["signature"]
+            expected_programs = item.get("program_ids")
+            if not isinstance(expected_programs, list) or not expected_programs:
+                return {"status": "stored_pump_program_set_invalid", "complete": False}
+            outcomes[signature] = {}
+            for provider_id in providers:
+                statuses = [
+                    by_key.get((signature, provider_id, program_id))
+                    for program_id in expected_programs
+                ]
+                if any(status not in TERMINAL_DECODE_STATUSES for status in statuses):
+                    outcomes[signature][provider_id] = "pending"
+                elif "decoded" in statuses:
+                    outcomes[signature][provider_id] = "decoded"
+                elif all(status == "failed_transaction" for status in statuses):
+                    outcomes[signature][provider_id] = "failed_transaction"
+                else:
+                    outcomes[signature][provider_id] = "no_matching_instruction"
+        reconciled = {
+            "status": "enumerated",
+            "complete": False,
+            "slot": slot,
+            "provider_ids": sorted(providers),
+            "pump_transactions": transactions,
+        }
+        result = attach_terminal_decode_outcomes(
+            reconciled, outcomes, decode_provider_ids=providers,
+        )
+        await conn.execute(
+            """UPDATE collector_global_finalized_slot_evidence
+               SET decode_provider_ids=$3::text[],
+                   terminal_outcomes=$4::jsonb,
+                   status=$5,
+                   gap_reason=$6,
+                   updated_at=now()
+               WHERE slot=$1 AND blockhash=$2""",
+            slot, blockhash, list(providers), _canonical(result.get("terminal_outcomes", {})),
+            "complete" if result.get("complete") else "terminal_decode_gap",
+            None if result.get("complete") else "terminal_decode_outcomes_missing_or_nonterminal",
+        )
+        return result
+
+
+def _event_payload(row: Any) -> dict:
+    def number(name: str) -> str | None:
+        value = row[name]
+        return None if value is None else str(value)
+    return {
+        "signature": row["signature"],
+        "event_index": int(row["event_index"]),
+        "slot": int(row["slot"]),
+        "transaction_index": int(row["transaction_index"]),
+        "mint": row["mint"],
+        "user_wallet": row["user_wallet"],
+        "fee_recipient": row["fee_recipient"],
+        "is_buy": bool(row["is_buy"]),
+        "sol_amount": number("sol_amount"),
+        "token_amount": number("token_amount"),
+        "virtual_sol_reserves": number("virtual_sol_reserves"),
+        "virtual_token_reserves": number("virtual_token_reserves"),
+        "real_sol_reserves": number("real_sol_reserves"),
+        "real_token_reserves": number("real_token_reserves"),
+        "fee_basis_points": int(row["fee_basis_points"]),
+        "fee": number("fee"),
+        "creator": row["creator"],
+        "creator_fee_basis_points": int(row["creator_fee_basis_points"]),
+        "creator_fee": number("creator_fee"),
+        "block0_fee": number("block0_fee"),
+        "quote_mint": row["quote_mint"],
+        "ix_name": row["ix_name"],
+        "event_timestamp": int(row["event_timestamp"]),
+        "provider_count": 2,
+    }
+
+
+async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: str) -> dict:
+    """Advance only from a previously trusted anchor after full journal/snapshot proof.
+
+    An invalidated legacy checkpoint cannot bootstrap itself. The range anchor
+    must equal the runtime's existing valid safe prefix; this prevents a fresh
+    arbitrary anchor from blessing an incomplete historical mirror.
+    """
+    if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+            or not isinstance(scan_id, str) or len(scan_id) != 36):
+        return {"status": "invalid_checkpoint_request", "promoted": False}
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,
+                          checkpoint_version,snapshot_generation,mirror_state_count,
+                          safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated
+                   FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""",
+                runtime_id,
+            )
+            if cursor is None:
+                return {"status": "runtime_checkpoint_missing", "promoted": False}
+            scan = await conn.fetchrow(
+                """SELECT anchor_slot,anchor_blockhash,start_slot,end_slot,
+                          produced_slots,block_provider_ids,skipped_ranges,status
+                   FROM collector_global_finalized_slot_scans WHERE scan_id=$1::uuid""",
+                scan_id,
+            )
+            if scan is None or scan["status"] != "enumerated":
+                return {"status": "scan_missing_or_invalidated", "promoted": False}
+            if (not cursor["safe_prefix_valid"] or cursor["checkpoint_invalidated"]
+                    or int(cursor["safe_prefix_slot"]) != int(scan["anchor_slot"])):
+                return {"status": "anchor_checkpoint_not_trusted", "promoted": False}
+            start_slot, end_slot = int(scan["start_slot"]), int(scan["end_slot"])
+            if (start_slot != int(scan["anchor_slot"]) + 1
+                    or int(cursor["last_slot"]) > int(scan["anchor_slot"])):
+                return {"status": "journal_cursor_outside_anchor", "promoted": False}
+            produced = list(scan["produced_slots"])
+            if not produced or produced[-1] != end_slot:
+                return {"status": "range_end_not_verified", "promoted": False}
+            evidence_rows = await conn.fetch(
+                """SELECT slot,blockhash,previous_blockhash,parent_slot,
+                          pump_transactions,decode_provider_ids,terminal_outcomes,status
+                   FROM collector_global_finalized_slot_evidence
+                   WHERE slot=ANY($1::bigint[]) ORDER BY slot""",
+                produced,
+            )
+            if len(evidence_rows) != len(produced) or any(
+                row["status"] != "complete" for row in evidence_rows
+            ):
+                return {"status": "terminal_or_block_evidence_gap", "promoted": False}
+            skips = _json_value(scan["skipped_ranges"])
+            previous_slot = int(scan["anchor_slot"])
+            previous_hash = scan["anchor_blockhash"]
+            transaction_index_by_signature: dict[str, tuple[int, int]] = {}
+            outcomes_by_signature: dict[str, dict[str, str]] = {}
+            all_signatures = []
+            decode_providers = set()
+            for row in evidence_rows:
+                block = {
+                    "status": "complete",
+                    "slot": int(row["slot"]),
+                    "parent_slot": int(row["parent_slot"]),
+                    "previous_blockhash": row["previous_blockhash"],
+                    "blockhash": row["blockhash"],
+                }
+                lineage = advance_finalized_block_lineage(previous_slot, previous_hash, block)
+                if not lineage.get("complete"):
+                    return {"status": "persisted_lineage_discontinuity", "promoted": False}
+                previous_slot, previous_hash = int(row["slot"]), row["blockhash"]
+                transactions = _json_value(row["pump_transactions"])
+                outcomes = _json_value(row["terminal_outcomes"])
+                if not isinstance(transactions, list) or not isinstance(outcomes, dict):
+                    return {"status": "persisted_terminal_evidence_invalid", "promoted": False}
+                providers = set(row["decode_provider_ids"] or [])
+                if len(providers) != 2:
+                    return {"status": "decode_quorum_missing", "promoted": False}
+                decode_providers.update(providers)
+                for item in transactions:
+                    signature = item["signature"]
+                    if signature in transaction_index_by_signature:
+                        return {"status": "duplicate_signature_in_prefix", "promoted": False}
+                    transaction_index_by_signature[signature] = (
+                        int(row["slot"]), int(item["transaction_index"]),
+                    )
+                    provider_map = outcomes.get(signature)
+                    if not isinstance(provider_map, dict) or set(provider_map) != providers:
+                        return {"status": "terminal_outcome_gap", "promoted": False}
+                    outcomes_by_signature[signature] = provider_map
+                    all_signatures.append(signature)
+            if len(decode_providers) != 2:
+                return {"status": "decode_provider_pair_changed", "promoted": False}
+            if previous_slot != end_slot:
+                return {"status": "range_end_not_verified", "promoted": False}
+
+            event_rows = []
+            if all_signatures:
+                event_rows = await conn.fetch(
+                    """SELECT signature,event_index,provider_id,slot,transaction_index,
+                              mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                              virtual_sol_reserves,virtual_token_reserves,real_sol_reserves,
+                              real_token_reserves,fee_basis_points,fee,creator,
+                              creator_fee_basis_points,creator_fee,block0_fee,quote_mint,
+                              ix_name,event_timestamp
+                       FROM collector_pump_trade_events
+                       WHERE signature=ANY($1::text[]) AND provider_id=ANY($2::text[])
+                       ORDER BY signature,event_index,provider_id""",
+                    all_signatures, sorted(decode_providers),
+                )
+            events_by_key: dict[tuple[str, str], list[dict]] = {}
+            for row in event_rows:
+                events_by_key.setdefault((row["signature"], row["provider_id"]), []).append(
+                    _event_payload(row)
+                )
+            expected_journal: dict[tuple[int, int, int], dict] = {}
+            for signature, (slot, tx_index) in transaction_index_by_signature.items():
+                status_map = outcomes_by_signature[signature]
+                provider_events = [
+                    events_by_key.get((signature, provider_id), [])
+                    for provider_id in sorted(decode_providers)
+                ]
+                if any(status == "decoded" for status in status_map.values()):
+                    if (not provider_events[0] or _canonical(provider_events[0])
+                            != _canonical(provider_events[1])):
+                        return {"status": "dual_trade_event_payload_gap", "promoted": False}
+                    for event in provider_events[0]:
+                        if event["slot"] != slot or event["transaction_index"] != tx_index:
+                            return {"status": "trade_event_position_mismatch", "promoted": False}
+                        key = (slot, tx_index, event["event_index"])
+                        expected_journal[key] = event
+                elif any(provider_events):
+                    return {"status": "unexpected_trade_event_for_terminal_nontrade", "promoted": False}
+            journal_rows = await conn.fetch(
+                """SELECT slot,transaction_index,event_index,signature,event_payload
+                   FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1 AND slot BETWEEN $2 AND $3
+                   ORDER BY slot,transaction_index,event_index""",
+                runtime_id, start_slot, end_slot,
+            )
+            actual_journal = {}
+            for row in journal_rows:
+                key = (int(row["slot"]), int(row["transaction_index"]), int(row["event_index"]))
+                payload = _json_value(row["event_payload"])
+                if (row["signature"] not in transaction_index_by_signature
+                        or key in actual_journal or not isinstance(payload, dict)):
+                    return {"status": "journal_contains_uncovered_or_duplicate_event", "promoted": False}
+                actual_journal[key] = payload
+            if (set(actual_journal) != set(expected_journal)
+                    or any(_canonical(actual_journal[key]) != _canonical(expected_journal[key])
+                           for key in expected_journal)):
+                return {"status": "journal_trade_event_reconciliation_gap", "promoted": False}
+
+            cursor_key = (
+                int(cursor["last_slot"]),
+                int(cursor["last_transaction_index"]),
+                int(cursor["last_event_index"]),
+            )
+            if cursor_key > (end_slot, MAX_PG_BIGINT, MAX_PG_INTEGER):
+                return {"status": "journal_cursor_beyond_verified_range", "promoted": False}
+            snapshot_diff = await conn.fetchval(
+                """WITH latest AS (
+                     SELECT DISTINCT ON (event_payload->>'mint')
+                       event_payload->>'mint' AS mint,slot,transaction_index,event_index,event_payload
+                     FROM collector_runtime_trade_event_journal
+                     WHERE runtime_id=$1
+                     ORDER BY event_payload->>'mint',slot DESC,transaction_index DESC,event_index DESC
+                   ), expected AS (
+                     SELECT * FROM latest
+                     ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
+                     LIMIT $2
+                   ), actual AS (
+                     SELECT mint,slot,transaction_index,event_index,event_payload
+                     FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1
+                   )
+                   SELECT COUNT(*)::bigint FROM (
+                     SELECT 1 FROM expected e FULL OUTER JOIN actual a USING(mint)
+                     WHERE e.mint IS NULL OR a.mint IS NULL
+                        OR ROW(e.slot,e.transaction_index,e.event_index,e.event_payload)
+                           IS DISTINCT FROM
+                           ROW(a.slot,a.transaction_index,a.event_index,a.event_payload)
+                   ) differences""",
+                runtime_id, MAX_MIRROR_STATE,
+            )
+            actual_count = await conn.fetchval(
+                "SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
+                runtime_id,
+            )
+            if (int(snapshot_diff or 0) != 0
+                    or int(actual_count or 0) != int(cursor["mirror_state_count"] or 0)):
+                return {"status": "snapshot_journal_reconciliation_gap", "promoted": False}
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET safe_prefix_slot=$2,
+                       safe_prefix_transaction_index=$3,
+                       safe_prefix_event_index=$4,
+                       safe_prefix_valid=TRUE,
+                       checkpoint_invalidated=FALSE,
+                       invalidation_reason='verified_global_finalized_prefix',
+                       provider_quorum_state=$5::jsonb,
+                       slot_coverage_state=$6::jsonb,
+                       checkpoint_updated_at=now()
+                   WHERE runtime_id=$1""",
+                runtime_id, end_slot, MAX_PG_BIGINT, MAX_PG_INTEGER,
+                _canonical({"block_provider_ids": sorted(scan["block_provider_ids"]),
+                            "decode_provider_ids": sorted(decode_providers)}),
+                _canonical({"scan_id": scan_id, "anchor_slot": int(scan["anchor_slot"]),
+                            "end_slot": end_slot, "produced_slots": produced,
+                            "skipped_ranges": skips}),
+            )
+            return {
+                "status": "safe_prefix_advanced",
+                "promoted": True,
+                "runtime_id": runtime_id,
+                "anchor_slot": int(scan["anchor_slot"]),
+                "safe_prefix_slot": end_slot,
+                "snapshot_generation": int(cursor["snapshot_generation"]),
+                "journal_event_count": len(journal_rows),
+                "verified_pump_transaction_count": len(transaction_index_by_signature),
+            }
