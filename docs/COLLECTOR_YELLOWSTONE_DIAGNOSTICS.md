@@ -49,6 +49,9 @@ El snapshot incluye:
 - `reconnect_slot_jumps` y `reconnect_skipped_slots`: salto de slot entre épocas de stream,
   separado de la progresión observada dentro de una conexión.
 - `slot_update_age_ms`: edad local del último slot update al publicar la ventana.
+- `slot_update_interarrival_latency`: distribución del tiempo entre slot updates
+  consecutivos dentro de la misma conexión; los intervalos que atraviesan reconexiones
+  se excluyen y se informan en `reconnect_downtime_latency`.
 - `slot_offset`: diferencia entre el último slot update observado en la conexión actual y
   el slot de la transacción al entrar en persistencia. Es un indicador de desfase del stream,
   no una estimación de slots perdidos ni de latencia global de red.
