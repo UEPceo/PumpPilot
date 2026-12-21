@@ -201,6 +201,13 @@ async def scan_finalized_slot(
     """
     if (not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0
             or not isinstance(program_ids, set) or not program_ids
+            or any(not isinstance(program_id, str) or not program_id for program_id in program_ids)
+            or isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds) or not 1.0 <= timeout_seconds <= 30.0
+            or isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
+            or not 1024 <= max_response_bytes <= 32 * 1024 * 1024
             or not isinstance(providers, tuple) or len(providers) != 2
             or any(not _provider_is_valid(item) for item in providers)
             or providers[0].provider_id == providers[1].provider_id
