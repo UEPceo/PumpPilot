@@ -42,6 +42,7 @@ from .provider_pair import (
     configured_holder_provider_ids, configured_provider_ids,
     healthy_provider_ids, pair_slot_dispersion, provider_pair_healthy,
 )
+from .pump_trade_events import PUMP_PROGRAM_ID
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
@@ -6585,7 +6586,9 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                           checkpoint_version,snapshot_generation,safe_prefix_slot,
                           safe_prefix_transaction_index,safe_prefix_event_index,
                           safe_prefix_valid,checkpoint_invalidated,invalidation_reason,
-                          provider_quorum_state,slot_coverage_state,checkpoint_updated_at
+                          provider_quorum_state,slot_coverage_state,checkpoint_updated_at,
+                          active_epoch_id,epoch_anchor_slot,epoch_anchor_blockhash,
+                          epoch_mint_scope_policy,epoch_consumer_authorized,epoch_status
                    FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
                 runtime_id,
             )
@@ -6617,6 +6620,15 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
             "provider_quorum_state": {} if cursor is None else cursor["provider_quorum_state"],
             "slot_coverage_state": {} if cursor is None else cursor["slot_coverage_state"],
             "updated_at": None if cursor is None else cursor["checkpoint_updated_at"].isoformat(),
+            "epoch": None if cursor is None or cursor["active_epoch_id"] is None else {
+                "epoch_id": str(cursor["active_epoch_id"]),
+                "status": cursor["epoch_status"],
+                "anchor_slot": int(cursor["epoch_anchor_slot"]),
+                "anchor_blockhash": cursor["epoch_anchor_blockhash"],
+                "mint_scope_policy": cursor["epoch_mint_scope_policy"],
+                "consumer_authorized": bool(cursor["epoch_consumer_authorized"]),
+            },
+            "consumer_authorized": False if cursor is None else bool(cursor["epoch_consumer_authorized"]),
         },
     })
 
