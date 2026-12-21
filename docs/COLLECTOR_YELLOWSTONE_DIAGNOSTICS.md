@@ -35,8 +35,10 @@ Campos de latencia:
 - `processed_to_confirmed_lead_latency`: adelanto observado entre la señal advisory processed
   y su transacción confirmed correlacionada por signature, slot e índice.
 
-Cada resumen contiene p50/p95/p99 y máximo. Las muestras se limitan en memoria; no se guardan
-firmas ni payloads en las métricas. Las ventanas se reinician tras publicar el snapshot.
+Cada resumen contiene p50/p95/p99 y máximo. `latency_sample_counts` informa cuántas muestras
+reales respaldan cada distribución: un contador cero con cero muestras significa UNKNOWN,
+no latencia cero. Las muestras se limitan en memoria; no se guardan firmas ni payloads en
+las métricas. Las ventanas se reinician tras publicar el snapshot.
 
 ## Progresión de slots
 
