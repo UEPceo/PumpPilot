@@ -2707,7 +2707,7 @@ fn process_candidate_preselection(
         let candidate_compute_us = candidate_compute_started.elapsed()
             .as_micros().min(u64::MAX as u128) as u64;
         let latency_trace_json = format!(
-            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"candidate_compute_us\":{}}}",
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_no_cross_host_subtraction\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"candidate_compute_us\":{}}}",
             trace_id,
             collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
