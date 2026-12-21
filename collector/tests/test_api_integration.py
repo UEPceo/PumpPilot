@@ -18,6 +18,10 @@ from collector.api import create_app
 from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
 from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_round_trip
+from collector.global_slot_coverage_store import (
+    persist_finalized_range, persist_terminal_decode_outcomes,
+    verify_and_advance_runtime_checkpoint,
+)
 from collector.pumpfun_net_quote import PumpFeeRates
 
 
@@ -615,6 +619,96 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 
 
+
+    async def test_global_finalized_range_persists_terminal_decode_and_advances_trusted_checkpoint(self):
+        runtime_id = "integration-global-slot-" + uuid.uuid4().hex
+        anchor_slot = 910000000
+        end_slot = anchor_slot + 2
+        signature = "2" * 64
+        providers = ("publicnode", "solana-public")
+        async with self.pool.acquire() as conn:
+            for provider_id in providers:
+                await conn.execute(
+                    """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                       VALUES($1,'global-slot-integration',TRUE)
+                       ON CONFLICT(provider_id) DO NOTHING""",
+                    provider_id,
+                )
+                await conn.execute(
+                    """INSERT INTO collector_raw_notifications
+                       (provider_id,signature,slot,program_id,decode_status,raw_payload)
+                       VALUES($1,$2,$3,$4,'no_matching_instruction','{}'::jsonb)
+                       ON CONFLICT(provider_id,signature,program_id) DO UPDATE
+                         SET decode_status='no_matching_instruction'""",
+                    provider_id, signature, end_slot, PROGRAM,
+                )
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index,
+                    safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
+                    invalidation_reason,mirror_state_count)
+                   VALUES($1,0,0,0,$2,TRUE,FALSE,'integration_trusted_anchor',0)
+                   ON CONFLICT(runtime_id) DO UPDATE SET
+                     last_slot=0,last_transaction_index=0,last_event_index=0,
+                     safe_prefix_slot=EXCLUDED.safe_prefix_slot,
+                     safe_prefix_valid=TRUE,checkpoint_invalidated=FALSE,
+                     invalidation_reason='integration_trusted_anchor',mirror_state_count=0""",
+                runtime_id, anchor_slot,
+            )
+        block = {
+            "status": "enumerated", "complete": False, "slot": end_slot,
+            "blockhash": "global-slot-hash-" + str(end_slot),
+            "previous_blockhash": "global-slot-hash-" + str(anchor_slot),
+            "parent_slot": anchor_slot,
+            "provider_ids": list(providers),
+            "signature_count": 1, "signature_digest": "a" * 64,
+            "pump_transactions": [{
+                "signature": signature, "transaction_index": 0,
+                "program_ids": [PROGRAM],
+            }],
+        }
+        scan = {
+            "status": "range_enumerated", "complete": False,
+            "anchor_slot": anchor_slot,
+            "anchor_blockhash": "global-slot-hash-" + str(anchor_slot),
+            "start_slot": anchor_slot + 1, "end_slot": end_slot,
+            "produced_slots": [end_slot],
+            "block_witness_provider_ids": list(providers),
+            "provider_slot_lists": {
+                providers[0]: [end_slot], providers[1]: [end_slot],
+            },
+            "verified_blocks": [block],
+            "skipped_ranges": [{
+                "start_slot": anchor_slot + 1, "end_slot": end_slot - 1,
+                "before_slot": anchor_slot, "after_slot": end_slot,
+                "before_blockhash": "global-slot-hash-" + str(anchor_slot),
+                "after_blockhash": "global-slot-hash-" + str(end_slot),
+            }],
+        }
+        persisted = await persist_finalized_range(self.pool, scan)
+        self.assertEqual(persisted["status"], "persisted")
+        self.assertFalse(persisted["safe_prefix_promoted"])
+        terminal = await persist_terminal_decode_outcomes(
+            self.pool, end_slot, block["blockhash"], providers,
+        )
+        self.assertTrue(terminal["complete"])
+        advanced = await verify_and_advance_runtime_checkpoint(
+            self.pool, runtime_id, persisted["scan_id"],
+        )
+        self.assertEqual(advanced["status"], "safe_prefix_advanced")
+        self.assertTrue(advanced["promoted"])
+        async with self.pool.acquire() as conn:
+            checkpoint = await conn.fetchrow(
+                """SELECT safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
+                          invalidation_reason
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+        self.assertEqual(checkpoint["safe_prefix_slot"], end_slot)
+        self.assertTrue(checkpoint["safe_prefix_valid"])
+        self.assertFalse(checkpoint["checkpoint_invalidated"])
+        self.assertEqual(checkpoint["invalidation_reason"],
+                         "verified_global_finalized_prefix")
 
     async def test_wallet_balance_ledger_is_scoped_paginated_and_not_pnl(self):
         _, paired = await self.pair_device()
