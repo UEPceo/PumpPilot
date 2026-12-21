@@ -5,6 +5,7 @@ use crate::pump_trade_event::PumpTradeEvent;
 use std::collections::{BTreeSet, HashMap};
 
 pub const MAX_CURVES: usize = 50_000;
+pub const MAX_REBUILD_EVENTS: usize = 200_000;
 pub const WRAPPED_SOL_MINT: &str = "So11111111111111111111111111111111111111112";
 pub const NATIVE_SOL_MINT: &str = "11111111111111111111111111111111";
 
@@ -39,7 +40,7 @@ pub struct CurveState {
 pub enum MirrorError {
     InvalidMint, InvalidSignature, Unconfirmed, ProviderQuorumMissing,
     TransactionIndexMissing, UnsupportedQuoteMint, InvalidReserves,
-    InvalidFeeSchedule, OutOfOrder, Capacity, ArithmeticOverflow, InvalidAmount,
+    InvalidFeeSchedule, OutOfOrder, ReplayConflict, Capacity, ArithmeticOverflow, InvalidAmount,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +80,52 @@ impl CurveMirror {
     pub fn is_empty(&self) -> bool { self.curves.is_empty() }
     pub fn get(&self, mint: &[u8; 32]) -> Option<&CurveState> { self.curves.get(mint) }
 
+    /// Clear all derived state. The append-only journal remains the only replay source.
+    pub fn clear(&mut self) {
+        self.curves.clear();
+        self.eviction_order.clear();
+    }
+
+    /// Invalidate latest-per-mint states whose newest event is at or after a fork boundary.
+    /// Affected mints are removed entirely because the snapshot does not retain their
+    /// pre-fork versions; callers must rebuild from a verified journal prefix before use.
+    pub fn invalidate_from_slot(&mut self, rollback_slot: u64) -> usize {
+        let affected: Vec<[u8; 32]> = self.curves.iter()
+            .filter_map(|(mint, state)| (state.slot >= rollback_slot).then_some(*mint))
+            .collect();
+        for mint in &affected {
+            if let Some(state) = self.curves.remove(mint) {
+                self.eviction_order.remove(&(
+                    state.slot, state.transaction_index, state.event_index, *mint,
+                ));
+            }
+        }
+        affected.len()
+    }
+
+    /// Deterministically rebuild from a verified, bounded journal prefix.
+    /// Any invalid event leaves the mirror empty rather than partially rebuilt.
+    pub fn rebuild_from_verified_prefix(
+        &mut self, events: &[CurveEvent],
+    ) -> Result<usize, MirrorError> {
+        if events.len() > MAX_REBUILD_EVENTS {
+            self.clear();
+            return Err(MirrorError::Capacity);
+        }
+        let mut ordered = events.to_vec();
+        ordered.sort_by_key(|event| (
+            event.slot, event.transaction_index.unwrap_or(u64::MAX), event.event_index,
+        ));
+        self.clear();
+        for event in ordered {
+            if let Err(error) = self.apply(event) {
+                self.clear();
+                return Err(error);
+            }
+        }
+        Ok(self.len())
+    }
+
     pub fn apply(&mut self, input: CurveEvent) -> Result<bool, MirrorError> {
         if input.event.mint.iter().all(|b| *b == 0) { return Err(MirrorError::InvalidMint); }
         if input.signature.is_empty() { return Err(MirrorError::InvalidSignature); }
@@ -106,7 +153,15 @@ impl CurveMirror {
         let observed_events = if let Some(old) = old_state {
             let old_key = (old.slot, old.transaction_index, old.event_index);
             let new_key = (input.slot, tx_index, input.event_index);
-            if new_key == old_key && input.signature == old.signature { return Ok(false); }
+            if new_key == old_key && input.signature == old.signature {
+                let same = old.virtual_sol_reserves == e.virtual_sol_reserves
+                    && old.virtual_token_reserves == e.virtual_token_reserves
+                    && old.real_sol_reserves == e.real_sol_reserves
+                    && old.real_token_reserves == e.real_token_reserves
+                    && old.fee_basis_points == e.fee_basis_points
+                    && old.creator_fee_basis_points == e.creator_fee_basis_points;
+                return if same { Ok(false) } else { Err(MirrorError::ReplayConflict) };
+            }
             if new_key <= old_key { return Err(MirrorError::OutOfOrder); }
             old.observed_events.saturating_add(1)
         } else {
@@ -291,6 +346,64 @@ mod tests {
         assert_eq!(mirror.eviction_order.len(), 1);
         assert!(mirror.eviction_order.contains(&(11, 2, 1, [1u8; 32])));
         assert!(!mirror.eviction_order.contains(&(10, 2, 1, [1u8; 32])));
+    }
+
+
+    #[test]
+    fn fork_invalidation_removes_affected_latest_states_and_preserves_safe_prefix() {
+        let mut mirror = CurveMirror::new();
+        let mut safe = input();
+        safe.event.mint = [1; 32];
+        safe.slot = 9;
+        safe.signature = "safe".into();
+        mirror.apply(safe).unwrap();
+        let mut affected = input();
+        affected.event.mint = [2; 32];
+        affected.slot = 12;
+        affected.signature = "forked".into();
+        mirror.apply(affected).unwrap();
+        assert_eq!(mirror.invalidate_from_slot(10), 1);
+        assert!(mirror.get(&[1; 32]).is_some());
+        assert!(mirror.get(&[2; 32]).is_none());
+        assert_eq!(mirror.len(), 1);
+    }
+
+    #[test]
+    fn rebuild_is_deterministic_idempotent_and_clears_on_invalid_prefix() {
+        let mut first = input();
+        first.event.mint = [2; 32];
+        first.slot = 12;
+        first.signature = "later".into();
+        let mut second = input();
+        second.event.mint = [2; 32];
+        second.slot = 10;
+        second.signature = "earlier".into();
+        let mut mirror = CurveMirror::new();
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[first.clone(), second.clone(), second]), Ok(1));
+        assert_eq!(mirror.get(&[2; 32]).unwrap().slot, 12);
+        let mut invalid = first;
+        invalid.provider_agreement_count = 1;
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[invalid]), Err(MirrorError::ProviderQuorumMissing));
+        assert!(mirror.is_empty());
+        assert!(mirror.eviction_order.is_empty());
+    }
+
+    #[test]
+    fn duplicate_event_key_with_changed_payload_is_a_replay_conflict() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+        let mut conflict = input();
+        conflict.event.virtual_sol_reserves += 1;
+        assert_eq!(mirror.apply(conflict), Err(MirrorError::ReplayConflict));
+    }
+
+    #[test]
+    fn rebuild_rejects_work_above_hard_bound_and_leaves_no_state() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+        let events = vec![input(); MAX_REBUILD_EVENTS + 1];
+        assert_eq!(mirror.rebuild_from_verified_prefix(&events), Err(MirrorError::Capacity));
+        assert!(mirror.is_empty());
     }
 
     #[test] fn indicative_round_trip_is_sequential_and_fails_closed_for_execution() {
