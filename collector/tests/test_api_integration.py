@@ -1096,6 +1096,57 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checkpoint["invalidation_reason"],
                          "verified_global_finalized_prefix")
 
+        # A second range with no Pump transactions must still extend the
+        # prefix even though the last journal event cursor remains at anchor.
+        next_slot = end_slot + 1
+        next_block = {
+            "status": "enumerated", "complete": False, "slot": next_slot,
+            "blockhash": "global-slot-hash-" + str(next_slot),
+            "previous_blockhash": "global-slot-hash-" + str(end_slot),
+            "parent_slot": end_slot,
+            "provider_ids": list(providers),
+            "operator_ids": ["publicnode", "solana-foundation"],
+            "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": next_slot + 10, "solana-public": next_slot + 10,
+            },
+            "signature_count": 0, "signature_digest": "f" * 64,
+            "pump_transactions": [],
+        }
+        next_scan = {
+            "status": "range_enumerated", "complete": False,
+            "anchor_slot": end_slot,
+            "anchor_blockhash": "global-slot-hash-" + str(end_slot),
+            "start_slot": next_slot, "end_slot": next_slot,
+            "produced_slots": [next_slot],
+            "block_witness_provider_ids": list(providers),
+            "block_operator_ids": ["publicnode", "solana-foundation"],
+            "block_endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": next_slot + 10, "solana-public": next_slot + 10,
+            },
+            "provider_slot_lists": {
+                providers[0]: [next_slot], providers[1]: [next_slot],
+            },
+            "verified_blocks": [next_block],
+            "skipped_ranges": [],
+        }
+        next_persisted = await persist_finalized_range(self.pool, next_scan)
+        self.assertEqual(next_persisted["status"], "persisted")
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            next_terminal = await persist_terminal_decode_outcomes(
+                self.pool, next_slot, next_block["blockhash"], providers,
+            )
+            next_advanced = await verify_and_advance_runtime_checkpoint(
+                self.pool, runtime_id, next_persisted["scan_id"],
+            )
+        self.assertTrue(next_terminal["complete"])
+        self.assertEqual(next_advanced["status"], "safe_prefix_advanced")
+        self.assertEqual(next_advanced["safe_prefix_slot"], next_slot)
+
         # A late terminal-classification revision must invalidate any prefix
         # that already covered this slot; it cannot silently rewrite history.
         async with self.pool.acquire() as conn:
