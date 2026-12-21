@@ -1,0 +1,147 @@
+import unittest
+
+from collector.global_slot_coverage import (
+    advance_finalized_block_lineage,
+    attach_terminal_decode_outcomes,
+    build_finalized_provider_witness,
+    reconcile_finalized_provider_witnesses,
+)
+
+
+PROGRAM = "PumpProgram1111111111111111111111111111111111"
+
+
+def tx(signature, keys):
+    return {
+        "transaction": {
+            "signatures": [signature],
+            "message": {"accountKeys": keys},
+        },
+        "meta": {},
+    }
+
+
+def block(slot=101, parent_slot=100, blockhash="hash-101",
+          previous_blockhash="hash-100", transactions=None):
+    return {
+        "blockhash": blockhash,
+        "previousBlockhash": previous_blockhash,
+        "parentSlot": parent_slot,
+        "transactions": list(transactions or []),
+    }
+
+
+def witnesses(value=None, finalized_slot=110):
+    value = value or block(transactions=[
+        tx("sig-pump", [PROGRAM, "mint"]),
+        tx("sig-other", ["wallet"]),
+    ])
+    return [
+        build_finalized_provider_witness(
+            101, "provider-a", finalized_slot, value, {PROGRAM}),
+        build_finalized_provider_witness(
+            101, "provider-b", finalized_slot, value, {PROGRAM}),
+    ]
+
+
+class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
+    def test_requires_finalized_watermark_from_both_providers(self):
+        items = witnesses(finalized_slot=100)
+        self.assertEqual(items, [None, None])
+        self.assertFalse(reconcile_finalized_provider_witnesses(items)["complete"])
+
+    def test_requires_previous_blockhash_and_full_block_shape(self):
+        value = block(transactions=[])
+        del value["previousBlockhash"]
+        self.assertIsNone(build_finalized_provider_witness(
+            101, "provider-a", 110, value, {PROGRAM}))
+
+    def test_reconciles_complete_signature_enumeration_and_pump_transactions(self):
+        result = reconcile_finalized_provider_witnesses(witnesses())
+        self.assertEqual(result["status"], "enumerated")
+        self.assertFalse(result["complete"])
+        self.assertEqual(result["signature_count"], 2)
+        self.assertEqual(result["pump_transaction_count"], 1)
+        self.assertEqual(result["pump_transactions"][0]["transaction_index"], 0)
+
+    def test_provider_signature_order_disagreement_fails_closed(self):
+        left = block(transactions=[
+            tx("sig-pump", [PROGRAM]), tx("sig-other", ["wallet"]),
+        ])
+        right = block(transactions=[
+            tx("sig-other", ["wallet"]), tx("sig-pump", [PROGRAM]),
+        ])
+        result = reconcile_finalized_provider_witnesses(
+            [build_finalized_provider_witness(101, "a", 110, left, {PROGRAM}),
+             build_finalized_provider_witness(101, "b", 110, right, {PROGRAM})])
+        self.assertEqual(result["status"], "provider_disagreement")
+        self.assertFalse(result["complete"])
+
+    def test_two_aliases_of_same_provider_are_not_independent(self):
+        items = witnesses()
+        items[1]["provider_id"] = items[0]["provider_id"]
+        self.assertEqual(
+            reconcile_finalized_provider_witnesses(items)["status"],
+            "non_independent_provider_witnesses")
+
+    def test_empty_pump_slot_is_explicitly_enumerated_but_not_implicitly_finalized(self):
+        result = reconcile_finalized_provider_witnesses(witnesses(
+            block(transactions=[tx("sig-other", ["wallet"])])))
+        self.assertEqual(result["status"], "enumerated")
+        self.assertEqual(result["pump_transaction_count"], 0)
+        self.assertTrue(attach_terminal_decode_outcomes(result, {})["complete"])
+
+    def test_missing_terminal_outcome_blocks_completion(self):
+        result = reconcile_finalized_provider_witnesses(witnesses())
+        terminal = attach_terminal_decode_outcomes(result, {})
+        self.assertEqual(terminal["status"], "terminal_decode_gap")
+        self.assertEqual(terminal["decode_gap_signatures"], ["sig-pump"])
+        self.assertFalse(terminal["complete"])
+
+    def test_each_pump_transaction_requires_a_terminal_outcome(self):
+        result = reconcile_finalized_provider_witnesses(witnesses())
+        terminal = attach_terminal_decode_outcomes(
+            result, {"sig-pump": "decoded"})
+        self.assertTrue(terminal["complete"])
+        self.assertEqual(terminal["terminal_transaction_count"], 1)
+
+    def test_non_terminal_and_unexpected_outcomes_fail_closed(self):
+        result = reconcile_finalized_provider_witnesses(witnesses())
+        self.assertFalse(attach_terminal_decode_outcomes(
+            result, {"sig-pump": "pending"})["complete"])
+        self.assertEqual(attach_terminal_decode_outcomes(
+            result, {"other": "decoded"})["status"],
+            "unexpected_terminal_outcome")
+
+    def test_lineage_requires_parent_slot_and_previous_blockhash(self):
+        current = reconcile_finalized_provider_witnesses(witnesses())
+        result = advance_finalized_block_lineage(100, "hash-100", current)
+        self.assertEqual(result["status"], "lineage_verified")
+        self.assertEqual(result["skipped_slots"], [])
+
+        current["previous_blockhash"] = "wrong-parent"
+        self.assertEqual(
+            advance_finalized_block_lineage(100, "hash-100", current)["status"],
+            "block_lineage_discontinuity")
+
+    def test_parent_linkage_explicitly_classifies_skipped_slot_numbers(self):
+        value = block(slot=105, parent_slot=100, blockhash="hash-105",
+                      previous_blockhash="hash-100", transactions=[])
+        pair = [
+            build_finalized_provider_witness(105, "a", 110, value, {PROGRAM}),
+            build_finalized_provider_witness(105, "b", 110, value, {PROGRAM}),
+        ]
+        current = reconcile_finalized_provider_witnesses(pair)
+        result = advance_finalized_block_lineage(100, "hash-100", current)
+        self.assertEqual(result["status"], "lineage_verified")
+        self.assertEqual(result["skipped_slots"], [101, 102, 103, 104])
+
+    def test_parent_gap_without_matching_parent_identity_is_not_accepted(self):
+        current = reconcile_finalized_provider_witnesses(witnesses())
+        self.assertEqual(
+            advance_finalized_block_lineage(99, "wrong", current)["status"],
+            "block_lineage_discontinuity")
+
+
+if __name__ == "__main__":
+    unittest.main()
