@@ -77,6 +77,43 @@ def _normalized_trade_event(
     }
 
 
+def _valid_trade_event_payload(
+    event: Any, signature: str, slot: int, transaction_index: int,
+) -> bool:
+    if not isinstance(event, dict):
+        return False
+    required_strings = ("mint", "user_wallet", "fee_recipient", "creator")
+    amount_strings = (
+        "sol_amount", "token_amount", "virtual_sol_reserves",
+        "virtual_token_reserves", "real_sol_reserves", "real_token_reserves",
+        "fee", "creator_fee",
+    )
+    required_ints = (
+        "event_index", "slot", "transaction_index", "fee_basis_points",
+        "creator_fee_basis_points", "event_timestamp",
+    )
+    if (event.get("signature") != signature
+            or event.get("slot") != slot
+            or event.get("transaction_index") != transaction_index
+            or event.get("provider_count") != 2
+            or not isinstance(event.get("is_buy"), bool)
+            or any(not isinstance(event.get(key), str) or not event[key]
+                   for key in required_strings)
+            or any(not isinstance(event.get(key), str) or not event[key]
+                   for key in amount_strings)
+            or any(isinstance(event.get(key), bool)
+                   or not isinstance(event.get(key), int) or event[key] < 0
+                   for key in required_ints)
+            or event.get("block0_fee") is not None
+               and not isinstance(event.get("block0_fee"), str)
+            or event.get("quote_mint") is not None
+               and not isinstance(event.get("quote_mint"), str)
+            or event.get("ix_name") is not None
+               and not isinstance(event.get("ix_name"), str)):
+        return False
+    return True
+
+
 def _decode_pair(provider_ids: Iterable[str]) -> tuple[str, str] | None:
     try:
         values = tuple(provider_ids)
@@ -593,7 +630,7 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             evidence_rows = await conn.fetch(
                 """SELECT slot,blockhash,previous_blockhash,parent_slot,
                           pump_transactions,block_provider_ids,decode_provider_ids,
-                          terminal_outcomes,status
+                          terminal_outcomes,provider_event_sets,status
                    FROM collector_global_finalized_slot_evidence
                    WHERE slot=ANY($1::bigint[]) ORDER BY slot""",
                 produced,
@@ -624,6 +661,7 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             previous_hash = scan["anchor_blockhash"]
             transaction_index_by_signature: dict[str, tuple[int, int]] = {}
             outcomes_by_signature: dict[str, dict[str, str]] = {}
+            event_sets_by_signature: dict[str, dict[str, list[dict]]] = {}
             all_signatures = []
             decode_providers = set()
             for row in evidence_rows:
@@ -640,7 +678,9 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 previous_slot, previous_hash = int(row["slot"]), row["blockhash"]
                 transactions = _json_value(row["pump_transactions"])
                 outcomes = _json_value(row["terminal_outcomes"])
-                if not isinstance(transactions, list) or not isinstance(outcomes, dict):
+                event_sets = _json_value(row["provider_event_sets"])
+                if (not isinstance(transactions, list) or not isinstance(outcomes, dict)
+                        or not isinstance(event_sets, dict)):
                     return {"status": "persisted_terminal_evidence_invalid", "promoted": False}
                 block_pair = _decode_pair(row["block_provider_ids"] or ())
                 decode_pair = _decode_pair(row["decode_provider_ids"] or ())
@@ -674,50 +714,39 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                             or len(set(provider_map.values())) != 1):
                         return {"status": "terminal_outcome_gap_or_provider_disagreement",
                                 "promoted": False}
+                    provider_event_map = event_sets.get(signature)
+                    if (not isinstance(provider_event_map, dict)
+                            or set(provider_event_map) != providers
+                            or any(not isinstance(provider_event_map[item], list)
+                                   for item in providers)):
+                        return {"status": "provider_trade_event_set_missing", "promoted": False}
                     outcomes_by_signature[signature] = provider_map
+                    event_sets_by_signature[signature] = provider_event_map
                     all_signatures.append(signature)
             if len(decode_providers) != 2:
                 return {"status": "decode_provider_pair_changed", "promoted": False}
             if previous_slot != end_slot:
                 return {"status": "range_end_not_verified", "promoted": False}
 
-            event_rows = []
-            if all_signatures:
-                event_rows = await conn.fetch(
-                    """SELECT signature,event_index,provider_id,slot,transaction_index,
-                              mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
-                              virtual_sol_reserves,virtual_token_reserves,real_sol_reserves,
-                              real_token_reserves,fee_basis_points,fee,creator,
-                              creator_fee_basis_points,creator_fee,block0_fee,quote_mint,
-                              ix_name,event_timestamp
-                       FROM collector_pump_trade_events
-                       WHERE signature=ANY($1::text[]) AND provider_id=ANY($2::text[])
-                       ORDER BY signature,event_index,provider_id""",
-                    all_signatures, sorted(decode_providers),
-                )
-            events_by_key: dict[tuple[str, str], list[dict]] = {}
-            for row in event_rows:
-                if row["transaction_index"] is None:
-                    return {"status": "trade_event_transaction_index_missing", "promoted": False}
-                events_by_key.setdefault((row["signature"], row["provider_id"]), []).append(
-                    _event_payload(row)
-                )
             expected_journal: dict[tuple[int, int, int], dict] = {}
             for signature, (slot, tx_index) in transaction_index_by_signature.items():
                 status_map = outcomes_by_signature[signature]
-                provider_events = [
-                    events_by_key.get((signature, provider_id), [])
-                    for provider_id in sorted(decode_providers)
-                ]
                 if len(set(status_map.values())) != 1:
                     return {"status": "provider_decode_status_disagreement", "promoted": False}
+                provider_events = [
+                    event_sets_by_signature[signature][provider_id]
+                    for provider_id in sorted(decode_providers)
+                ]
+                if _canonical(provider_events[0]) != _canonical(provider_events[1]):
+                    return {"status": "dual_provider_trade_event_disagreement", "promoted": False}
                 if any(status == "decoded" for status in status_map.values()):
-                    if (not provider_events[0] or _canonical(provider_events[0])
-                            != _canonical(provider_events[1])):
-                        return {"status": "dual_trade_event_payload_gap", "promoted": False}
+                    previous_event_index = -1
                     for event in provider_events[0]:
-                        if event["slot"] != slot or event["transaction_index"] != tx_index:
-                            return {"status": "trade_event_position_mismatch", "promoted": False}
+                        if not _valid_trade_event_payload(event, signature, slot, tx_index):
+                            return {"status": "trade_event_payload_invalid", "promoted": False}
+                        if event["event_index"] <= previous_event_index:
+                            return {"status": "trade_event_order_invalid", "promoted": False}
+                        previous_event_index = event["event_index"]
                         key = (slot, tx_index, event["event_index"])
                         if key in expected_journal:
                             return {"status": "duplicate_trade_event_position", "promoted": False}
