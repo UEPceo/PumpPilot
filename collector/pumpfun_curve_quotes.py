@@ -232,7 +232,7 @@ def quote_curve_net_round_trip(
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
 ) -> dict[str, Any]:
-    """Fee-aware round trip; ATA rent is unknown until measured for the exact account."""
+    """Fee-aware round trip with a separate conservative ATA cash reserve."""
     from .pump_account_decoders import TransferFee, calculate_transfer_fee
     schedule, rates, provenance = fee_evidence
     if not schedule.token_transfer_fee_complete:
