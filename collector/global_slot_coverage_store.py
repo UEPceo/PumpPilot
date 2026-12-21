@@ -1213,7 +1213,7 @@ async def bootstrap_research_epoch(pool, runtime_id: str, anchor: dict) -> dict:
             )
             cursor = await conn.fetchrow(
                 """SELECT last_slot,last_transaction_index,last_event_index,
-                          snapshot_generation,active_epoch_id,epoch_status
+                          safe_prefix_slot,snapshot_generation,active_epoch_id,epoch_status
                    FROM collector_runtime_trade_event_cursors
                    WHERE runtime_id=$1 FOR UPDATE""",
                 runtime_id,
@@ -1247,7 +1247,10 @@ async def bootstrap_research_epoch(pool, runtime_id: str, anchor: dict) -> dict:
                    FROM collector_runtime_trade_event_journal WHERE runtime_id=$1""",
                 runtime_id,
             )
-            floor = max(int(cursor["last_slot"]), int(max_journal_slot or 0))
+            floor = max(
+                int(cursor["last_slot"]), int(cursor["safe_prefix_slot"]),
+                int(max_journal_slot or 0),
+            )
             if slot <= floor:
                 return {
                     "status": "anchor_not_newer_than_existing_history",
