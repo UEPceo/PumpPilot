@@ -45,6 +45,33 @@ pub struct LearnerRestoreOutcome {
     pub refreshed_after_snapshot: usize,
 }
 
+/// Timestamp diagnostics for the training data currently held by one learner.
+/// This describes the newest reconciled close represented in memory, not the
+/// time the snapshot was saved or the time the learner was restored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnerTrainingClock {
+    pub learner: &'static str,
+    pub status: &'static str,
+    pub sample_count: usize,
+    pub last_closed_at_ms: Option<u64>,
+    pub age_ms: Option<u64>,
+}
+
+fn learner_training_clock(
+    learner: &'static str, sample_count: usize, last_closed_at_ms: u64, now_ms: u64,
+) -> LearnerTrainingClock {
+    let (status, last_closed_at_ms, age_ms) = if sample_count == 0 {
+        ("empty", None, None)
+    } else if last_closed_at_ms == 0 {
+        ("timestamp_unavailable", None, None)
+    } else if last_closed_at_ms > now_ms {
+        ("future_timestamp", Some(last_closed_at_ms), None)
+    } else {
+        ("observed", Some(last_closed_at_ms), Some(now_ms - last_closed_at_ms))
+    };
+    LearnerTrainingClock { learner, status, sample_count, last_closed_at_ms, age_ms }
+}
+
 
 
 /// Build the paper-only portfolio allocation from reconciled out-of-sample evidence.
@@ -466,6 +493,26 @@ impl AdaptiveNetEdgeRuntime {
             self.discounted_thompson.as_ref().map(DiscountedThompson::unique_positions).unwrap_or(0),
             self.drift_monitors.len(),
         )
+    }
+
+    /// Expose learner training-data clocks without inventing snapshot-save or
+    /// restore timestamps. No freshness threshold is applied here: consumers
+    /// receive the exact age and must not interpret "observed" as "fresh".
+    pub fn learner_training_clock_diagnostics(&self, now_ms: u64) -> [LearnerTrainingClock; 2] {
+        [
+            learner_training_clock(
+                "net_edge",
+                self.learner.recorded_count(),
+                self.learner.last_closed_at_ms(),
+                now_ms,
+            ),
+            learner_training_clock(
+                "adaptive_indicator",
+                self.indicator_learner.recorded_count(),
+                self.indicator_learner.last_closed_at_ms(),
+                now_ms,
+            ),
+        ]
     }
 
     /// Gross edge for one setup bucket from this runtime's closed-trade
