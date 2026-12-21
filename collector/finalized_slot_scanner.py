@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -38,13 +39,15 @@ class FinalizedRpcProvider:
 
 
 def _provider_is_valid(provider: Any) -> bool:
-    if not isinstance(provider, FinalizedRpcProvider):
+    if (not isinstance(provider, FinalizedRpcProvider)
+            or not isinstance(provider.provider_id, str)
+            or provider.provider_id not in REVIEWED_BLOCK_PROVIDER_IDS
+            or not isinstance(provider.http_url, str)):
         return False
-    if provider.provider_id not in REVIEWED_BLOCK_PROVIDER_IDS:
+    try:
+        parsed = urlsplit(provider.http_url)
+    except ValueError:
         return False
-    if not isinstance(provider.http_url, str):
-        return False
-    parsed = urlsplit(provider.http_url)
     return (
         parsed.scheme == "https"
         and bool(parsed.hostname)
@@ -321,7 +324,12 @@ async def scan_finalized_range(
                == PROVIDER_OPERATOR_BY_ID[providers[1].provider_id]
             or urlsplit(providers[0].http_url).hostname == urlsplit(providers[1].http_url).hostname
             or not isinstance(program_ids, set) or not program_ids
-            or not 1.0 <= timeout_seconds <= 30.0
+            or any(not isinstance(program_id, str) or not program_id for program_id in program_ids)
+            or isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds) or not 1.0 <= timeout_seconds <= 30.0
+            or isinstance(max_response_bytes, bool)
+            or not isinstance(max_response_bytes, int)
             or not 1024 <= max_response_bytes <= 32 * 1024 * 1024):
         return {"status": "invalid_scan_range", "complete": False}
 
