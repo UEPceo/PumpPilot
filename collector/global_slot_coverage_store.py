@@ -141,15 +141,37 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            prior_range = await conn.fetchrow(
+                """SELECT scan_id,produced_slots,status
+                   FROM collector_global_finalized_slot_scans
+                   WHERE anchor_slot=$1 AND anchor_blockhash=$2
+                     AND start_slot=$3 AND end_slot=$4
+                   FOR UPDATE""",
+                scan["anchor_slot"], scan["anchor_blockhash"],
+                scan["start_slot"], scan["end_slot"],
+            )
+            range_revision = (
+                prior_range is not None
+                and (list(prior_range["produced_slots"]) != list(scan["produced_slots"])
+                     or prior_range["status"] == "conflicted")
+            )
+            if range_revision:
+                conflict_slots.extend(scan["produced_slots"])
+                await conn.execute(
+                    """UPDATE collector_global_finalized_slot_scans
+                       SET status='conflicted',updated_at=now() WHERE scan_id=$1""",
+                    prior_range["scan_id"],
+                )
             await conn.execute(
                 """INSERT INTO collector_global_finalized_slot_scans
                    (scan_id,range_digest,anchor_slot,anchor_blockhash,start_slot,end_slot,
                     produced_slots,block_provider_ids,provider_slot_lists,skipped_ranges,status)
-                   VALUES($1,$2,$3,$4,$5,$6,$7::bigint[],$8::text[],$9::jsonb,$10::jsonb,'enumerated')
+                   VALUES($1,$2,$3,$4,$5,$6,$7::bigint[],$8::text[],$9::jsonb,$10::jsonb,$11)
                    ON CONFLICT(range_digest) DO NOTHING""",
                 scan_id, range_digest, scan["anchor_slot"], scan["anchor_blockhash"],
                 scan["start_slot"], scan["end_slot"], scan["produced_slots"], providers,
                 _canonical(scan["provider_slot_lists"]), _canonical(skips),
+                "conflicted" if range_revision else "enumerated",
             )
             stored_scan_id = await conn.fetchval(
                 "SELECT scan_id FROM collector_global_finalized_slot_scans WHERE range_digest=$1",
