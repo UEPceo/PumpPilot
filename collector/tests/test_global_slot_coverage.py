@@ -82,7 +82,7 @@ class GlobalFinalizedSlotWitnessTests(unittest.TestCase):
         items[1]["provider_id"] = items[0]["provider_id"]
         self.assertEqual(
             reconcile_finalized_provider_witnesses(items)["status"],
-            "non_independent_provider_witnesses")
+            "invalid_provider_identity")
 
     def test_forged_operator_identity_fails_closed(self):
         items = witnesses()
