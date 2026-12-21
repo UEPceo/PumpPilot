@@ -71,6 +71,8 @@ class LatencyDiagnosticsApiTests(unittest.IsolatedAsyncioTestCase):
             response = await api.internal_paper_latency_diagnostics(request)
         body = json.loads(response.text)
         self.assertEqual(body["trace_count"], 1)
+        self.assertEqual(body["eligible_trace_count"], 1)
+        self.assertEqual(body["excluded_trace_count"], 0)
         self.assertEqual(body["stages"]["rust_decode"]["p50"], 250)
         self.assertEqual(body["stages"]["event_receive_to_decision"]["p50"], 900)
         self.assertEqual(body["stages"]["refresh_event_receive_to_decision"]["p50"], 1200)
@@ -107,6 +109,8 @@ class LatencyDiagnosticsApiTests(unittest.IsolatedAsyncioTestCase):
             response = await api.internal_paper_latency_diagnostics(request)
         body = json.loads(response.text)
         self.assertEqual(body["trace_count"], 0)
+        self.assertEqual(body["eligible_trace_count"], 0)
+        self.assertEqual(body["excluded_trace_count"], 0)
         self.assertIsNone(body["stages"]["rust_decode"]["p50"])
 
 
