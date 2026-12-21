@@ -116,3 +116,27 @@ in `collector/tests/test_api_integration.py`.
   reconciled closed trades. It invents no edge, fill, outcome or
   calibration, and it never touches LIVE state, the kill switch,
   arming or calibration mode.
+
+
+## Runtime learner training-clock diagnostics
+
+The candidate diagnostic reports `training_data` for `net_edge` and
+`adaptive_indicator`. Each entry contains the in-memory sample count,
+the newest reconciled close timestamp (`last_closed_at_ms`), and its
+age relative to the runtime wall clock (`age_ms`).
+
+The status is deliberately descriptive, not an authorization or freshness
+gate:
+
+- `empty`: no training samples are represented.
+- `observed`: samples and a non-future close timestamp are available.
+- `timestamp_unavailable`: samples exist but no close timestamp is available.
+- `future_timestamp`: the latest close timestamp is ahead of the runtime clock;
+  age is null rather than negative.
+
+No freshness threshold is applied. `observed` does not mean fresh or validated.
+This timestamp describes the newest training outcome, **not** snapshot
+persistence time, restore time, collector observation time, or runtime
+refresh time. Those clocks remain separate and are not inferred from one
+another. Learner diagnostics remain read-only and do not alter assessment,
+sizing, entry decisions, or PAPER/LIVE authorization.
