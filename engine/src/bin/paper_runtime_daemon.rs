@@ -2869,6 +2869,14 @@ fn process_candidate_preselection(
                         "{{\"pass\":{},\"fail\":{},\"unknown\":{},\"total\":{}}}",
                         gate_pass_count, gate_fail_count, gate_unknown_count, gate_diagnostics.len()
                     );
+                    let learner_training_clock_json = runtime.learner_training_clock_diagnostics(now_ms()).iter()
+                        .map(|clock| format!(
+                            "{{\"learner\":\"{}\",\"status\":\"{}\",\"sample_count\":{},\"last_closed_at_ms\":{},\"age_ms\":{}}}",
+                            clock.learner, clock.status, clock.sample_count,
+                            clock.last_closed_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+                            clock.age_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into())
+                        ))
+                        .collect::<Vec<_>>().join(",");
                     let runtime_gate_diagnostics_json = match runtime_gate_diagnostics.as_ref() {
                         Some(gates) => {
                             let pass = gates.iter().filter(|gate| gate.state == GateState::Pass).count();
@@ -2886,11 +2894,14 @@ fn process_candidate_preselection(
                                 )
                             }).collect::<Vec<_>>().join(",");
                             format!(
-                                "{{\"status\":\"evaluated\",\"counts\":{{\"pass\":{},\"fail\":{},\"unknown\":{},\"not_evaluated\":0,\"total\":{}}},\"gates\":[{}]}}",
-                                pass, fail, unknown, gates.len(), entries
+                                "{{\"status\":\"evaluated\",\"counts\":{{\"pass\":{},\"fail\":{},\"unknown\":{},\"not_evaluated\":0,\"total\":{}}},\"gates\":[{}],\"training_data\":[{}]}}",
+                                pass, fail, unknown, gates.len(), entries, learner_training_clock_json
                             )
                         }
-                        None => "{\"status\":\"not_evaluated_upstream_block\",\"counts\":{\"pass\":0,\"fail\":0,\"unknown\":0,\"not_evaluated\":2,\"total\":2},\"gates\":[{\"gate\":\"net_edge_learner\",\"state\":\"NOT_EVALUATED\"},{\"gate\":\"adaptive_indicator_learner\",\"state\":\"NOT_EVALUATED\"}]}".to_string(),
+                        None => format!(
+                            "{{\"status\":\"not_evaluated_upstream_block\",\"counts\":{{\"pass\":0,\"fail\":0,\"unknown\":0,\"not_evaluated\":2,\"total\":2}},\"gates\":[{{\"gate\":\"net_edge_learner\",\"state\":\"NOT_EVALUATED\"}},{{\"gate\":\"adaptive_indicator_learner\",\"state\":\"NOT_EVALUATED\"}}],\"training_data\":[{}]}}",
+                            learner_training_clock_json
+                        ),
                     };
                     (
                         format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"evidence_generated_at_ms\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, build.evidence_generated_at_ms, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
