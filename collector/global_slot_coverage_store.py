@@ -797,7 +797,9 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             range_hosts = list(scan["block_endpoint_hosts"] or [])
             if (expected_block_providers is None
                     or list(scan["block_operator_ids"] or []) != expected_block_operators
-                    or len(range_hosts) != 2 or range_hosts != sorted(set(range_hosts))
+                    or len(range_hosts) != 2
+                    or any(not isinstance(host, str) or not host for host in range_hosts)
+                    or range_hosts != sorted(set(range_hosts))
                     or not isinstance(range_finalized, dict)
                     or set(range_finalized) != set(expected_block_providers)
                     or any(not isinstance(value, int) or isinstance(value, bool) or value < end_slot
