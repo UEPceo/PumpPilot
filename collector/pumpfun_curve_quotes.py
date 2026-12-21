@@ -936,6 +936,7 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
     bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
     priority_task = None
     epoch_task = None
+    rent_task = None
     try:
         if hot and await _known_pumpswap_venue(pool, mint):
             # Known-venue fast path: no curve batch, no curve-scoped
@@ -1011,7 +1012,21 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                 )
                 fee_evidence = None
                 fee_error = None
+                rent_evidence = None
+                rent_error = None
                 try:
+                    mint_a, mint_b = account_pairs[fee_addresses["mint"]]
+                    if mint_a.owner != mint_b.owner or mint_a.data != mint_b.data:
+                        raise RuntimeError("pump_ata_rent_mint_provider_conflict")
+                    from .pump_ata_rent import fetch_dual_rpc_ata_rent_reserve
+                    rent_task = asyncio.create_task(
+                        fetch_dual_rpc_ata_rent_reserve(
+                            session, mint_owner=mint_a.owner, mint_data=mint_a.data,
+                            rpc_a=rpc_a, rpc_b=rpc_b,
+                            bearer_a=bearer_a, bearer_b=bearer_b,
+                            priority=rpc_priority,
+                        )
+                    )
                     fee_evidence = await build_fee_schedule_from_pairs(
                         session, curve_state=state, addresses=fee_addresses,
                         account_pairs=account_pairs, rpc_a=rpc_a, rpc_b=rpc_b,
@@ -1028,6 +1043,9 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                 priority_fee = None
                 priority_error = None
                 if fee_evidence is None:
+                    if rent_task is not None:
+                        rent_task.cancel()
+                        rent_task = None
                     priority_error = (
                         "priority_fee_skipped_fee_evidence_unavailable"
                     )
@@ -1065,10 +1083,25 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                 if "priority_wait_started" in locals():
                     stage_ms.setdefault("priority_wait", int(
                         (time.monotonic() - priority_wait_started) * 1000))
+                if rent_task is not None:
+                    try:
+                        rent_evidence = await rent_task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as rent_exc:
+                        rent_error = _safe_fee_error_code(rent_exc)
+                        LOG.warning(
+                            "pump_ata_rent_reserve_unavailable mint=%s reason=%s",
+                            mint[:10], rent_error,
+                        )
+                    finally:
+                        rent_task = None
                 persist_started = time.monotonic()
                 await persist_quote(
                     pool, state, QUOTE_SIZE_SOL, fee_evidence,
                     fee_evidence_error=fee_error,
+                    ata_rent_evidence=rent_evidence,
+                    ata_rent_error=rent_error,
                     priority_fee_lamports=(
                         priority_fee["priority_fee_lamports"] if priority_fee else None
                     ),
@@ -1083,12 +1116,16 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
             priority_task.cancel()
         if epoch_task is not None:
             epoch_task.cancel()
+        if rent_task is not None:
+            rent_task.cancel()
         raise
     except Exception as exc:
         if priority_task is not None:
             priority_task.cancel()
         if epoch_task is not None:
             epoch_task.cancel()
+        if rent_task is not None:
+            rent_task.cancel()
         outcome = _safe_fee_error_code(exc)
         LOG.warning(
             "pump_curve_quote_unavailable mint=%s reason=%s",
