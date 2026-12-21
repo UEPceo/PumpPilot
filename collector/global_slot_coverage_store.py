@@ -330,13 +330,13 @@ async def persist_unresolved_range(
                     invalid_from_slot,
                 )
                 await conn.execute(
-                    """UPDATE collector_runtime_trade_event_epochs
+                    """UPDATE collector_runtime_trade_event_epochs e
                        SET status='invalidated',consumer_authorized=FALSE,
                            invalidated_at=now(),invalidation_reason='global_finalized_range_conflict'
-                       WHERE runtime_id IN (
-                         SELECT runtime_id FROM collector_runtime_trade_event_cursors
-                         WHERE epoch_status='invalidated'
-                       ) AND status='active_research'"""
+                       FROM collector_runtime_trade_event_cursors c
+                       WHERE e.epoch_id=c.active_epoch_id AND c.epoch_status='invalidated'
+                         AND c.safe_prefix_slot >= $1 AND e.status='active_research'""",
+                    invalid_from_slot,
                 )
                 try:
                     invalidated_runtime_count = int(result.rsplit(" ", 1)[-1])
@@ -553,14 +553,13 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                     min(conflict_slots),
                 )
                 await conn.execute(
-                    """UPDATE collector_runtime_trade_event_epochs
+                    """UPDATE collector_runtime_trade_event_epochs e
                        SET status='invalidated',consumer_authorized=FALSE,
                            invalidated_at=now(),invalidation_reason='global_finalized_slot_evidence_conflict'
-                       WHERE status='active_research'
-                         AND runtime_id IN (
-                           SELECT runtime_id FROM collector_runtime_trade_event_cursors
-                           WHERE epoch_status='invalidated'
-                         )"""
+                       FROM collector_runtime_trade_event_cursors c
+                       WHERE e.epoch_id=c.active_epoch_id AND c.epoch_status='invalidated'
+                         AND c.safe_prefix_slot >= $1 AND e.status='active_research'""",
+                    min(conflict_slots),
                 )
     return {
         "status": "evidence_conflict" if conflict_slots else "persisted",
@@ -725,13 +724,13 @@ async def persist_terminal_decode_outcomes(
                     slot,
                 )
                 await conn.execute(
-                    """UPDATE collector_runtime_trade_event_epochs
+                    """UPDATE collector_runtime_trade_event_epochs e
                        SET status='invalidated',consumer_authorized=FALSE,
                            invalidated_at=now(),invalidation_reason='late_hydration_or_decode_revision'
-                       WHERE runtime_id IN (
-                         SELECT runtime_id FROM collector_runtime_trade_event_cursors
-                         WHERE epoch_status='invalidated'
-                       ) AND status='active_research'"""
+                       FROM collector_runtime_trade_event_cursors c
+                       WHERE e.epoch_id=c.active_epoch_id AND c.epoch_status='invalidated'
+                         AND c.safe_prefix_slot >= $1 AND e.status='active_research'""",
+                    slot,
                 )
             next_status = (
                 "terminal_decode_gap" if revised_terminal_proof
