@@ -75,7 +75,7 @@ class YellowstoneStreamWindow:
         queue_accepted_raw_rows: int,
         receive_to_queue_ms: float = 0.0,
         persist_ms: float = 0.0,
-        queue_dispatch_ms: float = 0.0,
+        queue_dispatch_ms: float | None = 0.0,
         slot_offset: int | None = None,
     ) -> None:
         values = (protobuf_bytes, persisted_raw_rows, prefiltered_raw_rows, queue_accepted_raw_rows)
@@ -85,8 +85,9 @@ class YellowstoneStreamWindow:
                 or not isinstance(slot_offset, int) or slot_offset < 0)):
             raise ValueError("yellowstone_metrics_slot_offset_invalid")
         latencies = (receive_to_queue_ms, persist_ms, queue_dispatch_ms)
-        if any(isinstance(value, bool) or not isinstance(value, (int, float))
-               or not math.isfinite(value) or value < 0 for value in latencies):
+        if any(value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0) for value in latencies):
             raise ValueError("yellowstone_metrics_latency_invalid")
         self.transactions_received += 1
         self.transactions_complete += int(complete)
@@ -98,6 +99,8 @@ class YellowstoneStreamWindow:
         for samples, value in zip(
             (self.receive_to_queue_ms, self.persist_ms, self.queue_dispatch_ms), latencies,
         ):
+            if value is None:
+                continue
             samples.append(float(value))
             if len(samples) > self.max_latency_samples:
                 del samples[:len(samples) - self.max_latency_samples]
