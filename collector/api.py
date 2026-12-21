@@ -5738,6 +5738,9 @@ async def _internal_strategy_input_evidence_uncached(
         "strategy_input_trace trace_id=%s mint=%s total_ms=%s event_trace_count=%s",
         trace_id, mint[:8], evidence_total_ms, len(event_trace),
     )
+    event_trace_digest = hashlib.sha256(json.dumps(
+        event_trace, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
     if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
         LOG.warning(
             "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s pending=%s",
@@ -5850,6 +5853,9 @@ async def _internal_strategy_input_evidence_uncached(
         "server_duration_ms": evidence_total_ms,
         "server_timings_ms": timings,
         "event_trace_status": "available" if event_trace else "unknown",
+        "event_trace_window_seconds": 300,
+        "event_trace_limit": 12,
+        "event_trace_digest": event_trace_digest,
         "event_trace": event_trace,
         "generated_at_ms": generated_at_ms,
         "evidence_digest": evidence_digest,
