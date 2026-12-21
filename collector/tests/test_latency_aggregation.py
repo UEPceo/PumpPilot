@@ -57,3 +57,16 @@ def test_trace_input_is_bounded_and_invalid_window_is_not_fabricated():
     assert report["trace_count"] == 1
     assert report["truncated"] is True
     assert report["window"] == {"start_ms": None, "end_ms": None}
+
+
+def test_event_samples_are_capped_per_stage():
+    report = aggregate_latency_traces([{
+        "trace_id": "bounded",
+        "event_receive_to_decision": [
+            {"receive_to_decision_us": index, "clock_alignment_status": "same_boot_and_time_namespace"}
+            for index in range(10_001)
+        ],
+    }], generated_at_ms=1000)
+    stage = report["stages"]["event_receive_to_decision"]
+    assert stage["sample_count"] == 10_000
+    assert report["exclusions"]["event_receive_to_decision_sample_cap_reached"] == 1
