@@ -749,7 +749,9 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             cursor = await conn.fetchrow(
                 """SELECT last_slot,last_transaction_index,last_event_index,
                           checkpoint_version,snapshot_generation,mirror_state_count,
-                          safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated
+                          safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
+                          active_epoch_id,epoch_anchor_slot,epoch_mint_scope_policy,
+                          epoch_consumer_authorized,epoch_status
                    FROM collector_runtime_trade_event_cursors
                    WHERE runtime_id=$1 FOR UPDATE""",
                 runtime_id,
@@ -768,13 +770,18 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 return {"status": "scan_missing_or_invalidated", "promoted": False}
             if (int(cursor["checkpoint_version"]) != 1
                     or not cursor["safe_prefix_valid"] or cursor["checkpoint_invalidated"]
-                    or int(cursor["safe_prefix_slot"]) != int(scan["anchor_slot"])):
-                return {"status": "anchor_checkpoint_not_trusted", "promoted": False}
+                    or int(cursor["safe_prefix_slot"]) != int(scan["anchor_slot"])
+                    or cursor["active_epoch_id"] is None
+                    or cursor["epoch_status"] != "active_research"
+                    or cursor["epoch_mint_scope_policy"] != "post_anchor_verified_launches"
+                    or bool(cursor["epoch_consumer_authorized"])
+                    or int(cursor["epoch_anchor_slot"]) != int(scan["anchor_slot"])):
+                return {"status": "anchor_checkpoint_or_research_epoch_not_trusted", "promoted": False}
             anchor_evidence = await conn.fetchrow(
                 """SELECT blockhash,block_provider_ids,block_operator_ids,
                           block_endpoint_hosts,provider_finalized_slots
                    FROM collector_global_finalized_slot_evidence
-                   WHERE slot=$1 AND status='complete'
+                   WHERE slot=$1 AND status IN ('complete','trusted_anchor')
                    ORDER BY updated_at DESC LIMIT 1""",
                 int(scan["anchor_slot"]),
             )
@@ -799,8 +806,7 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                            for value in anchor_finalized.values())):
                 return {"status": "anchor_block_provenance_invalid", "promoted": False}
             start_slot, end_slot = int(scan["start_slot"]), int(scan["end_slot"])
-            if (start_slot != int(scan["anchor_slot"]) + 1
-                    or int(cursor["last_slot"]) > int(scan["anchor_slot"])):
+            if start_slot != int(scan["anchor_slot"]) + 1:
                 return {"status": "journal_cursor_outside_anchor", "promoted": False}
             produced = list(scan["produced_slots"])
             if (not produced or produced[-1] != end_slot
@@ -991,14 +997,15 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
             latest_journal_key = await conn.fetchrow(
                 """SELECT slot,transaction_index,event_index
                    FROM collector_runtime_trade_event_journal
-                   WHERE runtime_id=$1
+                   WHERE runtime_id=$1 AND slot>$2
                    ORDER BY slot DESC,transaction_index DESC,event_index DESC LIMIT 1""",
-                runtime_id,
+                runtime_id, int(scan["anchor_slot"]),
             )
             observed_journal_key = (
                 (int(latest_journal_key["slot"]), int(latest_journal_key["transaction_index"]),
                  int(latest_journal_key["event_index"]))
-                if latest_journal_key is not None else (0, 0, 0)
+                if latest_journal_key is not None
+                else (int(scan["anchor_slot"]), 0, 0)
             )
             if observed_journal_key != cursor_key:
                 return {"status": "journal_cursor_row_mismatch", "promoted": False}
