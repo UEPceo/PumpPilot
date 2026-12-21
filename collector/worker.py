@@ -2013,7 +2013,7 @@ async def mark_decode_attempt_started(
     queue_wait_us: int | None = None,
     decode_semaphore_wait_us: int | None = None,
     yellowstone_trace: bool = False,
- ) -> tuple[int, bool] | None:
+) -> tuple[int, bool] | None:
     """Count an attempt and identify whether its raw row originated in Yellowstone."""
     async with pool.acquire() as conn:
         value = await conn.fetchrow(
