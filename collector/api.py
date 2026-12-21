@@ -46,8 +46,8 @@ from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
 from .strategy_evidence import (
-    apply_strategy_evidence, build_evidence_input, compute_strategy_evidence,
-    execution_quorum_and_costs, fetch_strategy_evidence_rows,
+    apply_strategy_evidence, build_evidence_input, build_launch_slot_coverage,
+    compute_strategy_evidence, execution_quorum_and_costs, fetch_strategy_evidence_rows,
     missing_rust_completeness_fields,
 )
 from .execution_venue import (
@@ -5804,6 +5804,11 @@ async def _internal_strategy_input_evidence_uncached(
     # sell-depth ladder: the previous log sat before the ladder, so the
     # section that actually hung envelopes never appeared in it.
     evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
+    launch_slot_coverage = build_launch_slot_coverage(
+        int(launch["created_slot"])
+        if launch and launch["created_slot"] is not None else None,
+        evidence_rows.get("slot_rows") or [],
+    )
     event_trace = [{
         "signature": row["signature"],
         "slot": int(row["slot"]),
@@ -5964,6 +5969,7 @@ async def _internal_strategy_input_evidence_uncached(
         "event_trace_limit": 12,
         "event_trace_digest": event_trace_digest,
         "event_trace": event_trace,
+        "launch_slot_coverage": launch_slot_coverage,
         "generated_at_ms": generated_at_ms,
         "evidence_digest": evidence_digest,
         "component_statuses": component_statuses,

@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock
 from collector.strategy_evidence import (
     apply_strategy_evidence,
     build_evidence_input,
+    build_launch_slot_coverage,
     compute_strategy_evidence,
     execution_provider_quorum,
     execution_quorum_and_costs,
@@ -1179,3 +1180,34 @@ def test_unique_buyers_none_is_explicit_not_zero_or_stale(empty_components):
     assert launch["checkpoint"]["unique_buyers"] is None
     assert "launch_behaviour.checkpoint.unique_buyers" in (
         missing_rust_completeness_fields(empty_components))
+
+
+def test_launch_slot_coverage_preserves_missing_and_mint_scope_gaps() -> None:
+    coverage = build_launch_slot_coverage(100, [
+        {"slot": 100, "complete": True, "observed_by": ["a", "b"],
+         "gap_reason": None, "coverage_scope": "global"},
+        {"slot": 100, "complete": False, "observed_by": ["a"],
+         "gap_reason": "provider_block_disagreement", "coverage_scope": "mint"},
+        {"slot": 101, "complete": True, "observed_by": ["a", "b"],
+         "gap_reason": None, "coverage_scope": "global"},
+    ])
+    assert coverage["status"] == "incomplete"
+    assert coverage["complete_count"] == 1
+    assert coverage["incomplete_count"] == 1
+    assert coverage["missing_count"] == 1
+    assert coverage["slots"][0]["coverage_scope"] == "mint"
+    assert coverage["slots"][0]["gap_reason"] == "provider_block_disagreement"
+    assert coverage["slots"][1]["status"] == "complete"
+    assert coverage["slots"][2]["status"] == "missing_row"
+    assert coverage["slots"][2]["gap_reason"] == "no_coverage_row"
+
+
+def test_launch_slot_coverage_without_created_slot_is_unavailable() -> None:
+    coverage = build_launch_slot_coverage(None, [
+        {"slot": 100, "complete": True, "observed_by": ["a", "b"],
+         "coverage_scope": "global"},
+    ])
+    assert coverage["status"] == "unavailable_no_created_slot"
+    assert coverage["created_slot"] is None
+    assert coverage["slots"] == []
+    assert coverage["missing_count"] is None

@@ -2147,6 +2147,8 @@ fn process_candidate_preselection(
         let mut collector_event_trace_status = "unknown".to_string();
         let mut collector_event_trace_digest = "none".to_string();
         let mut collector_event_trace_json = "[]".to_string();
+        let mut collector_launch_slot_coverage_json =
+            "{\"status\":\"unavailable_missing_envelope_field\"}".to_string();
         let candidate_compute_started = Instant::now();
         let evaluation = (|| -> Result<(String, String, String, String, String), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
@@ -2186,6 +2188,10 @@ fn process_candidate_preselection(
             collector_event_trace_json = json_raw_value(&source_envelope, "event_trace")
                 .filter(|value| value.starts_with('[') && value.ends_with(']'))
                 .unwrap_or("[]").to_string();
+            collector_launch_slot_coverage_json = json_raw_value(
+                &source_envelope, "launch_slot_coverage")
+                .filter(|value| value.starts_with('{') && value.ends_with('}'))
+                .unwrap_or("{\"status\":\"unavailable_missing_envelope_field\"}").to_string();
             collector_server_timings = json_raw_value(&source_envelope, "server_timings_ms")
                 .filter(|value| value.starts_with('{') && value.ends_with('}'))
                 .unwrap_or("{}")
@@ -3036,12 +3042,13 @@ fn process_candidate_preselection(
         let candidate_compute_us = candidate_compute_started.elapsed()
             .as_micros().min(u64::MAX as u128) as u64;
         let latency_trace_json = format!(
-            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_verified_shared_clock_only\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_event_trace\":{},\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"collector_timestamp_clock_domains\":{},\"collector_host_boot_id\":{},\"collector_time_namespace_id\":{},\"collector_request_received_monotonic_ns\":{},\"rust_host_boot_id\":{},\"rust_time_namespace_id\":{},\"rust_decision_monotonic_ns\":{},\"monotonic_clock_alignment\":\"{}\",\"collector_request_to_decision_us\":{},\"event_receive_to_decision\":{},\"refresh_event_receive_to_decision\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"refresh_event_trace_digest\":\"{}\",\"refresh_event_trace\":{},\"refresh_server_duration_ms\":{},\"refresh_server_timings_ms\":{},\"candidate_compute_us\":{}}}",
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_verified_shared_clock_only\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_event_trace\":{},\"launch_slot_coverage\":{},\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"collector_timestamp_clock_domains\":{},\"collector_host_boot_id\":{},\"collector_time_namespace_id\":{},\"collector_request_received_monotonic_ns\":{},\"rust_host_boot_id\":{},\"rust_time_namespace_id\":{},\"rust_decision_monotonic_ns\":{},\"monotonic_clock_alignment\":\"{}\",\"collector_request_to_decision_us\":{},\"event_receive_to_decision\":{},\"refresh_event_receive_to_decision\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"refresh_event_trace_digest\":\"{}\",\"refresh_event_trace\":{},\"refresh_server_duration_ms\":{},\"refresh_server_timings_ms\":{},\"candidate_compute_us\":{}}}",
             trace_id,
             collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_event_trace_status, collector_event_trace_digest,
             collector_event_trace_json,
+            collector_launch_slot_coverage_json,
             collector_server_duration_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_server_timings, collector_timestamp_clock_domains_json,
             collector_host_boot_id.as_deref().map(|v| format!("\"{}\"", v)).unwrap_or_else(|| "null".into()),
@@ -6718,6 +6725,15 @@ mod candidate_queue_json_tests {
             trace, Some("boot-a"), Some("time:[42]"), Some(1_005_123_000));
         assert!(result.contains("\"receive_to_decision_us\":null"));
         assert!(result.contains("\"clock_alignment_status\":\"receive_anchor_missing\""));
+    }
+
+    #[test]
+    fn launch_slot_coverage_object_is_preserved_as_structured_json() {
+        let envelope = r#"{"launch_slot_coverage":{"status":"incomplete","complete_count":2,"incomplete_count":1,"missing_count":0,"slots":[{"offset":2,"slot":102,"status":"incomplete","gap_reason":"provider_block_disagreement"}]}}"#;
+        let coverage = super::json_raw_value(envelope, "launch_slot_coverage").unwrap();
+        assert!(coverage.starts_with('{') && coverage.ends_with('}'));
+        assert!(coverage.contains("\"provider_block_disagreement\""));
+        assert!(coverage.contains("\"slot\":102"));
     }
 
     #[test]
