@@ -18,6 +18,36 @@ The collector polls recent Pump launches, derives the bonding-curve PDA, and sto
 
 The quote is a constant-product reserve estimate with integer rounding. It is not a signed transaction, transaction simulation or executable fill. Fee-tier decoding is intentionally not approximated: dynamic protocol/creator fees, Token-2022 transfer fees, account initialization/rent, priority fees and tips are not included. Thus the schema hard-codes `fee_schedule_complete=false` and `execution_ready=false`.
 
+
+## ATA rent reserve evidence
+
+The fee-aware Pump curve quote now derives a conservative ATA rent reserve
+instead of assigning a fixed 165-byte rent constant.
+
+- The mint owner and bytes come from the same dual-RPC, byte-identical mint
+  account batch used by the quote.
+- Legacy SPL mints use the fixed 165-byte token-account layout.
+- Token-2022 mints include the ATA program's automatic ImmutableOwner
+  extension and the account extensions required by the supported mint
+  extension set (currently TransferFeeConfig, NonTransferable and
+  TransferHook). Unsupported or malformed extensions fail closed.
+- Both independent RPC providers must return the same positive value for
+  `getMinimumBalanceForRentExemption(account_data_len)`.
+- The quote producer has no trader wallet, so it cannot prove whether that
+  wallet's ATA already exists. The value is therefore an upper-bound reserve
+  assuming a missing ATA, not an observed deposit. Actual deposit and
+  recoverable rent remain null until a wallet-scoped transaction/ledger
+  observation proves them.
+- The same ATA is reused by the sell leg, so the incremental sell-leg reserve
+  is zero. The buy reserve is not deducted from economic PnL; it is included
+  only in the total cash requirement.
+
+Provider disagreement, RPC failure, or an unsupported Token-2022 extension
+leaves rent reserve unknown and `cash_requirements_complete=false`.
+This does not change `execution_ready=false`, PAPER fill behavior, or LIVE
+authorization. Exact payer ATA existence, transaction construction, simulation
+and post-execution lamport deltas remain separate requirements.
+
 ## Connection to the brain and executor
 
 The authenticated internal market-context endpoint exposes the latest curve quote. The candidate queue includes the same quote evidence. The Rust paper supervisor consumes the queue and persists the nested quote with its WATCH observation, preserving it for later StrategyInput construction and audit.
