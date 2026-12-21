@@ -375,6 +375,9 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
             "signature_digest": block["signature_digest"],
             "pump_transactions": block["pump_transactions"],
             "block_provider_ids": providers,
+            "block_operator_ids": block["operator_ids"],
+            "block_endpoint_hosts": block["endpoint_hosts"],
+            "provider_finalized_slots": block["provider_finalized_slots"],
         }
         evidence_items.append({**stable, "evidence_digest": _digest(stable)})
     range_identity = {
@@ -384,6 +387,9 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
         "end_slot": scan["end_slot"],
         "produced_slots": scan["produced_slots"],
         "provider_ids": providers,
+        "operator_ids": scan["block_operator_ids"],
+        "endpoint_hosts": scan["block_endpoint_hosts"],
+        "provider_finalized_slots": scan["provider_finalized_slots"],
         "evidence_digests": [item["evidence_digest"] for item in evidence_items],
         "skipped_ranges": skips,
     }
