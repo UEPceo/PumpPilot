@@ -98,7 +98,7 @@ class FinalizedSlotScannerTests(unittest.IsolatedAsyncioTestCase):
             with patch("collector.finalized_slot_scanner.scan_finalized_slot",
                        new=AsyncMock(side_effect=lambda slot, *_args, **_kwargs: blocks[slot])):
                 result = await scan_finalized_range(
-                    101, 110, 100, "hash-100", self.providers(), {PROGRAM},
+                    101, 104, 100, "hash-100", self.providers(), {PROGRAM},
                 )
         self.assertEqual(result["status"], "range_enumerated")
         self.assertFalse(result["complete"])
@@ -120,7 +120,7 @@ class FinalizedSlotScannerTests(unittest.IsolatedAsyncioTestCase):
             with patch("collector.finalized_slot_scanner.scan_finalized_slot",
                        new=AsyncMock()) as scan:
                 result = await scan_finalized_range(
-                    101, 110, 100, "hash-100", self.providers(), {PROGRAM},
+                    101, 102, 100, "hash-100", self.providers(), {PROGRAM},
                 )
         self.assertEqual(result["status"], "provider_slot_list_disagreement")
         scan.assert_not_awaited()
