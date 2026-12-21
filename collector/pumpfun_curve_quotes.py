@@ -1,9 +1,11 @@
 """Read-only, dual-RPC Pump bonding-curve and graduation quote observer.
 
 Net quote payloads include the observed Pump fee schedule, Token-2022 transfer
-fees, explicitly observed network costs and account-scoped dual-RPC priority-fee
-estimates. ATA/rent cash requirements remain unknown; no transaction is built
-or simulated, so these observations are never executable orders or fills.
+fees, explicitly observed network costs, account-scoped dual-RPC priority-fee
+estimates and a dual-RPC ATA rent reserve derived from the mint's Token-2022
+extensions. The quote is wallet-agnostic, so ATA existence and actual deposits
+remain unknown; the reserve assumes a missing ATA. No transaction is built or
+simulated, so these observations are never executable orders or fills.
 """
 from __future__ import annotations
 
@@ -319,6 +321,10 @@ def quote_curve_net_round_trip(
     cash_requirements_complete = execution_costs_complete and rent_reserve_complete
     rent_reserve_total = sum(rent_values) if rent_reserve_complete else None
     chain_fee_total = sum(chain_fee_values) if execution_costs_complete else None
+    cash_required_total = (
+        quote_lamports + chain_fee_total + rent_reserve_total
+        if cash_requirements_complete else None
+    )
     all_in_pnl = pnl - chain_fee_total if chain_fee_total is not None else None
     return {
         "venue": "pump_bonding_curve",
@@ -344,6 +350,7 @@ def quote_curve_net_round_trip(
             "buy_ata_rent_reserve_lamports": buy_ata_rent_reserve_lamports,
             "sell_ata_rent_reserve_lamports": sell_ata_rent_reserve_lamports,
             "rent_reserve_total_lamports": rent_reserve_total,
+            "cash_required_total_lamports": cash_required_total,
             "rent_recoverable_if_closed_lamports": None,
             "rent_recovered_actual_lamports": None,
             "rent_actual_deposit_known": False,
