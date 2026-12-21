@@ -684,6 +684,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bootstrapped["bootstrapped"])
         create_signature = "b" * 64
         trade_signature = "c" * 64
+        late_mint = "4" * 43
         event = {
             "signature": trade_signature, "event_index": 0, "slot": trade_slot,
             "transaction_index": 1, "mint": late_mint, "user_wallet": WALLET,
@@ -696,7 +697,6 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "event_timestamp": 1765000000, "provider_count": 2,
         }
         stale_mint = "33333333333333333333333333333333"
-        late_mint = "4" * 43
         async with self.pool.acquire() as conn:
             async with conn.transaction():
                 # This event predates the launch/finalized proof and therefore
