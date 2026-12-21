@@ -142,6 +142,11 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
 
     async with pool.acquire() as conn:
         async with conn.transaction():
+            await conn.fetchval(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                f"global-range:{scan['anchor_slot']}:{scan['anchor_blockhash']}:"
+                f"{scan['start_slot']}:{scan['end_slot']}",
+            )
             prior_range = await conn.fetchrow(
                 """SELECT scan_id,produced_slots,status
                    FROM collector_global_finalized_slot_scans
@@ -179,6 +184,10 @@ async def persist_finalized_range(pool, scan: dict) -> dict:
                 range_digest,
             )
             for item in evidence_items:
+                await conn.fetchval(
+                    "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                    f"global-slot:{item['slot']}",
+                )
                 existing = await conn.fetchrow(
                     """SELECT evidence_digest FROM collector_global_finalized_slot_evidence
                        WHERE slot=$1 AND blockhash=$2 FOR UPDATE""",
