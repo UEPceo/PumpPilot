@@ -6586,6 +6586,7 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
     except (TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         raise web.HTTPBadRequest(text="invalid_trade_event_mirror_state_cursor")
     pool = request.app[POOL_KEY]
+    snapshot_generation = None
     async with pool.acquire() as conn:
         async with conn.transaction(isolation="repeatable_read"):
             cursor = await conn.fetchrow(
@@ -6655,11 +6656,24 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
                     runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
                     providers[0], providers[1], after_mint, limit,
                 )
-                state_count = await conn.fetchval(
-                    eligible_latest + "SELECT COUNT(*) FROM eligible_latest",
+                snapshot_meta = await conn.fetchrow(
+                    eligible_latest + """
+                    SELECT COUNT(*) AS state_count,
+                           ('x'||substr(md5(COALESCE(
+                               string_agg(mint||':'||event_payload::text,E'\\n' ORDER BY mint), ''
+                           )),1,15))::bit(60)::bigint AS snapshot_generation
+                    FROM eligible_latest
+                    """,
                     runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
                     providers[0], providers[1],
                 )
+                state_count = int(snapshot_meta["state_count"] or 0)
+                # Research snapshots are derived from journal + eligibility
+                # evidence. The DB cursor generation does not necessarily
+                # change when late launch/decode evidence makes an old journal
+                # row eligible, so fence page reads with a deterministic
+                # content generation over the complete ordered snapshot.
+                snapshot_generation = int(snapshot_meta["snapshot_generation"] or 0)
             elif cursor is not None and cursor["epoch_status"] == "invalidated":
                 rows = []
                 state_count = 0
@@ -6687,7 +6701,9 @@ async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Re
         },
         "checkpoint": {
             "version": 1 if cursor is None else int(cursor["checkpoint_version"]),
-            "snapshot_generation": 0 if cursor is None else int(cursor["snapshot_generation"]),
+            "snapshot_generation": (
+                0 if cursor is None else int(cursor["snapshot_generation"])
+            ) if snapshot_generation is None else snapshot_generation,
             "safe_prefix": None if cursor is None else {
                 "slot": int(cursor["safe_prefix_slot"]),
                 "transaction_index": int(cursor["safe_prefix_transaction_index"]),
