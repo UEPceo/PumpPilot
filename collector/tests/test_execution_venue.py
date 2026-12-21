@@ -58,6 +58,18 @@ def _net_quote(state=None, **chain):
         buy_network_fee_lamports=5_000, sell_network_fee_lamports=5_000,
         buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
         buy_jito_tip_lamports=0, sell_jito_tip_lamports=0,
+        buy_ata_rent_reserve_lamports=2_100_000,
+        sell_ata_rent_reserve_lamports=0,
+        rent_reserve_provenance={
+            "status": "verified_dual_rpc", "provider_values_match": True,
+            "account_data_len": 165, "token_program": "spl_token",
+            "account_extensions": [], "ata_existence": "unknown_assume_missing",
+            "reserve_semantics": "maximum_required_if_ata_missing",
+            "actual_deposit_lamports": None, "recoverable_rent_lamports": None,
+            "provider_a_host": "rpc-a.example", "provider_b_host": "rpc-b.example",
+            "rent_method": "getMinimumBalanceForRentExemption",
+            "commitment": "confirmed",
+        },
         priority_fee_provenance={"source": "dual_rpc_p90", "common_samples": 10},
     )
     kwargs.update(chain)
@@ -168,6 +180,21 @@ class CurveExecutionDataTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(curve_execution_data(
                     _row(**override), now=NOW, quorum_fields=_quorum()))
+
+    def test_missing_ata_rent_reserve_fails_closed(self):
+        net = _net_quote(
+            buy_ata_rent_reserve_lamports=None,
+            sell_ata_rent_reserve_lamports=None,
+            rent_reserve_provenance=None,
+        )
+        self.assertIsNone(curve_execution_data(
+            _row(net_quote_payload=net), now=NOW, quorum_fields=_quorum()))
+
+    def test_tampered_rent_reserve_provenance_fails_closed(self):
+        net = copy.deepcopy(_net_quote())
+        net["chain_costs"]["rent_reserve_provenance"]["provider_b_host"] = "rpc-a.example"
+        self.assertIsNone(curve_execution_data(
+            _row(net_quote_payload=net), now=NOW, quorum_fields=_quorum()))
 
     def test_incomplete_chain_costs_fail_closed(self):
         # No priority fee observed: costs are unknown, never zero.
