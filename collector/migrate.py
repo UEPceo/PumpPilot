@@ -52,6 +52,9 @@ CONCURRENT_INDEX_MIGRATIONS = {
     "130_candidate_latest_snapshot_index.sql": "idx_candidate_queue_latest_snapshot",
     "131_shadow_entry_candle_index.sql": "idx_shadow_outcomes_entry_candle",
     "132_shadow_exit_candle_index.sql": "idx_shadow_outcomes_exit_candle",
+    # Journal-backed latest-per-mint checkpoint verification (migration 141).
+    "141_trade_event_journal_mint_latest_index.sql":
+        "collector_runtime_trade_event_journal_mint_latest_idx",
 }
 # DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
 # holding several drops cannot run as one multi-statement string either
