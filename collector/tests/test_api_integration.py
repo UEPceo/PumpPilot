@@ -454,7 +454,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch("collector.api.configured_provider_ids", return_value=providers):
             before = await post_event(anchor_slot, "6" * 64)
             self.assertEqual(before.status, 409)
-            after = await post_event(anchor_slot + 1, "7" * 64)
+            after = await post_event(anchor_slot + 3, "7" * 64)
             self.assertEqual(after.status, 200)
         async with self.pool.acquire() as conn:
             journal_count = await conn.fetchval(
@@ -547,8 +547,29 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps({create_signature: {item: [] for item in providers}}),
                 "e" * 64,
             )
+        # The trade was journaled before the mint became verifiable. Once
+        # launch + finalized dual-provider decode evidence is complete, the
+        # read path must rehydrate that historical event from the journal.
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = uuid.uuid4().hex
+        read_signature = internal_request_signature(
+            self.internal_secret, timestamp, nonce, "POST", read_path, read_body,
+        )
         with patch("collector.api.configured_provider_ids", return_value=providers):
-            eligible_trade = await post_event(anchor_slot + 3, "9" * 64)
+            hydrated_response = await self.client.post(read_path, data=read_body, headers={
+                "Content-Type": "application/json",
+                "X-PumpPilot-Timestamp": timestamp,
+                "X-PumpPilot-Nonce": nonce,
+                "X-PumpPilot-Signature": read_signature,
+            })
+        self.assertEqual(hydrated_response.status, 200)
+        hydrated_snapshot = await hydrated_response.json()
+        self.assertEqual(hydrated_snapshot["state_count"], 1)
+        self.assertEqual(len(hydrated_snapshot["events"]), 1)
+        self.assertEqual(hydrated_snapshot["events"][0]["slot"], anchor_slot + 3)
+
+        with patch("collector.api.configured_provider_ids", return_value=providers):
+            eligible_trade = await post_event(anchor_slot + 4, "9" * 64)
         self.assertEqual(eligible_trade.status, 200)
         with patch("collector.api.configured_provider_ids", return_value=providers):
             timestamp = str(int(datetime.now(timezone.utc).timestamp()))
