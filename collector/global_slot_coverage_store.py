@@ -178,8 +178,8 @@ def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
             or any(slot_lists[item] != produced for item in providers)
             or range_operators != sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
             or not isinstance(range_hosts, list) or len(range_hosts) != 2
-            or range_hosts != sorted(set(range_hosts))
             or any(not isinstance(host, str) or not host for host in range_hosts)
+            or range_hosts != sorted(set(range_hosts))
             or not isinstance(range_finalized, dict)
             or set(range_finalized) != set(providers)
             or any(not isinstance(value, int) or isinstance(value, bool) or value < end
