@@ -866,8 +866,51 @@ async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: 
                 "endpoint_hosts": anchor_hosts,
                 "provider_finalized_slots": anchor_finalized,
             }
-            if _digest(anchor_stable) != epoch["anchor_evidence_digest"]:
-                return {"status": "anchor_evidence_digest_mismatch", "promoted": False}
+            if int(scan["anchor_slot"]) == int(epoch["anchor_slot"]):
+                if _digest(anchor_stable) != epoch["anchor_evidence_digest"]:
+                    return {"status": "anchor_evidence_digest_mismatch", "promoted": False}
+            else:
+                epoch_anchor_evidence = await conn.fetchrow(
+                    """SELECT blockhash,previous_blockhash,parent_slot,signature_count,
+                              signature_digest,pump_transactions,block_provider_ids,
+                              block_operator_ids,block_endpoint_hosts,provider_finalized_slots
+                       FROM collector_global_finalized_slot_evidence
+                       WHERE slot=$1 AND blockhash=$2
+                         AND status IN ('complete','trusted_anchor')""",
+                    int(epoch["anchor_slot"]), epoch["anchor_blockhash"],
+                )
+                if epoch_anchor_evidence is None:
+                    return {"status": "research_epoch_anchor_evidence_missing", "promoted": False}
+                epoch_providers = _decode_pair(epoch_anchor_evidence["block_provider_ids"] or ())
+                epoch_hosts = list(epoch_anchor_evidence["block_endpoint_hosts"] or [])
+                epoch_finalized = _json_value(epoch_anchor_evidence["provider_finalized_slots"])
+                if (epoch_providers is None
+                        or sorted(PROVIDER_OPERATOR_BY_ID[item] for item in epoch_providers)
+                           != list(epoch_anchor_evidence["block_operator_ids"] or [])
+                        or len(epoch_hosts) != 2
+                        or any(not isinstance(host, str) or not host for host in epoch_hosts)
+                        or epoch_hosts != sorted(set(epoch_hosts))
+                        or not isinstance(epoch_finalized, dict)
+                        or set(epoch_finalized) != set(epoch_providers)
+                        or any(not isinstance(value, int) or isinstance(value, bool)
+                               or value < int(epoch["anchor_slot"])
+                               for value in epoch_finalized.values())):
+                    return {"status": "research_epoch_anchor_provenance_invalid", "promoted": False}
+                epoch_anchor_stable = {
+                    "slot": int(epoch["anchor_slot"]),
+                    "blockhash": epoch_anchor_evidence["blockhash"],
+                    "previous_blockhash": epoch_anchor_evidence["previous_blockhash"],
+                    "parent_slot": int(epoch_anchor_evidence["parent_slot"]),
+                    "signature_count": int(epoch_anchor_evidence["signature_count"]),
+                    "signature_digest": epoch_anchor_evidence["signature_digest"],
+                    "pump_transactions": _json_value(epoch_anchor_evidence["pump_transactions"]),
+                    "provider_ids": list(epoch_providers),
+                    "operator_ids": list(epoch_anchor_evidence["block_operator_ids"] or []),
+                    "endpoint_hosts": epoch_hosts,
+                    "provider_finalized_slots": epoch_finalized,
+                }
+                if _digest(epoch_anchor_stable) != epoch["anchor_evidence_digest"]:
+                    return {"status": "research_epoch_anchor_digest_mismatch", "promoted": False}
             start_slot, end_slot = int(scan["start_slot"]), int(scan["end_slot"])
             if start_slot != int(scan["anchor_slot"]) + 1:
                 return {"status": "journal_cursor_outside_anchor", "promoted": False}
