@@ -335,6 +335,10 @@ def build_calibration_arm_observation(
                 or not isinstance(attempts, list) or not attempts
                 or not isinstance(landing_evidence.get("evidence_sha256"), str)):
             raise JitoLandingEvidenceError("jito_landing_finalized_evidence_incomplete")
+        bundle_id = landing_evidence.get("bundle_id")
+        if (not isinstance(bundle_id, str) or len(bundle_id) != 64
+                or any(ch not in "0123456789abcdefABCDEF" for ch in bundle_id)):
+            raise JitoLandingEvidenceError("jito_landing_bundle_id_invalid")
         for attempt in attempts:
             if (not isinstance(attempt, dict)
                     or attempt.get("attempt_status") != "confirmed_success"
@@ -354,7 +358,8 @@ def build_calibration_arm_observation(
         recent_hashes = proof.get("recent_blockhashes")
         base58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
         if (not isinstance(signatures, list) or not signatures
-                or any(not isinstance(x, str) or not x for x in signatures)
+                or any(not isinstance(x, str) or not 64 <= len(x) <= 88
+                       or any(ch not in base58 for ch in x) for x in signatures)
                 or len(set(signatures)) != len(signatures)
                 or not isinstance(expiries, list) or len(expiries) != len(signatures)
                 or not isinstance(recent_hashes, list) or len(recent_hashes) != len(signatures)
