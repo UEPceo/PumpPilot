@@ -140,10 +140,12 @@ may be promoted from these diagnostics.
 
 ## Isolated randomized assignment scheduler
 
-`collector/jito_experiment_scheduler.py` accepts two already-observed,
-distinct opportunity records and rejects them unless mint, market-context
-digest, region, urgency and regime match and their UTC epoch-ms observation
-times are within one second. It uses the OS-backed `secrets.randbelow(2)`
+`collector/jito_experiment_scheduler.py` can scan a batch of already-observed
+opportunities, group by mint, market-context digest, region, urgency and
+regime, and form deterministic non-overlapping candidate pairs whose UTC
+epoch-ms observation times are within one second. Unmatched candidates are
+reported, never synthesized. The single-pair API also accepts two records and
+applies the same validation. It uses the OS-backed `secrets.randbelow(2)`
 draw to randomize which opportunity receives the Jito treatment route; the
 other receives the direct-RPC control route.
 
@@ -152,8 +154,8 @@ ordered candidate A/B opportunity IDs. Those fields are included in each
 assignment SHA-256 digest and persisted in migration 143. The persistence and
 closeout verifiers recheck that draw 0 maps candidate A to treatment (draw 1
 maps candidate B to treatment), and that the control arm maps to the other
-candidate. This makes the randomization mapping independently auditable. The scheduler only persists assignments and
-returns `dispatch_performed=false`; it does not call an executor, sender,
+candidate. This makes the randomization mapping independently auditable. The batch API persists all matched pairs in one database transaction. The
+scheduler only persists assignments and returns `dispatch_performed=false`; it does not call an executor, sender,
 signer, RPC submission method or PAPER runtime.
 
 This is an assignment primitive, not a production scheduler loop: candidate
