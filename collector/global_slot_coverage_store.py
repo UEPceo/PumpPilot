@@ -73,6 +73,9 @@ def _normalized_trade_event(
         return None if value is None else str(value)
     return {
         "signature": signature,
+        # The stored event set is accepted only after exact A/B equality; this
+        # marker lets the verifier distinguish paired evidence from a raw row.
+        "provider_count": 2,
         "event_index": int(event["event_index"]),
         "slot": slot,
         "transaction_index": transaction_index,
