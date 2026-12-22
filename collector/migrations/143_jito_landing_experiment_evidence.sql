@@ -16,10 +16,13 @@ CREATE TABLE IF NOT EXISTS jito_landing_experiment_assignments (
     randomization_algorithm TEXT NOT NULL
         CHECK (randomization_algorithm = 'python_secrets_randbelow_v1'),
     randomization_draw SMALLINT NOT NULL CHECK (randomization_draw IN (0,1)),
+    randomization_candidate_a_id TEXT NOT NULL,
+    randomization_candidate_b_id TEXT NOT NULL,
     observed_at_ms BIGINT NOT NULL CHECK (observed_at_ms > 0),
     assignment_sha256 TEXT NOT NULL CHECK (assignment_sha256 ~ '^[0-9a-f]{64}$'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (matched_pair_id, arm)
+    UNIQUE (matched_pair_id, arm),
+    CHECK (randomization_candidate_a_id <> randomization_candidate_b_id)
 );
 
 CREATE TABLE IF NOT EXISTS jito_landing_experiment_observations (
