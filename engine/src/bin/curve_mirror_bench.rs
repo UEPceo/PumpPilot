@@ -134,8 +134,8 @@ fn report(mints: usize) {
         assert_eq!(clone_mirror.get(&mint), undo_mirror.get(&mint), "state parity mint {id}");
     }
 
-    let clone_alloc = allocation_sample(&mut clone_mirror, mints);
-    let undo_alloc = allocation_sample(&mut undo_mirror, mints);
+    let clone_alloc = allocation_sample(&mut clone_mirror, mints, true);
+    let undo_alloc = allocation_sample(&mut undo_mirror, mints, false);
 
     clone_times.sort_unstable();
     undo_times.sort_unstable();
@@ -151,15 +151,23 @@ fn report(mints: usize) {
     );
 }
 
-fn allocation_sample(mirror: &mut CurveMirror, mints: usize) -> (u64, u64) {
+fn allocation_sample(mirror: &mut CurveMirror, mints: usize, clone_baseline: bool) -> (u64, u64) {
+    let events = page(mints, SAMPLES + 10);
     ALLOCS.store(0, Ordering::Relaxed);
     REALLOCS.store(0, Ordering::Relaxed);
     REQUESTED_BYTES.store(0, Ordering::Relaxed);
     DEALLOC_BYTES.store(0, Ordering::Relaxed);
     TRACK.store(true, Ordering::SeqCst);
-    let events = page(mints, SAMPLES + 10);
-    let (_, undo) = mirror.apply_batch_transactional(&events).expect("allocation probe");
-    drop(undo);
+    if clone_baseline {
+        let mut staged = mirror.clone();
+        for event in &events {
+            staged.apply(event.clone()).expect("allocation probe baseline apply");
+        }
+        *mirror = staged;
+    } else {
+        let (_, undo) = mirror.apply_batch_transactional(&events).expect("allocation probe undo-log");
+        drop(undo);
+    }
     TRACK.store(false, Ordering::SeqCst);
     (
         ALLOCS.load(Ordering::Relaxed) + REALLOCS.load(Ordering::Relaxed),
