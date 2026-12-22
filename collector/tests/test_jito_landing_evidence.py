@@ -115,7 +115,7 @@ def test_bundle_ack_or_status_alone_cannot_build_a_calibration_observation():
 
 
 def make_not_landed_evidence(bundle_id=None):
-    proof = {"bundle_id": bundle_id, "signatures": ["sig-1"], "last_valid_block_heights": [100],
+    proof = {"bundle_id": bundle_id, "signatures": ["1" * 64], "last_valid_block_heights": [100],
              "recent_blockhashes": ["11111111111111111111111111111111"], "finalized_block_height_a": 101,
              "finalized_block_height_b": 102, "provider_a": "rpc-a.example",
              "provider_b": "rpc-b.example",
