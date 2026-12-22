@@ -81,19 +81,20 @@ class ApplyTransactionalMigrationTests(unittest.IsolatedAsyncioTestCase):
         await apply_transactional_migration(
             conn, "077_yellowstone_transaction_index.sql", "ALTER TABLE t ADD c INT;"
         )
+        self.assertEqual(conn.executed[0], ("SET LOCAL lock_timeout = '5s'", ()))
         self.assertEqual(
-            conn.executed[0],
+            conn.executed[1],
             (f"SET LOCAL statement_timeout = '{LONG_STATEMENT_TIMEOUT}'", ()),
         )
-        self.assertEqual(conn.executed[1], ("ALTER TABLE t ADD c INT;", ()))
+        self.assertEqual(conn.executed[2], ("ALTER TABLE t ADD c INT;", ()))
         self.assertEqual(
-            conn.executed[2],
+            conn.executed[3],
             (
                 "INSERT INTO schema_migrations(version) VALUES($1)",
                 ("077_yellowstone_transaction_index.sql",),
             ),
         )
-        self.assertEqual(len(conn.executed), 3)
+        self.assertEqual(len(conn.executed), 4)
 
     async def test_ordinary_migration_keeps_default_budget(self):
         conn = _FakeConnection()
@@ -103,6 +104,7 @@ class ApplyTransactionalMigrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             conn.executed,
             [
+                ("SET LOCAL lock_timeout = '5s'", ()),
                 ("CREATE TABLE t (id INT);", ()),
                 (
                     "INSERT INTO schema_migrations(version) VALUES($1)",
@@ -165,3 +167,28 @@ class ConcurrentDropIndexTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _DeadlockOnceConnection(_FakeConnection):
+    def __init__(self):
+        super().__init__(); self.failures = 2
+    async def execute(self, sql, *args):
+        if sql.startswith("CREATE TABLE") and self.failures:
+            self.failures -= 1
+            err = Exception("deadlock"); err.sqlstate = "40P01"; raise err
+        return await super().execute(sql, *args)
+
+
+class MigrationLockRetryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_deadlock_retries_then_applies_once(self):
+        import collector.migrate as migrate
+        orig = migrate.asyncio.sleep
+        async def no_sleep(_): return None
+        migrate.asyncio.sleep = no_sleep
+        try:
+            conn = _DeadlockOnceConnection()
+            await apply_transactional_migration(conn, "079_x.sql", "CREATE TABLE t (id INT);")
+        finally:
+            migrate.asyncio.sleep = orig
+        inserts = [e for e in conn.executed if "INSERT INTO schema_migrations" in e[0]]
+        self.assertEqual(len(inserts), 1)

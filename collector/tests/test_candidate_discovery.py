@@ -535,3 +535,9 @@ class HotSetRouterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImprovementPlanRouterTests(unittest.TestCase):
+    def test_tier4_does_not_consume_rn_slots(self):
+        sql = HOT_ROUTER_SQL
+        self.assertIn("WHERE reachability_tier < 4\n), hot AS", sql)

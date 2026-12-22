@@ -352,32 +352,9 @@ if grep -q '^PAPER_RESEARCH_ACCOUNT_ID=..*' deployment/.env 2>/dev/null; then
   echo "Shared paper-runtime image verified: paper-runtime=paper-runtime-research=$paper_image"
 fi
 
-missing_migrations="$(db_query "
-SELECT string_agg(expected.version, ',')
-FROM (VALUES
-  ('052_retry_queue_fairness_index.sql'),
-  ('053_paper_localnet_worker.sql'),
-  ('054_jupiter_unsigned_order_transactions.sql'),
-  ('055_paper_strategy_risk_policy.sql'),
-  ('056_verified_launch_metadata_completeness.sql'),
-  ('057_mint_extension_controls.sql'),
-  ('058_raw_notification_received_at_index.sql'),
-  ('059_decoded_events_observed_at_index.sql'),
-  ('060_paper_entry_freeze_cause.sql'),
-  ('061_operator_paper_unpause.sql'),
-  ('062_raw_notification_expired_status.sql'),
-  ('063_paper_single_open_position_and_risk_review.sql'),
-  ('065_live_arming_audit.sql'),
-  ('067_market_snapshot_ohlcv_lookup_index.sql'),
-  ('074_raw_notification_autovacuum_tuning.sql'),
-  ('075_localnet_stateful_round_trip_event.sql'),
-  ('072_paper_localnet_candidate_intents.sql'),
-  ('073_paper_localnet_pump_curve_intents.sql'),
-  ('137_candidate_diagnostic_lifecycle_view.sql')
-) AS expected(version)
-LEFT JOIN schema_migrations applied ON applied.version=expected.version
-WHERE applied.version IS NULL;
-")"
+expected_migrations="$(for f in collector/migrations/*.sql; do basename "$f"; done | sort)"
+applied_migrations="$(db_query "SELECT version FROM schema_migrations ORDER BY version;")"
+missing_migrations="$(comm -23 <(printf '%s\n' "$expected_migrations") <(printf '%s\n' "$applied_migrations") | paste -sd, -)"
 if [[ -n "$missing_migrations" ]]; then
   echo "ERROR: migrations remain unapplied: $missing_migrations" >&2
   exit 1
@@ -655,6 +632,30 @@ if [[ "$event_quorum" == "0" ]]; then
 elif [[ "$event_quorum" == "unavailable" ]]; then
   echo "WARNING: bounded event-quorum query did not finish within 10 seconds; quorum remains unverified."
 fi
+
+# Funnel gate (2026-12-22): a deploy with dead feeds must not pass.
+# Poll raw reception per provider in the last 4 minutes.
+funnel_ok=false
+for attempt in $(seq 1 24); do
+  raw_counts="$(db_query "SELECT count(*) FILTER (WHERE provider_id='publicnode') || '/' || count(*) FILTER (WHERE provider_id='solana-public') FROM collector_raw_notifications WHERE received_at >= now()-interval '4 minutes';" || echo "0/0")"
+  if [[ "$raw_counts" != "0/0" && "$raw_counts" != */0 && "$raw_counts" != 0/* ]]; then
+    funnel_ok=true; break
+  fi
+  sleep 10
+done
+echo "Post-deploy raw reception publicnode/solana-public (4m): ${raw_counts:-unknown}"
+if [[ "$funnel_ok" != true ]]; then
+  echo "ERROR: deploy unverified: no raw reception from both providers within 240s" >&2
+  exit 1
+fi
+# Remove Dead ghost containers (no volumes) and prune build cache
+# older than 72h only after verification passed. Never -a/volume prune.
+dead_ids="$(docker ps -aq --filter label=com.docker.compose.project=pumppilot --filter status=dead || true)"
+if [[ -n "$dead_ids" ]]; then echo "Removing Dead ghost containers: $dead_ids"; docker rm $dead_ids || true; fi
+docker system df || true
+docker builder prune -f --filter until=72h || echo "WARNING: builder prune failed"
+docker image prune -f || echo "WARNING: image prune failed"
+df -h "$ROOT" || true
 
 echo
 echo "No integrity latch was cleared, no localnet operation was started, and no transaction was signed or broadcast."

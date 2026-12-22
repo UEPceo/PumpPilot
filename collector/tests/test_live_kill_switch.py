@@ -138,13 +138,16 @@ class KillSwitchFlowTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(event_args[2], 2)
 
-    async def test_engage_when_already_engaged_writes_nothing(self):
-        conn = FakeConn(switch=_switch_row(engaged=True), armed=[uuid.uuid4()])
+    async def test_engage_when_already_engaged_still_disarms(self):
+        # Arming does not read the switch, so a repeated engage must
+        # sweep accounts armed after the first engage.
+        armed = [uuid.uuid4()]
+        conn = FakeConn(switch=_switch_row(engaged=True), armed=armed)
         result = await engage_kill_switch(
             FakePool(conn), operator=OPERATOR, reason=REASON
         )
-        self.assertEqual(result["status"], "already_engaged")
-        self.assertEqual(conn.executed, [])
+        self.assertEqual(result["status"], "engaged")
+        self.assertEqual(result["disarmed_accounts"], [str(armed[0])])
 
     async def test_release_does_not_touch_arming(self):
         conn = FakeConn(switch=_switch_row(engaged=True), armed=[uuid.uuid4()])

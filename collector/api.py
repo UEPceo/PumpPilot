@@ -2068,6 +2068,18 @@ async def authenticate_internal_paper(request: web.Request, body: bytes) -> None
     )
 
 
+async def authenticate_internal_live(request: web.Request, body: bytes) -> None:
+    """LIVE kill-switch release/status require the dedicated LIVE secret.
+
+    The PAPER secret is shared with paper-runtime containers; it must
+    never release the LIVE latch (2026-12-22 improvement plan).
+    """
+    await _authenticate_internal(
+        request, body, request.app[INTERNAL_LIVE_SECRET_KEY],
+        "internal live runtime is disabled",
+    )
+
+
 async def authenticate_internal_devnet(request: web.Request, body: bytes) -> None:
     """Authenticate a Devnet runner request with the Devnet-only HMAC secret.
 
@@ -2088,6 +2100,8 @@ async def _internal_json_body(
     raw = await request.read()
     if secret_key is INTERNAL_DEVNET_SECRET_KEY:
         await authenticate_internal_devnet(request, raw)
+    elif secret_key is INTERNAL_LIVE_SECRET_KEY:
+        await authenticate_internal_live(request, raw)
     else:
         await authenticate_internal_paper(request, raw)
     try:
@@ -3228,9 +3242,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     except ValueError:
         raise web.HTTPBadRequest(text="invalid_quote_size")
     from .pumpfun_curve_quotes import (
-        DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS, LAMPORTS_PER_SOL,
+        LAMPORTS_PER_SOL,
         QUOTE_CLAIM_HELD, QUOTE_SIZE_SOL, observe_curve_mint,
-        record_quote_poll_result, shared_quote_last_attempt_age_seconds,
+        record_quote_poll_result,
     )
     from decimal import ROUND_CEILING
     producer_size = int(
@@ -3267,35 +3281,11 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                 lock_wait_ms=lock_wait_ms, reused=False, duplicate=False,
                 detail={"throttle_age_s": round(throttle_age, 1)})
             raise web.HTTPConflict(text="curve_decision_quote_throttled")
-        # Shared-attempt gate (2026-12-19): the endpoint fetches
-        # only when the shared last attempt (poller or endpoint,
-        # claim-stamped) is >=75 s old, reserving the poller its
-        # slot. Inside the window it rechecks the persisted quote
-        # (the poller may have just landed one) and otherwise
-        # 409s spending zero RPC.
-        attempt_age = await shared_quote_last_attempt_age_seconds(pool, mint)
-        if attempt_age is not None \
-                and attempt_age < DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS:
-            persisted = await _persisted_decision_quote(
-                pool, mint, producer_size)
-            if persisted is not None:
-                await record_acceptance_event(
-                    pool, kind="quote_attempt", mint=mint,
-                    venue=persisted.get("venue"),
-                    source="decision_endpoint", outcome="served_reused",
-                    quote_id=persisted.get("quote_id"),
-                    age_ms=persisted.get("age_ms"),
-                    lock_wait_ms=lock_wait_ms, reused=True,
-                    duplicate=False,
-                    detail={"shared_attempt_age_s": round(attempt_age, 1)})
-                return web.json_response(persisted)
-            await record_acceptance_event(
-                pool, kind="quote_attempt", mint=mint,
-                venue="curve_or_pumpswap", source="decision_endpoint",
-                outcome=QUOTE_CLAIM_HELD, lock_wait_ms=lock_wait_ms,
-                reused=False, duplicate=True,
-                detail={"shared_attempt_age_s": round(attempt_age, 1)})
-            raise web.HTTPConflict(text=QUOTE_CLAIM_HELD)
+        # No shared-attempt age gate (2026-12-22): the daemon only
+        # calls after demand>=8/20 + could-unblock, and the atomic
+        # claim in observe_curve_mint prevents duplicate RPC. The
+        # old 75 s gate made fresh exit quote coincide with the
+        # 30 s organic window only ~25% of cycles.
         timeout = ClientTimeout(total=30)
         fetch_started_at = datetime.now(timezone.utc)
         fetch_started_mono = time.monotonic()
@@ -4034,7 +4024,7 @@ async def internal_live_kill_switch_release(request: web.Request) -> web.Respons
     the operator + reason are the audit identity, and the module
     refuses short or missing values fail-closed.
     """
-    body = await _internal_json_body(request)
+    body = await _internal_json_body(request, INTERNAL_LIVE_SECRET_KEY)
     if set(body) != {"operator_id", "reason"}:
         raise web.HTTPBadRequest(text="invalid_live_kill_switch_release")
     try:
@@ -4052,9 +4042,9 @@ async def internal_live_kill_switch_release(request: web.Request) -> web.Respons
 
 
 async def internal_live_kill_switch_status(request: web.Request) -> web.Response:
-    """Report the kill-switch latch state. HMAC-authenticated."""
+    """Report the kill-switch latch state. LIVE-secret authenticated."""
     raw = await request.read()
-    await authenticate_internal_paper(request, raw)
+    await authenticate_internal_live(request, raw)
     try:
         result = await kill_switch_status(request.app[POOL_KEY])
     except ValueError as exc:
@@ -4107,6 +4097,14 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
                 AND p.status='closed' AND p.closed_at=o.closed_at
                JOIN paper_trade_scores s
                  ON s.position_id=o.position_id AND s.account_id=o.account_id
+               JOIN trade_cost_manifests m
+                 ON m.trade_id=o.position_id::text
+                AND m.manifest_digest=o.manifest_digest
+                AND m.net_lamports=o.net_lamports
+                AND m.gross_lamports=o.gross_lamports
+                AND m.entry_notional_lamports>0
+                AND ABS(o.net_return_fraction*m.entry_notional_lamports
+                        - m.net_lamports) <= 2
                JOIN LATERAL (
                  SELECT
                    COALESCE(SUM(f.token_quantity) FILTER (WHERE f.side='buy'),0) AS buy_qty,
@@ -4132,10 +4130,21 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
                LIMIT $3""",
             account_id, after_outcome_id, limit + 1,
         )
+        upper = rows[-1]["outcome_id"] if rows else None
+        excluded_unreconciled = await conn.fetchval(
+            """SELECT count(*) FROM paper_edge_outcomes
+               WHERE account_id=$1 AND outcome_id>$2
+                 AND ($3::bigint IS NULL OR outcome_id<=$3)
+                 AND outcome_version=2""", account_id, after_outcome_id, upper)
+    excluded_unreconciled = max(0, int(excluded_unreconciled or 0) - len(rows))
+    if excluded_unreconciled:
+        LOG.warning("edge_history_excluded_unreconciled account=%s count=%s",
+                    account_id, excluded_unreconciled)
     has_more = len(rows) > limit
     page = rows[:limit]
     return web.json_response({
         "reconciliation": "passed",
+        "excluded_unreconciled": excluded_unreconciled,
         "source": "postgresql_reconciled_paper_edge_outcomes",
         "limit": limit,
         "has_more": has_more,
