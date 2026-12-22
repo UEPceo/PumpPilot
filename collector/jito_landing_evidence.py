@@ -188,7 +188,7 @@ async def prove_bundle_not_landed(
     session: aiohttp.ClientSession,
     *,
     transactions_b64: Sequence[str],
-    last_valid_block_heights: Sequence[int],
+    expiry_bindings: Sequence[dict[str, Any]],
     rpc_a: RpcEndpoint,
     rpc_b: RpcEndpoint,
 ) -> dict[str, Any]:
@@ -200,13 +200,25 @@ async def prove_bundle_not_landed(
     """
     _validate_rpc_pair(rpc_a.url, rpc_b.url)
     signatures = _bundle_signatures(transactions_b64)
-    if (not isinstance(last_valid_block_heights, (list, tuple))
-            or len(last_valid_block_heights) != len(signatures)):
+    if not isinstance(expiry_bindings, (list, tuple)) or len(expiry_bindings) != len(signatures):
         raise JitoLandingEvidenceError("jito_bundle_expiry_binding_invalid")
-    expiries = [_positive_int(x, "jito_bundle_expiry_invalid") for x in last_valid_block_heights]
-    if len(set(expiries)) != 1:
-        raise JitoLandingEvidenceError("jito_bundle_expiry_disagreement")
-    expiry = expiries[0]
+    from solders.transaction import VersionedTransaction
+    import base64
+    expiries = []
+    recent_blockhashes = []
+    for encoded, binding in zip(transactions_b64, expiry_bindings):
+        if not isinstance(binding, dict):
+            raise JitoLandingEvidenceError("jito_bundle_expiry_binding_invalid")
+        try:
+            tx = VersionedTransaction.from_bytes(base64.b64decode(encoded, validate=True))
+        except Exception:
+            raise JitoLandingEvidenceError("jito_bundle_transaction_decode_failed") from None
+        recent = str(tx.message.recent_blockhash)
+        if binding.get("recent_blockhash") != recent:
+            raise JitoLandingEvidenceError("jito_bundle_expiry_blockhash_mismatch")
+        expiries.append(_positive_int(binding.get("last_valid_block_height"), "jito_bundle_expiry_invalid"))
+        recent_blockhashes.append(recent)
+    expiry = max(expiries)
     import asyncio
     genesis_a, genesis_b, height_a, height_b = await asyncio.gather(
         _rpc(session, rpc_a, "getGenesisHash", []),
@@ -235,7 +247,8 @@ async def prove_bundle_not_landed(
     checked_at_ms = time.time_ns() // 1_000_000
     proof = {
         "signatures": list(signatures),
-        "last_valid_block_height": expiry,
+        "last_valid_block_heights": expiries,
+        "recent_blockhashes": recent_blockhashes,
         "finalized_block_height_a": height_a,
         "finalized_block_height_b": height_b,
         "provider_a": urlparse(rpc_a.url).hostname,
@@ -251,7 +264,8 @@ async def prove_bundle_not_landed(
         "landed": False,
         "status": "confirmed_not_landed",
         "signatures": list(signatures),
-        "last_valid_block_height": expiry,
+        "last_valid_block_heights": expiries,
+        "recent_blockhashes": recent_blockhashes,
         "finalized_block_height_a": height_a,
         "finalized_block_height_b": height_b,
         "dual_rpc_reconciled": True,
