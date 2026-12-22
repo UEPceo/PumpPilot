@@ -608,6 +608,7 @@ async def persist_calibration_arm_observation(
         sealed = await conn.fetchrow(
             """SELECT o.trade_id,o.manifest_digest,o.net_lamports,
                       m.attempt_count,m.manifest,
+                      b.request_evidence AS buy_request_evidence,
                       LEAST(b.created_at,s.created_at) AS first_execution_at
                FROM live_closed_trade_outcomes o
                JOIN trade_cost_manifests m ON m.trade_id=o.trade_id
