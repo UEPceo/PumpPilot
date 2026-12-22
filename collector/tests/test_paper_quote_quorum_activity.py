@@ -117,7 +117,7 @@ class AlignedRetryTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def fake_fetch(session, provider, mint, *, priority="background",
-                             min_context_slot=None):
+                             min_context_slot=None, aged=False):
             calls.append((provider.provider_id, priority, min_context_slot))
             if min_context_slot is not None:
                 return _authority_obs(provider.provider_id, min_context_slot + 1)
@@ -140,7 +140,7 @@ class AlignedRetryTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def fake_fetch(session, provider, mint, *, priority="background",
-                             min_context_slot=None):
+                             min_context_slot=None, aged=False):
             calls.append(provider.provider_id)
             if min_context_slot is not None:
                 return _authority_obs(provider.provider_id, min_context_slot + 1, "200")
@@ -203,7 +203,7 @@ class AlignedRetryTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def fake_rpc(session, provider_id, url, bearer, mint, *,
-                           priority="background", min_context_slot=None):
+                           priority="background", min_context_slot=None, aged=False):
             calls.append((provider_id, priority, min_context_slot))
             if min_context_slot is not None:
                 return state(min_context_slot + 2)
