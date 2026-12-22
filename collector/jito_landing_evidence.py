@@ -624,3 +624,102 @@ async def persist_calibration_arm_observation(
                 or int(persisted["realized_net_pnl_lamports"]) != row["realized_net_pnl_lamports"]):
             raise JitoLandingEvidenceError("jito_landing_observation_idempotency_conflict")
         return {**row, "landing_status": landing_status, "evidence_sha256": evidence_digest}
+
+
+
+async def persist_preexecution_assignment_pair(
+    conn,
+    treatment_assignment: dict[str, Any],
+    control_assignment: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist an already-randomized matched pair before either arm executes.
+
+    This records an assignment supplied by a separate experiment scheduler;
+    it does not choose routes, sign transactions, or dispatch opportunities.
+    """
+    import uuid
+
+    assignments = (treatment_assignment, control_assignment)
+    for assignment, expected_arm in zip(assignments, ("treatment", "control")):
+        if not isinstance(assignment, dict) or assignment.get("schema_version") != 1:
+            raise JitoLandingEvidenceError("jito_experiment_assignment_missing")
+        required = ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
+                    "market_context_sha256", "route", "region", "urgency", "regime")
+        if any(not isinstance(assignment.get(key), str) or not assignment[key].strip()
+               for key in required):
+            raise JitoLandingEvidenceError("jito_experiment_assignment_invalid")
+        try:
+            if str(uuid.UUID(assignment["assignment_id"])) != assignment["assignment_id"]:
+                raise ValueError
+            from solders.pubkey import Pubkey
+            Pubkey.from_string(assignment["mint"])
+        except Exception:
+            raise JitoLandingEvidenceError("jito_experiment_assignment_identity_invalid") from None
+        if assignment.get("arm") != expected_arm:
+            raise JitoLandingEvidenceError("jito_experiment_arm_pair_invalid")
+        if assignment.get("assignment_method") != "randomized_pre_execution":
+            raise JitoLandingEvidenceError("jito_experiment_randomization_not_proven")
+        _positive_int(assignment.get("observed_at_ms"), "jito_experiment_observed_at_invalid")
+        digest = assignment.get("market_context_sha256")
+        if not isinstance(digest, str) or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise JitoLandingEvidenceError("jito_experiment_market_context_digest_invalid")
+        payload = {key: value for key, value in assignment.items() if key != "assignment_sha256"}
+        expected_digest = hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest()
+        if assignment.get("assignment_sha256") != expected_digest:
+            raise JitoLandingEvidenceError("jito_experiment_assignment_digest_mismatch")
+
+    treatment, control = assignments
+    if treatment["matched_pair_id"] != control["matched_pair_id"]:
+        raise JitoLandingEvidenceError("jito_experiment_matched_pair_id_mismatch")
+    if treatment["opportunity_id"] == control["opportunity_id"]:
+        raise JitoLandingEvidenceError("jito_experiment_opportunity_reused_across_arms")
+    if treatment["mint"] != control["mint"]:
+        raise JitoLandingEvidenceError("jito_experiment_mint_pair_mismatch")
+    if treatment["market_context_sha256"] != control["market_context_sha256"]:
+        raise JitoLandingEvidenceError("jito_experiment_market_context_mismatch")
+    if treatment["route"] == control["route"]:
+        raise JitoLandingEvidenceError("jito_experiment_routes_identical")
+    for field in ("region", "urgency", "regime"):
+        if treatment[field] != control[field]:
+            raise JitoLandingEvidenceError(f"jito_experiment_{field}_pair_mismatch")
+    if abs(treatment["observed_at_ms"] - control["observed_at_ms"]) > 1_000:
+        raise JitoLandingEvidenceError("jito_experiment_pair_timestamp_skew")
+
+    async with conn.transaction():
+        for assignment in assignments:
+            await conn.execute(
+                """INSERT INTO jito_landing_experiment_assignments
+                     (assignment_id,matched_pair_id,opportunity_id,mint,
+                      market_context_sha256,arm,route,region,urgency,regime,
+                      assignment_method,observed_at_ms,assignment_sha256)
+                   VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                   ON CONFLICT DO NOTHING""",
+                assignment["assignment_id"], assignment["matched_pair_id"],
+                assignment["opportunity_id"], assignment["mint"],
+                assignment["market_context_sha256"], assignment["arm"],
+                assignment["route"], assignment["region"], assignment["urgency"],
+                assignment["regime"], assignment["assignment_method"],
+                assignment["observed_at_ms"], assignment["assignment_sha256"],
+            )
+            stored = await conn.fetchrow(
+                """SELECT assignment_id,matched_pair_id,opportunity_id,mint,
+                          market_context_sha256,arm,route,region,urgency,regime,
+                          assignment_method,observed_at_ms,assignment_sha256
+                   FROM jito_landing_experiment_assignments WHERE assignment_id=$1::uuid""",
+                assignment["assignment_id"],
+            )
+            if stored is None:
+                raise JitoLandingEvidenceError("jito_experiment_assignment_conflict")
+            stored = dict(stored)
+            for key in ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
+                        "market_context_sha256", "arm", "route", "region", "urgency",
+                        "regime", "assignment_method", "observed_at_ms", "assignment_sha256"):
+                actual = str(stored[key]) if key == "assignment_id" else stored[key]
+                if actual != assignment[key]:
+                    raise JitoLandingEvidenceError("jito_experiment_assignment_idempotency_conflict")
+    return {"matched_pair_id": treatment["matched_pair_id"],
+            "treatment_assignment_id": treatment["assignment_id"],
+            "control_assignment_id": control["assignment_id"],
+            "persisted_before_execution": True}
