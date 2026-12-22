@@ -106,15 +106,16 @@ def _validate_pair(pair):
             raise ValueError(f"paired_{field}_mismatch")
     if type(control.get("landed")) is not bool or type(treatment.get("landed")) is not bool:
         raise ValueError("landing_outcome_missing")
+    if treatment.get("pnl_basis") != "all_in_sealed_net_lamports" or control.get("pnl_basis") != "all_in_sealed_net_lamports":
+        raise ValueError("sealed_all_in_pnl_basis_required")
     tip = _integer(treatment.get("tip_lamports"), "tip_lamports")
-    if _integer(control.get("tip_lamports", 0), "control_tip_lamports") != 0:
-        raise ValueError("control_arm_must_have_zero_tip")
+    control_tip = _integer(control.get("tip_lamports", 0), "control_tip_lamports")
     treatment_pnl = _signed_integer(treatment.get("realized_net_pnl_lamports"), "treatment_pnl")
     control_pnl = _signed_integer(control.get("realized_net_pnl_lamports"), "control_pnl")
     return (
         opportunity_id, tuple(str(treatment[field]).strip() for field in dimensions),
         event_at, bool(treatment["landed"]), bool(control["landed"]),
-        treatment_pnl - tip - control_pnl, tip,
+        treatment_pnl - control_pnl, tip, control_tip,
     )
 
 
@@ -174,7 +175,8 @@ def calibrate_paired_observations(rows):
             "treatment_landing_wilson_lcb": t_lower, "control_landing_wilson_lcb": c_lower,
             "mean_incremental_net_lamports": mean(net_deltas) if net_deltas else None,
             "incremental_net_hac_lcb_lamports": net_lcb,
-            "mean_tip_lamports": mean(x[5] for x in observations) if observations else None,
+            "mean_treatment_tip_lamports": mean(x[5] for x in observations) if observations else None,
+            "mean_control_tip_lamports": mean(x[6] for x in observations) if observations else None,
             "event_time_start_ms": observations[0][0] if observations else None,
             "event_time_end_ms": observations[-1][0] if observations else None,
             "calibration_eligible": eligible,
@@ -182,6 +184,7 @@ def calibrate_paired_observations(rows):
     return {
         "status": "reported" if results else "insufficient_data",
         "method": "paired_opportunity_route_region_urgency_regime_event_time_ordered",
+        "pnl_basis": "all_in_sealed_net_lamports",
         "minimum_paired_observations": MIN_PAIRED_OBSERVATIONS,
         "minimum_treatment_landing_wilson_lcb": MIN_LANDING_WILSON_LCB,
         "maximum_pair_timestamp_skew_ms": MAX_PAIR_SKEW_MS,
@@ -195,7 +198,7 @@ def calibrate_paired_observations(rows):
             "Requires randomized or otherwise defensible matched control observations for the same opportunity.",
             "Both arms require epoch-millisecond observation timestamps within the configured pair skew.",
             "Duplicate timestamps within a stratum are excluded because their event order is ambiguous.",
-            "PnL inputs must exclude Jito tips; the full treatment tip is subtracted conservatively.",
+            "PnL inputs must be immutable sealed all-in net outcomes; network fees, Jito tips, rent and failed attempts must already be accounted exactly once.",
             "Landing improvement uses HAC on paired treatment-minus-control binary outcomes; zero-variance sequences are ineligible.",
             "HAC confidence assumes the event-time-ordered paired series is sufficiently stationary; dependence and regime shifts remain limitations.",
             "Bonferroni correction is conservative and applies across all reported strata.",
