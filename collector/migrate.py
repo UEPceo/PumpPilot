@@ -179,6 +179,15 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_runtime_trade_event_epochs", "consumer_authorized"),
     ("collector_runtime_trade_event_epochs", "status"),
     ("collector_runtime_trade_event_epochs", "snapshot_generation_at_bootstrap"),
+    # Immutable research-only Jito assignment and finalized landing evidence.
+    ("jito_landing_experiment_assignments", "assignment_sha256"),
+    ("jito_landing_experiment_assignments", "matched_pair_id"),
+    ("jito_landing_experiment_assignments", "mint"),
+    ("jito_landing_experiment_assignments", "market_context_sha256"),
+    ("jito_landing_experiment_assignments", "observed_at_ms"),
+    ("jito_landing_experiment_observations", "landing_evidence"),
+    ("jito_landing_experiment_observations", "manifest_digest"),
+    ("jito_landing_experiment_observations", "realized_net_pnl_lamports"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"

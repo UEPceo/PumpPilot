@@ -86,6 +86,10 @@ from .provider_pair import (
 )
 from .yellowstone_stream_metrics import YELLOWSTONE_STREAM_METRICS, YellowstoneStreamWindow
 from .jito_region_probe import load_jito_region_probe_config, probe_jito_regions
+from .jito_experiment_collector import (
+    jito_experiment_scheduler_loop,
+    load_jito_experiment_scheduler_config,
+)
 from .jito_tip_policy import (
     fetch_jito_tip_floor,
     load_jito_tip_floor_probe_config,
@@ -5477,6 +5481,22 @@ async def main() -> None:
             ("raw-retention", lambda: retention_loop(pool)),
             ("derived-retention", lambda: derived_retention_loop(pool)),
         ]
+        jito_experiment_enabled, jito_experiment_interval, jito_experiment_region = load_jito_experiment_scheduler_config()
+        if jito_experiment_enabled:
+            async with pool.acquire() as conn:
+                table_exists = await conn.fetchval(
+                    "SELECT to_regclass('jito_landing_experiment_assignments') IS NOT NULL"
+                )
+                if not table_exists:
+                    raise RuntimeError("jito_experiment_assignment_schema_missing_apply_migration_143")
+            entries.append((
+                "jito-experiment-scheduler",
+                lambda: jito_experiment_scheduler_loop(
+                    pool, interval_seconds=jito_experiment_interval,
+                    region=jito_experiment_region,
+                    provider_ids=[provider.provider_id for provider in providers],
+                ),
+            ))
         if jito_probe_enabled:
             entries.append((
                 "jito-region-probe",

@@ -42,6 +42,27 @@ class SchemaBootTests(unittest.TestCase):
             REQUIRED_SCHEMA_COLUMNS,
         )
 
+
+    def test_jito_landing_research_schema_is_required_and_immutable(self):
+        required = {
+            ("jito_landing_experiment_assignments", "assignment_sha256"),
+            ("jito_landing_experiment_assignments", "matched_pair_id"),
+            ("jito_landing_experiment_assignments", "mint"),
+            ("jito_landing_experiment_assignments", "market_context_sha256"),
+            ("jito_landing_experiment_assignments", "observed_at_ms"),
+            ("jito_landing_experiment_observations", "landing_evidence"),
+            ("jito_landing_experiment_observations", "manifest_digest"),
+            ("jito_landing_experiment_observations", "realized_net_pnl_lamports"),
+        }
+        self.assertTrue(required.issubset(set(REQUIRED_SCHEMA_COLUMNS)))
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        migration = (root / "collector/migrations/143_jito_landing_experiment_evidence.sql").read_text()
+        self.assertIn("REFERENCES live_closed_trade_outcomes(trade_id)", migration)
+        self.assertIn("jito_landing_outcome_not_bound_to_sealed_trade", migration)
+        self.assertIn("jito_landing_experiment_evidence_is_immutable", migration)
+        self.assertIn("randomized_pre_execution", migration)
+
     def test_runtime_entry_accepts_compose_python_module_commands(self):
         module, extra = parse_module_command(
             ["python", "-m", "collector.api"]
