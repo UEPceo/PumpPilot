@@ -10,6 +10,7 @@ from collector.jito_experiment_collector import (
     build_observed_opportunities,
     load_jito_experiment_scheduler_config,
 )
+from collector.jito_experiment_scheduler import match_opportunity_candidates
 
 
 def row(**overrides):
@@ -95,3 +96,17 @@ def test_query_requires_dual_provider_confirmed_positive_buy_and_fresh_market_co
     assert "interval '30 seconds'" in SQL
     assert "NOT EXISTS" in SQL
     assert "jito_landing_experiment_assignments" in SQL
+
+
+
+def test_same_actor_buys_are_not_matched_as_independent_opportunities():
+    rows = [
+        row(signature="1" * 64, actor_wallet="wallet-a", observed_at_ms=1_800_000_000_000),
+        row(signature="2" * 64, actor_wallet="wallet-a", observed_at_ms=1_800_000_000_100),
+        row(signature="3" * 64, actor_wallet="wallet-b", observed_at_ms=1_800_000_000_200),
+    ]
+    candidates = build_observed_opportunities(rows, region="eu")
+    pairs, unmatched = match_opportunity_candidates(candidates)
+    assert len(pairs) == 1
+    assert unmatched == 1
+    assert {pairs[0][0]["actor_wallet"], pairs[0][1]["actor_wallet"]} == {"wallet-a", "wallet-b"}
