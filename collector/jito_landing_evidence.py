@@ -338,8 +338,15 @@ def build_calibration_arm_observation(
         expiries = proof.get("last_valid_block_heights")
         signatures = proof.get("signatures")
         heights = (proof.get("finalized_block_height_a"), proof.get("finalized_block_height_b"))
+        recent_hashes = proof.get("recent_blockhashes")
+        base58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
         if (not isinstance(signatures, list) or not signatures
+                or any(not isinstance(x, str) or not x for x in signatures)
+                or len(set(signatures)) != len(signatures)
                 or not isinstance(expiries, list) or len(expiries) != len(signatures)
+                or not isinstance(recent_hashes, list) or len(recent_hashes) != len(signatures)
+                or any(not isinstance(x, str) or not 32 <= len(x) <= 44
+                       or any(ch not in base58 for ch in x) for x in recent_hashes)
                 or any(isinstance(x, bool) or not isinstance(x, int) or x <= 0 for x in expiries)
                 or any(isinstance(x, bool) or not isinstance(x, int) or x <= max(expiries) for x in heights)
                 or not isinstance(proof.get("provider_a"), str)
@@ -429,6 +436,8 @@ def build_calibration_pair_observation(
         raise JitoLandingEvidenceError("jito_experiment_mint_pair_mismatch")
     if treatment["market_context_sha256"] != control["market_context_sha256"]:
         raise JitoLandingEvidenceError("jito_experiment_market_context_mismatch")
+    if treatment["route"] == control["route"]:
+        raise JitoLandingEvidenceError("jito_experiment_routes_identical")
     if treatment["sealed_trade_id"] == control["sealed_trade_id"]:
         raise JitoLandingEvidenceError("jito_experiment_trade_pair_duplicate")
     for field in ("region", "urgency", "regime"):
