@@ -88,9 +88,9 @@ def hac_mean_lcb95(values: list[float], z: float | None = None) -> float | None:
 def _validate_pair(pair):
     if not isinstance(pair, dict):
         raise ValueError("pair_invalid")
-    opportunity_id = str(pair.get("opportunity_id") or "").strip()
-    if not opportunity_id:
-        raise ValueError("opportunity_id_missing")
+    pair_id = str(pair.get("pair_id") or "").strip()
+    if not pair_id:
+        raise ValueError("matched_pair_id_missing")
     treatment, control = pair.get("treatment"), pair.get("control")
     if not isinstance(treatment, dict) or not isinstance(control, dict):
         raise ValueError("paired_arms_required")
@@ -117,7 +117,7 @@ def _validate_pair(pair):
     treatment_pnl = _signed_integer(treatment.get("realized_net_pnl_lamports"), "treatment_pnl")
     control_pnl = _signed_integer(control.get("realized_net_pnl_lamports"), "control_pnl")
     return (
-        opportunity_id, (treatment_route, control_route, *(str(treatment[field]).strip() for field in dimensions)),
+        pair_id, (treatment_route, control_route, *(str(treatment[field]).strip() for field in dimensions)),
         event_at, bool(treatment["landed"]), bool(control["landed"]),
         treatment_pnl - control_pnl, tip, control_tip,
     )
@@ -187,7 +187,7 @@ def calibrate_paired_observations(rows):
         })
     return {
         "status": "reported" if results else "insufficient_data",
-        "method": "paired_opportunity_treatment_control_route_region_urgency_regime_event_time_ordered",
+        "method": "matched_distinct_opportunity_treatment_control_route_region_urgency_regime_event_time_ordered",
         "pnl_basis": "all_in_sealed_net_lamports",
         "minimum_paired_observations": MIN_PAIRED_OBSERVATIONS,
         "minimum_treatment_landing_wilson_lcb": MIN_LANDING_WILSON_LCB,
