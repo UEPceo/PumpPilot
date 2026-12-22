@@ -13,6 +13,7 @@ from solders.signature import Signature
 from solders.system_program import ID as SYSTEM_PROGRAM_ID
 from solders.transaction import VersionedTransaction
 
+from collector.jito_experiment_scheduler import build_randomized_assignment_pair
 from collector.jito_landing_evidence import (
     JitoLandingEvidenceError, _bundle_signatures,
     build_calibration_arm_observation, build_calibration_pair_observation,
@@ -81,7 +82,8 @@ def make_assignment():
                   "market_context_sha256": "d" * 64, "arm": "treatment",
                   "route": "jito_bundle", "region": "eu", "urgency": "normal",
                   "regime": "volatile", "assignment_method": "randomized_pre_execution",
-                  "observed_at_ms": 1_800_000_000_000}
+                  "randomization_algorithm": "python_secrets_randbelow_v1",
+                  "randomization_draw": 0, "observed_at_ms": 1_800_000_000_000}
     assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
         assignment, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode()).hexdigest()
@@ -222,7 +224,8 @@ class _FakeAssignmentConnection:
             raise AssertionError("unexpected SQL")
         keys = ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
                 "market_context_sha256", "arm", "route", "region", "urgency",
-                "regime", "assignment_method", "observed_at_ms", "assignment_sha256")
+                "regime", "assignment_method", "randomization_algorithm",
+                "randomization_draw", "observed_at_ms", "assignment_sha256")
         values = (str(args[0]), *args[1:])
         self.rows.setdefault(str(args[0]), dict(zip(keys, values)))
 
@@ -300,3 +303,59 @@ def test_landing_outcome_rejects_integer_boolean_aliases():
               "manifest_digest": "b" * 64, "net_lamports": 1}
     with pytest.raises(JitoLandingEvidenceError, match="boolean_outcome_invalid"):
         build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
+
+
+
+def _scheduler_opportunity(opportunity_id, observed_at_ms):
+    return {"opportunity_id": opportunity_id,
+            "mint": "So11111111111111111111111111111111111111112",
+            "market_context_sha256": "d" * 64, "region": "eu",
+            "urgency": "normal", "regime": "volatile",
+            "observed_at_ms": observed_at_ms}
+
+
+@pytest.mark.parametrize("draw,expected_treatment", [(0, "opp-a"), (1, "opp-b")])
+def test_scheduler_randomizes_treatment_assignment_and_seals_draw(monkeypatch, draw, expected_treatment):
+    import collector.jito_experiment_scheduler as scheduler
+    monkeypatch.setattr(scheduler.secrets, "randbelow", lambda upper: draw)
+    treatment, control = build_randomized_assignment_pair(
+        _scheduler_opportunity("opp-a", 1_800_000_000_000),
+        _scheduler_opportunity("opp-b", 1_800_000_000_250),
+    )
+    assert treatment["opportunity_id"] == expected_treatment
+    assert treatment["arm"] == "treatment" and treatment["route"] == "jito_bundle"
+    assert control["arm"] == "control" and control["route"] == "direct_rpc"
+    assert treatment["randomization_draw"] == control["randomization_draw"] == draw
+    assert treatment["randomization_algorithm"] == "python_secrets_randbelow_v1"
+    for assignment in (treatment, control):
+        digest = assignment.pop("assignment_sha256")
+        assert hashlib.sha256(json.dumps(
+            assignment, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest() == digest
+
+
+def test_scheduler_rejects_unmatched_or_stale_opportunity_pair(monkeypatch):
+    import collector.jito_experiment_scheduler as scheduler
+    monkeypatch.setattr(scheduler.secrets, "randbelow", lambda upper: 0)
+    a = _scheduler_opportunity("opp-a", 1_800_000_000_000)
+    b = _scheduler_opportunity("opp-b", 1_800_000_002_000)
+    with pytest.raises(JitoLandingEvidenceError, match="pair_timestamp_invalid"):
+        build_randomized_assignment_pair(a, b)
+    b["observed_at_ms"] = a["observed_at_ms"] + 100
+    b["market_context_sha256"] = "e" * 64
+    with pytest.raises(JitoLandingEvidenceError, match="not_matched"):
+        build_randomized_assignment_pair(a, b)
+
+
+def test_scheduler_persists_assignments_without_dispatch(monkeypatch):
+    import collector.jito_experiment_scheduler as scheduler
+    monkeypatch.setattr(scheduler.secrets, "randbelow", lambda upper: 1)
+    conn = _FakeAssignmentConnection()
+    result = asyncio.run(scheduler.persist_randomized_opportunity_pair(
+        conn,
+        _scheduler_opportunity("opp-a", 1_800_000_000_000),
+        _scheduler_opportunity("opp-b", 1_800_000_000_100),
+    ))
+    assert result["assignments_persisted"] is True
+    assert result["dispatch_performed"] is False
+    assert len(conn.rows) == 2
