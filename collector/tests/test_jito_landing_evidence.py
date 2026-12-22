@@ -85,7 +85,10 @@ def test_arm_observation_requires_assignment_dual_evidence_and_sealed_all_in_out
     assignment = make_assignment()
     evidence = {"landed": True, "confirmation_status": "finalized", "dual_rpc_reconciled": True,
                 "all_attempt_cost_evidence_complete": True, "evidence_sha256": "a" * 64,
-                "observed_jito_tip_lamports": 100_000, "landed_slot": 123, "reconciled_at_ms": 1_800_000_000_100}
+                "observed_jito_tip_lamports": 100_000, "landed_slot": 123, "reconciled_at_ms": 1_800_000_000_100,
+                "attempts": [{"attempt_status": "confirmed_success", "dual_rpc_reconciled": True,
+                              "attempt_cost_evidence_complete": True, "provider_count": 2,
+                              "signature": "sig-1", "slot": 123}]}
     sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
               "manifest_digest": "b" * 64, "net_lamports": 900_000}
     row = build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
@@ -107,10 +110,25 @@ def test_bundle_ack_or_status_alone_cannot_build_a_calibration_observation():
 
 
 
+def make_not_landed_evidence():
+    proof = {"signatures": ["sig-1"], "last_valid_block_heights": [100],
+             "recent_blockhashes": ["blockhash"], "finalized_block_height_a": 101,
+             "finalized_block_height_b": 102, "provider_a": "rpc-a.example",
+             "provider_b": "rpc-b.example",
+             "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+             "commitment": "finalized", "search_transaction_history": True,
+             "status_a": [None], "status_b": [None], "checked_at_ms": 1_800_000_000_000}
+    digest = hashlib.sha256(json.dumps(
+        proof, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    return {"landed": False, "status": "confirmed_not_landed",
+            "dual_rpc_reconciled": True, "not_landed_proof": proof,
+            "not_landed_proof_sha256": digest}
+
+
 def test_assignment_digest_and_trade_binding_are_mandatory():
     assignment = make_assignment()
-    evidence = {"landed": False, "status": "confirmed_not_landed",
-                "dual_rpc_reconciled": True, "not_landed_proof": {"finalized": True}}
+    evidence = make_not_landed_evidence()
     sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
               "manifest_digest": "b" * 64, "net_lamports": 100}
     assignment["assignment_sha256"] = "0" * 64
@@ -130,8 +148,7 @@ def test_control_arm_assignment_is_supported():
     assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
         assignment, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode()).hexdigest()
-    evidence = {"landed": False, "status": "confirmed_not_landed",
-                "dual_rpc_reconciled": True, "not_landed_proof": {"finalized": True}}
+    evidence = make_not_landed_evidence()
     sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
               "manifest_digest": "c" * 64, "net_lamports": -10}
     row = build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
