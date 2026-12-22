@@ -21,6 +21,7 @@ from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_rou
 from collector.global_slot_coverage_store import (
     persist_finalized_range, persist_terminal_decode_outcomes,
     persist_unresolved_range, verify_and_advance_runtime_checkpoint,
+    bootstrap_empty_runtime_checkpoint,
 )
 from collector.pumpfun_net_quote import PumpFeeRates
 
@@ -652,19 +653,6 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     json.dumps(raw_transaction),
                 )
             await conn.execute(
-                """INSERT INTO collector_runtime_trade_event_cursors
-                   (runtime_id,last_slot,last_transaction_index,last_event_index,
-                    safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
-                    invalidation_reason,mirror_state_count)
-                   VALUES($1,0,0,0,$2,TRUE,FALSE,'integration_trusted_anchor',0)
-                   ON CONFLICT(runtime_id) DO UPDATE SET
-                     last_slot=0,last_transaction_index=0,last_event_index=0,
-                     safe_prefix_slot=EXCLUDED.safe_prefix_slot,
-                     safe_prefix_valid=TRUE,checkpoint_invalidated=FALSE,
-                     invalidation_reason='integration_trusted_anchor',mirror_state_count=0""",
-                runtime_id, anchor_slot,
-            )
-            await conn.execute(
                 """INSERT INTO collector_global_finalized_slot_evidence
                    (slot,blockhash,previous_blockhash,parent_slot,signature_count,
                     signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
@@ -681,6 +669,13 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 json.dumps({"publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10}),
                 "c" * 64,
             )
+        bootstrapped = await bootstrap_empty_runtime_checkpoint(
+            self.pool, runtime_id, anchor_slot, "global-slot-hash-" + str(anchor_slot),
+        )
+        self.assertEqual(bootstrapped["status"], "empty_epoch_bootstrapped")
+        self.assertTrue(bootstrapped["promoted"])
+        self.assertEqual(bootstrapped["first_included_slot"], anchor_slot + 1)
+
         block = {
             "status": "enumerated", "complete": False, "slot": end_slot,
             "blockhash": "global-slot-hash-" + str(end_slot),
