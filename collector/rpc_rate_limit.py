@@ -346,6 +346,7 @@ class _SlotWaiter:
     future: asyncio.Future
     cu_cost: int = 0
     method: str | None = None
+    deadline_at: float | None = None
 
 
 def _fairest_background(state: ProviderRateState,
@@ -472,6 +473,15 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             # caller must not consume a provider slot.
             while state.waiters and state.waiters[0].future.done():
                 state.waiters.popleft()
+            # Deadline-expired waiters are dropped before granting
+            # (2026-12-22): stale work queued through a 429 cooldown
+            # must not consume pacing. No grant is accounted.
+            for waiter in list(state.waiters):
+                if (waiter.deadline_at is not None
+                        and loop.time() >= waiter.deadline_at
+                        and not waiter.future.done()):
+                    waiter.future.set_exception(
+                        TimeoutError("rpc_slot_deadline_expired"))
             state.waiters = deque(
                 waiter for waiter in state.waiters if not waiter.future.done()
             )
@@ -486,6 +496,10 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
                 return
             wait = max(state.next_request_at, state.cooldown_until) - loop.time()
             if wait > 0:
+                deadlines = [w.deadline_at for w in state.waiters
+                             if w.deadline_at is not None]
+                if deadlines:
+                    wait = min(wait, max(0.0, min(deadlines) - loop.time()))
                 await asyncio.sleep(wait)
                 continue
             # Re-choose after sleeping: a decode caller may have arrived while
@@ -565,6 +579,7 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
 async def wait_for_provider_slot(
     provider_id: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
     cu_cost: int = 0, method: str | None = None, aged: bool = False,
+    deadline_seconds: float | None = None,
 ) -> None:
     if not provider_id:
         raise ValueError("rpc_provider_id_required")
@@ -584,8 +599,11 @@ async def wait_for_provider_slot(
     # granted next instead of overshooting the slot it must match by
     # a whole queue wait (2026-12-18). Pacing ceiling unchanged.
     requested_at = loop.time() - (EVIDENCE_MAX_WAIT_SECONDS if aged else 0.0)
-    waiter = _SlotWaiter(priority, caller, requested_at, loop.create_future(),
-                         cu_cost=max(0, int(cu_cost or 0)), method=method)
+    waiter = _SlotWaiter(
+        priority, caller, requested_at, loop.create_future(),
+        cu_cost=max(0, int(cu_cost or 0)), method=method,
+        deadline_at=(loop.time() + deadline_seconds
+                     if deadline_seconds is not None else None))
     state.waiters.append(waiter)
     state.decode_waiters = sum(
         item.priority == DECODE_PRIORITY for item in state.waiters
@@ -667,11 +685,13 @@ def provider_method_cooldown_remaining(
 async def wait_for_rpc_url(
     url: str, priority: str = DEFAULT_PRIORITY, caller: str = "unknown",
     cu_cost: int = 0, method: str | None = None, aged: bool = False,
+    deadline_seconds: float | None = None,
 ) -> str:
     provider_id = provider_id_for_url(url)
     await wait_for_provider_slot(
         provider_id, priority=priority, caller=caller,
-        cu_cost=cu_cost, method=method, aged=aged)
+        cu_cost=cu_cost, method=method, aged=aged,
+        deadline_seconds=deadline_seconds)
     return provider_id
 
 

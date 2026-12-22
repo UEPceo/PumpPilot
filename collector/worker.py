@@ -4569,7 +4569,8 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                        WHERE q.candidate_state IN
                              ('awaiting_engine_input','awaiting_evidence')
                          AND (l.mint IS NULL OR l.completeness<>'complete')
-                         AND COALESCE(p.status,'paging')<>'exhausted'
+                         AND (COALESCE(p.status,'paging')<>'exhausted'
+                              OR p.updated_at < now()-({LAUNCH_REPAIR_COOLDOWN_SECONDS}*interval '1 second'))
                        ORDER BY CASE
                                   WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
                                        AND {CURVE_QUOTABLE_EXISTS_SQL} THEN 0

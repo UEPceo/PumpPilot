@@ -539,19 +539,28 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     -- mint that cannot validate, while an empty slot costs
     -- nothing and discovery re-routes every cycle. The set may
     -- legitimately hold fewer than $1 mints.
-    SELECT mint FROM ranked
+    SELECT mint,proven_dead FROM ranked
     WHERE rn <= $1::int AND reachability_tier < 4
 ), promoted AS (
     UPDATE paper_candidate_queue q
     SET candidate_state='awaiting_engine_input',
+        -- Re-probe proven-dead (2026-12-22): refresh the stamp
+        -- on promotion so the re-probe rotates to the next
+        -- proven-dead mint instead of monopolising the slot
+        -- until lease expiry, and gets its decode grace window.
         hot_since_at=CASE WHEN q.hot_since_at IS NULL
                                OR q.hot_since_at < now()-($2::int*interval '1 minute')
+                               OR EXISTS (SELECT 1 FROM hot h
+                                          WHERE h.mint=q.mint
+                                            AND h.proven_dead)
                           THEN now() ELSE q.hot_since_at END,
         updated_at=now()
     WHERE q.mint IN (SELECT mint FROM hot)
       AND (q.candidate_state<>'awaiting_engine_input'
            OR q.hot_since_at IS NULL
-           OR q.hot_since_at < now()-($2::int*interval '1 minute'))
+           OR q.hot_since_at < now()-($2::int*interval '1 minute')
+           OR EXISTS (SELECT 1 FROM hot h
+                      WHERE h.mint=q.mint AND h.proven_dead))
     RETURNING q.mint
 )
 UPDATE paper_candidate_queue q
