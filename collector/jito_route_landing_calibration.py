@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from math import sqrt
+from math import log, sqrt
 from statistics import NormalDist, mean
 
 MIN_PAIRED_OBSERVATIONS = 100
@@ -47,6 +47,17 @@ def _familywise_z(strata_count: int) -> float:
     if strata_count < 1:
         raise ValueError("strata_count_invalid")
     return NormalDist().inv_cdf(1.0 - FAMILYWISE_ALPHA / strata_count)
+
+
+def bounded_mean_hoeffding_lcb(values: list[float], *, lower: float, upper: float,
+                               alpha: float = FAMILYWISE_ALPHA) -> float | None:
+    """Distribution-free one-sided LCB for independent bounded observations."""
+    if not values or lower >= upper or not 0.0 < alpha < 1.0:
+        return None
+    if any(value < lower or value > upper for value in values):
+        raise ValueError("bounded_observation_out_of_range")
+    radius = (upper - lower) * sqrt(log(1.0 / alpha) / (2.0 * len(values)))
+    return mean(values) - radius
 
 
 def wilson_lower_bound(successes: int, trials: int, z: float | None = None) -> float | None:
@@ -151,7 +162,10 @@ def calibrate_paired_observations(rows):
         net_deltas = [x[4] for x in observations]
         t_lower = wilson_lower_bound(t_landed, n, z) if n else None
         c_lower = wilson_lower_bound(c_landed, n, z) if n else None
-        landing_delta_lcb = hac_mean_lcb95(landing_deltas, z)
+        landing_delta_lcb = bounded_mean_hoeffding_lcb(
+            landing_deltas, lower=-1.0, upper=1.0,
+            alpha=FAMILYWISE_ALPHA / strata_count,
+        ) if n and strata_count else None
         net_lcb = hac_mean_lcb95(net_deltas, z)
         eligible = (
             n >= MIN_PAIRED_OBSERVATIONS
@@ -165,7 +179,7 @@ def calibrate_paired_observations(rows):
             "treatment_landing_rate": t_landed / n if n else None,
             "control_landing_rate": c_landed / n if n else None,
             "paired_landing_rate_delta": mean(landing_deltas) if landing_deltas else None,
-            "paired_landing_delta_hac_lcb": landing_delta_lcb,
+            "paired_landing_delta_hoeffding_lcb": landing_delta_lcb,
             "treatment_landing_wilson_lcb": t_lower, "control_landing_wilson_lcb": c_lower,
             "mean_incremental_net_lamports": mean(net_deltas) if net_deltas else None,
             "incremental_net_hac_lcb_lamports": net_lcb,
@@ -191,7 +205,8 @@ def calibrate_paired_observations(rows):
             "Both arms require epoch-millisecond observation timestamps within the configured pair skew.",
             "Duplicate timestamps within a stratum are excluded because their event order is ambiguous.",
             "PnL inputs must exclude Jito tips; the full treatment tip is subtracted conservatively.",
-            "Landing improvement is measured as paired treatment-minus-control binary outcome.",
+            "Landing improvement uses a distribution-free Hoeffding lower bound on paired binary deltas in [-1, 1].",
+            "Hoeffding landing bounds assume independent opportunity pairs; HAC remains used for serially dependent net-PnL deltas.",
             "Bonferroni correction is conservative and applies across all reported strata.",
             "No tip selection, transaction signing, submission, or LIVE authorization is implemented.",
         ],
