@@ -258,6 +258,9 @@ async def prove_bundle_not_landed(
         "status_b": values_b,
         "checked_at_ms": checked_at_ms,
     }
+    proof_digest = hashlib.sha256(json.dumps(
+        proof, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
     return {
         "landed": False,
         "status": "confirmed_not_landed",
@@ -268,6 +271,7 @@ async def prove_bundle_not_landed(
         "finalized_block_height_b": height_b,
         "dual_rpc_reconciled": True,
         "not_landed_proof": proof,
+        "not_landed_proof_sha256": proof_digest,
         "reconciled_at_ms": checked_at_ms,
         "policy_action": "none_research_diagnostics_only",
     }
@@ -302,13 +306,47 @@ def build_calibration_arm_observation(
     if not isinstance(landing_evidence, dict) or landing_evidence.get("dual_rpc_reconciled") is not True:
         raise JitoLandingEvidenceError("jito_landing_dual_rpc_proof_missing")
     if landing_evidence.get("landed") is True:
+        attempts = landing_evidence.get("attempts")
         if (landing_evidence.get("confirmation_status") != "finalized"
                 or landing_evidence.get("all_attempt_cost_evidence_complete") is not True
-                or not isinstance(landing_evidence.get("attempts"), list)
-                or not landing_evidence.get("attempts")
+                or not isinstance(attempts, list) or not attempts
                 or not isinstance(landing_evidence.get("evidence_sha256"), str)):
             raise JitoLandingEvidenceError("jito_landing_finalized_evidence_incomplete")
-    elif landing_evidence.get("status") != "confirmed_not_landed" or not isinstance(landing_evidence.get("not_landed_proof"), dict):
+        for attempt in attempts:
+            if (not isinstance(attempt, dict)
+                    or attempt.get("attempt_status") != "confirmed_success"
+                    or attempt.get("dual_rpc_reconciled") is not True
+                    or attempt.get("attempt_cost_evidence_complete") is not True
+                    or attempt.get("provider_count") != 2
+                    or not isinstance(attempt.get("signature"), str)
+                    or attempt.get("slot") != landing_evidence.get("landed_slot")):
+                raise JitoLandingEvidenceError("jito_landing_attempt_provenance_incomplete")
+    elif landing_evidence.get("status") == "confirmed_not_landed":
+        proof = landing_evidence.get("not_landed_proof")
+        if not isinstance(proof, dict):
+            raise JitoLandingEvidenceError("jito_landing_not_landed_proof_missing")
+        expiries = proof.get("last_valid_block_heights")
+        signatures = proof.get("signatures")
+        heights = (proof.get("finalized_block_height_a"), proof.get("finalized_block_height_b"))
+        if (not isinstance(signatures, list) or not signatures
+                or not isinstance(expiries, list) or len(expiries) != len(signatures)
+                or any(isinstance(x, bool) or not isinstance(x, int) or x <= 0 for x in expiries)
+                or any(isinstance(x, bool) or not isinstance(x, int) or x <= max(expiries) for x in heights)
+                or not isinstance(proof.get("provider_a"), str)
+                or not isinstance(proof.get("provider_b"), str)
+                or proof["provider_a"] == proof["provider_b"]
+                or proof.get("genesis_hash") != MAINNET_GENESIS_HASH
+                or proof.get("commitment") != "finalized"
+                or proof.get("search_transaction_history") is not True
+                or proof.get("status_a") != [None] * len(signatures)
+                or proof.get("status_b") != [None] * len(signatures)):
+            raise JitoLandingEvidenceError("jito_landing_not_landed_proof_invalid")
+        digest = hashlib.sha256(json.dumps(
+            proof, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest()
+        if landing_evidence.get("not_landed_proof_sha256") != digest:
+            raise JitoLandingEvidenceError("jito_landing_not_landed_proof_digest_invalid")
+    else:
         raise JitoLandingEvidenceError("jito_landing_outcome_unknown")
     if not isinstance(sealed_outcome, dict):
         raise JitoLandingEvidenceError("jito_sealed_outcome_missing")
