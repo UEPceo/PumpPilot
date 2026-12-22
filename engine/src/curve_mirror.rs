@@ -462,6 +462,76 @@ mod tests {
         assert_eq!(m.apply(x),Err(MirrorError::TransactionIndexMissing));
         assert_eq!(m.len(),0);
     }
+    #[test]
+    fn transactional_batch_matches_sequential_apply_and_commits_on_drop() {
+        let mut events = Vec::new();
+        let mut first = input();
+        first.event.mint = [5; 32];
+        first.slot = 11;
+        first.transaction_index = Some(0);
+        first.event_index = 0;
+        first.signature = "batch-first".into();
+        events.push(first);
+
+        let mut second = input();
+        second.event.mint = [6; 32];
+        second.slot = 11;
+        second.transaction_index = Some(0);
+        second.event_index = 1;
+        second.signature = "batch-second".into();
+        events.push(second);
+
+        let mut third = input();
+        third.event.mint = [5; 32];
+        third.slot = 11;
+        third.transaction_index = Some(0);
+        third.event_index = 2;
+        third.signature = "batch-third".into();
+        third.event.virtual_sol_reserves += 100;
+        events.push(third);
+
+        let mut actual = CurveMirror::new();
+        let mut expected = CurveMirror::new();
+        let (applied, undo) = actual.apply_batch_transactional(&events).unwrap();
+        assert_eq!(applied, 3);
+        drop(undo);
+        for event in events {
+            expected.apply(event).unwrap();
+        }
+        assert_eq!(actual.curves, expected.curves);
+        assert_eq!(actual.eviction_order, expected.eviction_order);
+    }
+
+    #[test]
+    fn transactional_batch_rolls_back_on_validation_or_durable_commit_failure() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+        let before = mirror.clone();
+
+        let mut first = input();
+        first.event.mint = [8; 32];
+        first.slot = 11;
+        first.transaction_index = Some(0);
+        first.event_index = 0;
+        first.signature = "rollback-first".into();
+        let mut invalid = first.clone();
+        invalid.event.mint = [9; 32];
+        invalid.event_index = 1;
+        invalid.signature = "rollback-invalid".into();
+        invalid.provider_agreement_count = 1;
+        assert_eq!(
+            mirror.apply_batch_transactional(&[first.clone(), invalid]),
+            Err(MirrorError::ProviderQuorumMissing),
+        );
+        assert_eq!(mirror.curves, before.curves);
+        assert_eq!(mirror.eviction_order, before.eviction_order);
+
+        let (_applied, undo) = mirror.apply_batch_transactional(&[first]).unwrap();
+        mirror.rollback_batch(undo);
+        assert_eq!(mirror.curves, before.curves);
+        assert_eq!(mirror.eviction_order, before.eviction_order);
+    }
+
     #[test] fn applies_ordered_state_and_refuses_replay() {
         let mut m=CurveMirror::new(); assert!(m.apply(input()).unwrap());
         assert_eq!(m.get(&[1;32]).unwrap().observed_events,1);
