@@ -695,6 +695,39 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     provider_id, signature, end_slot, PROGRAM,
                     json.dumps(raw_transaction),
                 )
+        anchor_signature = "4" * 64
+        anchor_trade_event = {
+            "event_index": 0, "mint": MINT, "user": WALLET,
+            "fee_recipient": WALLET, "is_buy": True,
+            "sol_amount": 100, "token_amount": 200,
+            "virtual_sol_reserves": 1000, "virtual_token_reserves": 2000,
+            "real_sol_reserves": 900, "real_token_reserves": 1900,
+            "fee_basis_points": 95, "fee": 1, "creator": WALLET,
+            "creator_fee_basis_points": 30, "creator_fee": 1,
+            "block0_fee": 2, "quote_mint": None, "ix_name": "buy",
+            "event_timestamp": 1765000000,
+        }
+        anchor_raw_transaction = {
+            "slot": anchor_slot,
+            "transaction": {
+                "signatures": [anchor_signature],
+                "message": {"accountKeys": [PROGRAM], "instructions": []},
+            },
+            "meta": {"err": None, "innerInstructions": []},
+        }
+        async with self.pool.acquire() as conn:
+            for provider_id in providers:
+                await conn.execute(
+                    """INSERT INTO collector_raw_notifications
+                       (provider_id,signature,slot,program_id,decode_status,raw_payload,
+                        raw_transaction,transaction_index)
+                       VALUES($1,$2,$3,$4,'decoded','{}'::jsonb,$5::jsonb,0)
+                       ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
+                         decode_status='decoded',raw_transaction=EXCLUDED.raw_transaction,
+                         transaction_index=0""",
+                    provider_id, anchor_signature, anchor_slot, PROGRAM,
+                    json.dumps(anchor_raw_transaction),
+                )
         anchor_evidence = {
             "status": "enumerated", "complete": False,
             "slot": anchor_slot,
@@ -707,17 +740,24 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "provider_finalized_slots": {
                 "publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10,
             },
-            "signature_count": 0,
-            "signature_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-            "pump_transactions": [],
-            "pump_transaction_count": 0,
+            "signature_count": 1,
+            "signature_digest": "a" * 64,
+            "pump_transactions": [{
+                "signature": anchor_signature,
+                "transaction_index": 0,
+                "program_ids": [PROGRAM],
+            }],
+            "pump_transaction_count": 1,
         }
         anchor_persisted = await persist_finalized_anchor(self.pool, anchor_evidence)
         self.assertTrue(anchor_persisted["persisted"])
         with patch.dict(os.environ, {
             "SOLANA_PROVIDER_A_ID": providers[0],
             "SOLANA_PROVIDER_B_ID": providers[1],
-        }):
+        }), patch(
+            "collector.global_slot_coverage_store.decode_transaction_trade_events",
+            return_value=[anchor_trade_event],
+        ):
             anchor_terminal = await persist_terminal_decode_outcomes(
                 self.pool, anchor_slot, anchor_evidence["blockhash"], providers,
             )
