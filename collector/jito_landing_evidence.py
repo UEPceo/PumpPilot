@@ -319,6 +319,20 @@ def build_calibration_arm_observation(
         raise JitoLandingEvidenceError("jito_experiment_assignment_invalid")
     if assignment.get("assignment_method") != "randomized_pre_execution":
         raise JitoLandingEvidenceError("jito_experiment_randomization_not_proven")
+    draw = assignment.get("randomization_draw")
+    candidate_a = assignment.get("randomization_candidate_a_id")
+    candidate_b = assignment.get("randomization_candidate_b_id")
+    if (assignment.get("randomization_algorithm") != "python_secrets_randbelow_v1"
+            or type(draw) is not int or draw not in (0, 1)
+            or not isinstance(candidate_a, str) or not candidate_a
+            or not isinstance(candidate_b, str) or not candidate_b
+            or candidate_a == candidate_b):
+        raise JitoLandingEvidenceError("jito_experiment_randomization_record_invalid")
+    expected_opportunity = (
+        candidate_a if (draw == 0) == (assignment.get("arm") == "treatment") else candidate_b
+    )
+    if assignment.get("opportunity_id") != expected_opportunity:
+        raise JitoLandingEvidenceError("jito_experiment_randomization_assignment_mismatch")
     context_digest = assignment.get("market_context_sha256")
     if (not isinstance(context_digest, str) or len(context_digest) != 64
             or any(c not in "0123456789abcdef" for c in context_digest)):
