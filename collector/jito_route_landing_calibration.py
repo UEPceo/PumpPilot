@@ -1,19 +1,14 @@
-"""Research-only paired Jito landing calibration with strict temporal integrity.
-
-This module never submits transactions or recommends a tip from global tip-floor
-percentiles. Treatment/control arms must be timestamped, closely matched, and
-unique per opportunity. HAC estimation always follows validated event time.
-"""
+"""Research-only paired Jito landing calibration with strict temporal integrity."""
 from __future__ import annotations
 
 from collections import defaultdict
 from math import sqrt
-from statistics import mean
+from statistics import NormalDist, mean
 
 MIN_PAIRED_OBSERVATIONS = 100
 MIN_LANDING_WILSON_LCB = 0.80
 MAX_PAIR_SKEW_MS = 1_000
-Z_95 = 1.959963984540054
+FAMILYWISE_ALPHA = 0.05
 
 
 def _integer(value, name, *, minimum=0):
@@ -48,9 +43,16 @@ def _signed_integer(value, name):
     return parsed
 
 
-def wilson_lower_bound(successes: int, trials: int, z: float = Z_95) -> float | None:
+def _familywise_z(strata_count: int) -> float:
+    if strata_count < 1:
+        raise ValueError("strata_count_invalid")
+    return NormalDist().inv_cdf(1.0 - FAMILYWISE_ALPHA / strata_count)
+
+
+def wilson_lower_bound(successes: int, trials: int, z: float | None = None) -> float | None:
     if trials <= 0 or successes < 0 or successes > trials:
         return None
+    z = _familywise_z(1) if z is None else z
     p = successes / trials
     z2 = z * z
     denominator = 1.0 + z2 / trials
@@ -60,11 +62,12 @@ def wilson_lower_bound(successes: int, trials: int, z: float = Z_95) -> float | 
     return 0.0 if bound < 1e-12 else bound
 
 
-def hac_mean_lcb95(values: list[float]) -> float | None:
-    """One-sided 95% Newey-West/Bartlett LCB; values must be in event-time order."""
+def hac_mean_lcb95(values: list[float], z: float | None = None) -> float | None:
+    """One-sided HAC lower bound; values must be in event-time order."""
     n = len(values)
     if n < 2:
         return None
+    z = _familywise_z(1) if z is None else z
     avg = mean(values)
     residuals = [value - avg for value in values]
     lag = min(n - 1, max(1, int(4 * (n / 100.0) ** (2.0 / 9.0))))
@@ -74,7 +77,7 @@ def hac_mean_lcb95(values: list[float]) -> float | None:
         weight = 1.0 - offset / (lag + 1.0)
         long_run += 2.0 * weight * covariance
     variance = max(0.0, long_run) / n
-    return avg - 1.6448536269514722 * sqrt(variance)
+    return avg - z * sqrt(variance)
 
 
 def _validate_pair(pair):
@@ -83,98 +86,90 @@ def _validate_pair(pair):
     opportunity_id = str(pair.get("opportunity_id") or "").strip()
     if not opportunity_id:
         raise ValueError("opportunity_id_missing")
-    treatment = pair.get("treatment")
-    control = pair.get("control")
+    treatment, control = pair.get("treatment"), pair.get("control")
     if not isinstance(treatment, dict) or not isinstance(control, dict):
         raise ValueError("paired_arms_required")
-
     treatment_at = _integer(treatment.get("observed_at_ms"), "treatment_observed_at_ms")
     control_at = _integer(control.get("observed_at_ms"), "control_observed_at_ms")
-    pair_skew = abs(treatment_at - control_at)
-    if pair_skew > MAX_PAIR_SKEW_MS:
+    if abs(treatment_at - control_at) > MAX_PAIR_SKEW_MS:
         raise ValueError("paired_timestamp_skew_exceeded")
     event_at = (treatment_at + control_at) // 2
-
     dimensions = ("route", "region", "urgency", "regime")
     for field in dimensions:
-        left = str(treatment.get(field) or "").strip()
-        right = str(control.get(field) or "").strip()
+        left, right = str(treatment.get(field) or "").strip(), str(control.get(field) or "").strip()
         if not left or left != right:
             raise ValueError(f"paired_{field}_mismatch")
     if control.get("landed") not in (True, False) or treatment.get("landed") not in (True, False):
         raise ValueError("landing_outcome_missing")
     tip = _integer(treatment.get("tip_lamports"), "tip_lamports")
-    control_tip = _integer(control.get("tip_lamports", 0), "control_tip_lamports")
-    if control_tip != 0:
+    if _integer(control.get("tip_lamports", 0), "control_tip_lamports") != 0:
         raise ValueError("control_arm_must_have_zero_tip")
     treatment_pnl = _signed_integer(treatment.get("realized_net_pnl_lamports"), "treatment_pnl")
     control_pnl = _signed_integer(control.get("realized_net_pnl_lamports"), "control_pnl")
-    # PnL fields exclude Jito tips; subtract the full treatment tip conservatively.
-    incremental_net = treatment_pnl - tip - control_pnl
     return (
-        opportunity_id,
-        tuple(str(treatment[field]).strip() for field in dimensions),
-        event_at,
-        bool(treatment["landed"]),
-        incremental_net,
-        tip,
+        opportunity_id, tuple(str(treatment[field]).strip() for field in dimensions),
+        event_at, bool(treatment["landed"]), bool(control["landed"]),
+        treatment_pnl - tip - control_pnl, tip,
     )
 
 
 def calibrate_paired_observations(rows):
-    """Summarize timestamped matched opportunities; diagnostics only.
-
-    The two arms need observed_at_ms epoch timestamps no more than one second
-    apart. Input order is irrelevant: HAC samples are sorted by pair event time.
-    Duplicate event timestamps inside a stratum are excluded because their
-    within-timestamp ordering is unknowable and would make HAC lag structure
-    dependent on arbitrary input order.
-    """
-    groups = defaultdict(list)
-    seen = set()
-    excluded = defaultdict(int)
+    """Report paired landing and net-PnL effects with family-wise error control."""
+    groups, seen, excluded = defaultdict(list), set(), defaultdict(int)
     for raw in rows:
         try:
-            opportunity, bucket, event_at, landed, incremental_net, tip = _validate_pair(raw)
+            opportunity, bucket, event_at, t_landed, c_landed, net_delta, tip = _validate_pair(raw)
             if opportunity in seen:
                 excluded["duplicate_opportunity"] += 1
                 continue
             seen.add(opportunity)
-            groups[bucket].append((event_at, opportunity, landed, incremental_net, tip))
+            groups[bucket].append((event_at, opportunity, t_landed, c_landed, net_delta, tip))
         except (ValueError, TypeError, KeyError) as exc:
             excluded[str(exc)] += 1
 
-    results = []
-    for bucket, raw_observations in sorted(groups.items()):
-        ordered = sorted(raw_observations, key=lambda item: item[0])
-        timestamp_counts = defaultdict(int)
+    ordered_groups = []
+    for bucket, raw in sorted(groups.items()):
+        ordered = sorted(raw, key=lambda item: item[0])
+        counts = defaultdict(int)
         for item in ordered:
-            timestamp_counts[item[0]] += 1
+            counts[item[0]] += 1
         observations = []
         for item in ordered:
-            if timestamp_counts[item[0]] > 1:
+            if counts[item[0]] > 1:
                 excluded["temporal_timestamp_collision"] += 1
-                continue
-            observations.append(item)
+            else:
+                observations.append(item)
+        ordered_groups.append((bucket, observations))
 
+    strata_count = len(ordered_groups)
+    z = _familywise_z(strata_count) if strata_count else None
+    results = []
+    for bucket, observations in ordered_groups:
         n = len(observations)
-        landed = sum(item[2] for item in observations)
-        deltas = [item[3] for item in observations]
-        lower = wilson_lower_bound(landed, n)
-        expectancy_lcb = hac_mean_lcb95(deltas)
+        t_landed, c_landed = sum(x[2] for x in observations), sum(x[3] for x in observations)
+        landing_deltas = [int(x[2]) - int(x[3]) for x in observations]
+        net_deltas = [x[4] for x in observations]
+        t_lower = wilson_lower_bound(t_landed, n, z) if n else None
+        c_lower = wilson_lower_bound(c_landed, n, z) if n else None
+        landing_delta_lcb = hac_mean_lcb95(landing_deltas, z)
+        net_lcb = hac_mean_lcb95(net_deltas, z)
         eligible = (
             n >= MIN_PAIRED_OBSERVATIONS
-            and lower is not None and lower >= MIN_LANDING_WILSON_LCB
-            and expectancy_lcb is not None and expectancy_lcb > 0
+            and t_lower is not None and t_lower >= MIN_LANDING_WILSON_LCB
+            and landing_delta_lcb is not None and landing_delta_lcb > 0
+            and net_lcb is not None and net_lcb > 0
         )
         results.append({
             "route": bucket[0], "region": bucket[1], "urgency": bucket[2], "regime": bucket[3],
-            "paired_observations": n, "treatment_landed": landed,
-            "landing_rate": landed / n if n else None,
-            "landing_wilson_lcb95": lower,
-            "mean_incremental_net_lamports": mean(deltas) if deltas else None,
-            "incremental_net_hac_lcb95_lamports": expectancy_lcb,
-            "mean_tip_lamports": mean(item[4] for item in observations) if observations else None,
+            "paired_observations": n, "treatment_landed": t_landed, "control_landed": c_landed,
+            "treatment_landing_rate": t_landed / n if n else None,
+            "control_landing_rate": c_landed / n if n else None,
+            "paired_landing_rate_delta": mean(landing_deltas) if landing_deltas else None,
+            "paired_landing_delta_hac_lcb": landing_delta_lcb,
+            "treatment_landing_wilson_lcb": t_lower, "control_landing_wilson_lcb": c_lower,
+            "mean_incremental_net_lamports": mean(net_deltas) if net_deltas else None,
+            "incremental_net_hac_lcb_lamports": net_lcb,
+            "mean_tip_lamports": mean(x[5] for x in observations) if observations else None,
             "event_time_start_ms": observations[0][0] if observations else None,
             "event_time_end_ms": observations[-1][0] if observations else None,
             "calibration_eligible": eligible,
@@ -183,18 +178,21 @@ def calibrate_paired_observations(rows):
         "status": "reported" if results else "insufficient_data",
         "method": "paired_opportunity_route_region_urgency_regime_event_time_ordered",
         "minimum_paired_observations": MIN_PAIRED_OBSERVATIONS,
-        "minimum_landing_wilson_lcb95": MIN_LANDING_WILSON_LCB,
+        "minimum_treatment_landing_wilson_lcb": MIN_LANDING_WILSON_LCB,
         "maximum_pair_timestamp_skew_ms": MAX_PAIR_SKEW_MS,
-        "eligible_strata": sum(item["calibration_eligible"] for item in results),
-        "strata": results,
-        "excluded": dict(sorted(excluded.items())),
+        "familywise_alpha": FAMILYWISE_ALPHA,
+        "multiple_comparison_method": "bonferroni_one_sided",
+        "strata_tested": strata_count, "familywise_critical_z": z,
+        "eligible_strata": sum(x["calibration_eligible"] for x in results),
+        "strata": results, "excluded": dict(sorted(excluded.items())),
         "policy_action": "none_research_diagnostics_only",
         "limitations": [
             "Requires randomized or otherwise defensible matched control observations for the same opportunity.",
             "Both arms require epoch-millisecond observation timestamps within the configured pair skew.",
             "Duplicate timestamps within a stratum are excluded because their event order is ambiguous.",
             "PnL inputs must exclude Jito tips; the full treatment tip is subtracted conservatively.",
-            "This analyzer does not estimate transaction inclusion from global tip-floor percentiles.",
+            "Landing improvement is measured as paired treatment-minus-control binary outcome.",
+            "Bonferroni correction is conservative and applies across all reported strata.",
             "No tip selection, transaction signing, submission, or LIVE authorization is implemented.",
         ],
     }
