@@ -162,3 +162,37 @@ This is an assignment primitive, not a production scheduler loop: candidate
 pair discovery, safety eligibility, execution dispatch and finalized outcome
 collection remain separate integrations. No actual experiment or route
 performance claim exists until those components supply real closed outcomes.
+
+
+## Collector opportunity producer
+
+The Collector now has an opt-in, research-only producer in
+`collector/jito_experiment_collector.py`, registered as a supervised
+background task by `collector/worker.py`. It is disabled by default:
+`COLLECTOR_JITO_EXPERIMENT_SCHEDULER_ENABLED=false`. Enabling it requires
+migration 143 and an explicit `JITO_EXPERIMENT_REGION`; the polling interval
+is bounded to 5–300 seconds.
+
+The producer reads only recent (30-second) decoded BUY events that have
+direction-consistent positive token balance deltas, source agreement from both
+configured Collector providers, an active PAPER candidate-queue row, and a
+positive-liquidity contemporaneous market snapshot no older than 30 seconds.
+Opportunity identity is derived from the observed transaction signature,
+event index and program ID. The market-context digest binds the exact snapshot
+ID, pair, price, liquidity, five-minute volume and transaction counts.
+
+The producer does not infer a market regime or latency urgency: those labels
+remain explicitly `unclassified` and `normal` until validated classifiers
+exist. Region is an explicit operator-supplied configuration, not inferred
+from the local probe's RTT. Candidate matching remains deterministic and
+non-overlapping within the existing one-second skew limit. Existing assignment
+IDs are excluded at query time; database uniqueness and transactional
+persistence remain the final concurrency guard.
+
+The worker never invokes the sender, executor, signer, route selector, PAPER
+runtime or LIVE strategy. It only creates immutable randomized assignment
+rows. This closes the candidate-producer-to-assignment-persistence connection,
+not the execution/outcome loop. Assignments will remain without landing
+observations until a separately reviewed executor adapter and finalized
+outcome collector bind each assignment to a sealed closed trade. No route
+performance or profitability conclusion is possible from assignments alone.
