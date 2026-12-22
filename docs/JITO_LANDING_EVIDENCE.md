@@ -31,8 +31,10 @@ non-inclusion.
    evidence and a separate host `reconciled_at_ms` timestamp.
 
 The control-route counterpart reconciles one direct transaction with the same
-two-RPC finalized attempt reconciler. Both arms therefore use the same fee/rent
-accounting contract.
+two-RPC finalized attempt reconciler. A finalized direct transaction with
+`meta.err != null` still counts as landed (and its network fee remains in the
+sealed outcome); it is not silently discarded as a non-landing. Both arms
+therefore use the same fee/rent accounting contract.
 
 ## Proving a non-landed outcome
 
