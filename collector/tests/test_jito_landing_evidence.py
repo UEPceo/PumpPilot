@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import json
@@ -14,6 +15,7 @@ from solders.transaction import VersionedTransaction
 from collector.jito_landing_evidence import (
     JitoLandingEvidenceError, _bundle_signatures,
     build_calibration_arm_observation, build_calibration_pair_observation,
+    persist_preexecution_assignment_pair,
     validate_absent_bundle_status, validate_finalized_bundle_status,
 )
 
@@ -195,3 +197,51 @@ def test_bundle_absence_requires_explicit_null_status():
     with pytest.raises(JitoLandingEvidenceError, match="status_not_absent_unknown"):
         validate_absent_bundle_status({"result": {"value": [{"confirmation_status": "finalized"}]}},
                                       bundle_id="ab" * 32)
+
+
+
+class _FakeTransaction:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+
+class _FakeAssignmentConnection:
+    def __init__(self):
+        self.rows = {}
+
+    def transaction(self):
+        return _FakeTransaction()
+
+    async def execute(self, query, *args):
+        if "INSERT INTO jito_landing_experiment_assignments" not in query:
+            raise AssertionError("unexpected SQL")
+        keys = ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
+                "market_context_sha256", "arm", "route", "region", "urgency",
+                "regime", "assignment_method", "observed_at_ms", "assignment_sha256")
+        self.rows.setdefault(args[0], dict(zip(keys, args)))
+
+    async def fetchrow(self, query, *args):
+        if "FROM jito_landing_experiment_assignments" not in query:
+            raise AssertionError("unexpected SQL")
+        return self.rows.get(args[0])
+
+
+def test_randomized_matched_assignment_pair_is_persisted_idempotently():
+    treatment = make_assignment()
+    control = make_assignment()
+    control.update({"assignment_id": "00000000-0000-4000-8000-000000000002",
+                    "opportunity_id": "opp-2", "arm": "control", "route": "direct_rpc",
+                    "observed_at_ms": 1_800_000_000_050})
+    control.pop("assignment_sha256")
+    control["assignment_sha256"] = hashlib.sha256(json.dumps(
+        control, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    conn = _FakeAssignmentConnection()
+    first = asyncio.run(persist_preexecution_assignment_pair(conn, treatment, control))
+    second = asyncio.run(persist_preexecution_assignment_pair(conn, treatment, control))
+    assert first["assignments_persisted"] is True
+    assert second["treatment_assignment_id"] == treatment["assignment_id"]
+    assert len(conn.rows) == 2
