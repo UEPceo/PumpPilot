@@ -113,3 +113,71 @@ async def persist_randomized_opportunity_pair(
         "policy_action": "none_research_diagnostics_only",
         "dispatch_performed": False,
     }
+
+
+def match_opportunity_candidates(
+    opportunities: list[dict[str, Any]],
+) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], int]:
+    """Greedily form non-overlapping, timestamp-adjacent matched candidates.
+
+    Matching is deterministic and occurs before random treatment assignment:
+    mint, market-context digest, region, urgency and regime must match. Within
+    each stratum candidates are ordered by (observed_at_ms, opportunity_id);
+    adjacent candidates within one second form a pair and neither is reused.
+    """
+    if not isinstance(opportunities, list):
+        raise JitoLandingEvidenceError("jito_scheduler_candidate_batch_invalid")
+    from collections import defaultdict
+
+    grouped: dict[tuple[str, ...], list[dict[str, Any]]] = defaultdict(list)
+    seen_ids: set[str] = set()
+    for candidate in opportunities:
+        if not isinstance(candidate, dict):
+            raise JitoLandingEvidenceError("jito_scheduler_opportunity_invalid")
+        key = tuple(_required_text(candidate, field) for field in (
+            "mint", "market_context_sha256", "region", "urgency", "regime",
+        ))
+        opportunity_id = _required_text(candidate, "opportunity_id")
+        if opportunity_id in seen_ids:
+            raise JitoLandingEvidenceError("jito_scheduler_duplicate_opportunity")
+        seen_ids.add(opportunity_id)
+        timestamp = candidate.get("observed_at_ms")
+        if type(timestamp) is not int or timestamp <= 0:
+            raise JitoLandingEvidenceError("jito_scheduler_pair_timestamp_invalid")
+        grouped[key].append(candidate)
+
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    unmatched = 0
+    for key in sorted(grouped):
+        candidates = sorted(
+            grouped[key], key=lambda item: (item["observed_at_ms"], item["opportunity_id"]),
+        )
+        index = 0
+        while index < len(candidates):
+            if index + 1 < len(candidates):
+                first, second = candidates[index], candidates[index + 1]
+                if second["observed_at_ms"] - first["observed_at_ms"] <= 1_000:
+                    pairs.append((first, second))
+                    index += 2
+                    continue
+            unmatched += 1
+            index += 1
+    return pairs, unmatched
+
+
+async def persist_randomized_opportunity_batch(
+    conn,
+    opportunities: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Match and persist a research batch; never dispatch any execution."""
+    candidates, unmatched = match_opportunity_candidates(opportunities)
+    persisted = []
+    for first, second in candidates:
+        persisted.append(await persist_randomized_opportunity_pair(conn, first, second))
+    return {
+        "matched_pairs_persisted": len(persisted),
+        "unmatched_candidates": unmatched,
+        "pairs": persisted,
+        "policy_action": "none_research_diagnostics_only",
+        "dispatch_performed": False,
+    }
