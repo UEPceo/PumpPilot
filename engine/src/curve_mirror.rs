@@ -519,10 +519,10 @@ mod tests {
         invalid.event_index = 1;
         invalid.signature = "rollback-invalid".into();
         invalid.provider_agreement_count = 1;
-        assert_eq!(
+        assert!(matches!(
             mirror.apply_batch_transactional(&[first.clone(), invalid]),
             Err(MirrorError::ProviderQuorumMissing),
-        );
+        ));
         assert_eq!(mirror.curves, before.curves);
         assert_eq!(mirror.eviction_order, before.eviction_order);
 
