@@ -706,7 +706,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "fee_basis_points": 95, "fee": 1, "creator": WALLET,
             "creator_fee_basis_points": 30, "creator_fee": 1,
             "block0_fee": 2, "quote_mint": None, "ix_name": "buy",
-            "event_timestamp": 1765000000,
+            "timestamp": 1765000000,
         }
         anchor_raw_transaction = {
             "slot": anchor_slot,
