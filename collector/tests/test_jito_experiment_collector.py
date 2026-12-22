@@ -40,6 +40,7 @@ def test_projector_uses_real_event_identity_and_snapshot_digest():
     assert item["opportunity_id"] == "5" * 64 + ":2:Pump1111111111111111111111111111111111111"
     assert item["observed_at_ms"] == first["observed_at_ms"]
     assert item["region"] == "eu-frankfurt"
+    assert item["actor_wallet"] == first["actor_wallet"]
     assert item["regime"] == "unclassified"
     assert item["market_context_sha256"] == hashlib.sha256(json.dumps({
         "snapshot_id": 42, "pair_address": first["pair_address"],
