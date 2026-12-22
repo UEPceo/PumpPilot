@@ -1,13 +1,23 @@
-# CurveMirror fork invalidation and rebuild contract
+# CurveMirror fork invalidation, rebuild and freshness contract
 
-CurveMirror is a bounded, in-memory research mirror. Its state is never an execution quote, fill, or authorization input. A latest-per-mint snapshot cannot reconstruct a mint's previous state after its newest event is invalidated; therefore invalidating an event at or after rollback slot N removes that mint's state entirely. It must not be used until rebuilt from a verified journal prefix.
+CurveMirror is a bounded, in-memory research mirror. Its state is never an execution quote, fill, or authorization input. A latest-per-mint snapshot cannot reconstruct a mint's previous state after its newest event is invalidated; therefore invalidating an event at or after rollback slot N removes that mint's state entirely. It must not be used until restored from a verified checkpoint and kept synchronized by a gap-free confirmed feed.
 
-The engine now exposes three fail-closed primitives:
+## Engine primitives
 
 - `invalidate_from_slot(N)`: removes every latest-per-mint state whose latest event is at or after N and updates the eviction index. States strictly before N remain.
-- `rebuild_from_verified_prefix(events)`: sorts events deterministically by (slot, transaction_index, event_index), replays idempotently, and clears all state if any event fails validation. Work is capped at 200,000 events and the mirror itself remains capped at 50,000 mints.
-- Duplicate journal keys with the same signature but conflicting reserve/fee state are rejected as `ReplayConflict`; they are not silently treated as a harmless duplicate.
+- `rebuild_from_verified_prefix(events)`: consumes an already globally ordered journal prefix in one linear pass, ordered strictly by `(slot, transaction_index, event_index)`. It does not sort or silently deduplicate: duplicate global positions return `ReplayConflict`, descending positions return `OutOfOrder`, missing transaction indexes fail closed, and any invalid input clears partial state. Work is capped at 200,000 events and the mirror at 50,000 mints.
+- `indicative_round_trip_at_slot(..., current_slot, max_slot_age)`: refuses a quote when the mirror state is ahead of the observed feed slot or older than the caller's slot-age bound. The daemon uses a 32-slot bound for its indicative diagnostic.
+- `apply_batch_transactional(events)`: applies a confirmed ordered page using an undo log bounded by touched mints, rather than cloning the full 50k-state mirror. If the PostgreSQL journal write fails, the daemon calls `rollback_batch`; on success it drops the undo token. Batch validation failures roll back internally.
+- Indicative quote fields always retain `execution_ready=false`. The quote excludes Block0 tax, Token-2022 transfer fees, network/priority costs, Jito and rent, and is not a transaction simulation or fill guarantee.
 
-This is an engine-level recovery primitive, not yet the complete durable checkpoint protocol. The existing PostgreSQL latest-per-mint snapshot and journal cursor are not modified by this change. A follow-up must persist checkpoint version, journal cursor, safe-prefix cursor, provider quorum/slot-coverage state, snapshot generation and invalidation reason; wire rollback/provider-disagreement/late-hydration signals into transactional invalidation; and make the daemon reject invalidated or unverified snapshots before replaying the verified prefix. Until that integration is merged and tested, the durable snapshot must not be described as fork-aware.
+## Durable recovery boundary
 
-No event is a fill. No mirror state can change StrategyInput, gates, quotes, sizing, PAPER fills or LIVE authorization.
+The PostgreSQL journal, latest-per-mint snapshot, cursor, snapshot generation and safe-prefix metadata are governed by the durable checkpoint protocol in `docs/CURVE_MIRROR_DURABLE_CHECKPOINTS.md` and `docs/GLOBAL_FINALIZED_SLOT_SCANNER.md`.
+
+A checkpoint is usable only when the safe prefix has been established by dual-provider finalized block evidence, terminal A/B decode coverage, parent/hash lineage, exact journal reconciliation and snapshot recomputation. Legacy invalidated snapshots are not automatically trusted. The explicit empty-epoch bootstrap is forward-only and applies only to a pristine research runtime; it does not reconstruct historical state. The runtime feed flag remains an explicit operator-controlled opt-in and defaults off.
+
+## Competitive use boundary
+
+The daemon currently attaches CurveMirror state and indicative round-trip diagnostics as provenance only. It does not use this mirror as an entry gate, executable quote, sizing authority, PAPER fill or LIVE authorization. A future strategy use requires replay against exact on-chain reserves, measured quote error versus venue execution quotes, point-in-time signal validation and leakage-safe OOS evidence. More candidates or a faster local benchmark are not proof of alpha.
+
+No event is a fill. No mirror state can weaken risk, sellability, fee-completeness or freshness gates.

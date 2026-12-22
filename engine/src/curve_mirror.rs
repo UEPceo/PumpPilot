@@ -41,6 +41,7 @@ pub enum MirrorError {
     InvalidMint, InvalidSignature, Unconfirmed, ProviderQuorumMissing,
     TransactionIndexMissing, UnsupportedQuoteMint, InvalidReserves,
     InvalidFeeSchedule, OutOfOrder, ReplayConflict, Capacity, ArithmeticOverflow, InvalidAmount,
+    StateFromFuture, StaleState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +75,20 @@ pub struct CurveMirror {
     eviction_order: BTreeSet<(u64, u64, u32, [u8; 32])>,
 }
 
+#[derive(Clone)]
+struct MirrorUndoStep {
+    mint: [u8; 32],
+    previous_state: Option<CurveState>,
+    evicted_state: Option<([u8; 32], CurveState)>,
+}
+
+/// Undo token for a transactional in-memory batch. Drop it to commit the
+/// in-memory state; call `rollback_batch` if the durable journal write fails.
+#[must_use = "rollback the mirror batch if its durable journal write fails"]
+pub struct CurveMirrorBatchUndo {
+    steps: Vec<MirrorUndoStep>,
+}
+
 impl CurveMirror {
     pub fn new() -> Self { Self::default() }
     pub fn len(&self) -> usize { self.curves.len() }
@@ -103,27 +118,141 @@ impl CurveMirror {
         affected.len()
     }
 
-    /// Deterministically rebuild from a verified, bounded journal prefix.
-    /// Any invalid event leaves the mirror empty rather than partially rebuilt.
+    /// Rebuild in one linear pass from an already verified, globally ordered journal prefix.
+    ///
+    /// The caller must supply journal order (slot, transaction_index, event_index).
+    /// We deliberately do not sort or silently deduplicate: either operation could
+    /// conceal a broken journal/coverage contract and manufacture a plausible state.
+    /// Any duplicate position, out-of-order event or invalid event leaves the mirror
+    /// empty rather than partially rebuilt.
     pub fn rebuild_from_verified_prefix(
         &mut self, events: &[CurveEvent],
     ) -> Result<usize, MirrorError> {
+        self.clear();
         if events.len() > MAX_REBUILD_EVENTS {
-            self.clear();
             return Err(MirrorError::Capacity);
         }
-        let mut ordered = events.to_vec();
-        ordered.sort_by_key(|event| (
-            event.slot, event.transaction_index.unwrap_or(u64::MAX), event.event_index,
-        ));
-        self.clear();
-        for event in ordered {
-            if let Err(error) = self.apply(event) {
+        let mut previous_key: Option<(u64, u64, u32)> = None;
+        for event in events {
+            let tx_index = match event.transaction_index {
+                Some(index) => index,
+                None => {
+                    self.clear();
+                    return Err(MirrorError::TransactionIndexMissing);
+                }
+            };
+            let key = (event.slot, tx_index, event.event_index);
+            if let Some(previous) = previous_key {
+                if key == previous {
+                    self.clear();
+                    return Err(MirrorError::ReplayConflict);
+                }
+                if key < previous {
+                    self.clear();
+                    return Err(MirrorError::OutOfOrder);
+                }
+            }
+            if let Err(error) = self.apply(event.clone()) {
                 self.clear();
                 return Err(error);
             }
+            previous_key = Some(key);
         }
         Ok(self.len())
+    }
+
+    /// Apply a globally ordered batch without cloning the full 50k-mint mirror.
+    ///
+    /// The bounded undo log stores only touched mint states and any states evicted
+    /// during the batch. The caller must roll it back if the durable journal commit
+    /// fails; dropping the token after a successful commit keeps the new state.
+    pub fn apply_batch_transactional(
+        &mut self, events: &[CurveEvent],
+    ) -> Result<(usize, CurveMirrorBatchUndo), MirrorError> {
+        if events.len() > MAX_REBUILD_EVENTS {
+            return Err(MirrorError::Capacity);
+        }
+        let mut undo = CurveMirrorBatchUndo {
+            steps: Vec::with_capacity(events.len()),
+        };
+        let mut previous_key: Option<(u64, u64, u32)> = None;
+        let mut applied = 0usize;
+
+        for input in events {
+            let tx_index = match input.transaction_index {
+                Some(index) => index,
+                None => {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::TransactionIndexMissing);
+                }
+            };
+            let key = (input.slot, tx_index, input.event_index);
+            if let Some(previous) = previous_key {
+                if key == previous {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::ReplayConflict);
+                }
+                if key < previous {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::OutOfOrder);
+                }
+            }
+            previous_key = Some(key);
+
+            let mint = input.event.mint;
+            let previous_state = self.curves.get(&mint).cloned();
+            let evicted_state = if previous_state.is_none() && self.curves.len() >= MAX_CURVES {
+                let Some(oldest) = self.eviction_order.iter().next().copied() else {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::Capacity);
+                };
+                let Some(state) = self.curves.get(&oldest.3).cloned() else {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::Capacity);
+                };
+                Some((oldest.3, state))
+            } else {
+                None
+            };
+
+            match self.apply(input.clone()) {
+                Ok(true) => {
+                    undo.steps.push(MirrorUndoStep {
+                        mint, previous_state, evicted_state,
+                    });
+                    applied += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.rollback_batch(undo);
+                    return Err(error);
+                }
+            }
+        }
+        Ok((applied, undo))
+    }
+
+    /// Restore the exact pre-batch mirror after a failed durable journal commit.
+    pub fn rollback_batch(&mut self, undo: CurveMirrorBatchUndo) {
+        for step in undo.steps.into_iter().rev() {
+            if let Some(current) = self.curves.remove(&step.mint) {
+                self.eviction_order.remove(&(
+                    current.slot, current.transaction_index, current.event_index, step.mint,
+                ));
+            }
+            if let Some(previous) = step.previous_state {
+                self.eviction_order.insert((
+                    previous.slot, previous.transaction_index, previous.event_index, step.mint,
+                ));
+                self.curves.insert(step.mint, previous);
+            }
+            if let Some((evicted_mint, evicted)) = step.evicted_state {
+                self.eviction_order.insert((
+                    evicted.slot, evicted.transaction_index, evicted.event_index, evicted_mint,
+                ));
+                self.curves.insert(evicted_mint, evicted);
+            }
+        }
     }
 
     pub fn apply(&mut self, input: CurveEvent) -> Result<bool, MirrorError> {
@@ -205,6 +334,28 @@ impl CurveMirror {
             .ok_or(MirrorError::InvalidReserves)?;
         Ok(IndicativeQuote { input_lamports, output_raw: u64::try_from(out).map_err(|_| MirrorError::ArithmeticOverflow)?,
             fee_lamports: u64::try_from(fee).map_err(|_| MirrorError::ArithmeticOverflow)?, execution_ready: false })
+    }
+
+    /// Freshness-bounded indicative round trip.
+    ///
+    /// The caller supplies the latest independently observed finalized/current slot.
+    /// This prevents a valid-but-old mirror state from being mistaken for a current
+    /// market quote. It remains research-only and never authorizes execution.
+    pub fn indicative_round_trip_at_slot(
+        &self,
+        mint: &[u8; 32],
+        input_lamports: u64,
+        current_slot: u64,
+        max_slot_age: u64,
+    ) -> Result<IndicativeRoundTripQuote, MirrorError> {
+        let state = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
+        if current_slot < state.slot {
+            return Err(MirrorError::StateFromFuture);
+        }
+        if current_slot - state.slot > max_slot_age {
+            return Err(MirrorError::StaleState);
+        }
+        self.indicative_round_trip(mint, input_lamports)
     }
 
     /// Indicative constant-product round trip using the latest confirmed mirror state.
@@ -311,6 +462,76 @@ mod tests {
         assert_eq!(m.apply(x),Err(MirrorError::TransactionIndexMissing));
         assert_eq!(m.len(),0);
     }
+    #[test]
+    fn transactional_batch_matches_sequential_apply_and_commits_on_drop() {
+        let mut events = Vec::new();
+        let mut first = input();
+        first.event.mint = [5; 32];
+        first.slot = 11;
+        first.transaction_index = Some(0);
+        first.event_index = 0;
+        first.signature = "batch-first".into();
+        events.push(first);
+
+        let mut second = input();
+        second.event.mint = [6; 32];
+        second.slot = 11;
+        second.transaction_index = Some(0);
+        second.event_index = 1;
+        second.signature = "batch-second".into();
+        events.push(second);
+
+        let mut third = input();
+        third.event.mint = [5; 32];
+        third.slot = 11;
+        third.transaction_index = Some(0);
+        third.event_index = 2;
+        third.signature = "batch-third".into();
+        third.event.virtual_sol_reserves += 100;
+        events.push(third);
+
+        let mut actual = CurveMirror::new();
+        let mut expected = CurveMirror::new();
+        let (applied, undo) = actual.apply_batch_transactional(&events).unwrap();
+        assert_eq!(applied, 3);
+        drop(undo);
+        for event in events {
+            expected.apply(event).unwrap();
+        }
+        assert_eq!(actual.curves, expected.curves);
+        assert_eq!(actual.eviction_order, expected.eviction_order);
+    }
+
+    #[test]
+    fn transactional_batch_rolls_back_on_validation_or_durable_commit_failure() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+        let before = mirror.clone();
+
+        let mut first = input();
+        first.event.mint = [8; 32];
+        first.slot = 11;
+        first.transaction_index = Some(0);
+        first.event_index = 0;
+        first.signature = "rollback-first".into();
+        let mut invalid = first.clone();
+        invalid.event.mint = [9; 32];
+        invalid.event_index = 1;
+        invalid.signature = "rollback-invalid".into();
+        invalid.provider_agreement_count = 1;
+        assert!(matches!(
+            mirror.apply_batch_transactional(&[first.clone(), invalid]),
+            Err(MirrorError::ProviderQuorumMissing),
+        ));
+        assert_eq!(mirror.curves, before.curves);
+        assert_eq!(mirror.eviction_order, before.eviction_order);
+
+        let (_applied, undo) = mirror.apply_batch_transactional(&[first]).unwrap();
+        mirror.rollback_batch(undo);
+        assert_eq!(mirror.curves, before.curves);
+        assert_eq!(mirror.eviction_order, before.eviction_order);
+    }
+
     #[test] fn applies_ordered_state_and_refuses_replay() {
         let mut m=CurveMirror::new(); assert!(m.apply(input()).unwrap());
         assert_eq!(m.get(&[1;32]).unwrap().observed_events,1);
@@ -369,21 +590,50 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_is_deterministic_idempotent_and_clears_on_invalid_prefix() {
+    fn rebuild_is_linear_ordered_and_clears_on_invalid_prefix() {
         let mut first = input();
         first.event.mint = [2; 32];
-        first.slot = 12;
-        first.signature = "later".into();
-        let mut second = input();
-        second.event.mint = [2; 32];
-        second.slot = 10;
-        second.signature = "earlier".into();
+        first.slot = 10;
+        first.signature = "earlier".into();
+        let mut second = first.clone();
+        second.slot = 12;
+        second.signature = "later".into();
         let mut mirror = CurveMirror::new();
-        assert_eq!(mirror.rebuild_from_verified_prefix(&[first.clone(), second.clone(), second]), Ok(1));
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[first.clone(), second.clone()]), Ok(1));
         assert_eq!(mirror.get(&[2; 32]).unwrap().slot, 12);
-        let mut invalid = first;
+
+        let mut invalid = second;
         invalid.provider_agreement_count = 1;
-        assert_eq!(mirror.rebuild_from_verified_prefix(&[invalid]), Err(MirrorError::ProviderQuorumMissing));
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[first.clone(), invalid]), Err(MirrorError::ProviderQuorumMissing));
+        assert!(mirror.is_empty());
+        assert!(mirror.eviction_order.is_empty());
+    }
+
+    #[test]
+    fn rebuild_rejects_out_of_order_and_duplicate_global_event_positions() {
+        let mut earlier = input();
+        earlier.slot = 10;
+        earlier.signature = "earlier".into();
+        let mut later = input();
+        later.slot = 12;
+        later.signature = "later".into();
+        let mut mirror = CurveMirror::new();
+
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[later.clone(), earlier.clone()]), Err(MirrorError::OutOfOrder));
+        assert!(mirror.is_empty());
+
+        // The journal primary key is global to (runtime, slot, tx, event), not mint.
+        // Repeating a position under a different mint must not be normalized away.
+        let mut conflicting_mint = earlier.clone();
+        conflicting_mint.event.mint = [9; 32];
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[earlier.clone(), conflicting_mint]), Err(MirrorError::ReplayConflict));
+        assert!(mirror.is_empty());
+        assert!(mirror.eviction_order.is_empty());
+
+        let mut missing_index = input();
+        missing_index.slot = 13;
+        missing_index.transaction_index = None;
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[earlier, missing_index]), Err(MirrorError::TransactionIndexMissing));
         assert!(mirror.is_empty());
         assert!(mirror.eviction_order.is_empty());
     }
@@ -404,6 +654,27 @@ mod tests {
         let events = vec![input(); MAX_REBUILD_EVENTS + 1];
         assert_eq!(mirror.rebuild_from_verified_prefix(&events), Err(MirrorError::Capacity));
         assert!(mirror.is_empty());
+    }
+
+    #[test]
+    fn freshness_bounded_round_trip_rejects_stale_and_future_mirror_state() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+
+        let current = mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 10, 0).unwrap();
+        assert!(!current.execution_ready);
+
+        let within_bound = mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 12, 2).unwrap();
+        assert!(!within_bound.execution_ready);
+
+        assert_eq!(
+            mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 13, 2),
+            Err(MirrorError::StaleState),
+        );
+        assert_eq!(
+            mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 9, 2),
+            Err(MirrorError::StateFromFuture),
+        );
     }
 
     #[test] fn indicative_round_trip_is_sequential_and_fails_closed_for_execution() {

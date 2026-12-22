@@ -5183,24 +5183,33 @@ fn curve_mirror_round_trip_json(
     let Ok(mint_bytes) = decode_base58_pubkey(mint) else { return "null".into(); };
     let Some(state) = mirror.get(&mint_bytes) else { return "null".into(); };
     let Some(current_feed_slot) = cursor.map(|value| value.0) else { return "null".into(); };
-    let Some(age_slots) = current_feed_slot.checked_sub(state.slot) else {
-        return "{\"status\":\"slot_order_invalid\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    let age_slots = match current_feed_slot.checked_sub(state.slot) {
+        Some(age) => age,
+        None => return r#"{"status":"slot_order_invalid","execution_ready":false,"indicative_only":true}"#.into(),
     };
-    if age_slots > 32 {
-        return format!(
-            "{{\"status\":\"stale\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"execution_ready\":false,\"indicative_only\":true}}",
-            state.slot, current_feed_slot, age_slots
-        );
-    }
-    let Ok(quote) = mirror.indicative_round_trip(&mint_bytes, input_lamports) else {
-        return "{\"status\":\"unavailable\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    let quote = match mirror.indicative_round_trip_at_slot(
+        &mint_bytes, input_lamports, current_feed_slot, 32,
+    ) {
+        Ok(quote) => quote,
+        Err(pumppilot_engine::curve_mirror::MirrorError::StaleState) => {
+            return format!(
+                r#"{{"status":"stale","slot":{},"current_feed_slot":{},"age_slots":{},"execution_ready":false,"indicative_only":true}}"#,
+                state.slot, current_feed_slot, age_slots
+            );
+        }
+        Err(pumppilot_engine::curve_mirror::MirrorError::StateFromFuture) => {
+            return r#"{"status":"slot_order_invalid","execution_ready":false,"indicative_only":true}"#.into();
+        }
+        Err(_) => {
+            return r#"{"status":"unavailable","execution_ready":false,"indicative_only":true}"#.into();
+        }
     };
     format!(
         "{{\"status\":\"indicative\",\"source\":\"confirmed_dual_provider_curve_mirror\",\"mint\":\"{}\",\"signature\":\"{}\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"input_lamports\":{},\"tokens_out_raw\":{},\"gross_sell_lamports\":{},\"net_sell_lamports\":{},\"buy_fee_lamports\":{},\"sell_fee_lamports\":{},\"observed_fee_cost_bps\":{},\"fee_basis_points\":{},\"creator_fee_basis_points\":{},\"block0_fee_complete\":false,\"token_transfer_fee_complete\":false,\"network_costs_complete\":false,\"cash_requirements_complete\":false,\"simulation_complete\":false,\"execution_ready\":false,\"indicative_only\":true}}",
         mint, state.signature, state.slot, current_feed_slot, age_slots, quote.input_lamports,
         quote.tokens_out_raw, quote.gross_sell_lamports, quote.net_sell_lamports,
         quote.buy_fee_lamports, quote.sell_fee_lamports, quote.round_trip_cost_bps,
-        state.fee_basis_points, state.creator_fee_basis_points,
+        state.fee_basis_points, state.creator_fee_basis_points
     )
 }
 
@@ -5254,15 +5263,16 @@ fn sync_confirmed_trade_events(
             decoded.push(event);
         }
         let end = last.ok_or("trade_event_feed_cursor_missing")?;
-        // Stage the entire page on a clone first. A semantic failure must not
-        // leave a partially advanced in-memory mirror after the journal commit.
-        let mut staged_mirror = mirror.clone();
-        for event in decoded {
-            staged_mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        // Apply with a bounded undo log rather than cloning the full 50k-mint
+        // mirror for every 50-event page. Roll back in-memory state if the durable
+        // journal commit fails; successful persistence commits by dropping undo.
+        let (_applied, undo) = mirror.apply_batch_transactional(&decoded)
+            .map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        if let Err(error) = client.persist_trade_event_batch(runtime_id, array, end) {
+            mirror.rollback_batch(undo);
+            return Err(format!("trade_event_journal_persist_failed:{error}"));
         }
-        client.persist_trade_event_batch(runtime_id, array, end)
-            .map_err(|error| format!("trade_event_journal_persist_failed:{error}"))?;
-        *mirror = staged_mirror;
+        drop(undo);
         cursor = Some(end);
         total += objects.len();
         pages += 1;
@@ -5929,6 +5939,57 @@ mod candidate_queue_json_tests {
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn mirror_round_trip_uses_central_slot_freshness_guard() {
+        let mint = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+        let event = pumppilot_engine::pump_trade_event::PumpTradeEvent {
+            mint: [1; 32],
+            sol_amount: 100,
+            token_amount: 200,
+            is_buy: true,
+            user: [2; 32],
+            timestamp: 1,
+            virtual_sol_reserves: 1_000_000,
+            virtual_token_reserves: 2_000_000,
+            real_sol_reserves: 300_000,
+            real_token_reserves: 1_500_000,
+            fee_recipient: [3; 32],
+            fee_basis_points: 95,
+            fee: 1,
+            creator: [4; 32],
+            creator_fee_basis_points: 30,
+            creator_fee: 1,
+            opaque_tail: vec![],
+        };
+        let mut mirror = pumppilot_engine::curve_mirror::CurveMirror::new();
+        mirror.apply(pumppilot_engine::curve_mirror::CurveEvent {
+            signature: "mirror-freshness-test".into(),
+            slot: 10,
+            transaction_index: Some(2),
+            event_index: 1,
+            provider_agreement_count: 2,
+            confirmed: true,
+            quote_mint: None,
+            event,
+        }).unwrap();
+
+        let fresh = super::curve_mirror_round_trip_json(
+            true, mint, &mirror, Some((10, 2, 1)), 1_000,
+        );
+        assert!(fresh.contains(r#""status":"indicative""#));
+        assert!(fresh.contains(r#""execution_ready":false"#));
+
+        let stale = super::curve_mirror_round_trip_json(
+            true, mint, &mirror, Some((43, 0, 0)), 1_000,
+        );
+        assert!(stale.contains(r#""status":"stale""#));
+
+        let future = super::curve_mirror_round_trip_json(
+            true, mint, &mirror, Some((9, 0, 0)), 1_000,
+        );
+        assert!(future.contains(r#""status":"slot_order_invalid""#));
+    }
 
     #[test]
     fn mirror_observations_are_suppressed_until_gap_free_sync() {
