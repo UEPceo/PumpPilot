@@ -130,7 +130,7 @@ def calibrate_paired_observations(rows):
         try:
             opportunity, bucket, event_at, t_landed, c_landed, net_delta, tip, control_tip = _validate_pair(raw)
             if opportunity in seen:
-                excluded["duplicate_opportunity"] += 1
+                excluded["duplicate_matched_pair"] += 1
                 continue
             seen.add(opportunity)
             groups[bucket].append((event_at, opportunity, t_landed, c_landed, net_delta, tip, control_tip))
