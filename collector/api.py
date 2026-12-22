@@ -4103,9 +4103,8 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
                 AND m.net_lamports=o.net_lamports
                 AND m.gross_lamports=o.gross_lamports
                 AND m.entry_notional_lamports>0
-                AND ABS(o.net_return_fraction
-                        - m.net_lamports::numeric/m.entry_notional_lamports)
-                    <= 0.000000001
+                AND ABS(o.net_return_fraction*m.entry_notional_lamports
+                        - m.net_lamports) <= 2
                JOIN LATERAL (
                  SELECT
                    COALESCE(SUM(f.token_quantity) FILTER (WHERE f.side='buy'),0) AS buy_qty,
