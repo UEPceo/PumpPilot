@@ -152,3 +152,52 @@ Before measuring order latency, a separate paper execution adapter must model th
 Report p50/p95/p99 per stage and end-to-end, separated by provider, region, token/pool and transaction type. Use monotonic clocks for durations and wall-clock timestamps only for cross-service correlation. Never label local Rust benchmark time as Solana confirmation time.
 
 Any future live execution work remains gated on a separately reviewed signer boundary, explicit authorization, strict risk limits, kill switch, fee-aware size-specific sell quotes and successful mainnet replay. This PR does not add signing or live orders.
+
+
+## Jito landing calibration: evidence boundary and timestamp contract
+
+The current Jito components do not yet produce paired route-level landing observations.
+`collector/jito_region_probe.py` measures a local monotonic round-trip to
+`getTipAccounts`; it is endpoint health/RTT, not bundle inclusion latency.
+`collector/jito_tip_policy.py` samples the public aggregate tip-floor REST
+endpoint and persists percentiles in migration 080; these percentiles are
+not route-specific inclusion probabilities. `collector/jito_bundle_sender.py`
+returns a `bundle_id` after a successful `sendBundle` JSON-RPC response.
+That response means submission was accepted by the Block Engine, not landed
+on-chain. There is no paired control/treatment outcome writer or bundle
+status reconciliation path wired to the calibration module.
+
+The research calibrator therefore remains an offline analyzer. Its input
+contract requires one unique `opportunity_id` per matched pair and exact
+matching `route`, `region`, `urgency`, and `regime` dimensions.
+Treatment and control must each carry epoch-millisecond `observed_at_ms`
+timestamps from the same documented observation boundary, within 1,000 ms.
+Do not mix these clocks:
+
+- `decision_observed_at_ms`: local monotonic-derived elapsed-time anchor or
+  wall-clock receipt timestamp for the decision observation; must identify
+  the precise boundary and clock source.
+- `submission_ack_at_ms`: local wall-clock timestamp when Jito returns the
+  bundle id; acceptance is not inclusion.
+- `landed_slot` / `landed_block_time`: chain-derived inclusion evidence
+  from Jito bundle status plus Solana RPC confirmation; slot is the primary
+  chain ordering key, and block time is not a host monotonic timestamp.
+- `reconciled_at_ms`: local time when final economic deltas have been
+  reconciled from finalized transaction metadata and account balance changes.
+
+For future production-grade calibration, persist both host receive/ack
+timestamps and chain slot/signature evidence separately. A landed result
+must be backed by finalized chain evidence, not by `sendBundle` acceptance,
+probe RTT, or a Jito tip-floor percentile. A PnL value must be reconciled
+from actual balance deltas and include all transaction, priority, Jito,
+protocol/creator, Token-2022, rent/ATA and failed-attempt costs. Control and
+treatment must be generated under a defensible assignment protocol; simply
+comparing unrelated historical transactions is not a matched experiment.
+
+The statistical gate applies Bonferroni family-wise correction across all
+reported strata. Paired landing uplift is estimated from event-time-ordered
+binary treatment-minus-control outcomes using HAC; zero-variance sequences
+are ineligible rather than treated as certainty. Net-PnL deltas also use HAC.
+The HAC assumptions still require scrutiny for regime shifts and serial
+dependence. This report is diagnostic only and cannot set tip policy or
+authorize execution.
