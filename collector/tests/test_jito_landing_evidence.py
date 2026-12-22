@@ -156,6 +156,7 @@ def test_assignment_digest_and_trade_binding_are_mandatory():
 def test_control_arm_assignment_is_supported():
     assignment = make_assignment()
     assignment["arm"] = "control"
+    assignment["opportunity_id"] = "opp-2"
     assignment["route"] = "direct_rpc"
     assignment.pop("assignment_sha256")
     assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
