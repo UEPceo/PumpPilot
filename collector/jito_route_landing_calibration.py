@@ -110,7 +110,7 @@ def _validate_pair(pair):
         left, right = str(treatment.get(field) or "").strip(), str(control.get(field) or "").strip()
         if not left or left != right:
             raise ValueError(f"paired_{field}_mismatch")
-    if control.get("landed") not in (True, False) or treatment.get("landed") not in (True, False):
+    if type(control.get("landed")) is not bool or type(treatment.get("landed")) is not bool:
         raise ValueError("landing_outcome_missing")
     tip = _integer(treatment.get("tip_lamports"), "tip_lamports")
     if _integer(control.get("tip_lamports", 0), "control_tip_lamports") != 0:
