@@ -12,9 +12,11 @@ def pair(index, *, treatment_landed=True, control_landed=True,
     return {
         "opportunity_id": f"op-{route}-{index}",
         "treatment": {**dims, "observed_at_ms": event_at + 100, "landed": treatment_landed,
-                      "tip_lamports": tip, "realized_net_pnl_lamports": treatment_pnl},
+                      "tip_lamports": tip, "realized_net_pnl_lamports": treatment_pnl,
+                      "pnl_basis": "all_in_sealed_net_lamports"},
         "control": {**dims, "observed_at_ms": event_at, "landed": control_landed,
-                    "tip_lamports": 0, "realized_net_pnl_lamports": control_pnl},
+                    "tip_lamports": 0, "realized_net_pnl_lamports": control_pnl,
+                    "pnl_basis": "all_in_sealed_net_lamports"},
     }
 
 
@@ -125,3 +127,22 @@ def test_paired_landing_hac_uses_variation_and_can_detect_incremental_gain():
     assert result["paired_landing_rate_delta"] > 0
     assert result["paired_landing_delta_hac_lcb"] > 0
     assert result["calibration_eligible"] is True
+
+
+
+def test_sealed_net_pnl_does_not_subtract_jito_tip_twice():
+    rows = [pair(i, control_landed=False, treatment_pnl=1_000_000 + (i % 7) * 10_000,
+                 control_pnl=0, tip=100_000) for i in range(120)]
+    result = calibrate_paired_observations(rows)["strata"][0]
+    assert result["mean_incremental_net_lamports"] == sum(
+        1_000_000 + (i % 7) * 10_000 for i in range(120)
+    ) / 120
+    assert result["mean_treatment_tip_lamports"] == 100_000
+
+
+def test_unsealed_or_pre_tip_pnl_basis_is_rejected():
+    invalid = pair(1)
+    invalid["treatment"]["pnl_basis"] = "gross_before_costs"
+    report = calibrate_paired_observations([invalid])
+    assert report["status"] == "insufficient_data"
+    assert report["excluded"]["sealed_all_in_pnl_basis_required"] == 1
