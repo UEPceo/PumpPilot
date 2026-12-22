@@ -196,7 +196,7 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         try:
             self.assertEqual(module.MIN_REQUEST_INTERVAL_SECONDS, 13.0)
             self.assertEqual(module.POLL_INTERVAL_SECONDS, 60)
-            self.assertEqual(module.COLD_POLL_INTERVAL_SECONDS, 600)
+            self.assertEqual(module.COLD_POLL_INTERVAL_SECONDS, 240)
         finally:
             importlib.reload(module)
 

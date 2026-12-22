@@ -468,7 +468,22 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     FROM eligible
 ), ranked AS (
     SELECT mint,reachability_tier,proven_dead,ROW_NUMBER() OVER (
-             ORDER BY -- Proven organic demand at the strategy bar
+             ORDER BY -- Proven-dead rows rank behind every live row
+                      -- but are no longer ranked out entirely
+                      -- (2026-12-22): organic_buyers_30s can only
+                      -- rise inside the hot set, so excluding them
+                      -- forever while their stamp is retained made
+                      -- re-admission (organic>=3) unreachable and
+                      -- left the hot set empty for hours (15 hot
+                      -- cycles in 6 h, stamps days old) while
+                      -- eligible mints waited. A proven-dead mint
+                      -- now only fills a slot no live mint takes,
+                      -- as a re-probe; oldest stamp first so the
+                      -- re-probe rotates. Gates unchanged.
+                      (CASE WHEN proven_dead THEN 1 ELSE 0 END) ASC,
+                      (CASE WHEN proven_dead THEN hot_since_at END)
+                        ASC NULLS LAST,
+                      -- Proven organic demand at the strategy bar
                       -- (>=8 buyers/30 s) jumps reachability: buyers
                       -- cannot be manufactured inside a lease.
                       -- Tier 4 (known-nonquotable/irrecoverable)
@@ -516,9 +531,6 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       last_seen_at DESC,mint ASC
            ) AS rn
     FROM tiered
-    -- Proven-dead rows are ranked out entirely so they cannot
-    -- waste an rn slot the hot CTE would then discard.
-    WHERE NOT proven_dead
 ), hot AS (
     -- Tier 4 (known-nonquotable / known-irrecoverable, including
     -- single-provider first-3-slots launches) never fills the hot
@@ -528,7 +540,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     -- nothing and discovery re-routes every cycle. The set may
     -- legitimately hold fewer than $1 mints.
     SELECT mint FROM ranked
-    WHERE rn <= $1::int AND reachability_tier < 4 AND NOT proven_dead
+    WHERE rn <= $1::int AND reachability_tier < 4
 ), promoted AS (
     UPDATE paper_candidate_queue q
     SET candidate_state='awaiting_engine_input',
