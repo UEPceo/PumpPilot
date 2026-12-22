@@ -53,6 +53,10 @@ def build_randomized_assignment_pair(
     id_b = _required_text(opportunity_b, "opportunity_id")
     if id_a == id_b:
         raise JitoLandingEvidenceError("jito_scheduler_duplicate_opportunity")
+    actor_a, actor_b = opportunity_a.get("actor_wallet"), opportunity_b.get("actor_wallet")
+    if (isinstance(actor_a, str) and actor_a
+            and isinstance(actor_b, str) and actor_b and actor_a == actor_b):
+        raise JitoLandingEvidenceError("jito_scheduler_same_actor_pair")
 
     time_a, time_b = opportunity_a.get("observed_at_ms"), opportunity_b.get("observed_at_ms")
     if (type(time_a) is not int or time_a <= 0
