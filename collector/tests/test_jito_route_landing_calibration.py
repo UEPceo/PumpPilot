@@ -7,12 +7,13 @@ from collector.jito_route_landing_calibration import (
 
 def pair(index, *, landed=True, treatment_pnl=2_000_000, control_pnl=500_000, tip=100_000):
     dimensions = {"route": "pumpswap", "region": "eu", "urgency": "normal", "regime": "volatile"}
+    event_at = 1_800_000_000_000 + index * 2_000
     return {
         "opportunity_id": f"op-{index}",
-        "treatment": {**dimensions, "landed": landed, "tip_lamports": tip,
-                      "realized_net_pnl_lamports": treatment_pnl},
-        "control": {**dimensions, "landed": True, "tip_lamports": 0,
-                    "realized_net_pnl_lamports": control_pnl},
+        "treatment": {**dimensions, "observed_at_ms": event_at + 100, "landed": landed,
+                      "tip_lamports": tip, "realized_net_pnl_lamports": treatment_pnl},
+        "control": {**dimensions, "observed_at_ms": event_at, "landed": True,
+                    "tip_lamports": 0, "realized_net_pnl_lamports": control_pnl},
     }
 
 
@@ -33,6 +34,7 @@ def test_route_calibration_requires_minimum_pairs_and_positive_net_lcb():
     assert report["eligible_strata"] == 1
     assert report["strata"][0]["calibration_eligible"] is True
     assert report["policy_action"] == "none_research_diagnostics_only"
+    assert report["strata"][0]["event_time_start_ms"] < report["strata"][0]["event_time_end_ms"]
 
 
 def test_route_calibration_never_promotes_small_or_negative_samples():
@@ -51,3 +53,32 @@ def test_route_calibration_rejects_unpaired_dimensions_and_duplicate_opportuniti
     assert report["eligible_strata"] == 0
     assert report["excluded"]["paired_region_mismatch"] == 1
     assert report["excluded"]["duplicate_opportunity"] == 1
+
+
+def test_hac_is_invariant_to_input_arrival_order():
+    rows = [pair(i, treatment_pnl=1_000_000 + (i % 7) * 50_000) for i in range(120)]
+    forward = calibrate_paired_observations(rows)["strata"][0]
+    reversed_report = calibrate_paired_observations(list(reversed(rows)))["strata"][0]
+    assert forward["incremental_net_hac_lcb95_lamports"] == reversed_report["incremental_net_hac_lcb95_lamports"]
+    assert forward["event_time_start_ms"] == reversed_report["event_time_start_ms"]
+
+
+def test_temporal_integrity_rejects_missing_and_excessively_skewed_pairs():
+    missing = pair(1)
+    del missing["treatment"]["observed_at_ms"]
+    skewed = pair(2)
+    skewed["treatment"]["observed_at_ms"] += 1_001
+    report = calibrate_paired_observations([missing, skewed])
+    assert report["status"] == "insufficient_data"
+    assert report["excluded"]["treatment_observed_at_ms_invalid"] == 1
+    assert report["excluded"]["paired_timestamp_skew_exceeded"] == 1
+
+
+def test_temporal_integrity_excludes_ambiguous_timestamp_collisions():
+    first = pair(1)
+    second = pair(2)
+    second["treatment"]["observed_at_ms"] = first["treatment"]["observed_at_ms"]
+    second["control"]["observed_at_ms"] = first["control"]["observed_at_ms"]
+    report = calibrate_paired_observations([first, second])
+    assert report["strata"][0]["paired_observations"] == 1
+    assert report["excluded"]["temporal_timestamp_collision"] == 1
