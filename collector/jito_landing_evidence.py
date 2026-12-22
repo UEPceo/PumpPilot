@@ -358,7 +358,7 @@ def build_calibration_arm_observation(
             raise JitoLandingEvidenceError("jito_landing_bundle_id_invalid")
         for attempt in attempts:
             if (not isinstance(attempt, dict)
-                    or attempt.get("attempt_status") != "confirmed_success"
+                    or attempt.get("attempt_status") not in {"confirmed_success", "confirmed_failure"}
                     or attempt.get("dual_rpc_reconciled") is not True
                     or attempt.get("attempt_cost_evidence_complete") is not True
                     or attempt.get("provider_count") != 2
@@ -514,8 +514,8 @@ async def reconcile_finalized_direct_transaction(
     attempt = reconcile_dual_finalized_attempts(
         tx_a, tx_b, expected_signature=signature, expected_wallet=expected_wallet,
     )
-    if attempt.get("attempt_status") != "confirmed_success":
-        raise JitoLandingEvidenceError("jito_control_transaction_not_successful")
+    if attempt.get("attempt_status") not in {"confirmed_success", "confirmed_failure"}:
+        raise JitoLandingEvidenceError("jito_control_transaction_outcome_unknown")
     if attempt.get("attempt_cost_evidence_complete") is not True:
         raise JitoLandingEvidenceError("jito_control_attempt_cost_evidence_incomplete")
     reconciled_at_ms = time.time_ns() // 1_000_000
