@@ -358,7 +358,9 @@ def build_calibration_arm_observation(
             raise JitoLandingEvidenceError("jito_landing_bundle_id_invalid")
         for attempt in attempts:
             if (not isinstance(attempt, dict)
-                    or attempt.get("attempt_status") not in {"confirmed_success", "confirmed_failure"}
+                    or attempt.get("attempt_status") not in (
+                        {"confirmed_success"} if is_jito_route else {"confirmed_success", "confirmed_failure"}
+                    )
                     or attempt.get("dual_rpc_reconciled") is not True
                     or attempt.get("attempt_cost_evidence_complete") is not True
                     or attempt.get("provider_count") != 2
