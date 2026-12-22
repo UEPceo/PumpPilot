@@ -1032,6 +1032,8 @@ async def bootstrap_empty_runtime_checkpoint(
                     or int(cursor["safe_prefix_slot"]) != 0
                     or bool(cursor["safe_prefix_valid"])
                     or not bool(cursor["checkpoint_invalidated"])
+                    or _json_value(cursor["provider_quorum_state"]) != {}
+                    or _json_value(cursor["slot_coverage_state"]) != {}
                     or int(journal_count or 0) != 0
                     or int(snapshot_count or 0) != 0):
                 return {
