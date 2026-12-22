@@ -4,17 +4,19 @@ from collector.jito_route_landing_calibration import (
 
 
 def pair(index, *, treatment_landed=True, control_landed=True,
-         treatment_pnl=None, control_pnl=500_000, tip=100_000, route="pumpswap"):
+         treatment_pnl=None, control_pnl=500_000, tip=100_000, route="jito_bundle", control_route="direct_rpc"):
     if treatment_pnl is None:
         treatment_pnl = 2_000_000 + (index % 7) * 50_000
-    dims = {"route": route, "region": "eu", "urgency": "normal", "regime": "volatile"}
+    dims = {"region": "eu", "urgency": "normal", "regime": "volatile"}
+    treatment_dims = {**dims, "route": route}
+    control_dims = {**dims, "route": control_route}
     event_at = 1_800_000_000_000 + index * 2_000
     return {
         "opportunity_id": f"op-{route}-{index}",
-        "treatment": {**dims, "observed_at_ms": event_at + 100, "landed": treatment_landed,
+        "treatment": {**treatment_dims, "observed_at_ms": event_at + 100, "landed": treatment_landed,
                       "tip_lamports": tip, "realized_net_pnl_lamports": treatment_pnl,
                       "pnl_basis": "all_in_sealed_net_lamports"},
-        "control": {**dims, "observed_at_ms": event_at, "landed": control_landed,
+        "control": {**control_dims, "observed_at_ms": event_at, "landed": control_landed,
                     "tip_lamports": 0, "realized_net_pnl_lamports": control_pnl,
                     "pnl_basis": "all_in_sealed_net_lamports"},
     }
@@ -146,3 +148,13 @@ def test_unsealed_or_pre_tip_pnl_basis_is_rejected():
     report = calibrate_paired_observations([invalid])
     assert report["status"] == "insufficient_data"
     assert report["excluded"]["sealed_all_in_pnl_basis_required"] == 1
+
+
+
+def test_treatment_and_control_may_use_different_routes():
+    rows = [pair(i, control_landed=(i % 5 != 0), treatment_landed=(i % 5 != 1),
+                 treatment_pnl=1_000_000 + (i % 7) * 20_000,
+                 control_pnl=800_000 + (i % 9) * 10_000) for i in range(120)]
+    result = calibrate_paired_observations(rows)["strata"][0]
+    assert result["route"] == "jito_bundle"
+    assert result["control_route"] == "direct_rpc"
