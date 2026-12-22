@@ -541,8 +541,9 @@ async def persist_calibration_arm_observation(
     """
     async with conn.transaction():
         stored_assignment = await conn.fetchrow(
-            """SELECT assignment_id,opportunity_id,arm,route,region,urgency,regime,
-                      assignment_method,observed_at_ms,assignment_sha256
+            """SELECT assignment_id,matched_pair_id,opportunity_id,mint,market_context_sha256,
+                      arm,route,region,urgency,regime,assignment_method,
+                      observed_at_ms,assignment_sha256
                FROM jito_landing_experiment_assignments
                WHERE assignment_id=$1 FOR SHARE""",
             assignment.get("assignment_id") if isinstance(assignment, dict) else None,
