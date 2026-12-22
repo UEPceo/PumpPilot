@@ -196,3 +196,5 @@ not the execution/outcome loop. Assignments will remain without landing
 observations until a separately reviewed executor adapter and finalized
 outcome collector bind each assignment to a sealed closed trade. No route
 performance or profitability conclusion is possible from assignments alone.
+
+The experiment opportunity timestamp is the Collector's `received_at` boundary (UTC epoch milliseconds), not RPC `blockTime`; monotonic clocks remain reserved for local duration measurement. Candidate pairs must also come from distinct actor wallets. Same-wallet adjacent buys are left unmatched rather than treated as independent opportunities.
