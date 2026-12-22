@@ -8,6 +8,7 @@ report every bundle signature absent. Unknown is never converted to false.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import time
@@ -148,17 +149,18 @@ async def reconcile_finalized_jito_bundle(
     status = validate_finalized_bundle_status(
         status_payload, bundle_id=bundle_id, expected_signatures=signatures,
     )
-    genesis_a, genesis_b = await __import__("asyncio").gather(
+    genesis_a, genesis_b = await asyncio.gather(
         _rpc(session, rpc_a, "getGenesisHash", []),
         _rpc(session, rpc_b, "getGenesisHash", []),
     )
     if genesis_a != MAINNET_GENESIS_HASH or genesis_b != MAINNET_GENESIS_HASH:
         raise JitoLandingEvidenceError("jito_bundle_rpc_genesis_mismatch")
+    transaction_pairs = await asyncio.gather(*(
+        fetch_finalized_transaction_pair(session, rpc_a.url, rpc_b.url, signature)
+        for signature in signatures
+    ))
     attempts = []
-    for signature in signatures:
-        tx_a, tx_b = await fetch_finalized_transaction_pair(
-            session, rpc_a.url, rpc_b.url, signature,
-        )
+    for signature, (tx_a, tx_b) in zip(signatures, transaction_pairs):
         if tx_a.get("slot") != status["landed_slot"] or tx_b.get("slot") != status["landed_slot"]:
             raise JitoLandingEvidenceError("jito_bundle_transaction_slot_mismatch")
         attempt = reconcile_dual_finalized_attempts(
@@ -238,7 +240,6 @@ async def prove_bundle_not_landed(
         expiries.append(_positive_int(binding.get("last_valid_block_height"), "jito_bundle_expiry_invalid"))
         recent_blockhashes.append(recent)
     expiry = max(expiries)
-    import asyncio
     genesis_a, genesis_b, height_a, height_b = await asyncio.gather(
         _rpc(session, rpc_a, "getGenesisHash", []),
         _rpc(session, rpc_b, "getGenesisHash", []),
