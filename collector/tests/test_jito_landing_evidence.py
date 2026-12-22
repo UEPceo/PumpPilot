@@ -1,0 +1,96 @@
+import base64
+
+import pytest
+from solders.hash import Hash
+from solders.instruction import AccountMeta, Instruction
+from solders.message import Message
+from solders.pubkey import Pubkey
+from solders.signature import Keypair, Signature
+from solders.system_program import ID as SYSTEM_PROGRAM_ID
+from solders.transaction import VersionedTransaction
+
+from collector.jito_landing_evidence import (
+    JitoLandingEvidenceError, _bundle_signatures,
+    build_calibration_arm_observation, validate_finalized_bundle_status,
+)
+
+
+def signed_tx():
+    payer = Keypair()
+    message = Message.new_with_blockhash(
+        [Instruction(SYSTEM_PROGRAM_ID, b"", [AccountMeta(payer.pubkey(), True, True)])],
+        payer.pubkey(), Hash.default(),
+    )
+    tx = VersionedTransaction(message, [payer])
+    return base64.b64encode(bytes(tx)).decode(), str(tx.signatures[0])
+
+
+def test_bundle_signatures_are_derived_from_signed_transactions():
+    encoded, signature = signed_tx()
+    assert _bundle_signatures([encoded]) == (signature,)
+
+
+def test_unsigned_and_duplicate_bundle_signatures_fail_closed():
+    encoded, _ = signed_tx()
+    tx = VersionedTransaction.from_bytes(base64.b64decode(encoded))
+    unsigned = VersionedTransaction.populate(tx.message, [Signature.default()])
+    with pytest.raises(JitoLandingEvidenceError, match="unsigned"):
+        _bundle_signatures([base64.b64encode(bytes(unsigned)).decode()])
+    with pytest.raises(JitoLandingEvidenceError, match="duplicate_signature"):
+        _bundle_signatures([encoded, encoded])
+
+
+def test_bundle_status_requires_finalized_matching_signature_set_and_slot():
+    encoded, signature = signed_tx()
+    payload = {"jsonrpc": "2.0", "id": 1, "result": {"value": [{
+        "bundle_id": "ab" * 32, "transactions": [signature], "slot": 123,
+        "confirmation_status": "finalized", "err": None,
+    }]}}
+    result = validate_finalized_bundle_status(
+        payload, bundle_id="ab" * 32, expected_signatures=[signature],
+    )
+    assert result["landed"] is True and result["landed_slot"] == 123
+    payload["result"]["value"][0]["confirmation_status"] = "confirmed"
+    with pytest.raises(JitoLandingEvidenceError, match="not_finalized"):
+        validate_finalized_bundle_status(payload, bundle_id="ab" * 32, expected_signatures=[signature])
+
+
+def test_missing_or_mismatched_bundle_status_is_not_a_non_landed_proof():
+    with pytest.raises(JitoLandingEvidenceError, match="not_found_unknown"):
+        validate_finalized_bundle_status({"result": {"value": [None]}},
+                                          bundle_id="ab" * 32, expected_signatures=["sig"])
+    payload = {"result": {"value": [{
+        "bundle_id": "ab" * 32, "transactions": ["other"], "slot": 123,
+        "confirmation_status": "finalized", "err": None,
+    }]}}
+    with pytest.raises(JitoLandingEvidenceError, match="signature_set_mismatch"):
+        validate_finalized_bundle_status(payload, bundle_id="ab" * 32, expected_signatures=["sig"])
+
+
+def test_arm_observation_requires_assignment_dual_evidence_and_sealed_all_in_outcome():
+    assignment = {"schema_version": 1, "opportunity_id": "opp-1", "arm": "treatment",
+                  "route": "jito_bundle", "region": "eu", "urgency": "normal",
+                  "regime": "volatile", "observed_at_ms": 1_800_000_000_000}
+    evidence = {"landed": True, "confirmation_status": "finalized", "dual_rpc_reconciled": True,
+                "all_attempt_cost_evidence_complete": True, "evidence_sha256": "a" * 64,
+                "observed_jito_tip_lamports": 100_000, "landed_slot": 123, "reconciled_at_ms": 1_800_000_000_100}
+    sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
+              "manifest_digest": "b" * 64, "net_lamports": 900_000}
+    row = build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
+    assert row["realized_net_pnl_lamports"] == 900_000
+    assert row["pnl_basis"] == "all_in_sealed_net_lamports"
+    assert row["tip_lamports"] == 100_000
+    sealed["all_attempts_cost_complete"] = False
+    with pytest.raises(JitoLandingEvidenceError, match="sealed_outcome_not_complete"):
+        build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
+
+
+def test_bundle_ack_or_status_alone_cannot_build_a_calibration_observation():
+    assignment = {"schema_version": 1, "opportunity_id": "opp-1", "arm": "treatment",
+                  "route": "jito_bundle", "region": "eu", "urgency": "normal",
+                  "regime": "volatile", "observed_at_ms": 1_800_000_000_000}
+    sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
+              "manifest_digest": "b" * 64, "net_lamports": 1}
+    with pytest.raises(JitoLandingEvidenceError, match="dual_rpc_proof_missing"):
+        build_calibration_arm_observation(assignment, landing_evidence={"status": "submitted"},
+                                          sealed_outcome=sealed)
