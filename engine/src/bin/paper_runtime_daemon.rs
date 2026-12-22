@@ -5229,25 +5229,62 @@ fn curve_mirror_observation_json(observation: Option<&CurveMirrorObservation>) -
     )
 }
 
+fn elapsed_us(started: Instant) -> u64 {
+    started.elapsed().as_micros().min(u64::MAX as u128) as u64
+}
+
+fn record_latency_us(latency: &PipelineLatency, stage: LatencyStage, elapsed_us: u64) {
+    latency.record(stage, elapsed_us.saturating_mul(1_000));
+}
+
+fn curve_mirror_page_latency_log_line(
+    events: usize,
+    curves: usize,
+    cursor_slot: u64,
+    feed_fetch_us: u64,
+    event_decode_us: u64,
+    mirror_apply_us: u64,
+    journal_persist_us: u64,
+    page_total_us: u64,
+    blocking_gap: bool,
+    persist_status: &str,
+    rollback: bool,
+) -> String {
+    format!(
+        "{{\\"service\\":\\"pumppilot-paper-runtime\\",\\"event\\":\\"curve_mirror_page_latency\\",\\"observability_only\\":true,\\"execution_ready\\":false,\\"events\\":{},\\"curves\\":{},\\"cursor_slot\\":{},\\"feed_fetch_us\\":{},\\"event_decode_us\\":{},\\"mirror_apply_us\\":{},\\"journal_persist_request_us\\":{},\\"page_total_us\\":{},\\"blocking_gap\\":{},\\"persist_status\\":\\"{}\\",\\"rollback\\":{}}}",
+        events, curves, cursor_slot, feed_fetch_us, event_decode_us,
+        mirror_apply_us, journal_persist_us, page_total_us,
+        blocking_gap, persist_status, rollback
+    )
+}
+
 fn sync_confirmed_trade_events(
     client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
-    mut cursor: Option<(u64, u64, u32)>,
+    mut cursor: Option<(u64, u64, u32)>, latency: &PipelineLatency,
 ) -> Result<(Option<(u64, u64, u32)>, usize, bool), String> {
     let mut total = 0usize;
     let mut pages = 0usize;
     const MAX_PAGES_PER_CYCLE: usize = 4;
     loop {
-        let body = client.confirmed_trade_events(cursor, 50)
+        let page_started = Instant::now();
+        let fetch_started = Instant::now();
+        let body_result = client.confirmed_trade_events(cursor, 50);
+        let feed_fetch_us = elapsed_us(fetch_started);
+        record_latency_us(latency, LatencyStage::MirrorFeedFetch, feed_fetch_us);
+        let body = body_result
             .map_err(|error| format!("confirmed_trade_event_fetch_failed:{error}"))?;
         if json_field(&body, "status") != Some("ok")
             || json_field(&body, "execution_authorized") != Some("false") {
             return Err("confirmed_trade_event_feed_degraded_or_authorized".into());
         }
         let array = json_raw_value(&body, "events").ok_or("trade_event_feed_missing_events")?;
+        let decode_started = Instant::now();
         let objects = trade_event_array_objects(array)?;
         let blocking_gap = json_raw_value(&body, "blocking_gap")
             .map(|value| value.trim() != "null").unwrap_or(false);
         if objects.is_empty() {
+            let event_decode_us = elapsed_us(decode_started);
+            record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
             if blocking_gap { return Ok((cursor, total, true)); }
             break;
         }
@@ -5262,17 +5299,41 @@ fn sync_confirmed_trade_events(
             last = Some(key);
             decoded.push(event);
         }
+        let event_decode_us = elapsed_us(decode_started);
+        record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
         let end = last.ok_or("trade_event_feed_cursor_missing")?;
         // Apply with a bounded undo log rather than cloning the full 50k-mint
         // mirror for every 50-event page. Roll back in-memory state if the durable
         // journal commit fails; successful persistence commits by dropping undo.
-        let (_applied, undo) = mirror.apply_batch_transactional(&decoded)
+        let apply_started = Instant::now();
+        let apply_result = mirror.apply_batch_transactional(&decoded);
+        let mirror_apply_us = elapsed_us(apply_started);
+        record_latency_us(latency, LatencyStage::MirrorUpdate, mirror_apply_us);
+        let (_applied, undo) = apply_result
             .map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
-        if let Err(error) = client.persist_trade_event_batch(runtime_id, array, end) {
+        let persist_started = Instant::now();
+        let persist_result = client.persist_trade_event_batch(runtime_id, array, end);
+        let journal_persist_us = elapsed_us(persist_started);
+        record_latency_us(latency, LatencyStage::MirrorJournalPersist, journal_persist_us);
+        if let Err(error) = persist_result {
             mirror.rollback_batch(undo);
+            let page_total_us = elapsed_us(page_started);
+            record_latency_us(latency, LatencyStage::MirrorFeedPage, page_total_us);
+            println!("{}", curve_mirror_page_latency_log_line(
+                objects.len(), mirror.len(), end.0, feed_fetch_us, event_decode_us,
+                mirror_apply_us, journal_persist_us, page_total_us, blocking_gap,
+                "failed", true,
+            ));
             return Err(format!("trade_event_journal_persist_failed:{error}"));
         }
         drop(undo);
+        let page_total_us = elapsed_us(page_started);
+        record_latency_us(latency, LatencyStage::MirrorFeedPage, page_total_us);
+        println!("{}", curve_mirror_page_latency_log_line(
+            objects.len(), mirror.len(), end.0, feed_fetch_us, event_decode_us,
+            mirror_apply_us, journal_persist_us, page_total_us, blocking_gap,
+            "committed", false,
+        ));
         cursor = Some(end);
         total += objects.len();
         pages += 1;
@@ -5513,7 +5574,7 @@ fn run() -> Result<(), String> {
             // notification only accelerates the normal keyset sync; gaps still freeze entries.
             if (trade_event_wakeup || candidate_wakeup) && trade_event_feed_enabled {
                 match sync_confirmed_trade_events(
-                    &client, &account_id, &mut curve_mirror, trade_event_cursor,
+                    &client, &account_id, &mut curve_mirror, trade_event_cursor, &cycle_latency,
                 ) {
                     Ok((cursor, applied, blocked_gap)) => {
                         trade_event_cursor = cursor;
@@ -5558,7 +5619,7 @@ fn run() -> Result<(), String> {
         cycles += 1;
         if trade_event_feed_enabled {
             match sync_confirmed_trade_events(
-                &client, &account_id, &mut curve_mirror, trade_event_cursor,
+                &client, &account_id, &mut curve_mirror, trade_event_cursor, &cycle_latency,
             ) {
                 Ok((cursor, applied, blocked_gap)) => {
                     trade_event_cursor = cursor;
