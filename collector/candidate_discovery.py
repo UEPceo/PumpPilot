@@ -501,6 +501,7 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       -- window. Tier 4 never jumps; ranking only.
                       (CASE WHEN organic_buyers_30s >= 5
                                  AND unique_buyers_5m >= 14
+                                 AND unique_buyers_as_of >= now()-interval '60 seconds'
                                  AND reachability_tier < 4
                             THEN 0 ELSE 1 END) ASC,
                       reachability_tier ASC,
@@ -1090,6 +1091,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         "top1_holder_pct": row["top1_holder_pct"],
                         "top5_holder_pct": row["top5_holder_pct"],
                         "top10_holder_pct": row["top10_holder_pct"],
+                        "checkpoint_risk_sell_quote": "checkpoint_null_by_design",
                         "source": "collector_preselection_only",
                     }),
                 )

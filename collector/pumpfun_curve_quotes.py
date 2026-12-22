@@ -371,7 +371,7 @@ async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str,
         "params": [address, config],
     }
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
-    await wait_for_provider_slot(provider_id, priority=priority, caller="curve_quotes", aged=aged)
+    await wait_for_provider_slot(provider_id, priority=priority, caller="curve_quotes", aged=aged, deadline_seconds=20.0 if priority == "evidence" else 45.0)
     async with session.post(url, json=request, headers=headers) as response:
         forbidden = curve_authorization_failure(response.status)
         if forbidden is not None:

@@ -77,7 +77,7 @@ async def _rpc_call(
             provider.provider_id,
             priority="background",
             caller="global_slot_scan",
-            method=method,
+            method=method, deadline_seconds=45.0,
         )
         async with session.post(provider.http_url, json=request, headers=headers) as response:
             if response.status == 429:

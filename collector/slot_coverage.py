@@ -368,7 +368,7 @@ async def _get_block(session: aiohttp.ClientSession, provider, slot: int,
     try:
         await wait_for_provider_slot(
             provider.provider_id, priority=priority, caller=caller,
-            cu_cost=40, method="getBlock",
+            cu_cost=40, method="getBlock", deadline_seconds=20.0 if priority == "evidence" else 45.0,
         )
         async with session.post(provider.http_url, json=request, headers=headers) as response:
             if response.status != 200:
