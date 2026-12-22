@@ -173,7 +173,10 @@ def match_opportunity_candidates(
         while index < len(candidates):
             if index + 1 < len(candidates):
                 first, second = candidates[index], candidates[index + 1]
-                if second["observed_at_ms"] - first["observed_at_ms"] <= 1_000:
+                distinct_actors = not (first.get("actor_wallet") and second.get("actor_wallet")
+                                       and first.get("actor_wallet") == second.get("actor_wallet"))
+                if (second["observed_at_ms"] - first["observed_at_ms"] <= 1_000
+                        and distinct_actors):
                     pairs.append((first, second))
                     index += 2
                     continue
