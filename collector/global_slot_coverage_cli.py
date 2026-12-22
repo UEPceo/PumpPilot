@@ -22,6 +22,7 @@ from .global_slot_coverage_store import (
     persist_unresolved_range,
     verify_and_advance_runtime_checkpoint,
     bootstrap_empty_runtime_checkpoint,
+    _json_value,
 )
 from .finalized_slot_scanner import FinalizedRpcProvider, scan_finalized_range, scan_finalized_slot
 from .provider_pair import configured_provider_ids
@@ -79,8 +80,8 @@ async def _run(args: argparse.Namespace) -> dict:
                         and int(existing["safe_prefix_slot"]) == 0
                         and not existing["safe_prefix_valid"]
                         and existing["checkpoint_invalidated"]
-                        and existing["provider_quorum_state"] == {}
-                        and existing["slot_coverage_state"] == {}
+                        and _json_value(existing["provider_quorum_state"]) == {}
+                        and _json_value(existing["slot_coverage_state"]) == {}
                         and int(journal_count or 0) == 0
                         and int(snapshot_count or 0) == 0
                     )
