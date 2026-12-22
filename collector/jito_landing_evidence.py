@@ -120,6 +120,15 @@ def validate_finalized_bundle_status(
     }
 
 
+
+def validate_absent_bundle_status(payload: dict[str, Any], *, bundle_id: str) -> None:
+    """Require the Block Engine's explicit null result; malformed is UNKNOWN."""
+    result = payload.get("result") if isinstance(payload, dict) else None
+    values = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(values, list) or len(values) != 1 or values[0] is not None:
+        raise JitoLandingEvidenceError("jito_bundle_status_not_absent_unknown")
+
+
 async def reconcile_finalized_jito_bundle(
     session: aiohttp.ClientSession,
     *,
@@ -190,6 +199,7 @@ async def prove_bundle_not_landed(
     rpc_a: RpcEndpoint,
     rpc_b: RpcEndpoint,
     bundle_id: str | None = None,
+    jito_endpoint: str | None = None,
 ) -> dict[str, Any]:
     """Prove non-inclusion only after expiry and dual history lookups are null.
 
@@ -203,6 +213,11 @@ async def prove_bundle_not_landed(
         or any(ch not in "0123456789abcdefABCDEF" for ch in bundle_id)
     ):
         raise JitoLandingEvidenceError("jito_bundle_id_invalid")
+    if bundle_id is not None:
+        if not isinstance(jito_endpoint, str) or not jito_endpoint:
+            raise JitoLandingEvidenceError("jito_bundle_status_endpoint_required_for_expiry_proof")
+        jito_payload = await _jito_status(session, jito_endpoint, bundle_id)
+        validate_absent_bundle_status(jito_payload, bundle_id=bundle_id)
     signatures = _bundle_signatures(transactions_b64)
     if not isinstance(expiry_bindings, (list, tuple)) or len(expiry_bindings) != len(signatures):
         raise JitoLandingEvidenceError("jito_bundle_expiry_binding_invalid")
@@ -251,6 +266,7 @@ async def prove_bundle_not_landed(
     checked_at_ms = time.time_ns() // 1_000_000
     proof = {
         "bundle_id": bundle_id,
+        "jito_bundle_status_absent": bundle_id is not None,
         "signatures": list(signatures),
         "last_valid_block_heights": expiries,
         "recent_blockhashes": recent_blockhashes,
@@ -374,6 +390,7 @@ def build_calibration_arm_observation(
                 or proof.get("commitment") != "finalized"
                 or proof.get("search_transaction_history") is not True
                 or proof.get("bundle_id") != landing_evidence.get("bundle_id")
+                or proof.get("jito_bundle_status_absent") is not (proof.get("bundle_id") is not None)
                 or proof.get("status_a") != [None] * len(signatures)
                 or proof.get("status_b") != [None] * len(signatures)):
             raise JitoLandingEvidenceError("jito_landing_not_landed_proof_invalid")
