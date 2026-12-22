@@ -6,7 +6,7 @@ from .jito_experiment_scheduler import persist_randomized_opportunity_batch
 LOG = logging.getLogger("pumppilot.jito_experiment_collector")
 SQL = """
 SELECT e.signature,e.event_index,e.program_id,e.mint,e.actor_wallet,
-       floor(extract(epoch FROM COALESCE(e.observed_at,e.received_at))*1000)::bigint observed_at_ms,
+       floor(extract(epoch FROM e.received_at)*1000)::bigint observed_at_ms,
        s.snapshot_id,s.pair_address,s.price_usd::text price_usd,
        s.liquidity_usd::text liquidity_usd,s.volume_m5_usd::text volume_m5_usd,
        s.buys_m5,s.sells_m5
@@ -14,11 +14,11 @@ FROM collector_decoded_events e JOIN paper_candidate_queue q ON q.mint=e.mint
 JOIN LATERAL (SELECT snapshot_id,pair_address,price_usd,liquidity_usd,volume_m5_usd,buys_m5,sells_m5,observed_at
  FROM collector_market_snapshots WHERE token_mint=e.mint AND target_is_base=TRUE
  AND price_usd>0 AND liquidity_usd>0
- AND observed_at<=COALESCE(e.observed_at,e.received_at)
- AND observed_at>=COALESCE(e.observed_at,e.received_at)-interval '30 seconds'
+ AND observed_at<=e.received_at
+ AND observed_at>=e.received_at-interval '30 seconds'
  ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1) s ON TRUE
-WHERE e.relation='bought' AND COALESCE(e.observed_at,e.received_at)>=now()-interval '30 seconds'
- AND COALESCE(e.observed_at,e.received_at)<=now()
+WHERE e.relation='bought' AND e.received_at>=now()-interval '30 seconds'
+ AND e.received_at<=now()
  AND q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
  AND EXISTS (SELECT 1 FROM collector_event_balance_deltas d WHERE d.signature=e.signature
  AND d.event_index=e.event_index AND d.program_id=e.program_id AND d.mint=e.mint
@@ -28,7 +28,7 @@ WHERE e.relation='bought' AND COALESCE(e.observed_at,e.received_at)>=now()-inter
  AND src.slot=e.slot AND src.mint=e.mint AND src.actor_wallet=e.actor_wallet AND src.relation=e.relation)>=2
  AND NOT EXISTS (SELECT 1 FROM jito_landing_experiment_assignments a
  WHERE a.opportunity_id=e.signature||':'||e.event_index::text||':'||e.program_id)
-ORDER BY COALESCE(e.observed_at,e.received_at) DESC LIMIT $1
+ORDER BY e.received_at DESC LIMIT $1
 """
 
 def load_jito_experiment_scheduler_config():
@@ -56,6 +56,7 @@ def build_observed_opportunities(rows,region):
   ts=r["observed_at_ms"]; idx=r["event_index"]
   if not isinstance(ts,int) or isinstance(ts,bool) or ts<=0 or not isinstance(idx,int) or isinstance(idx,bool): continue
   out.append({"opportunity_id":f"{r['signature']}:{idx}:{r['program_id']}",
+   "actor_wallet":r["actor_wallet"],
    "mint":r["mint"],"market_context_sha256":_digest(r),"region":region,
    "urgency":"normal","regime":"unclassified","observed_at_ms":ts})
  return out
