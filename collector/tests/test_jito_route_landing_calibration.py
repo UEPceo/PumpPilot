@@ -1,18 +1,17 @@
 from collector.jito_route_landing_calibration import (
-    calibrate_paired_observations,
-    hac_mean_lcb95,
-    wilson_lower_bound,
+    calibrate_paired_observations, hac_mean_lcb95, wilson_lower_bound,
 )
 
 
-def pair(index, *, landed=True, treatment_pnl=2_000_000, control_pnl=500_000, tip=100_000):
-    dimensions = {"route": "pumpswap", "region": "eu", "urgency": "normal", "regime": "volatile"}
+def pair(index, *, treatment_landed=True, control_landed=True,
+         treatment_pnl=2_000_000, control_pnl=500_000, tip=100_000, route="pumpswap"):
+    dims = {"route": route, "region": "eu", "urgency": "normal", "regime": "volatile"}
     event_at = 1_800_000_000_000 + index * 2_000
     return {
-        "opportunity_id": f"op-{index}",
-        "treatment": {**dimensions, "observed_at_ms": event_at + 100, "landed": landed,
+        "opportunity_id": f"op-{route}-{index}",
+        "treatment": {**dims, "observed_at_ms": event_at + 100, "landed": treatment_landed,
                       "tip_lamports": tip, "realized_net_pnl_lamports": treatment_pnl},
-        "control": {**dimensions, "observed_at_ms": event_at, "landed": True,
+        "control": {**dims, "observed_at_ms": event_at, "landed": control_landed,
                     "tip_lamports": 0, "realized_net_pnl_lamports": control_pnl},
     }
 
@@ -29,24 +28,30 @@ def test_hac_lcb_rejects_nonpositive_incremental_expectancy():
 
 
 def test_route_calibration_requires_minimum_pairs_and_positive_net_lcb():
-    report = calibrate_paired_observations([pair(i) for i in range(100)])
-    assert report["status"] == "reported"
-    assert report["eligible_strata"] == 1
-    assert report["strata"][0]["calibration_eligible"] is True
+    report = calibrate_paired_observations([pair(i, control_landed=False) for i in range(100)])
+    result = report["strata"][0]
+    assert report["status"] == "reported" and report["eligible_strata"] == 1
+    assert result["calibration_eligible"] is True
+    assert result["treatment_landed"] == 100 and result["control_landed"] == 0
+    assert result["paired_landing_rate_delta"] == 1.0
     assert report["policy_action"] == "none_research_diagnostics_only"
-    assert report["strata"][0]["event_time_start_ms"] < report["strata"][0]["event_time_end_ms"]
+    assert result["event_time_start_ms"] < result["event_time_end_ms"]
 
 
-def test_route_calibration_never_promotes_small_or_negative_samples():
-    small = calibrate_paired_observations([pair(i) for i in range(99)])
-    assert small["eligible_strata"] == 0
-    negative = calibrate_paired_observations([
-        pair(i, treatment_pnl=-100_000, control_pnl=100_000) for i in range(100)
-    ])
-    assert negative["eligible_strata"] == 0
+def test_no_landing_improvement_means_ineligible_even_with_high_landing_rates():
+    result = calibrate_paired_observations([pair(i) for i in range(120)])["strata"][0]
+    assert result["treatment_landing_rate"] == result["control_landing_rate"] == 1.0
+    assert result["paired_landing_rate_delta"] == 0.0
+    assert result["calibration_eligible"] is False
 
 
-def test_route_calibration_rejects_unpaired_dimensions_and_duplicate_opportunities():
+def test_small_and_negative_samples_are_not_promoted():
+    assert calibrate_paired_observations([pair(i, control_landed=False) for i in range(99)])["eligible_strata"] == 0
+    negative = [pair(i, control_landed=False, treatment_pnl=-100_000, control_pnl=100_000) for i in range(100)]
+    assert calibrate_paired_observations(negative)["eligible_strata"] == 0
+
+
+def test_unpaired_dimensions_and_duplicate_opportunities_are_rejected():
     bad = pair(1)
     bad["control"]["region"] = "us"
     report = calibrate_paired_observations([bad, pair(2), pair(2)])
@@ -56,17 +61,15 @@ def test_route_calibration_rejects_unpaired_dimensions_and_duplicate_opportuniti
 
 
 def test_hac_is_invariant_to_input_arrival_order():
-    rows = [pair(i, treatment_pnl=1_000_000 + (i % 7) * 50_000) for i in range(120)]
-    forward = calibrate_paired_observations(rows)["strata"][0]
-    reversed_report = calibrate_paired_observations(list(reversed(rows)))["strata"][0]
-    assert forward["incremental_net_hac_lcb95_lamports"] == reversed_report["incremental_net_hac_lcb95_lamports"]
-    assert forward["event_time_start_ms"] == reversed_report["event_time_start_ms"]
+    rows = [pair(i, control_landed=False, treatment_pnl=1_000_000 + (i % 7) * 50_000) for i in range(120)]
+    a, b = calibrate_paired_observations(rows)["strata"][0], calibrate_paired_observations(rows[::-1])["strata"][0]
+    assert a["incremental_net_hac_lcb_lamports"] == b["incremental_net_hac_lcb_lamports"]
+    assert a["event_time_start_ms"] == b["event_time_start_ms"]
 
 
-def test_temporal_integrity_rejects_missing_and_excessively_skewed_pairs():
-    missing = pair(1)
+def test_missing_and_excessively_skewed_timestamps_are_rejected():
+    missing, skewed = pair(1), pair(2)
     del missing["treatment"]["observed_at_ms"]
-    skewed = pair(2)
     skewed["treatment"]["observed_at_ms"] += 1_001
     report = calibrate_paired_observations([missing, skewed])
     assert report["status"] == "insufficient_data"
@@ -74,11 +77,28 @@ def test_temporal_integrity_rejects_missing_and_excessively_skewed_pairs():
     assert report["excluded"]["paired_timestamp_skew_exceeded"] == 1
 
 
-def test_temporal_integrity_excludes_ambiguous_timestamp_collisions():
-    first = pair(1)
-    second = pair(2)
+def test_ambiguous_timestamp_collisions_exclude_both_pairs():
+    first, second = pair(1), pair(2)
     second["treatment"]["observed_at_ms"] = first["treatment"]["observed_at_ms"]
     second["control"]["observed_at_ms"] = first["control"]["observed_at_ms"]
     report = calibrate_paired_observations([first, second])
     assert report["strata"][0]["paired_observations"] == 0
     assert report["excluded"]["temporal_timestamp_collision"] == 2
+
+
+def test_multiple_comparison_correction_grows_with_strata_count():
+    one = calibrate_paired_observations([pair(i, control_landed=False, route="a") for i in range(100)])
+    rows = ([pair(i, control_landed=False, route="a") for i in range(100)]
+            + [pair(i, control_landed=False, route="b") for i in range(100)])
+    many = calibrate_paired_observations(rows)
+    assert one["strata_tested"] == 1 and many["strata_tested"] == 2
+    assert many["familywise_critical_z"] > one["familywise_critical_z"]
+    assert many["multiple_comparison_method"] == "bonferroni_one_sided"
+
+
+def test_invalid_boolean_and_missing_control_landing_are_rejected():
+    invalid, missing = pair(1), pair(2)
+    invalid["treatment"]["landed"] = 1
+    del missing["control"]["landed"]
+    report = calibrate_paired_observations([invalid, missing])
+    assert report["excluded"]["landing_outcome_missing"] == 2
