@@ -420,3 +420,174 @@ def build_calibration_pair_observation(
         "treatment": treatment,
         "control": control,
     }
+
+
+
+async def reconcile_finalized_direct_transaction(
+    session: aiohttp.ClientSession,
+    *,
+    signature: str,
+    rpc_a: RpcEndpoint,
+    rpc_b: RpcEndpoint,
+    expected_wallet: str,
+) -> dict[str, Any]:
+    """Read-only dual-RPC finalized evidence for a non-bundle control route."""
+    _validate_rpc_pair(rpc_a.url, rpc_b.url)
+    genesis_a, genesis_b = await __import__("asyncio").gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != MAINNET_GENESIS_HASH or genesis_b != MAINNET_GENESIS_HASH:
+        raise JitoLandingEvidenceError("jito_control_rpc_genesis_mismatch")
+    tx_a, tx_b = await fetch_finalized_transaction_pair(
+        session, rpc_a.url, rpc_b.url, signature,
+    )
+    attempt = reconcile_dual_finalized_attempts(
+        tx_a, tx_b, expected_signature=signature, expected_wallet=expected_wallet,
+    )
+    if attempt.get("attempt_status") != "confirmed_success":
+        raise JitoLandingEvidenceError("jito_control_transaction_not_successful")
+    if attempt.get("attempt_cost_evidence_complete") is not True:
+        raise JitoLandingEvidenceError("jito_control_attempt_cost_evidence_incomplete")
+    reconciled_at_ms = time.time_ns() // 1_000_000
+    return {
+        "landed": True,
+        "confirmation_status": "finalized",
+        "landed_slot": attempt["slot"],
+        "signatures": [signature],
+        "attempts": [attempt],
+        "transaction_count": 1,
+        "dual_rpc_reconciled": True,
+        "all_attempt_cost_evidence_complete": True,
+        "observed_jito_tip_lamports": attempt["jito_tip_paid_lamports"],
+        "network_fee_lamports": attempt["meta_fee_lamports"],
+        "rent_deposit_lamports": attempt["rent_deposit_lamports"],
+        "rent_refund_lamports": attempt["rent_refund_lamports"],
+        "reconciled_at_ms": reconciled_at_ms,
+        "reconciled_at_clock": "utc_epoch_ms",
+        "evidence_sha256": hashlib.sha256(json.dumps(
+            {"signature": signature, "attempt": attempt},
+            sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest(),
+        "policy_action": "none_research_diagnostics_only",
+    }
+
+
+async def prove_transaction_not_landed(
+    session: aiohttp.ClientSession,
+    *,
+    transaction_b64: str,
+    recent_blockhash: str,
+    last_valid_block_height: int,
+    rpc_a: RpcEndpoint,
+    rpc_b: RpcEndpoint,
+) -> dict[str, Any]:
+    """Single-transaction control counterpart to the bundle expiry proof."""
+    return await prove_bundle_not_landed(
+        session,
+        transactions_b64=[transaction_b64],
+        expiry_bindings=[{
+            "recent_blockhash": recent_blockhash,
+            "last_valid_block_height": last_valid_block_height,
+        }],
+        rpc_a=rpc_a, rpc_b=rpc_b,
+    )
+
+
+async def persist_calibration_arm_observation(
+    conn,
+    assignment: dict[str, Any],
+    *,
+    landing_evidence: dict[str, Any],
+) -> dict[str, Any]:
+    """Persist only when pre-existing assignment and immutable sealed trade agree.
+
+    The randomized assignment must have been durably written before execution.
+    This function never creates assignments, mutates trade outcomes, or writes
+    PAPER fills. Retries are idempotent only for byte-equivalent evidence.
+    """
+    async with conn.transaction():
+        stored_assignment = await conn.fetchrow(
+            """SELECT assignment_id,opportunity_id,arm,route,region,urgency,regime,
+                      assignment_method,observed_at_ms,assignment_sha256
+               FROM jito_landing_experiment_assignments
+               WHERE assignment_id=$1 FOR SHARE""",
+            assignment.get("assignment_id") if isinstance(assignment, dict) else None,
+        )
+        if stored_assignment is None:
+            raise JitoLandingEvidenceError("jito_experiment_assignment_not_persisted")
+        stored = dict(stored_assignment)
+        for key in ("assignment_id", "opportunity_id", "arm", "route", "region",
+                    "urgency", "regime", "assignment_method", "observed_at_ms",
+                    "assignment_sha256"):
+            expected = str(stored[key]) if key == "assignment_id" else stored[key]
+            if assignment.get(key) != expected:
+                raise JitoLandingEvidenceError("jito_experiment_assignment_store_mismatch")
+        trade_id = assignment.get("trade_id")
+        if not isinstance(trade_id, str) or not trade_id:
+            raise JitoLandingEvidenceError("jito_experiment_trade_binding_missing")
+        sealed = await conn.fetchrow(
+            """SELECT o.trade_id,o.manifest_digest,o.net_lamports,
+                      m.attempt_count,m.manifest
+               FROM live_closed_trade_outcomes o
+               JOIN trade_cost_manifests m ON m.trade_id=o.trade_id
+               WHERE o.trade_id=$1 FOR SHARE OF o,m""",
+            trade_id,
+        )
+        if sealed is None or int(sealed["attempt_count"]) <= 0:
+            raise JitoLandingEvidenceError("jito_sealed_trade_outcome_not_found")
+        sealed_outcome = {
+            "sealed": True,
+            "all_attempts_cost_complete": True,
+            "trade_id": str(sealed["trade_id"]),
+            "manifest_digest": sealed["manifest_digest"],
+            "net_lamports": int(sealed["net_lamports"]),
+        }
+        row = build_calibration_arm_observation(
+            assignment, landing_evidence=landing_evidence, sealed_outcome=sealed_outcome,
+        )
+        landing_status = "finalized_landed" if row["landed"] else "confirmed_not_landed"
+        landing_digest = row["landing_evidence_sha256"] or row["manifest_digest"]
+        reconciled_at_ms = _positive_int(
+            row.get("reconciled_at_ms"), "jito_landing_reconciliation_time_missing",
+        )
+        evidence_payload = {
+            "assignment_sha256": row["assignment_sha256"],
+            "trade_id": row["sealed_trade_id"],
+            "landing_status": landing_status,
+            "landing_evidence_sha256": landing_digest,
+            "manifest_digest": row["manifest_digest"],
+            "realized_net_pnl_lamports": row["realized_net_pnl_lamports"],
+            "tip_lamports": row["tip_lamports"],
+        }
+        evidence_digest = hashlib.sha256(json.dumps(
+            evidence_payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest()
+        encoded_evidence = json.dumps(
+            landing_evidence, sort_keys=True, separators=(",", ":"), allow_nan=False,
+        )
+        await conn.execute(
+            """INSERT INTO jito_landing_experiment_observations
+                 (assignment_id,trade_id,landing_status,landed,bundle_id,landed_slot,
+                  observed_jito_tip_lamports,realized_net_pnl_lamports,pnl_basis,
+                  manifest_digest,landing_evidence,landing_evidence_sha256,
+                  evidence_sha256,reconciled_at_ms)
+               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
+               ON CONFLICT(assignment_id) DO NOTHING""",
+            row["assignment_id"], row["sealed_trade_id"], landing_status, row["landed"],
+            landing_evidence.get("bundle_id"), row["landed_slot"], row["tip_lamports"],
+            row["realized_net_pnl_lamports"], row["pnl_basis"], row["manifest_digest"],
+            encoded_evidence, landing_digest, evidence_digest, reconciled_at_ms,
+        )
+        persisted = await conn.fetchrow(
+            """SELECT trade_id,evidence_sha256,manifest_digest,realized_net_pnl_lamports
+               FROM jito_landing_experiment_observations WHERE assignment_id=$1""",
+            row["assignment_id"],
+        )
+        if (persisted is None
+                or str(persisted["trade_id"]) != row["sealed_trade_id"]
+                or persisted["evidence_sha256"] != evidence_digest
+                or persisted["manifest_digest"] != row["manifest_digest"]
+                or int(persisted["realized_net_pnl_lamports"]) != row["realized_net_pnl_lamports"]):
+            raise JitoLandingEvidenceError("jito_landing_observation_idempotency_conflict")
+        return {**row, "landing_status": landing_status, "evidence_sha256": evidence_digest}
