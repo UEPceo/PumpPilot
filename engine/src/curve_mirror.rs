@@ -121,7 +121,10 @@ impl CurveMirror {
         for event in events {
             let tx_index = match event.transaction_index {
                 Some(index) => index,
-                None => return Err(MirrorError::TransactionIndexMissing),
+                None => {
+                    self.clear();
+                    return Err(MirrorError::TransactionIndexMissing);
+                }
             };
             let key = (event.slot, tx_index, event.event_index);
             if let Some(previous) = previous_key {
@@ -423,6 +426,13 @@ mod tests {
         let mut conflicting_mint = earlier.clone();
         conflicting_mint.event.mint = [9; 32];
         assert_eq!(mirror.rebuild_from_verified_prefix(&[earlier, conflicting_mint]), Err(MirrorError::ReplayConflict));
+        assert!(mirror.is_empty());
+        assert!(mirror.eviction_order.is_empty());
+
+        let mut missing_index = input();
+        missing_index.slot = 13;
+        missing_index.transaction_index = None;
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[earlier, missing_index]), Err(MirrorError::TransactionIndexMissing));
         assert!(mirror.is_empty());
         assert!(mirror.eviction_order.is_empty());
     }
