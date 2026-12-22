@@ -10,6 +10,7 @@ import asyncpg
 
 from collector import migrate
 from collector.live_arm import arm_account
+from collector.live_risk import initialize_live_calibration_risk
 
 
 DATABASE_URL = os.getenv("DATABASE_URL")
@@ -32,6 +33,10 @@ class LiveArmIntegrationTests(unittest.IsolatedAsyncioTestCase):
             """INSERT INTO paper_accounts(account_mode,label)
                VALUES('research','live arming integration test') RETURNING account_id"""
         )
+        # Arming requires an initialized USD calibration policy.
+        await initialize_live_calibration_risk(
+            self.pool, self.account_id, operator=OPERATOR,
+            reason="initialize live calibration risk for arming test")
         # The quorum preflight requires exactly two enabled feeds. Other
         # integration tests leave their own enabled feeds behind, so
         # disable everything else first and bring up this test's own pair.
@@ -70,6 +75,12 @@ class LiveArmIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 "DELETE FROM live_execution_controls WHERE account_id=$1", self.account_id
             )
+            for table in ("live_calibration_risk_events",
+                          "live_calibration_positions",
+                          "live_calibration_bucket_state",
+                          "live_calibration_risk_state"):
+                await conn.execute(
+                    f"DELETE FROM {table} WHERE account_id=$1", self.account_id)
             await conn.execute(
                 "DELETE FROM paper_accounts WHERE account_id=$1", self.account_id
             )
@@ -103,6 +114,27 @@ class LiveArmIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["max_trade_sol"], Decimal(0))
         self.assertEqual(row["max_daily_loss_sol"], Decimal(0))
         self.assertEqual(row["max_open_positions"], 0)
+
+    async def test_arm_without_usd_policy_is_refused(self):
+        other_id = await self.pool.fetchval(
+            """INSERT INTO paper_accounts(account_mode,label)
+               VALUES('research','live arming no-policy test')
+               RETURNING account_id""")
+        try:
+            with self.assertRaisesRegex(ValueError, "live_arm_usd_policy_required"):
+                await arm_account(
+                    self.pool, other_id, action="armed", operator=OPERATOR,
+                    reason=REASON, cluster="devnet", capital_sol=Decimal("100"),
+                    max_trade_sol=Decimal("1"), max_daily_loss_sol=Decimal("5"),
+                    max_open_positions=1,
+                )
+        finally:
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM live_execution_controls WHERE account_id=$1",
+                    other_id)
+                await conn.execute(
+                    "DELETE FROM paper_accounts WHERE account_id=$1", other_id)
 
     async def test_arm_records_control_row_and_audit_event(self):
         result = await arm_account(

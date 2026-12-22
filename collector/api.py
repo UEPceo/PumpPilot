@@ -38,6 +38,9 @@ from .live_kill_switch import (
     engage_kill_switch, kill_switch_status, release_kill_switch,
 )
 from .holder_samples import census_agreement, holder_agreement
+from .rpc_rate_limit import (
+    configure_global_rpc_pacing_pool, validate_provider_rate_limit_config,
+)
 from .provider_pair import (
     configured_holder_provider_ids, configured_provider_ids,
     healthy_provider_ids, pair_slot_dispersion, provider_pair_healthy,
@@ -46,6 +49,7 @@ from .pump_trade_events import PUMP_PROGRAM_ID
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
+from .gecko_ohlcv import sticky_best_pair_sql
 from .latency_aggregation import aggregate_latency_traces
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, build_launch_slot_coverage,
@@ -119,7 +123,7 @@ EVIDENCE_SECTIONS = (
     "auth", "launch", "market", "checkpoint", "graph", "candles",
     "authority", "holder", "cohort", "route_quote", "curve_quote", "feeds",
     "account_risk", "launch_flow", "evidence_rows", "sell_depth",
-    "vault_identity", "pumpswap_quote",
+    "vault_identity", "pumpswap_quote", "hot_candidate",
 )
 
 LOG = logging.getLogger(__name__)
@@ -1238,24 +1242,9 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
     if not 35 <= limit <= 300:
         raise web.HTTPBadRequest(text="candle limit must be between 35 and 300")
     async with request.app[POOL_KEY].acquire() as conn:
-        pair = await conn.fetchrow(
-            """WITH recent AS MATERIALIZED (
-                 SELECT pair_address,liquidity_usd,observed_at
-                 FROM collector_market_snapshots
-                 WHERE token_mint=$1 AND target_is_base=TRUE
-                   AND price_usd>0 AND liquidity_usd>0
-                   AND observed_at >= now()-interval '30 minutes'
-               ), latest AS (
-                 SELECT DISTINCT ON (pair_address)
-                        pair_address,liquidity_usd,observed_at
-                 FROM recent
-                 ORDER BY pair_address,observed_at DESC
-               )
-               SELECT pair_address FROM latest
-               ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
-               LIMIT 1""",
-            mint,
-        )
+        # Shared sticky-pair selection (collector/gecko_ohlcv.py):
+        # the pair read here is the pair the OHLCV claim polls.
+        pair = await conn.fetchrow(sticky_best_pair_sql("$1"), mint)
         if pair is None:
             return web.json_response({
                 "source": "collector_ohlcv_candles", "timeframe_seconds": 60,
@@ -4553,6 +4542,48 @@ async def _account_risk_snapshot_uncached(pool, account_id):
 _strategy_input_inflight: dict = {}
 
 
+def _jupiter_quote_admissible(route_quote, now) -> tuple[bool, int | None]:
+    """(admissible, age_ms) for a Jupiter route quote as execution venue.
+
+    Single definition for the envelope venue selection and the
+    sell-depth ladder prewarm intention: a fresh (<=120 s),
+    fee-complete, positive-amount quote whose measured round-trip
+    cost and impacts are inside the entry bars. A quote that fails
+    here must not mask a complete curve/PumpSwap tuple, and must not
+    spend ladder turns prewarming a venue that will not be selected.
+    Thresholds are the existing entry bars, unchanged.
+    """
+    if route_quote is None:
+        return False, None
+    age_ms = max(0, int((now - route_quote["observed_at"]).total_seconds() * 1000))
+    fresh = (
+        age_ms <= 120_000
+        and bool(route_quote["network_fees_complete"])
+        and bool(route_quote["transfer_fee_complete"])
+        and str(route_quote["buy_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["buy_out_amount_raw"] or 0) > 0
+        and str(route_quote["sell_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["sell_out_amount_raw"] or 0) > 0
+    )
+    if not fresh:
+        return False, age_ms
+    cost = jupiter_round_trip_cost_fraction(route_quote)
+
+    def _impact_ok(value, cap):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return False
+        return value == value and 0.0 <= value <= cap
+
+    admissible = (
+        cost is not None and cost <= 0.20
+        and _impact_ok(route_quote["buy_price_impact_pct"], 3.0)
+        and _impact_ok(route_quote["sell_price_impact_pct"], 5.0)
+    )
+    return admissible, age_ms
+
+
 async def internal_strategy_input_evidence(request: web.Request) -> web.Response:
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
@@ -4725,36 +4756,20 @@ async def _internal_strategy_input_evidence_uncached(
         )
     async def _sec_candles(conn):
         # Bounded probes only (2026-12-16: candles was 4,440 ms of a 4,509 ms
-        # envelope, most mints >15 s under contention). The materialised
-        # 30-minute slice is an index-only range scan on
-        # idx_market_snapshots_recent_pair (migration 099); DISTINCT ON over
-        # the mint's whole history walked every snapshot row. The candle
-        # probe is pair-led so idx_ohlcv_candles_pair_covering (100) serves
-        # the newest 120 closed candles index-only. Semantics unchanged:
-        # latest snapshot per pair in 30 min, best by liquidity then recency,
-        # newest 120 closed 60 s candles of that pair for this mint.
+        # envelope, most mints >15 s under contention). The sticky-pair
+        # selection is the shared SQL from collector/gecko_ohlcv.py
+        # (materialised 30-minute slice on idx_market_snapshots_recent_pair,
+        # migration 099; a pair with persisted candles wins over a
+        # liquidity flip so the envelope reads the pair the OHLCV
+        # claim actually polls), and the candle probe is pair-led so
+        # idx_ohlcv_candles_pair_covering (100) serves the newest 120
+        # closed candles index-only.
         return await conn.fetch(
-            """WITH recent AS MATERIALIZED (
-                 SELECT pair_address,liquidity_usd,observed_at
-                 FROM collector_market_snapshots
-                 WHERE token_mint=$1 AND target_is_base=TRUE
-                   AND price_usd>0 AND liquidity_usd>0
-                   AND observed_at>=now()-interval '30 minutes'
-               ), latest_pairs AS (
-                 SELECT DISTINCT ON (pair_address)
-                        pair_address,liquidity_usd,observed_at
-                 FROM recent
-                 ORDER BY pair_address,observed_at DESC
-               ), best_pair AS (
-                 SELECT pair_address FROM latest_pairs
-                 ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
-                 LIMIT 1
-               )
-               SELECT c.candle_opened_at,c.open_usd::text,c.high_usd::text,
+            f"""SELECT c.candle_opened_at,c.open_usd::text,c.high_usd::text,
                       c.low_usd::text,c.close_usd::text,c.volume_usd::text,
                       c.fetched_at,c.provider,c.pair_address
                FROM collector_ohlcv_candles c
-               WHERE c.pair_address=(SELECT pair_address FROM best_pair)
+               WHERE c.pair_address=({sticky_best_pair_sql("$1")})
                  AND c.token_mint=$1 AND c.timeframe_seconds=60
                  AND c.candle_opened_at <= now()-interval '60 seconds'
                ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
@@ -4858,6 +4873,15 @@ async def _internal_strategy_input_evidence_uncached(
                  AND observed_at <= now()
                ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
         )
+    async def _sec_hot_candidate(conn):
+        # Hot-set membership read in phase 1 (parallel) so the
+        # sell-depth ladder prewarm intention can fire as soon as
+        # the route quote and account risk land, instead of after
+        # every component is built; also removes the old serial
+        # hot-check query from the ladder section.
+        return await conn.fetchval(
+            "SELECT candidate_state='awaiting_engine_input' "
+            "FROM paper_candidate_queue WHERE mint=$1", mint)
     async def _sec_vault_identity(conn):
         # Dual-RPC venue vault identity (migration 111): quorum curve
         # state or quorum pool state (boost pools included, recorded
@@ -5041,67 +5065,154 @@ async def _internal_strategy_input_evidence_uncached(
         )
 
     async def _sec_launch_flow(conn):
-        # Counts from dual-provider decoded events with
+        # Demand gate counts (organic 30s / unique 5m, thresholds
+        # 8/20 unchanged) from dual-provider decoded events with
         # direction-consistent token deltas, not quote-notional
         # reconciliation: native-SOL PumpSwap quote legs never appear
         # in token balances, so reconciled-only counting made
         # unique_buyers_5m/organic_buyers_30s structurally 0 for
         # graduated pools with real activity (2026-12-18 production:
-        # quote_delta_missing 322/349). Thresholds unchanged;
-        # capital-flow notional semantics elsewhere unchanged.
+        # quote_delta_missing 322/349).
+        #
+        # Organic demand excludes the creator, creator-related
+        # wallets (dual-agreement funding links creator->dest and
+        # funder-of-creator->dest, plus provider-confirmed graph
+        # edges funded_by/cluster_candidate involving the creator;
+        # same definition as strategy_evidence._related_set and
+        # holder_samples._load_related_set, venue wallets not
+        # excluded so exclusion may overstate, never understate),
+        # and current-window wash round-trippers (sold >=80% of
+        # bought in the 5m window, inventory-matched like
+        # strategy_evidence._wash_trade). If the creator is unknown
+        # or the funding (>2000) / graph (>500) related fetch would
+        # truncate, the related set is unknown and both counts are
+        # NULL (missing evidence, fail-closed), never a partial
+        # count and never 0.
         return await conn.fetchrow(
-            """SELECT
+            """WITH funding AS (
+                 SELECT source_wallet, destination_wallet
+                 FROM collector_wallet_funding_links
+                 WHERE provider_agreement_count >= 2
+                   AND $2::text IS NOT NULL AND $2::text <> ''
+                   AND (source_wallet=$2 OR destination_wallet=$2
+                        OR source_wallet IN (
+                            SELECT source_wallet
+                            FROM collector_wallet_funding_links
+                            WHERE provider_agreement_count >= 2
+                              AND destination_wallet=$2))
+                 LIMIT 2001
+               ), graph AS (
+                 SELECT from_entity_id, to_entity_id
+                 FROM wallet_graph_edges e
+                 WHERE relation IN ('funded_by','cluster_candidate')
+                   AND $2::text IS NOT NULL AND $2::text <> ''
+                   AND (from_entity_id=$2 OR to_entity_id=$2)
+                   AND (SELECT COUNT(DISTINCT provider_id)
+                        FROM wallet_graph_evidence ev
+                        WHERE ev.edge_id=e.id) >= 2
+                 LIMIT 501
+               ), related_known AS (
+                 SELECT ($2::text IS NOT NULL AND $2::text <> ''
+                         AND (SELECT COUNT(*) FROM funding) <= 2000
+                         AND (SELECT COUNT(*) FROM graph) <= 500) AS known
+               ), related AS (
+                 SELECT destination_wallet AS wallet FROM funding
+                  WHERE source_wallet=$2
+                 UNION
+                 SELECT destination_wallet FROM funding
+                  WHERE source_wallet IN (
+                    SELECT source_wallet FROM funding
+                     WHERE destination_wallet=$2)
+                 UNION
+                 SELECT CASE WHEN from_entity_id=$2 THEN to_entity_id
+                             ELSE from_entity_id END
+                   FROM graph
+               ), events AS (
+                 SELECT e.signature, e.event_index, e.program_id,
+                        e.actor_wallet, e.relation,
+                        COALESCE(e.observed_at,e.received_at) AS observed_at,
+                        d.token_delta_raw
+                 FROM collector_decoded_events e
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
+                 WHERE e.mint=$1
+                   AND e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+                   AND EXISTS (SELECT 1
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id
+                          AND s.provider_id=($3::text[])[1] AND s.slot=e.slot
+                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation)
+                   AND EXISTS (SELECT 1
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id
+                          AND s.provider_id=($3::text[])[2] AND s.slot=e.slot
+                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation)
+               ), ordered AS (
+                 SELECT actor_wallet, relation, token_delta_raw,
+                        SUM(token_delta_raw) OVER (
+                          PARTITION BY actor_wallet
+                          ORDER BY observed_at,
+                            CASE WHEN relation='bought' THEN 0 ELSE 1 END,
+                            signature, event_index, program_id
+                          ROWS UNBOUNDED PRECEDING) AS prefix
+                 FROM events
+               ), per_actor AS (
+                 SELECT actor_wallet,
+                        COALESCE(SUM(token_delta_raw) FILTER (
+                          WHERE relation='bought'),0) AS bought,
+                        COALESCE(-SUM(token_delta_raw) FILTER (
+                          WHERE relation='sold'),0)
+                          + LEAST(MIN(prefix),0) AS matched_sold
+                 FROM ordered GROUP BY actor_wallet
+               ), wash AS (
+                 SELECT actor_wallet FROM per_actor
+                 WHERE bought > 0 AND matched_sold * 100 >= bought * 80
+               )
+               SELECT
                  COUNT(DISTINCT (e.signature,e.event_index,e.program_id))
                    AS reconciled_events_5m,
-                 COUNT(DISTINCT e.actor_wallet) FILTER (
-                   WHERE e.relation='bought'
-                     AND COALESCE(e.observed_at,e.received_at)
-                           >= now()-interval '30 seconds'
-                 ) AS organic_buyers_30s,
-                 COUNT(DISTINCT e.actor_wallet) FILTER (
-                   WHERE e.relation='bought'
-                 ) AS unique_buyers_5m,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.observed_at >= now()-interval '30 seconds'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT wallet FROM related)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                   ) END AS organic_buyers_30s,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT wallet FROM related)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                   ) END AS unique_buyers_5m,
+                 (SELECT known FROM related_known) AS demand_related_known,
                  BOOL_OR(
                    e.relation='sold' AND e.actor_wallet=$2
-                   AND COALESCE(e.observed_at,e.received_at)
-                         >= now()-interval '60 seconds'
+                   AND e.observed_at >= now()-interval '60 seconds'
                  ) AS creator_sold_60s,
-                 MAX(COALESCE(e.observed_at,e.received_at))
-                   AS latest_observed_at
-               FROM collector_decoded_events e
-               JOIN collector_event_balance_deltas d
-                 ON d.signature=e.signature AND d.event_index=e.event_index
-                AND d.program_id=e.program_id AND d.mint=e.mint
-                AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
-                AND d.direction_consistent=TRUE
-                AND ((e.relation='bought' AND d.token_delta_raw>0)
-                     OR (e.relation='sold' AND d.token_delta_raw<0))
-               WHERE e.mint=$1
-                 AND e.relation IN ('bought','sold')
-                 AND COALESCE(e.observed_at,e.received_at)
-                       >= now()-interval '5 minutes'
-                 AND COALESCE(e.observed_at,e.received_at) <= now()
-                 AND EXISTS (SELECT 1
-                      FROM collector_decoded_event_sources s
-                      WHERE s.signature=e.signature AND s.event_index=e.event_index
-                        AND s.program_id=e.program_id
-                        AND s.provider_id=($3::text[])[1] AND s.slot=e.slot
-                        AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
-                        AND s.relation=e.relation)
-                 AND EXISTS (SELECT 1
-                      FROM collector_decoded_event_sources s
-                      WHERE s.signature=e.signature AND s.event_index=e.event_index
-                        AND s.program_id=e.program_id
-                        AND s.provider_id=($3::text[])[2] AND s.slot=e.slot
-                        AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
-                        AND s.relation=e.relation)""",
+                 MAX(e.observed_at) AS latest_observed_at
+               FROM events e""",
             mint, launch["creator"] if launch else None, list(provider_ids),
         )
 
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
      holder_rows, cohort_rows, route_quote, curve_quote_rows, feed_rows,
-     account_risk, vault_identity_rows, pumpswap_quote_rows) = await asyncio.gather(
+     account_risk, vault_identity_rows, pumpswap_quote_rows,
+     hot_candidate) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
         _evidence_section(pool, slots, timings, "market", _sec_market),
         _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
@@ -5120,6 +5231,8 @@ async def _internal_strategy_input_evidence_uncached(
                           _sec_vault_identity),
         _evidence_section(pool, slots, timings, "pumpswap_quote",
                           _sec_pumpswap_quote),
+        _evidence_section(pool, slots, timings, "hot_candidate",
+                          _sec_hot_candidate),
     )
     # Graduation is terminal: a fresh pool identity wins over a curve
     # identity from before migration; otherwise the freshest row.
@@ -5137,6 +5250,40 @@ async def _internal_strategy_input_evidence_uncached(
                           else fresh_rows[0] if fresh_rows
                           else dict(vault_identity_rows[0]))
     account_risk_data, account_risk_missing_reason = account_risk
+    is_hot_candidate = bool(hot_candidate)
+    position_lamports = intended_position_lamports(account_risk_data)
+    # Sell-depth ladder prewarm intention (2026-12-22 batch 2): for a
+    # hot mint whose execution venue will be Jupiter (same
+    # admissibility definition as venue selection below), register
+    # ladder interest now, before phase 2 and component assembly,
+    # instead of only after every component is built. wait_seconds=0
+    # never blocks the envelope: it starts/queues the one ladder
+    # (cache, inflight coalescing and the 45 s refire throttle in
+    # sell_depth dedupe it, so no extra Jupiter turns are spent) and
+    # the bounded-wait call in the sell-depth section joins that
+    # same fetch or its cache entry. Curve/PumpSwap venues keep
+    # their deterministic reserve depth and never prewarm; an
+    # inadmissible Jupiter quote does not spend ladder turns either.
+    if is_hot_candidate and position_lamports is not None:
+        _prewarm_now = datetime.now(timezone.utc)
+        _jupiter_admissible, _ = _jupiter_quote_admissible(
+            route_quote, _prewarm_now)
+        if _jupiter_admissible:
+            _prewarm_started = time.monotonic()
+            try:
+                from .jupiter_gateway import JupiterGateway
+                await quote_sell_depth_ladder(
+                    mint, position_lamports,
+                    int(_prewarm_now.timestamp() * 1000),
+                    wait_seconds=0,
+                    gateway=JupiterGateway(request.app[POOL_KEY]),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            timings["sell_depth_prewarm"] = round(
+                (time.monotonic() - _prewarm_started) * 1000)
     holder_owners = []
     for holder_row in holder_rows:
         holder_accounts = holder_row["accounts"]
@@ -5426,8 +5573,11 @@ async def _internal_strategy_input_evidence_uncached(
                 "feed_gap_detected": not feed_healthy,
                 "healthy_provider_count": len(healthy_feeds),
                 "reconciled_flow_events_5m": int(launch_flow["reconciled_events_5m"] or 0) if feed_healthy else None,
-                "organic_buyers_30s": int(launch_flow["organic_buyers_30s"] or 0) if feed_healthy else None,
-                "unique_buyers_5m": int(launch_flow["unique_buyers_5m"] or 0) if feed_healthy else None,
+                # NULL demand counts (related set unknown) stay
+                # None: missing evidence, never coerced to 0.
+                "organic_buyers_30s": int(launch_flow["organic_buyers_30s"]) if feed_healthy and launch_flow["organic_buyers_30s"] is not None else None,
+                "unique_buyers_5m": int(launch_flow["unique_buyers_5m"]) if feed_healthy and launch_flow["unique_buyers_5m"] is not None else None,
+                "demand_related_known": bool(launch_flow["demand_related_known"]),
                 "creator_sold_within_60s": True if launch_flow["creator_sold_60s"] is True else None,
                 "checkpoint": _json_safe(dict(checkpoint)) if checkpoint else None,
             },
@@ -5556,42 +5706,18 @@ async def _internal_strategy_input_evidence_uncached(
     # Same thresholds either way; neither producer builds or simulates
     # a transaction, so the component stays partial, execution_ready
     # false. No fresh quote from either venue = missing, fail-closed.
-    quote_age_ms = (
-        max(0, int((now - route_quote["observed_at"]).total_seconds() * 1000))
-        if route_quote is not None else None
-    )
-    quote_is_fresh = (
-        route_quote is not None and quote_age_ms <= 120_000
-        and bool(route_quote["network_fees_complete"])
-        and bool(route_quote["transfer_fee_complete"])
-        and str(route_quote["buy_out_amount_raw"] or "0").isdigit()
-        and int(route_quote["buy_out_amount_raw"] or 0) > 0
-        and str(route_quote["sell_out_amount_raw"] or "0").isdigit()
-        and int(route_quote["sell_out_amount_raw"] or 0) > 0
-    )
+    # Tuple admissibility (2026-12-22): a fresh Jupiter quote whose
+    # measured cost is uncomputable/>0.20 or whose impacts exceed
+    # the entry bars must not mask a complete curve/PumpSwap tuple
+    # already fetched in parallel. Depth is ladder-derived later
+    # and cannot be judged here. Same definition as the prewarm
+    # intention above (_jupiter_quote_admissible).
+    quote_is_fresh, quote_age_ms = _jupiter_quote_admissible(route_quote, now)
     graph_coverage_pct = (
         float(graph["provider_agreement_coverage_pct"])
         if graph is not None and int(graph["evidence_count"] or 0) > 0
         else None
     )
-    if quote_is_fresh:
-        # Tuple admissibility (2026-12-22): a fresh Jupiter quote
-        # whose measured cost is uncomputable/>0.20 or whose impacts
-        # exceed the entry bars must not mask a complete curve/
-        # PumpSwap tuple already fetched in parallel. Depth is
-        # ladder-derived later and cannot be judged here.
-        _jupiter_cost = jupiter_round_trip_cost_fraction(route_quote)
-        def _impact_ok(value, cap):
-            try:
-                value = float(value)
-            except (TypeError, ValueError):
-                return False
-            return value == value and 0.0 <= value <= cap
-        quote_is_fresh = (
-            _jupiter_cost is not None and _jupiter_cost <= 0.20
-            and _impact_ok(route_quote["buy_price_impact_pct"], 3.0)
-            and _impact_ok(route_quote["sell_price_impact_pct"], 5.0)
-        )
     execution_data = None
     curve_quote = dict(curve_quote_rows[0]) if curve_quote_rows else None
     pumpswap_quote = (
@@ -5737,7 +5863,6 @@ async def _internal_strategy_input_evidence_uncached(
         "data": account_risk_data,
         "missing_reason": account_risk_reason,
     }
-    position_lamports = intended_position_lamports(account_risk_data)
     sell_depth_quotes = None
     sell_depth_started = time.monotonic()
     # Sell-depth ladders only for the hot set: a ladder is 5 Jupiter
@@ -5746,12 +5871,9 @@ async def _internal_strategy_input_evidence_uncached(
     # gateway and starved hot route quotes (2026-12-17). Non-hot
     # candidates cannot validate simultaneous freshness anyway; their
     # depth ratio stays None (fail-closed) until promoted.
-    is_hot_candidate = False
-    if position_lamports is not None:
-        async with request.app[POOL_KEY].acquire() as conn:
-            is_hot_candidate = bool(await conn.fetchval(
-                "SELECT candidate_state='awaiting_engine_input' "
-                "FROM paper_candidate_queue WHERE mint=$1", mint))
+    # is_hot_candidate and position_lamports were resolved in phase 1
+    # for the ladder prewarm intention; this bounded-wait call joins
+    # that same fetch/cache instead of starting a second ladder.
     # Bonding-curve depth is deterministic from the quorum reserves
     # (same multiples/impact cap as the ladder); spending 5 Jupiter
     # turns on a mint Jupiter cannot route only burns the keyless
@@ -5858,6 +5980,28 @@ async def _internal_strategy_input_evidence_uncached(
         "data": cohort_data,
     }
 
+    # The envelope timestamp is taken here, after the sell-depth ladder and
+    # evidence assembly, not at the start of the handler. The ladder alone
+    # takes ~8-11 s of paced Jupiter quotes, so a timestamp taken up front
+    # arrives stale against the Rust decoder's 10 s envelope window. The
+    # component observed_at_ms values keep the earlier evidence-collection
+    # time; they are honestly older and are allowed 120 s.
+    generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    # source_lag_ms recalculated at generation (2026-12-22 batch 2):
+    # it was computed when the token_snapshot component was built,
+    # before phase-2 reads, the ladder wait and evidence assembly,
+    # so the strategy's 2 s lag gate judged a younger snapshot than
+    # the one actually delivered. Recompute from the component's
+    # observed_at_ms against generated_at_ms, before canonicalising
+    # so the digest binds the delivered value. Threshold unchanged.
+    _snapshot_component = components.get("token_snapshot") or {}
+    _snapshot_data = _snapshot_component.get("data")
+    _snapshot_observed_ms = _snapshot_component.get("observed_at_ms")
+    if isinstance(_snapshot_data, dict) and isinstance(_snapshot_observed_ms, int):
+        _source_lag_ms = max(0, generated_at_ms - _snapshot_observed_ms)
+        _snapshot_data["source_lag_ms"] = _source_lag_ms
+        _snapshot_data["age_seconds"] = _source_lag_ms // 1000
+
     # Content-address every component and its provenance. Downstream Rust
     # decisions can persist this digest to bind outcomes to the exact evidence set.
     canonical_components = _json_value(components)
@@ -5877,14 +6021,6 @@ async def _internal_strategy_input_evidence_uncached(
     # still fail its is_some()/type checks for this mint. Diagnostic only; it
     # never changes the envelope, the digest, or any gate.
     rust_completeness_gaps = missing_rust_completeness_fields(canonical_components)
-
-    # The envelope timestamp is taken here, after the sell-depth ladder and
-    # evidence assembly, not at the start of the handler. The ladder alone
-    # takes ~8-11 s of paced Jupiter quotes, so a timestamp taken up front
-    # arrives stale against the Rust decoder's 10 s envelope window. The
-    # component observed_at_ms values keep the earlier evidence-collection
-    # time; they are honestly older and are allowed 120 s.
-    generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
 
     # Slow-envelope attribution at the end of the handler, after the
     # sell-depth ladder: the previous log sat before the ladder, so the
@@ -7711,7 +7847,13 @@ async def main() -> None:
     internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
     internal_devnet_secret = os.getenv("PUMPPILOT_INTERNAL_DEVNET_SECRET", "")
     internal_live_secret = os.getenv("PUMPPILOT_INTERNAL_LIVE_SECRET", "")
+    # The api spends the same providers' free-tier budget as the
+    # collector (fresh decision-boundary quotes): validate the shared
+    # COLLECTOR_RPC_* pacing config and claim global PostgreSQL slots
+    # (migration 144) instead of pacing per process.
+    validate_provider_rate_limit_config()
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
+    configure_global_rpc_pacing_pool(pool)
     app = create_app(
         pool, jwt_secret, internal_paper_secret,
         internal_devnet_secret, internal_live_secret,
@@ -7728,6 +7870,7 @@ async def main() -> None:
         )
 
     async def close_pool(_app):
+        configure_global_rpc_pacing_pool(None)
         await pool.close()
 
     app.on_cleanup.append(close_pool)

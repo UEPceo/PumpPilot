@@ -281,3 +281,71 @@ class PostgresTuningComposeTests(unittest.TestCase):
         self.assertNotIn("full_page_writes=off", block)
         self.assertIn("pumppilot-postgres:/var/lib/postgresql/data", block)
         self.assertNotIn("ports:", block)
+
+
+class GlobalRpcPacingAndWakeupComposeTests(unittest.TestCase):
+    """Frente A: api/collector RPC parity + wakeup reaches the spender."""
+
+    def _block(self, compose, start_marker, end_marker):
+        start = compose.index(start_marker)
+        return compose[start:compose.index(end_marker, start)]
+
+    def test_api_rpc_pacing_envs_match_collector(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        api = self._block(compose, "  api:\n", "\n  collector:\n")
+        collector = self._block(
+            compose, "\n  collector:\n", "\n  paper-runtime:\n")
+        for setting in (
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C:-${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}}",
+            "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D:-5}",
+            "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS: ${COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS:-5}",
+            "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO: ${COLLECTOR_RPC_DECODE_BACKGROUND_RATIO:-4}",
+            "COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS: ${COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS:-60}",
+            "COLLECTOR_RPC_429_COOLDOWN_SECONDS: ${COLLECTOR_RPC_429_COOLDOWN_SECONDS:-60}",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, api)
+                self.assertIn(setting, collector)
+
+    def test_collector_wakeup_hosts_fallback_and_default_off(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        collector = self._block(
+            compose, "\n  collector:\n", "\n  paper-runtime:\n")
+        self.assertIn(
+            "PAPER_RUNTIME_WAKEUP_ENABLED: ${PAPER_RUNTIME_WAKEUP_ENABLED:-false}",
+            collector)
+        self.assertIn(
+            "PAPER_RUNTIME_WAKEUP_HOSTS: ${PAPER_RUNTIME_WAKEUP_HOSTS:-}",
+            collector)
+        self.assertIn(
+            "PAPER_RUNTIME_WAKEUP_HOST: ${PAPER_RUNTIME_WAKEUP_HOST:-paper-runtime}",
+            collector)
+
+    def test_research_wakeup_envs_and_collector_override(self):
+        root = Path(__file__).resolve().parents[2]
+        research = (root / "deployment" / "docker-compose.research.yml").read_text(
+            encoding="utf-8")
+        runtime = self._block(
+            research, "  paper-runtime-research:\n",
+            "\n  localnet-paper-worker-research:")
+        for setting in (
+            "PAPER_TRADE_EVENT_FEED_ENABLED: ${PAPER_TRADE_EVENT_FEED_ENABLED:-false}",
+            "PAPER_RUNTIME_WAKEUP_ENABLED: ${PAPER_RUNTIME_WAKEUP_ENABLED:-false}",
+            "PAPER_RUNTIME_WAKEUP_BIND: 0.0.0.0:8091",
+            "PAPER_RUNTIME_WAKEUP_THROTTLE_MS: ${PAPER_RUNTIME_WAKEUP_THROTTLE_MS:-1000}",
+            'PAPER_DECISION_QUOTE_SPENDER: "true"',
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, runtime)
+        # The override wakes the spender as well as paper-runtime,
+        # while an operator-set HOSTS list still wins.
+        self.assertIn("\n  collector:\n", research)
+        self.assertIn(
+            "PAPER_RUNTIME_WAKEUP_HOSTS: ${PAPER_RUNTIME_WAKEUP_HOSTS:-paper-runtime,paper-runtime-research}",
+            research)
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("PAPER_RUNTIME_WAKEUP_HOSTS=", env)
+        self.assertIn("PAPER_RUNTIME_WAKEUP_ENABLED=false", env)

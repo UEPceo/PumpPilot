@@ -3,7 +3,10 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from collector.rpc_rate_limit import (
+    _GLOBAL_COOLDOWN_TASKS,
     _PROVIDER_RATE_STATES,
+    configure_global_rpc_pacing_pool,
+    reset_provider_rate_limits_for_tests,
     _SlotWaiter,
     _choose_waiter,
     ProviderRateState,
@@ -20,9 +23,57 @@ from collector.rpc_rate_limit import (
 from collector.worker import _record_provider_rate_limit
 
 
+class _FakeGlobalPacingPool:
+    """In-memory rpc_provider_pacing: same claim/cooldown semantics as SQL."""
+
+    def __init__(self, fail=False):
+        self.rows = {}
+        self.claim_sql = []
+        self.cooldown_calls = []
+        self.fail = fail
+
+    def acquire(self, timeout=None):
+        pool = self
+
+        class _Acquire:
+            async def __aenter__(self):
+                if pool.fail:
+                    raise ConnectionError("db down")
+                return pool
+
+            async def __aexit__(self, *exc):
+                return False
+
+        return _Acquire()
+
+    async def fetchrow(self, sql, provider_id, interval, timeout=None):
+        self.claim_sql.append(sql)
+        now = asyncio.get_running_loop().time()
+        row = self.rows.setdefault(
+            provider_id, {"next": 0.0, "cooldown": 0.0})
+        due = max(row["next"], row["cooldown"])
+        if due <= now:
+            row["next"] = now + interval
+            return {"claimed": True, "wait_seconds": interval}
+        return {"claimed": False, "wait_seconds": due - now}
+
+    async def execute(self, sql, provider_id, delay, base, timeout=None):
+        self.cooldown_calls.append((sql, provider_id, delay, base))
+        now = asyncio.get_running_loop().time()
+        row = self.rows.setdefault(
+            provider_id, {"next": 0.0, "cooldown": 0.0})
+        # Simulate the DB cooldown expiring soon so the test stays fast;
+        # the asserted delay argument is the real shared cooldown.
+        row["cooldown"] = max(row["cooldown"], now + 0.2)
+        return "INSERT 0 1"
+
+
 class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        _PROVIDER_RATE_STATES.clear()
+        reset_provider_rate_limits_for_tests()
+
+    async def asyncTearDown(self):
+        reset_provider_rate_limits_for_tests()
 
     async def test_url_and_worker_paths_share_the_same_provider_state(self):
         env = {
@@ -390,6 +441,100 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
             for bad in (0, -1, float("inf"), float("nan"), True):
                 with self.assertRaises(ValueError):
                     await wait_for_provider_slot("helius", deadline_seconds=bad)
+
+    async def test_global_claim_paces_across_processes(self):
+        # Simulate api + collector: local state is wiped between
+        # calls (a second process has its own), so only the shared
+        # PostgreSQL row can pace the second slot.
+        pool = _FakeGlobalPacingPool()
+        configure_global_rpc_pacing_pool(pool)
+        env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.2"}
+        with patch.dict("os.environ", env, clear=True):
+            await wait_for_provider_slot("helius", caller="collector")
+            _PROVIDER_RATE_STATES.clear()  # second process
+            started = asyncio.get_running_loop().time()
+            await wait_for_provider_slot("helius", caller="api")
+            elapsed = asyncio.get_running_loop().time() - started
+        self.assertGreaterEqual(elapsed, 0.15)
+        self.assertIn("rpc_provider_pacing", pool.claim_sql[0])
+        self.assertIn("ON CONFLICT", pool.claim_sql[0])
+        snapshot = provider_rate_metrics_snapshot()[0]
+        self.assertTrue(snapshot["global_pacing_configured"])
+        self.assertEqual(snapshot["global_reservations"], 1)
+        self.assertGreater(snapshot["global_wait_seconds_total"], 0)
+
+    async def test_global_pacing_db_error_fails_closed(self):
+        configure_global_rpc_pacing_pool(_FakeGlobalPacingPool(fail=True))
+        with patch.dict("os.environ",
+                        {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"},
+                        clear=True):
+            with self.assertRaisesRegex(
+                    RuntimeError, "rpc_global_pacing_unavailable"):
+                await wait_for_provider_slot("helius", caller="api")
+        snapshot = provider_rate_metrics_snapshot()[0]
+        self.assertEqual(snapshot["global_pacing_failures"], 1)
+        self.assertEqual(snapshot["global_reservations"], 0)
+
+    async def test_no_pool_falls_back_to_local_limiter_only(self):
+        configure_global_rpc_pacing_pool(None)
+        with patch.dict("os.environ",
+                        {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"},
+                        clear=True):
+            await wait_for_provider_slot("helius", caller="cli")
+        snapshot = provider_rate_metrics_snapshot()[0]
+        self.assertFalse(snapshot["global_pacing_configured"])
+        self.assertEqual(snapshot["global_reservations"], 0)
+        with self.assertRaises(ValueError):
+            configure_global_rpc_pacing_pool(object())
+
+    async def test_429_cooldown_is_shared_via_database(self):
+        pool = _FakeGlobalPacingPool()
+        configure_global_rpc_pacing_pool(pool)
+        env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
+               "COLLECTOR_RPC_429_COOLDOWN_SECONDS": "60"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(record_provider_rate_limit("helius"), 60.0)
+            await asyncio.gather(*list(_GLOBAL_COOLDOWN_TASKS))
+            self.assertEqual(len(pool.cooldown_calls), 1)
+            sql, provider_id, delay, base = pool.cooldown_calls[0]
+            self.assertIn("rpc_provider_pacing", sql)
+            self.assertEqual((provider_id, delay, base), ("helius", 60.0, 60.0))
+            # Another process (fresh local state, no local cooldown)
+            # still waits out the shared cooldown before its slot.
+            _PROVIDER_RATE_STATES.clear()
+            started = asyncio.get_running_loop().time()
+            await wait_for_provider_slot("helius", caller="api")
+            self.assertGreaterEqual(
+                asyncio.get_running_loop().time() - started, 0.15)
+
+    async def test_global_wait_respects_deadline_without_reserving(self):
+        pool = _FakeGlobalPacingPool()
+        now = asyncio.get_running_loop().time()
+        pool.rows["helius"] = {"next": now + 5, "cooldown": 0.0}
+        configure_global_rpc_pacing_pool(pool)
+        with patch.dict("os.environ",
+                        {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05"},
+                        clear=True):
+            with self.assertRaises(TimeoutError):
+                await wait_for_provider_slot(
+                    "helius", caller="stale", deadline_seconds=0.05)
+        snapshot = provider_rate_metrics_snapshot()[0]
+        self.assertEqual(snapshot["global_reservations"], 0)
+        self.assertEqual(snapshot["caller_deadline_expired"], {"stale": 1})
+
+    def test_migration_144_creates_rpc_provider_pacing(self):
+        from pathlib import Path
+        migration = (Path(__file__).resolve().parents[1]
+                     / "migrations" / "144_rpc_provider_pacing.sql")
+        sql = migration.read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS rpc_provider_pacing", sql)
+        for column in ("provider_id", "next_request_at", "cooldown_until",
+                       "consecutive_429_events", "last_429_at"):
+            self.assertIn(column, sql)
+        from collector.migrate import REQUIRED_SCHEMA_COLUMNS
+        self.assertIn(("rpc_provider_pacing", "next_request_at"),
+                      REQUIRED_SCHEMA_COLUMNS)
+
 
 if __name__ == "__main__":
     unittest.main()

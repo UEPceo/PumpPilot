@@ -180,6 +180,14 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_runtime_trade_event_epochs", "consumer_authorized"),
     ("collector_runtime_trade_event_epochs", "status"),
     ("collector_runtime_trade_event_epochs", "snapshot_generation_at_bootstrap"),
+    # Global cross-process RPC pacing (migration 144): code that
+    # claims a shared provider slot must never start pre-144, or it
+    # would fail closed on every RPC instead of pacing globally.
+    ("rpc_provider_pacing", "provider_id"),
+    ("rpc_provider_pacing", "next_request_at"),
+    ("rpc_provider_pacing", "cooldown_until"),
+    ("rpc_provider_pacing", "consecutive_429_events"),
+    ("rpc_provider_pacing", "last_429_at"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"

@@ -52,6 +52,61 @@ MAX_RESPONSE_BYTES = 2_000_000
 # Short pause after a failed claim/reservation so a sick pool is not hammered
 # in a hot loop.
 CLAIM_RETRY_DELAY_SECONDS = 5
+# Bounded cold rotation (2026-12-22 batch 2): the cold tier (priority
+# 3) used to be every decoded/Watch/young mint, and never-polled
+# pairs (last_polled_at NULLS FIRST) jumped ahead of refreshes, so
+# the scarce ~4.6/min free-tier slots spread first-polls over an
+# unbounded set and no cold pair stayed inside the 300 s provenance
+# window. At 13 s pacing a 180 s cold cycle holds at most ~13
+# slots even if cold owned every request; capping the rotation at
+# the 12 most relevant cold pairs keeps the set completable within
+# its due window before hot/mature preemption. Membership churns by
+# relevance (a displaced pair refetches its 150-candle history on
+# re-entry); pacing and due windows are unchanged.
+COLD_ROTATION_MAX_PAIRS = max(
+    1, int(os.getenv("OHLCV_COLD_ROTATION_MAX_PAIRS", "12"))
+)
+
+
+def sticky_best_pair_sql(mint_expr: str) -> str:
+    """Shared sticky-pair selection for OHLCV claim and envelope reads.
+
+    One definition everywhere (claim laterals, the envelope candle
+    section and the standalone OHLCV endpoint) so the pair being
+    polled is the pair being read. Sticky: a pair that already has
+    persisted candles for this mint (poll_state.candle_count > 0,
+    which claim/error updates never reset) wins over a liquidity
+    flip to another pair, keeping candle history continuous on one
+    pair instead of splitting it across pairs the envelope then
+    cannot read as a contiguous window. The sticky pair must still
+    appear in the recent (30 min) priced/liquid snapshot slice; if
+    it dies out of that slice, selection falls back to the most
+    liquid recent pair exactly as before. ``mint_expr`` is a trusted
+    SQL expression (``$1`` or a correlated column), never user input.
+    """
+    return f"""WITH recent AS MATERIALIZED (
+                 SELECT pair_address,liquidity_usd,observed_at
+                 FROM collector_market_snapshots
+                 WHERE token_mint={mint_expr} AND target_is_base=TRUE
+                   AND price_usd>0 AND liquidity_usd>0
+                   AND observed_at>=now()-interval '30 minutes'
+               ), latest_pairs AS (
+                 SELECT DISTINCT ON (pair_address)
+                        pair_address,liquidity_usd,observed_at
+                 FROM recent
+                 ORDER BY pair_address,observed_at DESC
+               )
+               SELECT latest_pairs.pair_address FROM latest_pairs
+               LEFT JOIN collector_ohlcv_poll_state sticky
+                 ON sticky.pair_address=latest_pairs.pair_address
+                AND sticky.token_mint={mint_expr}
+                AND sticky.candle_count>0
+               ORDER BY (sticky.pair_address IS NOT NULL) DESC,
+                        sticky.last_polled_at DESC NULLS LAST,
+                        latest_pairs.liquidity_usd DESC NULLS LAST,
+                        latest_pairs.observed_at DESC,
+                        latest_pairs.pair_address
+               LIMIT 1"""
 
 
 def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> float:
@@ -247,29 +302,19 @@ async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
     return body
 
 
-async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
-    """Open positions first, then recent evaluated candidates; one global poller lock."""
-    async with pool.acquire() as conn:
-        async with conn.transaction():
-            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984211)
-            row = await conn.fetchrow(
-                """WITH prioritized AS (
+# Claim SQL: every branch resolves its pair through the shared
+# sticky_best_pair_sql lateral, branches collapse to one row per
+# (mint, pair) at their best priority, and the cold tier (priority
+# 3) is bounded to the COLD_ROTATION_MAX_PAIRS most relevant pairs
+# before the due check, so scarce free-tier slots rotate a set that
+# can actually complete its 180 s cycle. Hot/mature tiers are not
+# capped. $1 = hot due seconds, $2 = cold due seconds,
+# $3 = cold rotation cap.
+CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      SELECT p.mint AS token_mint, s.pair_address, 0 AS priority,
                             max(p.opened_at) AS relevance
                      FROM paper_positions p
-                     JOIN LATERAL (
-                       SELECT pair_address FROM (
-                         SELECT DISTINCT ON (s.pair_address)
-                                s.pair_address,s.liquidity_usd,s.observed_at
-                         FROM collector_market_snapshots s
-                         WHERE s.token_mint=p.mint AND s.target_is_base=TRUE
-                           AND s.price_usd>0 AND s.liquidity_usd>0
-                           AND s.observed_at>=now()-interval '30 minutes'
-                       ORDER BY s.pair_address,s.observed_at DESC
-                       ) latest
-                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
-                       LIMIT 1
-                     ) s ON TRUE
+                     JOIN LATERAL ({sticky_best_pair_sql("p.mint")}) s ON TRUE
                      WHERE p.status='open'
                      GROUP BY p.mint,s.pair_address
                      UNION ALL
@@ -277,19 +322,7 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                             CASE WHEN d.action IN ('EnterPaper','EnterPaperResearch') THEN 2 ELSE 3 END,
                             max(d.observed_at) AS relevance
                      FROM paper_decisions d
-                     JOIN LATERAL (
-                       SELECT pair_address FROM (
-                         SELECT DISTINCT ON (s.pair_address)
-                                s.pair_address,s.liquidity_usd,s.observed_at
-                         FROM collector_market_snapshots s
-                         WHERE s.token_mint=d.mint AND s.target_is_base=TRUE
-                           AND s.price_usd>0 AND s.liquidity_usd>0
-                           AND s.observed_at>=now()-interval '30 minutes'
-                       ORDER BY s.pair_address,s.observed_at DESC
-                       ) latest
-                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
-                       LIMIT 1
-                     ) s ON TRUE
+                     JOIN LATERAL ({sticky_best_pair_sql("d.mint")}) s ON TRUE
                      WHERE d.observed_at >= now()-interval '30 minutes'
                      GROUP BY d.mint,s.pair_address,d.action
                      UNION ALL
@@ -312,19 +345,7 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                                  ELSE 3 END,
                             max(q.last_seen_at) AS relevance
                      FROM paper_candidate_queue q
-                     JOIN LATERAL (
-                       SELECT pair_address FROM (
-                         SELECT DISTINCT ON (s.pair_address)
-                                s.pair_address,s.liquidity_usd,s.observed_at
-                         FROM collector_market_snapshots s
-                         WHERE s.token_mint=q.mint AND s.target_is_base=TRUE
-                           AND s.price_usd>0 AND s.liquidity_usd>0
-                           AND s.observed_at>=now()-interval '30 minutes'
-                       ORDER BY s.pair_address,s.observed_at DESC
-                       ) latest
-                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
-                       LIMIT 1
-                     ) s ON TRUE
+                     JOIN LATERAL ({sticky_best_pair_sql("q.mint")}) s ON TRUE
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
                        AND (q.last_seen_at>=now()-interval '2 hours'
                             OR q.candidate_state='awaiting_engine_input')
@@ -336,37 +357,48 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                             3,
                             max(COALESCE(e.observed_at,e.received_at)) AS relevance
                      FROM collector_decoded_events e
-                     JOIN LATERAL (
-                       SELECT pair_address FROM (
-                         SELECT DISTINCT ON (s.pair_address)
-                                s.pair_address,s.liquidity_usd,s.observed_at
-                         FROM collector_market_snapshots s
-                         WHERE s.token_mint=e.mint AND s.target_is_base=TRUE
-                           AND s.price_usd>0 AND s.liquidity_usd>0
-                           AND s.observed_at>=now()-interval '30 minutes'
-                       ORDER BY s.pair_address,s.observed_at DESC
-                       ) latest
-                       ORDER BY liquidity_usd DESC NULLS LAST,observed_at DESC
-                       LIMIT 1
-                     ) s ON TRUE
+                     JOIN LATERAL ({sticky_best_pair_sql("e.mint")}) s ON TRUE
                      WHERE e.relation IN ('created','bought','sold')
                        AND COALESCE(e.observed_at,e.received_at)>=now()-interval '15 minutes'
                      GROUP BY e.mint,s.pair_address,e.relation
+                   ), collapsed AS (
+                     SELECT token_mint,pair_address,
+                            min(priority) AS priority,max(relevance) AS relevance
+                     FROM prioritized
+                     GROUP BY token_mint,pair_address
+                   ), ranked AS (
+                     SELECT c.token_mint,c.pair_address,c.priority,c.relevance,
+                            row_number() OVER (
+                              PARTITION BY c.priority
+                              ORDER BY c.relevance DESC,c.pair_address
+                            ) AS tier_rank
+                     FROM collapsed c
                    )
                    SELECT c.token_mint,c.pair_address
-                   FROM prioritized c
+                   FROM ranked c
                    LEFT JOIN collector_ohlcv_poll_state p ON p.pair_address=c.pair_address
-                   WHERE p.last_polled_at IS NULL
+                   WHERE (c.priority < 3 OR c.tier_rank <= $3::int)
+                     AND (p.last_polled_at IS NULL
                       OR p.last_polled_at < now() - (
                            CASE WHEN c.priority <= 1
                                 THEN ($1::int * interval '1 second')
                                 ELSE ($2::int * interval '1 second') END
-                         )
+                         ))
                    ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
                             c.relevance DESC,c.pair_address
-                   LIMIT 1""",
+                   LIMIT 1"""
+
+
+async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
+    """Open positions first, then recent evaluated candidates; one global poller lock."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984211)
+            row = await conn.fetchrow(
+                CLAIM_NEXT_PAIR_SQL,
                 POLL_INTERVAL_SECONDS,
                 COLD_POLL_INTERVAL_SECONDS,
+                COLD_ROTATION_MAX_PAIRS,
             )
             if row is None:
                 return None

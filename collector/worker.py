@@ -104,6 +104,7 @@ from .rpc_rate_limit import (
     record_provider_rate_limit as _record_provider_rate_limit,
     provider_rate_metrics_snapshot as _provider_rate_metrics_snapshot,
     validate_provider_rate_limit_config as _validate_provider_rate_limit_config,
+    configure_global_rpc_pacing_pool as _configure_global_rpc_pacing_pool,
 )
 
 def _read_host_boot_id() -> str | None:
@@ -5389,6 +5390,10 @@ async def main() -> None:
         )
     validate_startup_config()
     pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=10)
+    # Global RPC pacing: locally granted slots must also claim the
+    # shared rpc_provider_pacing row, so collector + api together
+    # stay inside one free-tier ceiling per provider (migration 144).
+    _configure_global_rpc_pacing_pool(pool)
     async with pool.acquire() as conn:
         await assert_required_schema(conn)
         if trade_event_persistence_enabled:
@@ -5569,6 +5574,7 @@ async def main() -> None:
                           len(pending))
                 for task in pending:
                     task.cancel()
+            _configure_global_rpc_pacing_pool(None)
             try:
                 await asyncio.wait_for(pool.close(), timeout=5)
             except asyncio.TimeoutError:

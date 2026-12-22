@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 import uuid
@@ -14,6 +15,7 @@ from collector.live_risk import (
     rearm_live_risk,
     record_live_close,
     record_live_open,
+    record_live_open_conn,
 )
 from collector.paper_ledger import create_paper_account
 
@@ -239,6 +241,53 @@ class LiveRiskIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.pool, self.account_id,
                 operator="integration-test", reason="capital too large for calibration",
                 capital_usd=Decimal("101"))
+
+    async def test_concurrent_opens_only_one_wins_the_single_position(self):
+        await initialize_live_calibration_risk(
+            self.pool, self.account_id,
+            operator="integration-test", reason="initialize live calibration risk")
+        await self.arm_account()
+
+        async def open_one(index):
+            return await record_live_open(
+                self.pool, self.account_id,
+                position_id=f"live-risk-race-{index}-{uuid.uuid4().hex[:8]}",
+                idempotency_key=f"live-risk-race-key-{index}-{uuid.uuid4().hex[:8]}",
+                notional_usd="10", bucket=BUCKET)
+
+        results = await asyncio.gather(
+            open_one(0), open_one(1), return_exceptions=True)
+        opened = [r for r in results if isinstance(r, dict)]
+        blocked = [r for r in results if isinstance(r, LiveRiskBlocked)]
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(len(blocked), 1)
+        self.assertEqual(blocked[0].reason, "live_risk_max_open_positions")
+        status = await live_risk_status(self.pool, self.account_id)
+        self.assertEqual(status["open_positions"], 1)
+
+    async def test_open_conn_rolls_back_with_the_caller_transaction(self):
+        # The executor reserves journal + risk in one transaction: a
+        # rollback must leave no risk position behind.
+        await initialize_live_calibration_risk(
+            self.pool, self.account_id,
+            operator="integration-test", reason="initialize live calibration risk")
+        await self.arm_account()
+        position_id = f"live-risk-tx-{uuid.uuid4().hex[:8]}"
+        async with self.pool.acquire() as conn:
+            with self.assertRaisesRegex(RuntimeError, "simulated journal failure"):
+                async with conn.transaction():
+                    await record_live_open_conn(
+                        conn, self.account_id, position_id=position_id,
+                        idempotency_key=f"open-{position_id}",
+                        notional_usd="10", bucket=BUCKET)
+                    raise RuntimeError("simulated journal failure")
+        status = await live_risk_status(self.pool, self.account_id)
+        self.assertEqual(status["open_positions"], 0)
+        opened = await record_live_open(
+            self.pool, self.account_id, position_id=position_id,
+            idempotency_key=f"open-{position_id}",
+            notional_usd="10", bucket=BUCKET)
+        self.assertEqual(opened["status"], "opened")
 
     async def test_close_of_unknown_position_is_rejected(self):
         await initialize_live_calibration_risk(

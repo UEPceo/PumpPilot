@@ -4,6 +4,8 @@
 
 The collector persists WebSocket notifications first, then hydrates each candidate independently through both configured A/B HTTP providers. A transaction is not considered dual-provider evidence when only one side returns it. Provider C (Alchemy) remains an optional dispute tiebreaker and is not a quorum member.
 
+The shared request limiter is per provider and global across processes: after the in-process priority scheduler grants a slot, api and collector atomically claim the provider's `rpc_provider_pacing` row in PostgreSQL (migration 144), so both processes together stay inside one ceiling and share 429 cooldowns. A database error fails closed (no RPC is sent) rather than falling back to per-process pacing; only processes with no pool configured (tests, one-shot CLIs) use the local limiter alone. `rpc_capacity` diagnostics expose `global_reservations`, `global_wait_seconds_total` and `global_pacing_failures` per provider.
+
 The shared request limiter is per provider. The deployed default is `COLLECTOR_RPC_MIN_INTERVAL_SECONDS=1.5`, which allows at most 40 request slots per minute per provider before background traffic, cooldowns, network latency, or provider-side limits. Because each candidate signature needs one `getTransaction` response from A and one from B, the theoretical paired ceiling is 40 signatures/minute when both providers use the same interval. Actual capacity is lower because background RPC methods share each provider's slot budget.
 
 The VPS diagnostic previously showed approximately 15,051 pending signatures in 15 minutes (about 1,003/minute). That is roughly 25 times the theoretical paired ceiling at the current default. Increasing decode workers alone cannot fix this: workers would mostly wait on the same per-provider gates.

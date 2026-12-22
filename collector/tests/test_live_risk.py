@@ -64,12 +64,55 @@ class CalibrationPolicyTests(unittest.TestCase):
     def test_incoherent_policy_is_rejected(self):
         policy = policy_100()
         policy["daily_loss_limit_usd"] = Decimal("60.00")
-        with self.assertRaisesRegex(ValueError, "live_risk_policy_limits_incoherent"):
+        with self.assertRaisesRegex(ValueError, "live_risk_policy_not_approved_fractions"):
             validate_policy(policy)
         policy = policy_100()
         policy["max_trade_notional_usd"] = Decimal("11.00")
-        with self.assertRaisesRegex(ValueError, "live_risk_policy_limits_incoherent"):
+        with self.assertRaisesRegex(ValueError, "live_risk_policy_not_approved_fractions"):
             validate_policy(policy)
+
+    def test_every_limit_must_equal_the_approved_fraction(self):
+        # A hand-edited persisted row widening (or shrinking) any single
+        # limit refuses instead of being honoured.
+        for field in (
+            "max_trade_notional_usd", "max_aggregate_exposure_usd",
+            "max_bucket_open_exposure_usd", "max_bucket_realized_loss_usd",
+            "daily_loss_limit_usd", "total_loss_limit_usd",
+        ):
+            for delta in (Decimal("0.01"), Decimal("-0.01")):
+                policy = policy_100()
+                policy[field] += delta
+                with self.subTest(field=field, delta=str(delta)):
+                    with self.assertRaisesRegex(
+                            ValueError, "live_risk_policy_not_approved_fractions"):
+                        validate_policy(policy)
+
+    def test_capital_positions_and_window_are_fixed_by_the_approval(self):
+        for capital in ("49.99", "100.01"):
+            policy = policy_100()
+            policy["initial_capital_usd"] = Decimal(capital)
+            with self.assertRaisesRegex(
+                    ValueError, "live_risk_policy_capital_outside_calibration_range"):
+                validate_policy(policy)
+        for positions in (0, 2, 5, True):
+            policy = policy_100()
+            policy["max_open_positions"] = positions
+            with self.assertRaisesRegex(
+                    ValueError, "live_risk_policy_max_open_positions_invalid"):
+                validate_policy(policy)
+        for window in (59, 61, 90):
+            policy = policy_100()
+            policy["calibration_window_days"] = window
+            with self.assertRaisesRegex(ValueError, "live_risk_policy_window_invalid"):
+                validate_policy(policy)
+        policy = policy_100()
+        del policy["daily_loss_limit_usd"]
+        with self.assertRaisesRegex(ValueError, "live_risk_policy_invalid"):
+            validate_policy(policy)
+
+    def test_approved_policy_at_any_capital_in_range_validates(self):
+        for capital in (50, "62.50", "75.55", 100):
+            validate_policy(calibration_policy(capital))
 
 
 class BucketAndReasonValidationTests(unittest.TestCase):

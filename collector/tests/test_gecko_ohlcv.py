@@ -221,14 +221,42 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
             sql,
         )
         self.assertIn("interval '29 minutes'", sql)
-        self.assertIn("DISTINCT ON (s.pair_address)", sql)
-        self.assertNotIn("row_number() OVER", sql)
-        self.assertIn("ORDER BY s.pair_address,s.observed_at DESC", sql)
+        # Shared sticky-pair lateral in every branch: a pair with
+        # persisted candles wins over a liquidity flip.
+        self.assertEqual(sql.count("sticky.candle_count>0"), 4)
+        self.assertIn("DISTINCT ON (pair_address)", sql)
+        self.assertIn("ORDER BY pair_address,observed_at DESC", sql)
+        # Bounded cold rotation: rank over the collapsed candidate
+        # set (not over snapshot rows), cold tier capped by $3.
+        self.assertIn("PARTITION BY c.priority", sql)
+        self.assertNotIn("PARTITION BY pair_address", sql)
+        self.assertIn("c.priority < 3 OR c.tier_rank <= $3::int", sql)
         self.assertIn("$2", sql)
         self.assertEqual(
             args,
-            (module.POLL_INTERVAL_SECONDS, module.COLD_POLL_INTERVAL_SECONDS),
+            (module.POLL_INTERVAL_SECONDS, module.COLD_POLL_INTERVAL_SECONDS,
+             module.COLD_ROTATION_MAX_PAIRS),
         )
+        # 180 s cold cycle / 13 s pacing ~= 13 slots: cap stays
+        # completable inside the due window.
+        self.assertLessEqual(module.COLD_ROTATION_MAX_PAIRS, 13)
+
+    def test_sticky_best_pair_sql_is_shared_and_sticky(self):
+        from collector.gecko_ohlcv import sticky_best_pair_sql
+
+        sql = sticky_best_pair_sql("$1")
+        self.assertIn("WITH recent AS MATERIALIZED", sql)
+        self.assertIn("token_mint=$1", sql)
+        self.assertIn("sticky.token_mint=$1", sql)
+        self.assertIn("sticky.candle_count>0", sql)
+        # Sticky first, then the previous liquidity ordering.
+        self.assertLess(
+            sql.index("(sticky.pair_address IS NOT NULL) DESC"),
+            sql.index("latest_pairs.liquidity_usd DESC"),
+        )
+        correlated = sticky_best_pair_sql("q.mint")
+        self.assertIn("token_mint=q.mint", correlated)
+        self.assertIn("sticky.token_mint=q.mint", correlated)
 
     async def test_rate_limit_backoff_pushes_shared_budget_by_one_slot(self):
         import collector.gecko_ohlcv as module

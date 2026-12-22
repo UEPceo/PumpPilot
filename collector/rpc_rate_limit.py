@@ -35,10 +35,29 @@ access to that slot:
   grants are fair by caller (fewest grants in the last minute, FIFO
   tiebreak) so one caller's queue (pump_fee_evidence) cannot make
   another caller (slot_coverage) wait behind all of its waiters.
+
+Global (cross-process) pacing
+------------------------------
+The in-process scheduler above only orders callers inside one
+process: api and collector each granting 40 slots/min/provider
+would double the free-tier ceiling. When a PostgreSQL pool is
+configured (worker and api startup), every locally granted slot
+must additionally claim the provider's row in
+``rpc_provider_pacing`` (migration 144) with one atomic
+conditional upsert: the claim succeeds only when both the shared
+``next_request_at`` and the shared 429 ``cooldown_until`` are due,
+and it pushes ``next_request_at`` one interval out. A caller that
+loses the claim sleeps until the shared slot is due and retries,
+so no far-future reservation queue can build up and stale work
+never burns a slot. Any database error fails closed (the RPC is
+not sent): silently falling back to per-process pacing would
+multiply the rate against free providers. With no pool configured
+(tests, one-shot CLIs) the local limiter alone applies.
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import os
 import re
@@ -55,6 +74,11 @@ DEFAULT_BACKGROUND_MAX_DEFER_SECONDS = 5.0
 DEFAULT_DECODE_BACKGROUND_RATIO = 4
 BACKGROUND_FAIRNESS_WINDOW_SECONDS = 60.0
 _CALLER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+LOG = logging.getLogger("pumppilot.rpc_rate_limit")
+# Bound on acquiring a pooled connection + the pacing statement.
+# Pacing must never hang an RPC caller behind a saturated pool, and
+# exceeding the bound fails closed instead of sending unpaced.
+GLOBAL_PACING_DB_TIMEOUT_SECONDS = 5.0
 
 DECODE_PRIORITY = "decode"
 EVIDENCE_PRIORITY = "evidence"
@@ -178,6 +202,12 @@ class ProviderRateState:
     last_429_at: float = 0.0
     method_cooldown_until: dict = None
     method_429_events: dict = None
+    # Cross-process (PostgreSQL) pacing observability: claims won,
+    # time spent waiting for another process's slot/cooldown, and
+    # fail-closed database errors.
+    global_reservations: int = 0
+    global_wait_seconds_total: float = 0.0
+    global_pacing_failures: int = 0
 
     def __post_init__(self):
         if self.waiters is None:
@@ -212,6 +242,181 @@ def _provider_rate_state(provider_id: str) -> ProviderRateState:
         state = ProviderRateState(asyncio.Lock())
         _PROVIDER_RATE_STATES[provider_id] = state
     return state
+
+
+# --- Global (PostgreSQL) pacing -------------------------------------------
+# One pool per process, wired at worker/api startup. ``None`` means the
+# local limiter alone applies (tests, one-shot CLIs without a database);
+# a configured pool that errors fails closed, never silently local-only.
+_GLOBAL_PACING_POOL = None
+_GLOBAL_COOLDOWN_TASKS: set = set()
+
+
+def configure_global_rpc_pacing_pool(pool) -> None:
+    """Wire (or clear, with ``None``) the shared PostgreSQL pacing pool."""
+    global _GLOBAL_PACING_POOL
+    if pool is not None and not callable(getattr(pool, "acquire", None)):
+        raise ValueError("rpc_global_pacing_pool_invalid")
+    _GLOBAL_PACING_POOL = pool
+
+
+# Atomic claim-if-due: insert the provider row, or update it only when
+# both the shared next slot and the shared 429 cooldown are due. The
+# row lock serializes api vs collector; a losing claim returns how
+# long to sleep before retrying instead of reserving a far-future
+# slot, so contention can never build an unbounded reservation queue.
+_GLOBAL_CLAIM_SQL = """
+WITH claim AS (
+    INSERT INTO rpc_provider_pacing (provider_id, next_request_at, updated_at)
+    VALUES ($1, now() + make_interval(secs => $2::double precision), now())
+    ON CONFLICT (provider_id) DO UPDATE
+        SET next_request_at =
+                now() + make_interval(secs => $2::double precision),
+            updated_at = now()
+        WHERE GREATEST(rpc_provider_pacing.next_request_at,
+                       rpc_provider_pacing.cooldown_until) <= now()
+    RETURNING provider_id
+)
+SELECT EXISTS (SELECT 1 FROM claim) AS claimed,
+       COALESCE((
+           SELECT GREATEST(0, EXTRACT(EPOCH FROM (
+               GREATEST(next_request_at, cooldown_until) - now())))
+           FROM rpc_provider_pacing WHERE provider_id = $1
+       ), 0) AS wait_seconds
+"""
+
+# Shared 429 cooldown: the streak is counted in the database so
+# consecutive 429s seen by different processes still double the
+# cooldown (capped like the local one); Retry-After/local delay is a
+# floor, never a reduction, and an existing longer cooldown stands.
+_GLOBAL_COOLDOWN_SQL = """
+INSERT INTO rpc_provider_pacing (
+    provider_id, cooldown_until, consecutive_429_events,
+    last_429_at, updated_at)
+VALUES ($1, now() + make_interval(secs => $2::double precision),
+        1, now(), now())
+ON CONFLICT (provider_id) DO UPDATE
+    SET cooldown_until = GREATEST(
+            rpc_provider_pacing.cooldown_until,
+            now() + make_interval(secs => GREATEST(
+                $2::double precision,
+                LEAST(900.0, $3::double precision * power(2.0, LEAST(10,
+                    (CASE WHEN rpc_provider_pacing.last_429_at IS NULL
+                               OR rpc_provider_pacing.last_429_at
+                                  < now() - interval '1 hour'
+                          THEN 1
+                          ELSE rpc_provider_pacing.consecutive_429_events + 1
+                     END - 1)::double precision)))))),
+        consecutive_429_events =
+            CASE WHEN rpc_provider_pacing.last_429_at IS NULL
+                      OR rpc_provider_pacing.last_429_at
+                         < now() - interval '1 hour'
+                 THEN 1
+                 ELSE rpc_provider_pacing.consecutive_429_events + 1
+            END,
+        last_429_at = now(),
+        updated_at = now()
+"""
+
+
+def _effective_interval_seconds(provider_id: str, cu_cost: int = 0) -> float:
+    interval = _minimum_interval_seconds(provider_id)
+    if canonical_provider_id(provider_id) == ALCHEMY_PROVIDER_ID:
+        cost = cu_cost or ALCHEMY_DEFAULT_CU_COST
+        interval = max(interval, cost / ALCHEMY_MAX_CU_PER_SECOND)
+    return interval
+
+
+async def _reserve_global_provider_slot(
+    provider_id: str, *, interval: float, caller: str,
+    deadline_at: float | None, state: ProviderRateState,
+) -> None:
+    """Claim the shared slot after the local grant; fail closed on DB error."""
+    pool = _GLOBAL_PACING_POOL
+    if pool is None:
+        return
+    canonical = canonical_provider_id(provider_id)
+    loop = asyncio.get_running_loop()
+    for _attempt in range(10_000):
+        remaining = None
+        if deadline_at is not None:
+            remaining = deadline_at - loop.time()
+            if remaining <= 0:
+                state.deadline_expired += 1
+                state.caller_deadline_expired[caller] = (
+                    state.caller_deadline_expired.get(caller, 0) + 1)
+                raise TimeoutError("rpc_slot_deadline_expired")
+        timeout = GLOBAL_PACING_DB_TIMEOUT_SECONDS
+        if remaining is not None:
+            timeout = min(timeout, remaining)
+        try:
+            async with pool.acquire(timeout=timeout) as conn:
+                row = await conn.fetchrow(
+                    _GLOBAL_CLAIM_SQL, canonical, interval, timeout=timeout)
+            if row is None:
+                raise ValueError("rpc_global_pacing_empty_result")
+            claimed = bool(row["claimed"])
+            wait = float(row["wait_seconds"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            state.global_pacing_failures += 1
+            LOG.warning(
+                "rpc_global_pacing_unavailable provider_id=%s caller=%s "
+                "error_type=%s", canonical, caller, type(exc).__name__)
+            raise RuntimeError("rpc_global_pacing_unavailable") from exc
+        if claimed:
+            state.global_reservations += 1
+            return
+        if not math.isfinite(wait) or wait < 0:
+            state.global_pacing_failures += 1
+            raise RuntimeError("rpc_global_pacing_unavailable")
+        if deadline_at is not None and loop.time() + wait > deadline_at:
+            state.deadline_expired += 1
+            state.caller_deadline_expired[caller] = (
+                state.caller_deadline_expired.get(caller, 0) + 1)
+            raise TimeoutError("rpc_slot_deadline_expired")
+        # Sleep until the shared slot/cooldown is due, then re-claim.
+        # The 1 ms floor avoids a busy loop on clock-edge waits.
+        sleep_for = max(wait, 0.001)
+        state.global_wait_seconds_total += sleep_for
+        await asyncio.sleep(sleep_for)
+    state.global_pacing_failures += 1
+    raise RuntimeError("rpc_global_pacing_unavailable")
+
+
+async def _persist_global_cooldown(
+    pool, provider_id: str, delay: float, base: float,
+) -> None:
+    try:
+        async with pool.acquire(
+                timeout=GLOBAL_PACING_DB_TIMEOUT_SECONDS) as conn:
+            await conn.execute(
+                _GLOBAL_COOLDOWN_SQL, provider_id, delay, base,
+                timeout=GLOBAL_PACING_DB_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        # The local cooldown already binds this process, and other
+        # processes fail closed on their next claim while the DB is
+        # unreachable, so a lost cooldown write cannot raise the rate.
+        state = _PROVIDER_RATE_STATES.get(provider_id)
+        if state is not None:
+            state.global_pacing_failures += 1
+        LOG.warning(
+            "rpc_global_cooldown_persist_failed provider_id=%s "
+            "error_type=%s", provider_id, type(exc).__name__)
+
+
+def _schedule_global_cooldown(provider_id: str, delay: float, base: float) -> None:
+    pool = _GLOBAL_PACING_POOL
+    if pool is None:
+        return
+    task = asyncio.get_running_loop().create_task(
+        _persist_global_cooldown(
+            pool, canonical_provider_id(provider_id), delay, base))
+    _GLOBAL_COOLDOWN_TASKS.add(task)
+    task.add_done_callback(_GLOBAL_COOLDOWN_TASKS.discard)
 
 
 def provider_id_for_url(url: str) -> str:
@@ -329,6 +534,11 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             # cap binding is observable in rpc_capacity (audit v2).
             "hot_decode_grants_last_60s": len(state.hot_decode_grant_history),
             "hot_decode_cap_per_minute": HOT_ACTIVITY_CAP_PER_MINUTE,
+            "global_pacing_configured": _GLOBAL_PACING_POOL is not None,
+            "global_reservations": state.global_reservations,
+            "global_wait_seconds_total": round(
+                state.global_wait_seconds_total, 3),
+            "global_pacing_failures": state.global_pacing_failures,
             "decode_background_ratio": _decode_background_ratio(),
         })
         if reset:
@@ -343,6 +553,9 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             state.caller_slot_grants.clear()
             state.caller_wait_seconds_total.clear()
             state.caller_wait_seconds_max.clear()
+            state.global_reservations = 0
+            state.global_wait_seconds_total = 0.0
+            state.global_pacing_failures = 0
     return result
 
 
@@ -639,6 +852,14 @@ async def wait_for_provider_slot(
     except asyncio.CancelledError:
         waiter.future.cancel()
         raise
+    # Local ordering/priority is decided; the shared PostgreSQL claim
+    # is what makes the ceiling global across api + collector. It
+    # runs after the local slot so cross-process contention never
+    # reorders this process's priority queue, and it fails closed.
+    await _reserve_global_provider_slot(
+        provider_id,
+        interval=_effective_interval_seconds(provider_id, waiter.cu_cost),
+        caller=caller, deadline_at=waiter.deadline_at, state=state)
 
 
 def record_provider_rate_limit(
@@ -683,6 +904,11 @@ def record_provider_rate_limit(
         )
         state.method_cooldown_until[method] = max(
             state.method_cooldown_until.get(method, 0.0), now + method_delay)
+    # Share the cooldown with every other process: their next global
+    # claim observes cooldown_until and waits it out. Fire-and-forget
+    # because this recorder is synchronous at every call site; the
+    # local cooldown above already binds this process meanwhile.
+    _schedule_global_cooldown(provider_id, delay, base)
     return delay
 
 
@@ -722,3 +948,6 @@ def record_rpc_rate_limit(
 
 def reset_provider_rate_limits_for_tests() -> None:
     _PROVIDER_RATE_STATES.clear()
+    configure_global_rpc_pacing_pool(None)
+    for task in list(_GLOBAL_COOLDOWN_TASKS):
+        task.cancel()

@@ -542,11 +542,16 @@ def test_sell_depth_partial_and_unavailable_quotes():
     assert executable_sell_depth_ratio(two_sizes) == 2.0
     none_inside_cap = [_depth_quote(1, "3.0"), _depth_quote(2, "6.0")]
     assert executable_sell_depth_ratio(none_inside_cap) == 0.0
-    # Completed batch stays usable through the 40 s cache TTL;
+    # Completed batch stays usable through the 55 s cache TTL /
+    # depth evidence age (raised from 40 s so depth duty cycle
+    # covers the 45 s refire throttle plus the ~11 s ladder);
     # beyond it depth is missing, fail-closed.
-    cached = [_depth_quote(1, "0.2", age_ms=20_000), _depth_quote(2, "0.4", age_ms=20_000)]
+    from collector.sell_depth import CACHE_TTL_MS, DEPTH_EVIDENCE_MAX_AGE_MS
+    assert CACHE_TTL_MS == 55_000
+    assert DEPTH_EVIDENCE_MAX_AGE_MS == 55_000
+    cached = [_depth_quote(1, "0.2", age_ms=50_000), _depth_quote(2, "0.4", age_ms=50_000)]
     assert executable_sell_depth_ratio(cached) == 2.0
-    stale = [_depth_quote(1, "0.2", age_ms=45_000), _depth_quote(2, "0.4", age_ms=45_000)]
+    stale = [_depth_quote(1, "0.2", age_ms=56_000), _depth_quote(2, "0.4", age_ms=56_000)]
     assert executable_sell_depth_ratio(stale) is None
     invented = [_depth_quote(1, "0.2"), _depth_quote(4, "0.2"), _depth_quote(10, "0.1")]
     assert executable_sell_depth_ratio(invented) is None
@@ -889,7 +894,7 @@ def test_ladder_cache_anchored_at_completion_not_request(monkeypatch):
     # A keyless ladder takes ~11 s; anchoring the cache entry at request
     # time made it older than CACHE_TTL_MS on arrival, so background
     # completion could never serve a later cycle. Completion anchoring
-    # keeps quote age exact: age_ms plus cache age, 15 s bound unchanged.
+    # keeps quote age exact: age_ms plus cache age.
     clear_depth_cache()
 
     async def slow_ladder(mint, position_lamports):
@@ -912,9 +917,20 @@ def test_ladder_cache_anchored_at_completion_not_request(monkeypatch):
         )
         assert cached is not None
         assert 8_000 <= cached[0]["age_ms"] <= 10_000
-        # Beyond the 40 s freshness bound depth is missing again.
+        # Still served at ~50 s quote age under the 55 s TTL/depth
+        # age bound (the old 40 s bound dropped it here).
+        older = await quote_sell_depth_ladder(
+            "mint-a", 50_000_000, 60_000, wait_seconds=0.01,
+        )
+        assert older is not None
+        assert 49_000 <= older[0]["age_ms"] <= 51_000
+        # Beyond the 55 s bound depth is missing again. Clear the
+        # refire throttle so this proves the TTL, not the throttle:
+        # a fresh ladder starts but cannot land inside the wait.
+        import collector.sell_depth as sell_depth_module
+        sell_depth_module._last_ladder_started.clear()
         stale = await quote_sell_depth_ladder(
-            "mint-a", 50_000_000, 55_000, wait_seconds=0.01,
+            "mint-a", 50_000_000, 70_000, wait_seconds=0.01,
         )
         assert stale is None
 

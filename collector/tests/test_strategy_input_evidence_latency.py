@@ -49,7 +49,12 @@ def test_candles_best_pair_avoids_window_function() -> None:
     handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
     handler = handler.split("\nasync def ", 1)[0]
     assert "row_number() OVER (PARTITION BY pair_address" not in handler
-    assert "SELECT DISTINCT ON (pair_address)" in handler
+    # Pair selection is the shared sticky SQL (gecko_ohlcv), so the
+    # envelope reads the pair the OHLCV claim polls.
+    assert 'sticky_best_pair_sql("$1")' in handler
+    gecko = (ROOT / "gecko_ohlcv.py").read_text(encoding="utf-8")
+    assert "SELECT DISTINCT ON (pair_address)" in gecko
+    assert "sticky.candle_count>0" in gecko
 
 
 def test_latest_observations_are_lateral_probes() -> None:
@@ -249,14 +254,18 @@ def test_candles_section_is_bounded_index_probes() -> None:
 
     handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
     handler = handler.split("\nasync def ", 1)[0]
-    assert "WITH recent AS MATERIALIZED" in handler
-    assert "c.pair_address=(SELECT pair_address FROM best_pair)" in handler
+    # Shared sticky-pair SQL: materialised 30-minute slice lives in
+    # gecko_ohlcv.sticky_best_pair_sql, used as a scalar subquery so
+    # the candle probe stays pair-led on the covering index.
+    assert 'c.pair_address=({sticky_best_pair_sql("$1")})' in handler
     assert "JOIN best_pair b ON b.pair_address=c.pair_address" not in handler
     assert "c.candle_opened_at <= now()-interval '60 seconds'" in handler
-    # The standalone OHLCV endpoint shares the bounded best-pair shape.
+    gecko = (ROOT / "gecko_ohlcv.py").read_text(encoding="utf-8")
+    assert "WITH recent AS MATERIALIZED" in gecko
+    # The standalone OHLCV endpoint shares the same sticky selection.
     endpoint = API.split("async def internal_ohlcv_candles", 1)[1]
     endpoint = endpoint.split("\nasync def ", 1)[0]
-    assert "WITH recent AS MATERIALIZED" in endpoint
+    assert 'sticky_best_pair_sql("$1")' in endpoint
     assert "row_number() OVER (PARTITION BY s.pair_address" not in endpoint
 
 
@@ -340,7 +349,7 @@ def test_strategy_input_envelope_exposes_bounded_signature_trace_and_clock_domai
     assert 'collector_raw_notifications' in handler
     assert "'collector_received_at_ms'" in handler
     assert "'transaction_fetched_at_ms'" in handler
-    assert 'COUNT(DISTINCT s.provider_id)=cardinality($2::text[])' in handler
+    assert 'COUNT(DISTINCT source.provider_id)=cardinality($2::text[])' in API
 
 
 def test_strategy_input_trace_declares_verified_clock_domains() -> None:
@@ -409,3 +418,60 @@ def test_launch_slot_coverage_is_part_of_strategy_evidence_contract() -> None:
     assert '"launch_slot_coverage": launch_slot_coverage' in API
     assert 'collector_launch_slot_coverage_json = json_raw_value(' in RUNTIME
     assert '"launch_slot_coverage"' in RUNTIME
+
+
+def test_ladder_prewarm_intention_and_source_lag_recalculated() -> None:
+    handler = API.split("async def _internal_strategy_input_evidence_uncached", 1)[1]
+    handler = handler.split("\nasync def ", 1)[0]
+    # Prewarm intention: hot + Jupiter-admissible registers ladder
+    # interest with wait_seconds=0 right after phase 1, before
+    # phase 2; the bounded-wait sell-depth call joins the same
+    # fetch/cache (no extra Jupiter turns).
+    assert '"hot_candidate"' in handler
+    assert "sell_depth_prewarm" in handler
+    assert "wait_seconds=0" in handler
+    assert handler.index("wait_seconds=0") < handler.index("# Phase 2")
+    assert handler.index("wait_seconds=0") < handler.index("wait_seconds=wait_seconds")
+    # One admissibility definition for prewarm and venue selection.
+    assert handler.count("_jupiter_quote_admissible(") == 2
+    # source_lag_ms recalculated at envelope generation, before
+    # canonicalisation/digest, not at component-build time.
+    assert '_snapshot_data["source_lag_ms"] = _source_lag_ms' in handler
+    assert handler.index("generated_at_ms = int(datetime.now") < handler.index(
+        "canonical_components = _json_value(components)")
+    assert handler.index('_snapshot_data["source_lag_ms"]') < handler.index(
+        "canonical_components = _json_value(components)")
+
+
+def test_jupiter_quote_admissible_matches_entry_bars() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    import collector.api as api
+
+    now = datetime.now(timezone.utc)
+    quote = {
+        "observed_at": now - timedelta(seconds=5),
+        "network_fees_complete": True,
+        "transfer_fee_complete": True,
+        "buy_out_amount_raw": "1000000",
+        "sell_out_amount_raw": "99000000",
+        "quote_size_lamports": 100_000_000,
+        "network_fee_total_lamports": 60_000,
+        "buy_network_fees": {"signature_fee_lamports": 5000,
+                             "priority_fee_lamports": 25000},
+        "sell_network_fees": {"signature_fee_lamports": 5000,
+                              "priority_fee_lamports": 25000},
+        "buy_price_impact_pct": "0.5",
+        "sell_price_impact_pct": "0.5",
+    }
+    admissible, age_ms = api._jupiter_quote_admissible(quote, now)
+    assert admissible is True and 4_000 <= age_ms <= 6_000
+    # Inadmissible variants never prewarm / never select Jupiter:
+    # stale, impact over the bar, fees incomplete, missing quote.
+    assert api._jupiter_quote_admissible(
+        {**quote, "observed_at": now - timedelta(seconds=121)}, now)[0] is False
+    assert api._jupiter_quote_admissible(
+        {**quote, "sell_price_impact_pct": "5.1"}, now)[0] is False
+    assert api._jupiter_quote_admissible(
+        {**quote, "network_fees_complete": False}, now)[0] is False
+    assert api._jupiter_quote_admissible(None, now) == (False, None)

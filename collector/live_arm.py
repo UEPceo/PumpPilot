@@ -10,8 +10,16 @@ Fail-closed rules, decided in decide_arm() so they are unit-testable:
 - LIVE is disabled by default: a new account gets mode='disabled' with no
   cluster chosen (NULL), and arming refuses without an explicit --cluster.
 - Arming refuses without calibration limits: capital, max trade, max daily
-  loss and max open positions are all required, and no single limit may
-  exceed the deployed capital.
+  loss and max open positions are all required. The approved LIVE
+  calibration shape is enforced in SOL terms too: exactly one open
+  position, and max trade and max daily loss each at most 10% of the
+  deployed capital (the same fractions the USD policy in
+  collector/live_risk.py enforces at the executor).
+- Arming refuses without an initialized USD calibration policy
+  (live_calibration_risk_state, validated by live_risk.validate_policy):
+  the SOL limits above are not a substitute for the $50-$100 policy, and
+  no account may reach mode='armed' in a state where the executor would
+  have to invent one. Observe-only and disarm need no policy.
 - Arming refuses while the paper account is paused/frozen or the
   two-provider quorum is unhealthy: LIVE must never start from
   unreconciled state.
@@ -21,11 +29,11 @@ Fail-closed rules, decided in decide_arm() so they are unit-testable:
 - Disarm is a safety action: it is never blocked by provider health or by
   a paused/frozen paper account.
 
-Arming this control row enables no execution by itself: no live executor
-reads mode='armed' yet, and activation remains a separate explicit
-operator decision. The kill switch (audit F1) is parallel work; until it
-lands, nothing may be activated on the strength of this arming path
-alone. Nothing here weakens the PAPER gates: the operator unpause and
+Arming this control row enables no execution by itself: the executor
+additionally requires the kill switch released, the deploy-time env
+approvals, a fresh bucket + SOL/USD price on every BUY, and a risk
+reservation against the USD policy, and activation remains a separate
+explicit operator decision. Nothing here weakens the PAPER gates: the operator unpause and
 the risk review still refuse any account whose live mode is not
 'disabled'.
 """
@@ -41,12 +49,15 @@ from decimal import Decimal, InvalidOperation
 
 import asyncpg
 
+from .live_risk import load_live_risk_policy_conn
 from .paper_account_unpause import _provider_quorum_healthy
 
-# LIVE calibration ceiling: the paper account itself enforces at most 5
-# open positions (migration 063 + audit §4 P1-3), so LIVE may not exceed
-# the same bound.
-LIVE_MAX_OPEN_POSITIONS = 5
+# Approved LIVE calibration shape (2026-12-09, docs/LIVE_CALIBRATION_RISK.md):
+# exactly one open position, per-trade and daily-loss limits each at most
+# 10% of deployed capital. Mirrors collector/live_risk.py fractions.
+LIVE_MAX_OPEN_POSITIONS = 1
+LIVE_MAX_TRADE_FRACTION = Decimal("0.10")
+LIVE_MAX_DAILY_LOSS_FRACTION = Decimal("0.10")
 
 CLUSTERS = ("mainnet-beta", "devnet")
 ACTIONS = ("armed", "observe_only", "disabled")
@@ -139,8 +150,9 @@ def decide_arm(
             raise ValueError("live_arm_rearm_requires_disarm")
         return "observe_only"
 
-    # action == "armed": every calibration limit is required, and no single
-    # limit may exceed the capital actually deployed.
+    # action == "armed": every calibration limit is required, and the
+    # approved fractions bind in SOL terms: trade and daily loss each at
+    # most 10% of the capital actually deployed.
     capital = _require_positive_limit(capital_sol, code="live_arm_capital_required")
     trade = _require_positive_limit(max_trade_sol, code="live_arm_trade_limit_required")
     daily_loss = _require_positive_limit(
@@ -148,8 +160,12 @@ def decide_arm(
     )
     if trade > capital:
         raise ValueError("live_arm_trade_limit_exceeds_capital")
+    if trade > capital * LIVE_MAX_TRADE_FRACTION:
+        raise ValueError("live_arm_trade_limit_exceeds_calibration_fraction")
     if daily_loss > capital:
         raise ValueError("live_arm_daily_loss_limit_exceeds_capital")
+    if daily_loss > capital * LIVE_MAX_DAILY_LOSS_FRACTION:
+        raise ValueError("live_arm_daily_loss_limit_exceeds_calibration_fraction")
     if (
         not isinstance(max_open_positions, int)
         or isinstance(max_open_positions, bool)
@@ -246,6 +262,16 @@ async def arm_account(
                 max_open_positions=max_open_positions,
                 providers_healthy=providers_healthy,
             )
+            if action == "armed":
+                # No USD calibration policy, no arming: the executor
+                # reserves every BUY against live_calibration_risk_state
+                # and must never invent the $50-$100 policy at trade
+                # time. Checked inside this transaction, and also on an
+                # identical re-arm, so a deleted/widened policy row
+                # cannot hide behind an already-armed no-op.
+                policy = await load_live_risk_policy_conn(conn, account_id)
+                if policy is None:
+                    raise ValueError("live_arm_usd_policy_required")
             if decision.startswith("already_"):
                 return _payload(
                     status=decision,
