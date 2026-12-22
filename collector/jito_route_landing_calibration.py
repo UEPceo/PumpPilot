@@ -214,7 +214,7 @@ def calibrate_paired_observations(rows):
         "strata": results, "excluded": dict(sorted(excluded.items())),
         "policy_action": "none_research_diagnostics_only",
         "limitations": [
-            "Requires randomized or otherwise defensible matched control observations for the same opportunity.",
+            "Requires randomized or otherwise defensible matched control assignments across distinct opportunities with identical mint and market-context digest.",
             "Both arms require epoch-millisecond observation timestamps within the configured pair skew.",
             "Duplicate timestamps within a stratum are excluded because their event order is ambiguous.",
             "PnL inputs must be immutable sealed all-in net outcomes; network fees, Jito tips, rent and failed attempts must already be accounted exactly once.",
