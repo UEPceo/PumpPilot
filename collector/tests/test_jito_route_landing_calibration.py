@@ -80,5 +80,5 @@ def test_temporal_integrity_excludes_ambiguous_timestamp_collisions():
     second["treatment"]["observed_at_ms"] = first["treatment"]["observed_at_ms"]
     second["control"]["observed_at_ms"] = first["control"]["observed_at_ms"]
     report = calibrate_paired_observations([first, second])
-    assert report["strata"][0]["paired_observations"] == 1
-    assert report["excluded"]["temporal_timestamp_collision"] == 1
+    assert report["strata"][0]["paired_observations"] == 0
+    assert report["excluded"]["temporal_timestamp_collision"] == 2
