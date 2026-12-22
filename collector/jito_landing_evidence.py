@@ -384,3 +384,39 @@ def build_calibration_arm_observation(
         "landed_slot": landing_evidence.get("landed_slot"),
         "reconciled_at_ms": landing_evidence.get("reconciled_at_ms"),
     }
+
+
+
+def build_calibration_pair_observation(
+    treatment_assignment: dict[str, Any],
+    treatment_evidence: dict[str, Any],
+    treatment_outcome: dict[str, Any],
+    control_assignment: dict[str, Any],
+    control_evidence: dict[str, Any],
+    control_outcome: dict[str, Any],
+) -> dict[str, Any]:
+    """Build one matched opportunity pair from two pre-assigned, closed arms."""
+    treatment = build_calibration_arm_observation(
+        treatment_assignment, landing_evidence=treatment_evidence,
+        sealed_outcome=treatment_outcome,
+    )
+    control = build_calibration_arm_observation(
+        control_assignment, landing_evidence=control_evidence,
+        sealed_outcome=control_outcome,
+    )
+    if treatment["arm"] != "treatment" or control["arm"] != "control":
+        raise JitoLandingEvidenceError("jito_experiment_arm_pair_invalid")
+    if treatment["opportunity_id"] != control["opportunity_id"]:
+        raise JitoLandingEvidenceError("jito_experiment_opportunity_pair_mismatch")
+    if treatment["sealed_trade_id"] == control["sealed_trade_id"]:
+        raise JitoLandingEvidenceError("jito_experiment_trade_pair_duplicate")
+    for field in ("region", "urgency", "regime"):
+        if treatment[field] != control[field]:
+            raise JitoLandingEvidenceError(f"jito_experiment_{field}_pair_mismatch")
+    if abs(treatment["observed_at_ms"] - control["observed_at_ms"]) > 1_000:
+        raise JitoLandingEvidenceError("jito_experiment_pair_timestamp_skew")
+    return {
+        "opportunity_id": treatment["opportunity_id"],
+        "treatment": treatment,
+        "control": control,
+    }
