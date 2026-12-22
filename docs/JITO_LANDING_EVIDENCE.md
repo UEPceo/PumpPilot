@@ -36,7 +36,9 @@ accounting contract.
 
 ## Proving a non-landed outcome
 
-A not-found Jito bundle status is insufficient. `prove_bundle_not_landed`
+A not-found Jito bundle status is insufficient. When a bundle ID exists,
+`prove_bundle_not_landed` also requires the Block Engine to return an explicit
+null status for that ID. `prove_bundle_not_landed`
 (and the single-transaction control wrapper) require:
 
 - the signed transaction's exact recent blockhash to match its persisted
@@ -53,7 +55,10 @@ Jito status is converted into `landed=false`.
 ## Matched experiment design
 
 A treatment and control are two distinct opportunities, not two executions of
-the same opportunity. The pre-execution assignment rows must share:
+the same opportunity. The independent research scheduler supplies a randomized assignment pair.
+`persist_preexecution_assignment_pair` validates and durably records that
+pair before dispatch; it does not select routes or dispatch transactions.
+The pre-execution assignment rows must share:
 
 - `matched_pair_id` and exact mint;
 - the same `market_context_sha256` over the normalized matching context;
