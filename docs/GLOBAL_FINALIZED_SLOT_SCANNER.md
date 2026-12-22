@@ -81,6 +81,8 @@ The operation:
 
 The first post-anchor TradeEvent for a mint supplies the on-chain reserve snapshot from that event; no pre-anchor history is fabricated. A mint with no post-anchor TradeEvent is absent from the mirror. This creates a bounded *forward-only research universe*, not a historical backfill or a claim that the mirror represents every existing mint at the anchor instant.
 
+On daemon restore, the feed resume cursor is the verified safe-prefix tuple (the maximum of the ingest cursor and safe prefix), not a null/zero cursor. This is essential for an empty epoch: it prevents the daemon from requesting the entire historical feed from slot zero and begins observation strictly after the anchor.
+
 The existing range scanner and `verify_and_advance_runtime_checkpoint` then extend this anchor in bounded ranges. Every later range still requires dual finalized block witnesses, parent/hash lineage, complete A/B terminal decode, exact journal reconciliation and snapshot recomputation before safe-prefix advancement.
 
 ### What this does not solve
