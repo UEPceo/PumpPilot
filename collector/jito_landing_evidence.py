@@ -481,15 +481,6 @@ def build_calibration_pair_observation(
         raise JitoLandingEvidenceError("jito_experiment_routes_identical")
     if treatment["sealed_trade_id"] == control["sealed_trade_id"]:
         raise JitoLandingEvidenceError("jito_experiment_trade_pair_duplicate")
-    expected_treatment_id = (treatment["randomization_candidate_a_id"]
-                              if treatment["randomization_draw"] == 0
-                              else treatment["randomization_candidate_b_id"])
-    expected_control_id = (treatment["randomization_candidate_b_id"]
-                           if treatment["randomization_draw"] == 0
-                           else treatment["randomization_candidate_a_id"])
-    if (treatment["opportunity_id"] != expected_treatment_id
-            or control["opportunity_id"] != expected_control_id):
-        raise JitoLandingEvidenceError("jito_experiment_randomization_assignment_mismatch")
     for field in ("region", "urgency", "regime"):
         if treatment[field] != control[field]:
             raise JitoLandingEvidenceError(f"jito_experiment_{field}_pair_mismatch")
@@ -793,6 +784,16 @@ async def persist_preexecution_assignment_pair(
             or treatment["randomization_candidate_b_id"] != control["randomization_candidate_b_id"]):
 
         raise JitoLandingEvidenceError("jito_experiment_randomization_pair_mismatch")
+
+    expected_treatment_id = (treatment["randomization_candidate_a_id"]
+                              if treatment["randomization_draw"] == 0
+                              else treatment["randomization_candidate_b_id"])
+    expected_control_id = (treatment["randomization_candidate_b_id"]
+                           if treatment["randomization_draw"] == 0
+                           else treatment["randomization_candidate_a_id"])
+    if (treatment["opportunity_id"] != expected_treatment_id
+            or control["opportunity_id"] != expected_control_id):
+        raise JitoLandingEvidenceError("jito_experiment_randomization_assignment_mismatch")
     for field in ("region", "urgency", "regime"):
         if treatment[field] != control[field]:
             raise JitoLandingEvidenceError(f"jito_experiment_{field}_pair_mismatch")
