@@ -543,7 +543,7 @@ async def persist_calibration_arm_observation(
         stored_assignment = await conn.fetchrow(
             """SELECT assignment_id,matched_pair_id,opportunity_id,mint,market_context_sha256,
                       arm,route,region,urgency,regime,assignment_method,
-                      observed_at_ms,assignment_sha256
+                      observed_at_ms,assignment_sha256,created_at
                FROM jito_landing_experiment_assignments
                WHERE assignment_id=$1 FOR SHARE""",
             assignment.get("assignment_id") if isinstance(assignment, dict) else None,
@@ -561,14 +561,19 @@ async def persist_calibration_arm_observation(
             raise JitoLandingEvidenceError("jito_experiment_trade_binding_missing")
         sealed = await conn.fetchrow(
             """SELECT o.trade_id,o.manifest_digest,o.net_lamports,
-                      m.attempt_count,m.manifest
+                      m.attempt_count,m.manifest,
+                      LEAST(b.created_at,s.created_at) AS first_execution_at
                FROM live_closed_trade_outcomes o
                JOIN trade_cost_manifests m ON m.trade_id=o.trade_id
-               WHERE o.trade_id=$1 FOR SHARE OF o,m""",
+               JOIN live_executions b ON b.execution_id=o.buy_execution_id
+               JOIN live_executions s ON s.execution_id=o.sell_execution_id
+               WHERE o.trade_id=$1 FOR SHARE OF o,m,b,s""",
             trade_id,
         )
         if sealed is None or int(sealed["attempt_count"]) <= 0:
             raise JitoLandingEvidenceError("jito_sealed_trade_outcome_not_found")
+        if stored["created_at"] >= sealed["first_execution_at"]:
+            raise JitoLandingEvidenceError("jito_assignment_not_persisted_before_execution")
         sealed_outcome = {
             "sealed": True,
             "all_attempts_cost_complete": True,
@@ -722,4 +727,5 @@ async def persist_preexecution_assignment_pair(
     return {"matched_pair_id": treatment["matched_pair_id"],
             "treatment_assignment_id": treatment["assignment_id"],
             "control_assignment_id": control["assignment_id"],
-            "persisted_before_execution": True}
+            "assignments_persisted": True,
+            "caller_must_persist_before_execution": True}
