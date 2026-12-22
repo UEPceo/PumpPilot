@@ -6107,7 +6107,7 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
         # on both rows makes the real worker output permanently unusable.
         gap = await conn.fetchrow(
             """WITH grouped AS (
-                 SELECT signature,event_index,MIN(slot) AS slot,
+                 SELECT signature,event_index,MAX(slot) AS slot,
                         COUNT(DISTINCT slot) AS slot_variants,
                         MIN(transaction_index) AS transaction_index,
                         COUNT(DISTINCT transaction_index) AS index_variants,
@@ -6135,8 +6135,14 @@ async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
                             THEN 'provider_observation_missing'
                           ELSE 'provider_payload_mismatch' END AS reason
                  FROM grouped
-                 WHERE (slot > $2 OR transaction_index IS NULL
-                        OR (transaction_index,event_index) > ($3::bigint,$4::integer))
+                 WHERE (
+                         slot > $2
+                         OR (slot = $2
+                             AND ($3::bigint,$4::integer)
+                                 < (9223372036854775807::bigint,2147483647::integer)
+                             AND (transaction_index IS NULL
+                                  OR (transaction_index,event_index) > ($3::bigint,$4::integer)))
+                       )
                    AND (provider_count <> 2 OR payload_variants <> 1
                         OR slot_variants <> 1 OR index_variants <> 1)
                ), coverage_gaps AS (
