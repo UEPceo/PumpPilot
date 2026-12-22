@@ -4147,22 +4147,42 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn curve_mirror_page_latency_log_is_observability_only_and_reports_rollback() {
+    fn curve_mirror_page_latency_log_is_observability_only_and_reports_outcomes() {
         let committed = curve_mirror_page_latency_log_line(
-            50, 1_000, 123, 11, 22, 33, 44, 110, false, "committed", false,
+            50, 1_000, 123, 11, 22, 33, 44, 110, false,
+            "committed", "committed", "none", false,
         );
         assert!(committed.contains(r#""event":"curve_mirror_page_latency""#));
         assert!(committed.contains(r#""observability_only":true"#));
         assert!(committed.contains(r#""execution_ready":false"#));
         assert!(committed.contains(r#""journal_persist_request_us":44"#));
-        assert!(committed.contains(r#""persist_status":"committed""#));
+        assert!(committed.contains(r#""page_outcome":"committed""#));
+        assert!(committed.contains(r#""failure_stage":"none""#));
         assert!(committed.contains(r#""rollback":false"#));
 
         let failed = curve_mirror_page_latency_log_line(
-            50, 1_000, 123, 11, 22, 33, 44, 110, false, "failed", true,
+            50, 1_000, 123, 11, 22, 33, 44, 110, false,
+            "failed", "failed", "journal_persist", true,
         );
         assert!(failed.contains(r#""persist_status":"failed""#));
+        assert!(failed.contains(r#""page_outcome":"failed""#));
+        assert!(failed.contains(r#""failure_stage":"journal_persist""#));
         assert!(failed.contains(r#""rollback":true"#));
+
+        let empty = curve_mirror_page_latency_log_line(
+            0, 1_000, 123, 11, 2, 0, 0, 15, false,
+            "not_attempted", "empty", "none", false,
+        );
+        assert!(empty.contains(r#""events":0"#));
+        assert!(empty.contains(r#""page_outcome":"empty""#));
+        assert!(empty.contains(r#""persist_status":"not_attempted""#));
+
+        let fetch_failed = curve_mirror_page_latency_log_line(
+            0, 1_000, 123, 900, 0, 0, 0, 905, false,
+            "not_attempted", "failed", "feed_fetch", false,
+        );
+        assert!(fetch_failed.contains(r#""failure_stage":"feed_fetch""#));
+        assert!(fetch_failed.contains(r#""page_outcome":"failed""#));
     }
 
     #[test]
