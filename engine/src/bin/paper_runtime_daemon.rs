@@ -5185,7 +5185,7 @@ fn curve_mirror_round_trip_json(
     let Some(current_feed_slot) = cursor.map(|value| value.0) else { return "null".into(); };
     let age_slots = match current_feed_slot.checked_sub(state.slot) {
         Some(age) => age,
-        None => return "{\\"status\\":\\"slot_order_invalid\\",\\"execution_ready\\":false,\\"indicative_only\\":true}".into(),
+        None => return r#"{"status":"slot_order_invalid","execution_ready":false,"indicative_only":true}"#.into(),
     };
     let quote = match mirror.indicative_round_trip_at_slot(
         &mint_bytes, input_lamports, current_feed_slot, 32,
@@ -5193,15 +5193,15 @@ fn curve_mirror_round_trip_json(
         Ok(quote) => quote,
         Err(pumppilot_engine::curve_mirror::MirrorError::StaleState) => {
             return format!(
-                "{{\\"status\\":\\"stale\\",\\"slot\\":{},\\"current_feed_slot\\":{},\\"age_slots\\":{},\\"execution_ready\\":false,\\"indicative_only\\":true}}",
+                r#"{{"status":"stale","slot":{},"current_feed_slot":{},"age_slots":{},"execution_ready":false,"indicative_only":true}}"#,
                 state.slot, current_feed_slot, age_slots
             );
         }
         Err(pumppilot_engine::curve_mirror::MirrorError::StateFromFuture) => {
-            return "{\\"status\\":\\"slot_order_invalid\\",\\"execution_ready\\":false,\\"indicative_only\\":true}".into();
+            return r#"{"status":"slot_order_invalid","execution_ready":false,"indicative_only":true}"#.into();
         }
         Err(_) => {
-            return "{\\"status\\":\\"unavailable\\",\\"execution_ready\\":false,\\"indicative_only\\":true}".into();
+            return r#"{"status":"unavailable","execution_ready":false,"indicative_only":true}"#.into();
         }
     };
     format!(
@@ -5209,7 +5209,7 @@ fn curve_mirror_round_trip_json(
         mint, state.signature, state.slot, current_feed_slot, age_slots, quote.input_lamports,
         quote.tokens_out_raw, quote.gross_sell_lamports, quote.net_sell_lamports,
         quote.buy_fee_lamports, quote.sell_fee_lamports, quote.round_trip_cost_bps,
-        state.fee_basis_points, state.creator_fee_basis_points,
+        state.fee_basis_points, state.creator_fee_basis_points
     )
 }
 
