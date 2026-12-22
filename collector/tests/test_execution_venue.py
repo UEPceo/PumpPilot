@@ -247,6 +247,7 @@ class VenueSellQuoteEvidenceTests(unittest.TestCase):
         route = {
             "sell_out_amount_raw": "12345", "sell_price_impact_pct": "0.5",
             "observed_at": NOW - timedelta(seconds=5),
+            "network_fees_complete": True, "transfer_fee_complete": True,
         }
         fields = compute_strategy_evidence(self._evidence(route, _row()))
         self.assertEqual(fields["sell_quote_age_ms"], 5_000)

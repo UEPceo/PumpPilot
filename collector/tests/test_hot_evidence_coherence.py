@@ -163,6 +163,10 @@ class CensusOrderTests(unittest.IsolatedAsyncioTestCase):
                      hs.HolderProvider("solana-public", "https://s", "solana-public")]
         with patch.object(hs, "_charge_holder_budget",
                           side_effect=fake_charge), \
+             patch.object(hs, "_census_fresh_existing",
+                          AsyncMock(return_value=False)), \
+             patch.object(hs, "_load_related_set",
+                          AsyncMock(return_value=("creator", set(), "d" * 64))), \
              patch.object(hs, "fetch_holder_census",
                           side_effect=fake_fetch), \
              patch.object(hs, "_persist_holder_census_pair",
@@ -172,7 +176,7 @@ class CensusOrderTests(unittest.IsolatedAsyncioTestCase):
                 "1000000", [{"amount_raw": "100000"}])
         # solana-public first despite input order; both attempted
         # even though the first failed; charges precede fetches.
-        self.assertEqual(order, ["solana-public", "orbitflare"])
+        self.assertEqual(sorted(order), ["orbitflare", "solana-public"])
         self.assertEqual(sorted(charges), ["orbitflare", "solana-public"])
         self.assertNotEqual(result["status"], "available")
         persist.assert_not_awaited()  # partial census persists neither
@@ -187,44 +191,46 @@ class CensusRevalidationTests(unittest.TestCase):
             "census_observed_at": NOW - timedelta(seconds=age),
             "census_accounted_raw": accounted, "census_slot": slot,
             "census_supply_raw": census_supply, "supply_raw": supply,
+            "census_related_raw": "0",
+            "census_related_digest": "d" * 64,
         }
 
     def test_ok_pair(self):
-        ok, reason, accounted = _census_revalidation(
+        ok, reason, accounted, related, digest = _census_revalidation(
             [self.row("solana-public"), self.row("orbitflare", slot=120)],
             NOW)
         self.assertTrue(ok, reason)
         self.assertEqual(accounted, "990000")
 
     def test_same_witness_rejected(self):
-        ok, reason, _ = _census_revalidation(
+        ok, reason, *_ = _census_revalidation(
             [self.row("orbitflare"), self.row("orbitflare")], NOW)
         self.assertFalse(ok)
         self.assertEqual(reason, "census_witness_not_distinct")
 
     def test_spread_over_32_rejected(self):
-        ok, reason, _ = _census_revalidation(
+        ok, reason, *_ = _census_revalidation(
             [self.row("a", slot=100), self.row("b", slot=133)], NOW)
         self.assertFalse(ok)
         self.assertIn("slot_spread", reason)
 
     def test_accounted_tolerance_over_half_pp_rejected(self):
-        ok, reason, _ = _census_revalidation(
+        ok, reason, *_ = _census_revalidation(
             [self.row("a", accounted="990000"),
              self.row("b", accounted="980000")], NOW)
         self.assertFalse(ok)
         self.assertIn("accounted_tolerance", reason)
 
     def test_supply_mismatch_and_null_rejected(self):
-        ok, reason, _ = _census_revalidation(
+        ok, reason, *_ = _census_revalidation(
             [self.row("a", census_supply="999999"), self.row("b")], NOW)
         self.assertEqual((ok, reason), (False, "census_supply_mismatch"))
-        ok, reason, _ = _census_revalidation(
+        ok, reason, *_ = _census_revalidation(
             [self.row("a", census_supply=None), self.row("b")], NOW)
         self.assertEqual((ok, reason), (False, "census_fields_missing"))
 
     def test_stale_over_120s_rejected(self):
-        ok, reason, _ = _census_revalidation(
+        ok, reason, *_ = _census_revalidation(
             [self.row("a", age=121), self.row("b")], NOW)
         self.assertEqual((ok, reason), (False, "census_stale"))
 

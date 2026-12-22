@@ -385,7 +385,8 @@ class HolderDriftAndBackoffTests(unittest.IsolatedAsyncioTestCase):
 class CensusAgreementTests(unittest.TestCase):
     def census(self, accounted, slot=100, supply="1000000"):
         return {"accounted_raw": str(accounted), "slot": slot,
-                "supply_raw": supply, "account_count": 500}
+                "supply_raw": supply, "account_count": 500,
+                "related_raw": "0", "related_digest": "d" * 64}
 
     def test_agreement_reports_smaller_accounted(self):
         verdict = census_agreement(self.census(900000), self.census(902000, slot=120))
@@ -426,6 +427,10 @@ class CensusSubstitutionPersistTests(unittest.IsolatedAsyncioTestCase):
                      hs.HolderProvider("orbitflare", "https://o.example", "orbitflare")]
         with patch.object(hs, "_charge_holder_budget",
                           AsyncMock(return_value=True)), \
+             patch.object(hs, "_census_fresh_existing",
+                          AsyncMock(return_value=False)), \
+             patch.object(hs, "_load_related_set",
+                          AsyncMock(return_value=("creator", set(), "d" * 64))), \
              patch.object(hs, "fetch_holder_census", side_effect=fake_fetch), \
              patch.object(hs, "_persist_holder_census_pair", side_effect=fake_persist):
             result = await hs._observe_holder_census(

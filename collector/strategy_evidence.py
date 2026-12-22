@@ -452,7 +452,8 @@ def _bundle_and_snipers(evidence: dict) -> dict:
     return result
 
 
-def _related_wallets(evidence: dict, candidates: set[str]) -> set[str]:
+def _related_set(evidence: dict) -> set[str]:
+    """All wallets related to the creator by funding/graph evidence."""
     creator = evidence.get("creator")
     links = [
         row for row in evidence.get("funding_links") or []
@@ -474,7 +475,19 @@ def _related_wallets(evidence: dict, candidates: set[str]) -> set[str]:
         if creator in ends:
             related |= {wallet for wallet in ends if isinstance(wallet, str)}
     related.discard(creator)
-    return {wallet for wallet in related if wallet in candidates and wallet != creator}
+    return {wallet for wallet in related if isinstance(wallet, str) and wallet != creator}
+
+
+def _related_wallets(evidence: dict, candidates: set[str]) -> set[str]:
+    return _related_set(evidence) & candidates
+
+
+def related_set_digest(creator, related: set[str]) -> str:
+    import hashlib
+    payload = json.dumps(
+        {"creator": creator, "related": sorted(related)},
+        sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _funding_cluster(evidence: dict, concentration: dict | None):
@@ -514,8 +527,34 @@ def _funding_cluster(evidence: dict, concentration: dict | None):
     bound = _pct(held + (supply - accounted), supply)
     observed = _pct(held, supply)
     accounted_pct = _pct(accounted, supply)
+    # Owner-aware census (2026-12-22): accounted supply alone must
+    # never lower the bound -- related wallets outside the top-20
+    # are inside the census total. Only a census that summed the
+    # related set itself (digest-matched to the current set) may
+    # replace held+residual with related_census+unenumerated.
+    census_accounted = _whole(evidence.get("holder_census_accounted_raw"))
+    census_related = _whole(evidence.get("holder_census_related_raw"))
+    census_digest = evidence.get("holder_census_related_digest")
+    if (census_accounted is not None and census_related is not None
+            and isinstance(census_digest, str)
+            and evidence.get("funding_query_ok") is True
+            and census_digest == related_set_digest(
+                creator, _related_set(evidence))
+            and 0 < census_accounted <= supply
+            and 0 <= census_related <= census_accounted):
+        census_bound = _pct(
+            census_related + (supply - census_accounted), supply)
+        census_observed = _pct(census_related, supply)
+        census_accounted_pct = _pct(census_accounted, supply)
+        if census_related > 0 or positive:
+            return True, census_bound, census_observed, census_accounted_pct
+        return False, census_bound, census_observed, census_accounted_pct
     if positive:
         return True, bound, observed, accounted_pct
+    if evidence.get("funding_query_ok") is not True:
+        # Truncated/unknown funding fetch: absence of observed
+        # related wallets is not proof of absence.
+        return None, None, observed, accounted_pct
     if creator_funding_known or bound is not None:
         # No related wallet observed; the residual bound is the honest
         # worst case. Detected=false is only claimed when the bound
@@ -874,17 +913,9 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         if supply is None and holder_supply is not None and concentration:
             evidence = {**evidence, "supply_raw": holder_supply}
             supply = holder_supply
-    # Dual census (2026-12-18): accounted supply proven by both
-    # providers enumerating the mint's token accounts replaces the
-    # top-20 accounted total for the residual bound only; top1/5/10
-    # still come from the exact largest sample. Unproven/absent
-    # census keeps the top-20 bound, fail-closed.
-    census_accounted = _whole(evidence.get("holder_census_accounted_raw"))
-    if (concentration is not None and census_accounted is not None
-            and (supply or holder_supply) and 0 < census_accounted <= (supply or holder_supply)
-            and census_accounted > concentration.get("accounted_raw", 0)):
-        concentration = {**concentration, "accounted_raw": census_accounted,
-                         "census_accounted_raw": census_accounted}
+    # Owner-aware dual census is applied inside _funding_cluster:
+    # accounted supply alone never replaces the top-20 residual
+    # bound (related outside top-20 hides inside the census total).
     controls = evidence.get("mint_controls") if isinstance(evidence.get("mint_controls"), dict) else None
     sold_60, pct_60 = _creator_sold(evidence, WINDOW_60S_MS)
     _sold_5, pct_5 = _creator_sold(evidence, WINDOW_5M_MS)
@@ -892,11 +923,34 @@ def compute_strategy_evidence(evidence: dict) -> dict:
     (detected, related_supply, related_observed,
      holder_top20_accounted) = _funding_cluster(evidence, concentration)
     related_wallets = None
-    if concentration and detected is True:
-        related_wallets = _related_wallets(evidence, set(concentration["owners"]))
+    if detected is True:
+        # Related-sold is a historical window fact: a related wallet
+        # that dumped and left the top-20 must still count. Candidates
+        # are window/first-block actors plus current owners.
+        candidates = set(concentration["owners"]) if concentration else set()
+        for row in (evidence.get("window_deltas") or []) + \
+                (evidence.get("first_block_events") or []):
+            if isinstance(row.get("actor"), str):
+                candidates.add(row["actor"])
+        related_wallets = _related_wallets(evidence, candidates)
     related_sold = _related_sold_pct(evidence, related_wallets, detected)
     market = _market_numbers(evidence)
     quote = _sell_quote(evidence)
+    # Ladder present but unusable (ratio None) must not mask a venue
+    # reserve ratio computed from the same position size.
+    _ladder_depth = (
+        executable_sell_depth_ratio(evidence.get("sell_depth_quotes"))
+        if evidence.get("sell_depth_quotes") else None)
+    _venue_depth = _finite(evidence.get("sell_depth_ratio"))
+    if _venue_depth is not None and _venue_depth < 0:
+        _venue_depth = None
+    _depth_ratio = _ladder_depth if _ladder_depth is not None else _venue_depth
+    _depth_source = (
+        "jupiter_sell_quotes_at_1x_2x_3x_5x_position"
+        if _ladder_depth is not None else
+        evidence.get("sell_depth_source")
+        or "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position"
+        if _venue_depth is not None else "sell_depth_quotes_unavailable")
     organic = evidence.get("organic_buyers_30s")
     unique = evidence.get("unique_buyers_5m")
     organic = organic if isinstance(organic, int) and not isinstance(organic, bool) and organic >= 0 else None
@@ -938,13 +992,7 @@ def compute_strategy_evidence(evidence: dict) -> dict:
         # bonding-curve ratio recomputed from quorum reserves by
         # execution_venue (same multiples, same impact cap). An invalid
         # override is missing evidence, never a default.
-        "sell_depth_to_position_ratio": (
-            executable_sell_depth_ratio(evidence.get("sell_depth_quotes"))
-            if evidence.get("sell_depth_quotes") else
-            _finite(evidence.get("sell_depth_ratio"))
-            if _finite(evidence.get("sell_depth_ratio")) is not None
-            and _finite(evidence.get("sell_depth_ratio")) >= 0 else None
-        ),
+        "sell_depth_to_position_ratio": _depth_ratio,
         "sources": {
             "top10_holder_pct": (
                 None if concentration is None
@@ -960,14 +1008,7 @@ def compute_strategy_evidence(evidence: dict) -> dict:
             "wash_trade_suspected": "dual_provider_reconciled_round_trips",
             "creator_funding_cluster_detected": "wallet_funding_links_and_wallet_graph",
             "mint_controls": None if controls is None else "mint_account_extensions",
-            "sell_depth_to_position_ratio": (
-                "jupiter_sell_quotes_at_1x_2x_3x_5x_position"
-                if evidence.get("sell_depth_quotes") else
-                evidence.get("sell_depth_source")
-                or "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position"
-                if evidence.get("sell_depth_ratio") is not None else
-                "sell_depth_quotes_unavailable"
-            ),
+            "sell_depth_to_position_ratio": _depth_source,
         },
     }
     return fields
@@ -996,13 +1037,11 @@ def apply_strategy_evidence(components: dict, fields: dict) -> None:
         ):
             launch[key] = fields.get(key)
         launch["evidence_field_sources"] = fields.get("sources")
-        overlay = {
-            key: fields.get(key) for key in CHECKPOINT_OVERLAY_KEYS if fields.get(key) is not None
-        }
-        # unique_buyers is written even when None: without a live
-        # count the checkpoint must say so explicitly instead of
-        # keeping a stale value from an earlier, more active window.
-        overlay["unique_buyers"] = fields.get("unique_buyers")
+        # Every overlay key is written explicitly, including None:
+        # a historical checkpoint value must never suplant missing
+        # current evidence (stale sell-quote age/top10 passing as
+        # fresh, 2026-12-22 audit).
+        overlay = {key: fields.get(key) for key in CHECKPOINT_OVERLAY_KEYS}
         checkpoint = launch.get("checkpoint")
         if not isinstance(checkpoint, dict):
             checkpoint = {}
@@ -1136,8 +1175,14 @@ def execution_provider_quorum(
     a disagreement proxy, and the quorum still blocks either way.
     slot_gap_detected is true unless both authority observations are fresh
     with slot spread <= 32 and the feed pair is healthy.
-    Coverage is the wallet-graph agreement coverage when supplied, else None;
-    it is never 0 as a guess.
+    Coverage is the share of EXECUTION_AUTHORITY_FIELDS the two providers
+    agree on (100 only on full agreement, None without two observations).
+    It is deliberately NOT the wallet-graph coverage: graph coverage is
+    event-decode agreement, structurally below 100 under sampled admission,
+    and using it here made the execution quorum unreachable even when both
+    providers agreed on every authority field (2026-12-22). The graph
+    value stays in its own onchain_graph component. graph_coverage_pct is
+    accepted for call-site compatibility and ignored.
     """
     current = now or datetime.now(timezone.utc)
     provider_ids = tuple(provider_ids or ())
@@ -1164,8 +1209,13 @@ def execution_provider_quorum(
         and slot_spread <= EXECUTION_AUTHORITY_SLOT_SPREAD_MAX
         and len(fresh) == 2 and all(fresh)
     )
-    coverage = _finite(graph_coverage_pct)
-    if coverage is not None and not 0.0 <= coverage <= 100.0:
+    if len(rows) == 2 and rows[0].get("provider_id") != rows[1].get("provider_id"):
+        agreed = sum(
+            1 for field in EXECUTION_AUTHORITY_FIELDS
+            if rows[0].get(field) == rows[1].get(field)
+        )
+        coverage = agreed * 100.0 / len(EXECUTION_AUTHORITY_FIELDS)
+    else:
         coverage = None
     return {
         "provider_count": len(healthy),
@@ -1620,7 +1670,12 @@ async def fetch_strategy_evidence_rows(
                    WHERE provider_agreement_count >= 2
                      AND (source_wallet=$1 OR destination_wallet=$1
                           OR source_wallet = ANY($2::text[])
-                          OR destination_wallet = ANY($2::text[]))
+                          OR destination_wallet = ANY($2::text[])
+                          OR source_wallet IN (
+                              SELECT source_wallet
+                              FROM collector_wallet_funding_links
+                              WHERE provider_agreement_count >= 2
+                                AND destination_wallet=$1))
                    LIMIT $3""",
                 creator, owners or [creator], EVENT_ROW_LIMIT + 1,
             )]
@@ -1692,6 +1747,8 @@ def build_evidence_input(
     holder_accounts_by_provider = None
     holder_supply = None
     holder_census_accounted = None
+    holder_census_related = None
+    holder_census_digest = None
     if isinstance(holder_data, dict):
         def _accounts_list(value):
             if isinstance(value, str):
@@ -1709,6 +1766,8 @@ def build_evidence_input(
                 holder_accounts_by_provider = parsed
         holder_supply = holder_data.get("supply_raw")
         holder_census_accounted = holder_data.get("census_accounted_raw")
+        holder_census_related = holder_data.get("census_related_raw")
+        holder_census_digest = holder_data.get("census_related_digest")
     supply = None
     controls = None
     if authority_quorum and authority_rows:
@@ -1780,6 +1839,8 @@ def build_evidence_input(
         "holder_accounts": holder_accounts,
         "holder_accounts_by_provider": holder_accounts_by_provider,
         "holder_census_accounted_raw": holder_census_accounted,
+        "holder_census_related_raw": holder_census_related,
+        "holder_census_related_digest": holder_census_digest,
         "mint_controls": controls,
         "prior_count": fetched.get("prior_count"),
         "prior_60m_complete": fetched.get("prior_60m_complete"),
@@ -1860,9 +1921,13 @@ def _venue_sell_quote(route_quote, curve_quote, now_ms, pumpswap_quote=None) -> 
     if route_quote is not None:
         observed_ms = _ms(route_quote.get("observed_at"))
         sell_out = _whole(route_quote.get("sell_out_amount_raw"))
+        impact = _finite(route_quote.get("sell_price_impact_pct"))
         if (isinstance(now_ms, int) and isinstance(observed_ms, int)
                 and 0 <= now_ms - observed_ms <= QUOTE_FRESH_MS
-                and sell_out is not None and sell_out > 0):
+                and sell_out is not None and sell_out > 0
+                and impact is not None and 0.0 <= impact <= 5.0
+                and route_quote.get("network_fees_complete") is True
+                and route_quote.get("transfer_fee_complete") is True):
             return {
                 "sell_quote_out_raw": route_quote.get("sell_out_amount_raw"),
                 "sell_quote_impact_pct": route_quote.get("sell_price_impact_pct"),
@@ -1887,10 +1952,16 @@ def _venue_sell_quote(route_quote, curve_quote, now_ms, pumpswap_quote=None) -> 
     sell_net = _whole(net.get("sell_quote_net_lamports"))
     if sell_net is None or sell_net <= 0:
         return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
+    curve_observed_ms = _ms(curve.get("observed_at"))
+    if (not isinstance(now_ms, int)
+            or not isinstance(curve_observed_ms, int)
+            or not 0 <= now_ms - curve_observed_ms <= QUOTE_FRESH_MS):
+        # Stale curve must not mask a fresh PumpSwap quote.
+        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
     return {
         "sell_quote_out_raw": sell_net,
         "sell_quote_impact_pct": curve.get("sell_impact_pct_gross"),
-        "sell_quote_observed_at_ms": _ms(curve.get("observed_at")),
+        "sell_quote_observed_at_ms": curve_observed_ms,
     }
 
 

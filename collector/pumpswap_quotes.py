@@ -85,7 +85,7 @@ PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_
 # batch size unchanged, so free-tier spend does not grow.
 PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS = max(
     30, min(60, int(os.getenv("PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS", "60"))))
-PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 30
+PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 45
 PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS = 15
 PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS = 60
 # Use the protocol maximum CU limit as a conservative cost ceiling until the
