@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS jito_landing_experiment_observations (
     reconciled_at_ms BIGINT NOT NULL CHECK (reconciled_at_ms > 0),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     CHECK (
-        (landing_status = 'finalized_landed' AND landed IS TRUE AND landed_slot > 0)
+        (landing_status = 'finalized_landed' AND landed IS TRUE
+         AND landed_slot IS NOT NULL AND landed_slot > 0)
         OR
         (landing_status = 'confirmed_not_landed' AND landed IS FALSE AND landed_slot IS NULL)
     )
