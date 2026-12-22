@@ -286,8 +286,9 @@ def build_calibration_arm_observation(
     """Join immutable experiment assignment, landing proof and sealed net outcome."""
     if not isinstance(assignment, dict) or assignment.get("schema_version") != 1:
         raise JitoLandingEvidenceError("jito_experiment_assignment_missing")
-    required = ("assignment_id", "opportunity_id", "arm", "route",
-                "region", "urgency", "regime", "assignment_method")
+    required = ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
+                "market_context_sha256", "arm", "route", "region", "urgency",
+                "regime", "assignment_method")
     if any(not isinstance(assignment.get(key), str) or not assignment[key].strip()
            for key in required):
         raise JitoLandingEvidenceError("jito_experiment_assignment_invalid")
@@ -366,7 +367,10 @@ def build_calibration_arm_observation(
     return {
         "assignment_id": assignment["assignment_id"],
         "assignment_sha256": assignment_digest,
+        "matched_pair_id": assignment["matched_pair_id"],
         "opportunity_id": assignment["opportunity_id"],
+        "mint": assignment["mint"],
+        "market_context_sha256": assignment["market_context_sha256"],
         "arm": assignment["arm"],
         "route": assignment["route"],
         "region": assignment["region"],
@@ -408,8 +412,14 @@ def build_calibration_pair_observation(
     )
     if treatment["arm"] != "treatment" or control["arm"] != "control":
         raise JitoLandingEvidenceError("jito_experiment_arm_pair_invalid")
-    if treatment["opportunity_id"] != control["opportunity_id"]:
-        raise JitoLandingEvidenceError("jito_experiment_opportunity_pair_mismatch")
+    if treatment["matched_pair_id"] != control["matched_pair_id"]:
+        raise JitoLandingEvidenceError("jito_experiment_matched_pair_id_mismatch")
+    if treatment["opportunity_id"] == control["opportunity_id"]:
+        raise JitoLandingEvidenceError("jito_experiment_opportunity_reused_across_arms")
+    if treatment["mint"] != control["mint"]:
+        raise JitoLandingEvidenceError("jito_experiment_mint_pair_mismatch")
+    if treatment["market_context_sha256"] != control["market_context_sha256"]:
+        raise JitoLandingEvidenceError("jito_experiment_market_context_mismatch")
     if treatment["sealed_trade_id"] == control["sealed_trade_id"]:
         raise JitoLandingEvidenceError("jito_experiment_trade_pair_duplicate")
     for field in ("region", "urgency", "regime"):
@@ -418,7 +428,9 @@ def build_calibration_pair_observation(
     if abs(treatment["observed_at_ms"] - control["observed_at_ms"]) > 1_000:
         raise JitoLandingEvidenceError("jito_experiment_pair_timestamp_skew")
     return {
-        "opportunity_id": treatment["opportunity_id"],
+        "pair_id": treatment["matched_pair_id"],
+        "treatment_opportunity_id": treatment["opportunity_id"],
+        "control_opportunity_id": control["opportunity_id"],
         "treatment": treatment,
         "control": control,
     }
