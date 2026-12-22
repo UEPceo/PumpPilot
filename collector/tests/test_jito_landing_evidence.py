@@ -71,7 +71,7 @@ def test_missing_or_mismatched_bundle_status_is_not_a_non_landed_proof():
 
 
 def make_assignment():
-    assignment = {"schema_version": 1, "assignment_id": "assign-1",
+    assignment = {"schema_version": 1, "assignment_id": "00000000-0000-4000-8000-000000000001",
                   "matched_pair_id": "pair-1", "opportunity_id": "opp-1",
                   "mint": "So11111111111111111111111111111111111111112",
                   "market_context_sha256": "d" * 64, "arm": "treatment",
@@ -162,7 +162,7 @@ def test_control_arm_assignment_is_supported():
 def test_matched_pair_builder_accepts_distinct_routes_and_sealed_outcomes():
     treatment = make_assignment()
     control = make_assignment()
-    control.update({"assignment_id": "assign-2", "opportunity_id": "opp-2",
+    control.update({"assignment_id": "00000000-0000-4000-8000-000000000002", "opportunity_id": "opp-2",
                     "arm": "control", "route": "direct_rpc",
                     "observed_at_ms": 1_800_000_000_050})
     control.pop("assignment_sha256")
