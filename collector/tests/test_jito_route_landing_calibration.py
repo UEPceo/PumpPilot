@@ -117,7 +117,7 @@ def test_paired_landing_hac_uses_variation_and_can_detect_incremental_gain():
     rows = []
     for i in range(200):
         # Both arms have a mixture of landed/not-landed outcomes; treatment
-        # has a 20 percentage-point uplift with event-time variation.
+        # has a 10 percentage-point uplift with event-time variation.
         rows.append(pair(i, treatment_landed=(i % 10 != 0),
                          control_landed=(i % 10 >= 2),
                          treatment_pnl=2_000_000 + (i % 7) * 10_000))
