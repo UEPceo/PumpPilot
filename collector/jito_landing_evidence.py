@@ -621,7 +621,8 @@ async def persist_calibration_arm_observation(
             raise JitoLandingEvidenceError("jito_sealed_trade_outcome_not_found")
         pair_assignments = await conn.fetch(
             """SELECT assignment_id,opportunity_id,mint,market_context_sha256,arm,
-                      route,region,urgency,regime,observed_at_ms,created_at
+                      route,region,urgency,regime,randomization_algorithm,
+                      randomization_draw,observed_at_ms,created_at
                FROM jito_landing_experiment_assignments
                WHERE matched_pair_id=$1 FOR SHARE""",
             stored["matched_pair_id"],
@@ -635,6 +636,10 @@ async def persist_calibration_arm_observation(
                 or treatment_row["mint"] != control_row["mint"]
                 or treatment_row["market_context_sha256"] != control_row["market_context_sha256"]
                 or treatment_row["route"] == control_row["route"]
+                or treatment_row["randomization_algorithm"] != control_row["randomization_algorithm"]
+                or treatment_row["randomization_draw"] != control_row["randomization_draw"]
+                or treatment_row["randomization_algorithm"] != "python_secrets_randbelow_v1"
+                or treatment_row["randomization_draw"] not in (0, 1)
                 or any(treatment_row[field] != control_row[field]
                        for field in ("region", "urgency", "regime"))
                 or abs(treatment_row["observed_at_ms"] - control_row["observed_at_ms"]) > 1_000):
