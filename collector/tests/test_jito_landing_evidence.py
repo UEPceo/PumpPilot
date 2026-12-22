@@ -13,7 +13,10 @@ from solders.signature import Signature
 from solders.system_program import ID as SYSTEM_PROGRAM_ID
 from solders.transaction import VersionedTransaction
 
-from collector.jito_experiment_scheduler import build_randomized_assignment_pair
+from collector.jito_experiment_scheduler import (
+    build_randomized_assignment_pair, match_opportunity_candidates,
+    persist_randomized_opportunity_batch,
+)
 from collector.jito_landing_evidence import (
     JitoLandingEvidenceError, _bundle_signatures,
     build_calibration_arm_observation, build_calibration_pair_observation,
@@ -361,5 +364,37 @@ def test_scheduler_persists_assignments_without_dispatch(monkeypatch):
         _scheduler_opportunity("opp-b", 1_800_000_000_100),
     ))
     assert result["assignments_persisted"] is True
+    assert result["dispatch_performed"] is False
+    assert len(conn.rows) == 2
+
+
+
+def test_candidate_matcher_pairs_once_and_excludes_stale_candidates():
+    a = _scheduler_opportunity("opp-a", 1_800_000_000_000)
+    b = _scheduler_opportunity("opp-b", 1_800_000_000_400)
+    c = _scheduler_opportunity("opp-c", 1_800_000_000_700)
+    d = _scheduler_opportunity("opp-d", 1_800_000_003_000)
+    pairs, unmatched = match_opportunity_candidates([c, a, d, b])
+    assert len(pairs) == 1
+    assert {pairs[0][0]["opportunity_id"], pairs[0][1]["opportunity_id"]} == {"opp-a", "opp-b"}
+    assert unmatched == 2
+
+
+def test_candidate_matcher_rejects_duplicate_opportunity_identity():
+    a = _scheduler_opportunity("opp-a", 1_800_000_000_000)
+    with pytest.raises(JitoLandingEvidenceError, match="duplicate_opportunity"):
+        match_opportunity_candidates([a, dict(a)])
+
+
+def test_batch_scheduler_persists_matched_pairs_without_dispatch(monkeypatch):
+    import collector.jito_experiment_scheduler as scheduler
+    monkeypatch.setattr(scheduler.secrets, "randbelow", lambda upper: 0)
+    conn = _FakeAssignmentConnection()
+    a = _scheduler_opportunity("opp-a", 1_800_000_000_000)
+    b = _scheduler_opportunity("opp-b", 1_800_000_000_100)
+    c = _scheduler_opportunity("opp-c", 1_800_000_000_200)
+    result = asyncio.run(persist_randomized_opportunity_batch(conn, [a, b, c]))
+    assert result["matched_pairs_persisted"] == 1
+    assert result["unmatched_candidates"] == 1
     assert result["dispatch_performed"] is False
     assert len(conn.rows) == 2
