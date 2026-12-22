@@ -83,7 +83,9 @@ def make_assignment():
                   "route": "jito_bundle", "region": "eu", "urgency": "normal",
                   "regime": "volatile", "assignment_method": "randomized_pre_execution",
                   "randomization_algorithm": "python_secrets_randbelow_v1",
-                  "randomization_draw": 0, "observed_at_ms": 1_800_000_000_000}
+                  "randomization_draw": 0, "randomization_candidate_a_id": "opp-1",
+                  "randomization_candidate_b_id": "opp-2",
+                  "observed_at_ms": 1_800_000_000_000}
     assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
         assignment, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode()).hexdigest()
@@ -225,7 +227,8 @@ class _FakeAssignmentConnection:
         keys = ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
                 "market_context_sha256", "arm", "route", "region", "urgency",
                 "regime", "assignment_method", "randomization_algorithm",
-                "randomization_draw", "observed_at_ms", "assignment_sha256")
+                "randomization_draw", "randomization_candidate_a_id",
+                "randomization_candidate_b_id", "observed_at_ms", "assignment_sha256")
         values = (str(args[0]), *args[1:])
         self.rows.setdefault(str(args[0]), dict(zip(keys, values)))
 
