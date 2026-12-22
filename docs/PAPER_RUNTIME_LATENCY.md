@@ -92,6 +92,39 @@ onto B's evidence row. Events with no index from either provider remain a
 blocking gap, so enabling persistence before Yellowstone can still require
 an operator-chosen activation boundary for historical unindexed rows.
 
+## CurveMirror feed-page latency (observability only)
+
+When the confirmed TradeEvent feed is enabled, each non-empty page now
+records separate monotonic durations for:
+
+- `mirror_feed_fetch`: internal API request/response for one page.
+- `mirror_event_decode`: JSON row extraction, typed event decoding and
+  cursor-order validation.
+- `mirror_update`: transactional in-memory CurveMirror batch application.
+- `mirror_journal_persist`: client request/response duration for durable
+  journal persistence. This is **not** a pure PostgreSQL execution time;
+  it includes internal HTTP and database work.
+- `mirror_feed_page`: elapsed time from page fetch start through successful
+  journal persistence, or through rollback on a persistence failure.
+
+The cumulative cycle histogram line includes p50/p95/p99/max for these
+stages. A separate `curve_mirror_page_latency` JSON line reports each
+page's event count, resulting curve count, cursor slot, stage durations,
+gap state, persistence outcome and whether the in-memory undo log was
+rolled back. It intentionally omits signatures and mint identifiers.
+Failed journal persistence is measured and logged only after rollback;
+the cursor is not advanced.
+
+These measurements isolate the Rust/API page path. They do not yet provide
+a pure server-side PostgreSQL commit span, and they do not subtract a
+chain timestamp from a host clock. Collector-side Yellowstone spans remain
+separately available in `collector_raw_notifications`; correlate those
+with mirror page measurements only using explicit signature/slot/index
+provenance and verified clock-domain alignment. Do not infer event age
+from unverified wall clocks. All metrics are observational, carry
+`execution_ready=false`, and do not influence candidate selection,
+entry/exit decisions, or authorization.
+
 ## Next latency milestone: a real execution path
 
 Before measuring order latency, a separate paper execution adapter must model the complete path and record monotonic timestamps for:
