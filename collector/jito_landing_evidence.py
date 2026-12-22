@@ -294,6 +294,15 @@ def build_calibration_arm_observation(
         raise JitoLandingEvidenceError("jito_experiment_assignment_invalid")
     if assignment.get("assignment_method") != "randomized_pre_execution":
         raise JitoLandingEvidenceError("jito_experiment_randomization_not_proven")
+    context_digest = assignment.get("market_context_sha256")
+    if (not isinstance(context_digest, str) or len(context_digest) != 64
+            or any(c not in "0123456789abcdef" for c in context_digest)):
+        raise JitoLandingEvidenceError("jito_experiment_market_context_digest_invalid")
+    try:
+        from solders.pubkey import Pubkey
+        Pubkey.from_string(assignment["mint"])
+    except Exception:
+        raise JitoLandingEvidenceError("jito_experiment_mint_invalid") from None
     _positive_int(assignment.get("observed_at_ms"), "jito_experiment_observed_at_invalid")
     assignment_digest = assignment.get("assignment_sha256")
     assignment_payload = {key: value for key, value in assignment.items() if key != "assignment_sha256"}
@@ -532,9 +541,9 @@ async def persist_calibration_arm_observation(
         if stored_assignment is None:
             raise JitoLandingEvidenceError("jito_experiment_assignment_not_persisted")
         stored = dict(stored_assignment)
-        for key in ("assignment_id", "opportunity_id", "arm", "route", "region",
-                    "urgency", "regime", "assignment_method", "observed_at_ms",
-                    "assignment_sha256"):
+        for key in ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
+                    "market_context_sha256", "arm", "route", "region", "urgency",
+                    "regime", "assignment_method", "observed_at_ms", "assignment_sha256"):
             expected = str(stored[key]) if key == "assignment_id" else stored[key]
             if assignment.get(key) != expected:
                 raise JitoLandingEvidenceError("jito_experiment_assignment_store_mismatch")
