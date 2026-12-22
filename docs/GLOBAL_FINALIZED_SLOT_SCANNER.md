@@ -57,8 +57,34 @@ python -m collector.global_slot_coverage_cli \
 
 Adding `--persist --advance-checkpoint` explicitly requests the corresponding database writes. The CLI refuses to start from an invalidated or untrusted anchor.
 
-## Bootstrap limitation — not solved by this change
+## Empty research-epoch bootstrap
 
-Migration 139 deliberately invalidated legacy snapshots. This verifier does not bless an arbitrary anchor, nor does it reconstruct a missing trusted prefix from incomplete historical data. Existing invalidated deployments therefore cannot promote a safe prefix merely by scanning forward. A separate, reviewed bootstrap procedure must establish a trustworthy initial anchor and rebuild the mirror from a complete journal prefix (or a new empty research epoch with explicitly bounded mint scope) before this extension path can be used.
+A separate, explicit bootstrap path now supports a **new pristine research runtime** without pretending that an invalidated legacy history can be recovered.
 
-Until that bootstrap exists and has been validated against production evidence, keep `safe_prefix_valid=false`, keep the CurveMirror feed disabled, and do not use this evidence for StrategyInput, PAPER fills or LIVE authorization. No worker is scheduled, no migration is executed, and no VPS/database is modified by this code.
+`bootstrap_empty_runtime_checkpoint` accepts only a runtime whose ingest cursor, journal, bounded mirror snapshot, snapshot generation and prior safe-prefix metadata are all empty. It requires a persisted single-slot block witness from two independent finalized providers and requires the anchor's A/B terminal decode pass to complete. It never resets an existing runtime.
+
+The one-shot CLI invocation is:
+
+```bash
+python -m collector.global_slot_coverage_cli \
+  --runtime-id <new-research-runtime-id> \
+  --anchor-slot <dual-provider-finalized-slot> \
+  --bootstrap-empty-epoch --persist
+```
+
+The operation:
+1. obtains one finalized block from each configured independent provider and reconciles block identity, full signature digest and Pump transaction positions;
+2. persists that block evidence without advancing any checkpoint;
+3. requires terminal A/B classification and exact decoded TradeEvent agreement for every Pump-touching transaction in the anchor block;
+4. initializes the empty runtime's safe prefix at the anchor, with the entire anchor slot excluded;
+5. starts the research epoch at `anchor_slot + 1`. Only later, fully verified journal events belong to the epoch. The bounded latest-per-mint snapshot remains capped at 50,000 mints.
+
+The first post-anchor TradeEvent for a mint supplies the on-chain reserve snapshot from that event; no pre-anchor history is fabricated. A mint with no post-anchor TradeEvent is absent from the mirror. This creates a bounded *forward-only research universe*, not a historical backfill or a claim that the mirror represents every existing mint at the anchor instant.
+
+The existing range scanner and `verify_and_advance_runtime_checkpoint` then extend this anchor in bounded ranges. Every later range still requires dual finalized block witnesses, parent/hash lineage, complete A/B terminal decode, exact journal reconciliation and snapshot recomputation before safe-prefix advancement.
+
+### What this does not solve
+
+Migration 139 deliberately invalidated legacy snapshots. The new path does not bless or repair a legacy runtime, reconstruct its missing pre-anchor journal, or recover old mint states. Use a new research runtime ID. If the runtime is non-empty, the bootstrap fails closed. A bootstrap success is not a strategy signal, executable quote, PAPER fill, or LIVE authorization.
+
+CurveMirror remains disabled from StrategyInput and execution until the complete forward evidence path is independently validated. No worker is scheduled, no migration is executed, and no VPS/database is modified by this code.
