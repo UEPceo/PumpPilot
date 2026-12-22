@@ -786,3 +786,80 @@ async def persist_preexecution_assignment_pair(
             "control_assignment_id": control["assignment_id"],
             "assignments_persisted": True,
             "caller_must_persist_before_execution": True}
+
+
+
+def build_persisted_calibration_pairs(records: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
+    """Reconstruct only complete treatment/control pairs from immutable DB rows."""
+    from collections import defaultdict
+
+    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        pair_id = record.get("matched_pair_id")
+        if isinstance(pair_id, str) and pair_id:
+            grouped[pair_id].append(record)
+    pairs = []
+    incomplete = 0
+    for pair_id, rows in sorted(grouped.items()):
+        if len(rows) != 2 or {row.get("arm") for row in rows} != {"treatment", "control"}:
+            incomplete += 1
+            continue
+        treatment_row = next(row for row in rows if row["arm"] == "treatment")
+        control_row = next(row for row in rows if row["arm"] == "control")
+        if any(row.get("observation_present") is not True for row in rows):
+            incomplete += 1
+            continue
+        if any(row.get("landing_status") not in {"finalized_landed", "confirmed_not_landed"}
+               for row in rows):
+            incomplete += 1
+            continue
+
+        def arm(row):
+            return {
+                "route": row["route"],
+                "region": row["region"],
+                "urgency": row["urgency"],
+                "regime": row["regime"],
+                "mint": row["mint"],
+                "market_context_sha256": row["market_context_sha256"],
+                "observed_at_ms": row["observed_at_ms"],
+                "landed": row["landed"],
+                "tip_lamports": row["observed_jito_tip_lamports"],
+                "realized_net_pnl_lamports": row["realized_net_pnl_lamports"],
+                "pnl_basis": row["pnl_basis"],
+            }
+
+        pairs.append({
+            "pair_id": pair_id,
+            "treatment_opportunity_id": treatment_row["opportunity_id"],
+            "control_opportunity_id": control_row["opportunity_id"],
+            "treatment": arm(treatment_row),
+            "control": arm(control_row),
+        })
+    return pairs, incomplete
+
+
+async def calibrate_persisted_jito_observations(conn) -> dict[str, Any]:
+    """Load immutable closed-arm evidence and run the research-only calibrator."""
+    records = await conn.fetch(
+        """SELECT a.matched_pair_id,a.opportunity_id,a.arm,a.route,a.region,
+                  a.urgency,a.regime,a.mint,a.market_context_sha256,a.observed_at_ms,
+                  o.assignment_id IS NOT NULL AS observation_present,
+                  o.landing_status,o.landed,o.observed_jito_tip_lamports,
+                  o.realized_net_pnl_lamports,o.pnl_basis,o.manifest_digest,
+                  o.landing_evidence_sha256,o.evidence_sha256
+           FROM jito_landing_experiment_assignments a
+           LEFT JOIN jito_landing_experiment_observations o
+             ON o.assignment_id=a.assignment_id
+           ORDER BY a.matched_pair_id,a.arm"""
+    )
+    pairs, incomplete = build_persisted_calibration_pairs([dict(row) for row in records])
+    from .jito_route_landing_calibration import calibrate_paired_observations
+    report = calibrate_paired_observations(pairs)
+    report["source"] = "immutable_dual_rpc_landing_and_sealed_trade_evidence"
+    report["persisted_matched_pairs"] = len(pairs)
+    report["incomplete_matched_pairs_excluded"] = incomplete
+    report["policy_action"] = "none_research_diagnostics_only"
+    return report
