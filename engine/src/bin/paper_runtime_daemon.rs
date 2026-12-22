@@ -4147,22 +4147,42 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn curve_mirror_page_latency_log_is_observability_only_and_reports_rollback() {
+    fn curve_mirror_page_latency_log_is_observability_only_and_reports_outcomes() {
         let committed = curve_mirror_page_latency_log_line(
-            50, 1_000, 123, 11, 22, 33, 44, 110, false, "committed", false,
+            50, 1_000, 123, 11, 22, 33, 44, 110, false,
+            "committed", "committed", "none", false,
         );
         assert!(committed.contains(r#""event":"curve_mirror_page_latency""#));
         assert!(committed.contains(r#""observability_only":true"#));
         assert!(committed.contains(r#""execution_ready":false"#));
         assert!(committed.contains(r#""journal_persist_request_us":44"#));
-        assert!(committed.contains(r#""persist_status":"committed""#));
+        assert!(committed.contains(r#""page_outcome":"committed""#));
+        assert!(committed.contains(r#""failure_stage":"none""#));
         assert!(committed.contains(r#""rollback":false"#));
 
         let failed = curve_mirror_page_latency_log_line(
-            50, 1_000, 123, 11, 22, 33, 44, 110, false, "failed", true,
+            50, 1_000, 123, 11, 22, 33, 44, 110, false,
+            "failed", "failed", "journal_persist", true,
         );
         assert!(failed.contains(r#""persist_status":"failed""#));
+        assert!(failed.contains(r#""page_outcome":"failed""#));
+        assert!(failed.contains(r#""failure_stage":"journal_persist""#));
         assert!(failed.contains(r#""rollback":true"#));
+
+        let empty = curve_mirror_page_latency_log_line(
+            0, 1_000, 123, 11, 2, 0, 0, 15, false,
+            "not_attempted", "empty", "none", false,
+        );
+        assert!(empty.contains(r#""events":0"#));
+        assert!(empty.contains(r#""page_outcome":"empty""#));
+        assert!(empty.contains(r#""persist_status":"not_attempted""#));
+
+        let fetch_failed = curve_mirror_page_latency_log_line(
+            0, 1_000, 123, 900, 0, 0, 0, 905, false,
+            "not_attempted", "failed", "feed_fetch", false,
+        );
+        assert!(fetch_failed.contains(r#""failure_stage":"feed_fetch""#));
+        assert!(fetch_failed.contains(r#""page_outcome":"failed""#));
     }
 
     #[test]
@@ -5295,10 +5315,11 @@ fn curve_mirror_page_latency_log_line(
     page_total_us: u64,
     blocking_gap: bool,
     persist_status: &str,
+    page_outcome: &str,
+    failure_stage: &str,
     rollback: bool,
 ) -> String {
-    // Build the fixed-schema JSON without a format string: literal JSON braces
-    // must not be interpreted as formatting directives.
+    // Fixed-schema JSON, assembled without a format string.
     let mut line = String::from("{\"service\":\"pumppilot-paper-runtime\",\"event\":\"curve_mirror_page_latency\",\"observability_only\":true,\"execution_ready\":false");
     line.push_str(",\"events\":");
     line.push_str(&events.to_string());
@@ -5320,10 +5341,39 @@ fn curve_mirror_page_latency_log_line(
     line.push_str(if blocking_gap { "true" } else { "false" });
     line.push_str(",\"persist_status\":\"");
     line.push_str(persist_status);
+    line.push_str("\",\"page_outcome\":\"");
+    line.push_str(page_outcome);
+    line.push_str("\",\"failure_stage\":\"");
+    line.push_str(failure_stage);
     line.push_str("\",\"rollback\":");
     line.push_str(if rollback { "true" } else { "false" });
     line.push('}');
     line
+}
+
+fn emit_curve_mirror_page_latency(
+    latency: &PipelineLatency,
+    page_started: Instant,
+    events: usize,
+    mirror: &CurveMirror,
+    cursor_slot: u64,
+    feed_fetch_us: u64,
+    event_decode_us: u64,
+    mirror_apply_us: u64,
+    journal_persist_us: u64,
+    blocking_gap: bool,
+    persist_status: &str,
+    page_outcome: &str,
+    failure_stage: &str,
+    rollback: bool,
+) {
+    let page_total_us = elapsed_us(page_started);
+    record_latency_us(latency, LatencyStage::MirrorFeedPage, page_total_us);
+    println!("{}", curve_mirror_page_latency_log_line(
+        events, mirror.len(), cursor_slot, feed_fetch_us, event_decode_us,
+        mirror_apply_us, journal_persist_us, page_total_us, blocking_gap,
+        persist_status, page_outcome, failure_stage, rollback,
+    ));
 }
 
 fn sync_confirmed_trade_events(
@@ -5335,33 +5385,95 @@ fn sync_confirmed_trade_events(
     const MAX_PAGES_PER_CYCLE: usize = 4;
     loop {
         let page_started = Instant::now();
+        let cursor_slot = cursor.map(|key| key.0).unwrap_or(0);
         let fetch_started = Instant::now();
         let body_result = client.confirmed_trade_events(cursor, 50);
         let feed_fetch_us = elapsed_us(fetch_started);
         record_latency_us(latency, LatencyStage::MirrorFeedFetch, feed_fetch_us);
-        let body = body_result
-            .map_err(|error| format!("confirmed_trade_event_fetch_failed:{error}"))?;
+        let body = match body_result {
+            Ok(body) => body,
+            Err(error) => {
+                emit_curve_mirror_page_latency(
+                    latency, page_started, 0, mirror, cursor_slot, feed_fetch_us,
+                    0, 0, 0, false, "not_attempted", "failed", "feed_fetch", false,
+                );
+                return Err(format!("confirmed_trade_event_fetch_failed:{error}"));
+            }
+        };
         if json_field(&body, "status") != Some("ok")
             || json_field(&body, "execution_authorized") != Some("false") {
+            emit_curve_mirror_page_latency(
+                latency, page_started, 0, mirror, cursor_slot, feed_fetch_us,
+                0, 0, 0, false, "not_attempted", "failed", "feed_validation", false,
+            );
             return Err("confirmed_trade_event_feed_degraded_or_authorized".into());
         }
-        let array = json_raw_value(&body, "events").ok_or("trade_event_feed_missing_events")?;
         let decode_started = Instant::now();
-        let objects = trade_event_array_objects(array)?;
+        let array = match json_raw_value(&body, "events") {
+            Some(array) => array,
+            None => {
+                let event_decode_us = elapsed_us(decode_started);
+                record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
+                emit_curve_mirror_page_latency(
+                    latency, page_started, 0, mirror, cursor_slot, feed_fetch_us,
+                    event_decode_us, 0, 0, false, "not_attempted", "failed",
+                    "feed_envelope", false,
+                );
+                return Err("trade_event_feed_missing_events".into());
+            }
+        };
+        let objects = match trade_event_array_objects(array) {
+            Ok(objects) => objects,
+            Err(error) => {
+                let event_decode_us = elapsed_us(decode_started);
+                record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
+                emit_curve_mirror_page_latency(
+                    latency, page_started, 0, mirror, cursor_slot, feed_fetch_us,
+                    event_decode_us, 0, 0, false, "not_attempted", "failed",
+                    "event_decode", false,
+                );
+                return Err(error);
+            }
+        };
         let blocking_gap = json_raw_value(&body, "blocking_gap")
             .map(|value| value.trim() != "null").unwrap_or(false);
         if objects.is_empty() {
             let event_decode_us = elapsed_us(decode_started);
             record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
+            let outcome = if blocking_gap { "blocking_gap" } else { "empty" };
+            emit_curve_mirror_page_latency(
+                latency, page_started, 0, mirror, cursor_slot, feed_fetch_us,
+                event_decode_us, 0, 0, blocking_gap, "not_attempted", outcome,
+                "none", false,
+            );
             if blocking_gap { return Ok((cursor, total, true)); }
             break;
         }
         let mut decoded = Vec::with_capacity(objects.len());
         let mut last = cursor;
         for object in &objects {
-            let event = decode_confirmed_trade_event(object)?;
+            let event = match decode_confirmed_trade_event(object) {
+                Ok(event) => event,
+                Err(error) => {
+                    let event_decode_us = elapsed_us(decode_started);
+                    record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
+                    emit_curve_mirror_page_latency(
+                        latency, page_started, objects.len(), mirror, cursor_slot,
+                        feed_fetch_us, event_decode_us, 0, 0, blocking_gap,
+                        "not_attempted", "failed", "event_decode", false,
+                    );
+                    return Err(error);
+                }
+            };
             let key = trade_event_cursor(&event);
             if last.map(|old| key <= old).unwrap_or(false) {
+                let event_decode_us = elapsed_us(decode_started);
+                record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
+                emit_curve_mirror_page_latency(
+                    latency, page_started, objects.len(), mirror, cursor_slot,
+                    feed_fetch_us, event_decode_us, 0, 0, blocking_gap,
+                    "not_attempted", "failed", "cursor_order", false,
+                );
                 return Err("trade_event_feed_order_regression".into());
             }
             last = Some(key);
@@ -5369,39 +5481,53 @@ fn sync_confirmed_trade_events(
         }
         let event_decode_us = elapsed_us(decode_started);
         record_latency_us(latency, LatencyStage::MirrorEventDecode, event_decode_us);
-        let end = last.ok_or("trade_event_feed_cursor_missing")?;
-        // Apply with a bounded undo log rather than cloning the full 50k-mint
-        // mirror for every 50-event page. Roll back in-memory state if the durable
-        // journal commit fails; successful persistence commits by dropping undo.
+        let end = match last {
+            Some(end) => end,
+            None => {
+                emit_curve_mirror_page_latency(
+                    latency, page_started, objects.len(), mirror, cursor_slot,
+                    feed_fetch_us, event_decode_us, 0, 0, blocking_gap,
+                    "not_attempted", "failed", "cursor_missing", false,
+                );
+                return Err("trade_event_feed_cursor_missing".into());
+            }
+        };
+        // Apply with a bounded undo log. Journal failure rolls the mirror back
+        // before the failure trace is emitted; the cursor is never advanced.
         let apply_started = Instant::now();
         let apply_result = mirror.apply_batch_transactional(&decoded);
         let mirror_apply_us = elapsed_us(apply_started);
         record_latency_us(latency, LatencyStage::MirrorUpdate, mirror_apply_us);
-        let (_applied, undo) = apply_result
-            .map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        let (_applied, undo) = match apply_result {
+            Ok(applied) => applied,
+            Err(error) => {
+                emit_curve_mirror_page_latency(
+                    latency, page_started, objects.len(), mirror, cursor_slot,
+                    feed_fetch_us, event_decode_us, mirror_apply_us, 0,
+                    blocking_gap, "not_attempted", "failed", "mirror_apply", false,
+                );
+                return Err(format!("curve_mirror_apply_failed:{error:?}"));
+            }
+        };
         let persist_started = Instant::now();
         let persist_result = client.persist_trade_event_batch(runtime_id, array, end);
         let journal_persist_us = elapsed_us(persist_started);
         record_latency_us(latency, LatencyStage::MirrorJournalPersist, journal_persist_us);
         if let Err(error) = persist_result {
             mirror.rollback_batch(undo);
-            let page_total_us = elapsed_us(page_started);
-            record_latency_us(latency, LatencyStage::MirrorFeedPage, page_total_us);
-            println!("{}", curve_mirror_page_latency_log_line(
-                objects.len(), mirror.len(), end.0, feed_fetch_us, event_decode_us,
-                mirror_apply_us, journal_persist_us, page_total_us, blocking_gap,
-                "failed", true,
-            ));
+            emit_curve_mirror_page_latency(
+                latency, page_started, objects.len(), mirror, cursor_slot,
+                feed_fetch_us, event_decode_us, mirror_apply_us, journal_persist_us,
+                blocking_gap, "failed", "failed", "journal_persist", true,
+            );
             return Err(format!("trade_event_journal_persist_failed:{error}"));
         }
         drop(undo);
-        let page_total_us = elapsed_us(page_started);
-        record_latency_us(latency, LatencyStage::MirrorFeedPage, page_total_us);
-        println!("{}", curve_mirror_page_latency_log_line(
-            objects.len(), mirror.len(), end.0, feed_fetch_us, event_decode_us,
-            mirror_apply_us, journal_persist_us, page_total_us, blocking_gap,
-            "committed", false,
-        ));
+        emit_curve_mirror_page_latency(
+            latency, page_started, objects.len(), mirror, end.0,
+            feed_fetch_us, event_decode_us, mirror_apply_us, journal_persist_us,
+            blocking_gap, "committed", "committed", "none", false,
+        );
         cursor = Some(end);
         total += objects.len();
         pages += 1;
