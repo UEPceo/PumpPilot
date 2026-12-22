@@ -761,7 +761,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             anchor_terminal = await persist_terminal_decode_outcomes(
                 self.pool, anchor_slot, anchor_evidence["blockhash"], providers,
             )
-        self.assertTrue(anchor_terminal["complete"])
+        self.assertTrue(anchor_terminal["complete"], anchor_terminal)
         bootstrapped = await bootstrap_empty_runtime_checkpoint(
             self.pool, runtime_id, anchor_slot, anchor_evidence["blockhash"],
         )
