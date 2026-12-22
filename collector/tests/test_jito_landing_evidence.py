@@ -222,12 +222,13 @@ class _FakeAssignmentConnection:
         keys = ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
                 "market_context_sha256", "arm", "route", "region", "urgency",
                 "regime", "assignment_method", "observed_at_ms", "assignment_sha256")
-        self.rows.setdefault(args[0], dict(zip(keys, args)))
+        values = (str(args[0]), *args[1:])
+        self.rows.setdefault(str(args[0]), dict(zip(keys, values)))
 
     async def fetchrow(self, query, *args):
         if "FROM jito_landing_experiment_assignments" not in query:
             raise AssertionError("unexpected SQL")
-        return self.rows.get(args[0])
+        return self.rows.get(str(args[0]))
 
 
 def test_randomized_matched_assignment_pair_is_persisted_idempotently():
