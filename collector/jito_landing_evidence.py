@@ -493,6 +493,11 @@ def build_calibration_pair_observation(
         raise JitoLandingEvidenceError("jito_experiment_market_context_mismatch")
     if treatment["route"] == control["route"]:
         raise JitoLandingEvidenceError("jito_experiment_routes_identical")
+    if (treatment["randomization_algorithm"] != control["randomization_algorithm"]
+            or treatment["randomization_draw"] != control["randomization_draw"]
+            or treatment["randomization_candidate_a_id"] != control["randomization_candidate_a_id"]
+            or treatment["randomization_candidate_b_id"] != control["randomization_candidate_b_id"]):
+        raise JitoLandingEvidenceError("jito_experiment_randomization_pair_mismatch")
     if treatment["sealed_trade_id"] == control["sealed_trade_id"]:
         raise JitoLandingEvidenceError("jito_experiment_trade_pair_duplicate")
     for field in ("region", "urgency", "regime"):
