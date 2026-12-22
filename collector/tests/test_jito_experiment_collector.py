@@ -91,6 +91,7 @@ def test_query_requires_dual_provider_confirmed_positive_buy_and_fresh_market_co
     assert "d.direction_consistent=TRUE" in SQL
     assert "d.token_delta_raw>0" in SQL
     assert "count(DISTINCT src.provider_id)" in SQL
+    assert "src.provider_id=ANY($2::text[])" in SQL
     assert "interval '30 seconds'" in SQL
     assert "NOT EXISTS" in SQL
     assert "jito_landing_experiment_assignments" in SQL
