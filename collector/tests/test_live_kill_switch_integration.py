@@ -32,6 +32,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await migrate.main()
         self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
         self.internal_secret = "integration-internal-secret-32-chars!!"
+        self.live_secret = "kill-switch-integration-live-secret-0123456789abcd"
         self.client = TestClient(
             TestServer(create_app(self.pool, JWT_SECRET, self.internal_secret, internal_live_secret=self.live_secret))
         )
