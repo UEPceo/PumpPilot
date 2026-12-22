@@ -345,7 +345,9 @@ def build_calibration_arm_observation(
         raise JitoLandingEvidenceError("jito_bundle_id_binding_missing")
     if not is_jito_route and landing_evidence.get("bundle_id") is not None:
         raise JitoLandingEvidenceError("jito_non_bundle_route_has_bundle_id")
-    if landing_evidence.get("landed") is True:
+    if type(landing_evidence.get("landed")) is not bool:
+        raise JitoLandingEvidenceError("jito_landing_boolean_outcome_invalid")
+    if landing_evidence["landed"] is True:
         attempts = landing_evidence.get("attempts")
         if (landing_evidence.get("confirmation_status") != "finalized"
                 or landing_evidence.get("all_attempt_cost_evidence_complete") is not True
@@ -367,7 +369,7 @@ def build_calibration_arm_observation(
                     or not isinstance(attempt.get("signature"), str)
                     or attempt.get("slot") != landing_evidence.get("landed_slot")):
                 raise JitoLandingEvidenceError("jito_landing_attempt_provenance_incomplete")
-    elif landing_evidence.get("status") == "confirmed_not_landed":
+    elif landing_evidence["landed"] is False and landing_evidence.get("status") == "confirmed_not_landed":
         proof = landing_evidence.get("not_landed_proof")
         if not isinstance(proof, dict):
             raise JitoLandingEvidenceError("jito_landing_not_landed_proof_missing")
