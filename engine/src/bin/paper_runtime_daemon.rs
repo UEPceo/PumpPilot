@@ -5292,12 +5292,33 @@ fn curve_mirror_page_latency_log_line(
     persist_status: &str,
     rollback: bool,
 ) -> String {
-    format!(
-        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"curve_mirror_page_latency\",\"observability_only\":true,\"execution_ready\":false,\"events\":{},\"curves\":{},\"cursor_slot\":{},\"feed_fetch_us\":{},\"event_decode_us\":{},\"mirror_apply_us\":{},\"journal_persist_request_us\":{},\"page_total_us\":{},\"blocking_gap\":{},\"persist_status\":\"{}\",\"rollback\":{}}}"
-        events, curves, cursor_slot, feed_fetch_us, event_decode_us,
-        mirror_apply_us, journal_persist_us, page_total_us,
-        blocking_gap, persist_status, rollback
-    )
+    // Build the fixed-schema JSON without a format string: literal JSON braces
+    // must not be interpreted as formatting directives.
+    let mut line = String::from("{\"service\":\"pumppilot-paper-runtime\",\"event\":\"curve_mirror_page_latency\",\"observability_only\":true,\"execution_ready\":false");
+    line.push_str(",\"events\":");
+    line.push_str(&events.to_string());
+    line.push_str(",\"curves\":");
+    line.push_str(&curves.to_string());
+    line.push_str(",\"cursor_slot\":");
+    line.push_str(&cursor_slot.to_string());
+    line.push_str(",\"feed_fetch_us\":");
+    line.push_str(&feed_fetch_us.to_string());
+    line.push_str(",\"event_decode_us\":");
+    line.push_str(&event_decode_us.to_string());
+    line.push_str(",\"mirror_apply_us\":");
+    line.push_str(&mirror_apply_us.to_string());
+    line.push_str(",\"journal_persist_request_us\":");
+    line.push_str(&journal_persist_us.to_string());
+    line.push_str(",\"page_total_us\":");
+    line.push_str(&page_total_us.to_string());
+    line.push_str(",\"blocking_gap\":");
+    line.push_str(if blocking_gap { "true" } else { "false" });
+    line.push_str(",\"persist_status\":\"");
+    line.push_str(persist_status);
+    line.push_str("\",\"rollback\":");
+    line.push_str(if rollback { "true" } else { "false" });
+    line.push('}');
+    line
 }
 
 fn sync_confirmed_trade_events(
