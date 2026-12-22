@@ -37,7 +37,7 @@ POLL_INTERVAL_SECONDS = max(60, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "60"
 # unchanged (13 s pacing binds, priority order decides who waits).
 COLD_POLL_INTERVAL_SECONDS = max(
     POLL_INTERVAL_SECONDS,
-    int(os.getenv("OHLCV_COLD_PAIR_REFRESH_SECONDS", "240")),
+    int(os.getenv("OHLCV_COLD_PAIR_REFRESH_SECONDS", "180")),
 )
 # Measured on the VPS 2026-12-18: GeckoTerminal free tier from this IP
 # sustains ~5 requests/minute, not 10 (26 ok / 18x429 at 6 s pacing).
@@ -444,10 +444,10 @@ async def mark_ohlcv_error(pool: asyncpg.Pool, mint: str, pair: str, error: str)
         await conn.execute(
             """INSERT INTO collector_ohlcv_poll_state
                (pair_address,token_mint,last_polled_at,last_status,last_error,updated_at)
-               VALUES($1,$2,now()-interval '480 seconds','error',$3,now())
+               VALUES($1,$2,now(),'error',$3,now())
                ON CONFLICT(pair_address) DO UPDATE SET
                  token_mint=EXCLUDED.token_mint,
-                 last_polled_at=now()-interval '480 seconds',
+                 last_polled_at=now(),
                  last_status='error',last_error=EXCLUDED.last_error,updated_at=now()""",
             pair, mint, error[:160],
         )

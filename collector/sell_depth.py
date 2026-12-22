@@ -47,6 +47,13 @@ DEPTH_BATCH_MAX_MS = 15_000
 # enforces, and the fresh size-specific exit quote remains a
 # separate requirement; no threshold changes.
 CACHE_TTL_MS = 40_000
+# Evidence age bound for a completed ladder batch. DEPTH_BATCH_MAX_MS
+# bounds the fetch span (legs must be near-simultaneous); reusing it
+# as the evidence age made the 40 s cache unusable after 15 s, so
+# depth duty cycle was ~15/45 s despite a paid ladder (2026-12-22).
+# 40 s stays inside the 120 s component freshness; the fresh
+# size-specific exit quote (<=3 s) is a separate gate.
+DEPTH_EVIDENCE_MAX_AGE_MS = CACHE_TTL_MS
 # A ladder is five paced Jupiter requests: at the keyless 2.1 s interval it
 # needs ~10.5 s of pacing alone, and JUPITER_PAIR_LOCK serializes ladders
 # globally, so provider throughput is roughly one mint per ladder duration
@@ -185,7 +192,7 @@ def _within_impact_limit(quote: dict, limit: Decimal) -> bool:
     return loss_pct <= limit
 
 
-def executable_sell_depth_ratio(quotes, *, max_age_ms: int = DEPTH_BATCH_MAX_MS) -> float | None:
+def executable_sell_depth_ratio(quotes, *, max_age_ms: int = DEPTH_EVIDENCE_MAX_AGE_MS) -> float | None:
     """Largest quoted multiple inside the impact cap, or 0 when none qualify.
 
     Returns None when fewer than two sizes succeeded, any successful size is
@@ -245,7 +252,7 @@ def _cached_ladder(key: tuple, now_ms: int) -> tuple[bool, list | None]:
         for quote in payload
     ]
     if any(
-        quote.get("successful") and int(quote.get("age_ms") or 0) > DEPTH_BATCH_MAX_MS
+        quote.get("successful") and int(quote.get("age_ms") or 0) > DEPTH_EVIDENCE_MAX_AGE_MS
         for quote in aged
     ):
         return False, None

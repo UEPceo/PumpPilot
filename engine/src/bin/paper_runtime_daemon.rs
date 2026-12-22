@@ -1681,11 +1681,24 @@ fn pick_fresh_quote(
     first: Option<FreshDecisionQuote>,
     second: impl FnOnce() -> Option<FreshDecisionQuote>,
 ) -> Option<FreshDecisionQuote> {
-    match first {
-        Some(quote) if quote.usable() => Some(quote),
-        first => match second() {
+    // Tuple-complete precedence (2026-12-22): a merely usable first
+    // quote (Jupiter carries no depth) must not mask a complete
+    // curve/PumpSwap tuple from the other venue. If neither tuple
+    // validates, keep the first usable quote for the age/rugpull
+    // refresh exactly as before; gates unchanged.
+    if let Some(quote) = first {
+        if quote.tuple_validates() {
+            return Some(quote);
+        }
+    }
+    match second() {
+        Some(quote) if quote.tuple_validates() => Some(quote),
+        second => match first {
             Some(quote) if quote.usable() => Some(quote),
-            _ => first,
+            _ => match second {
+                Some(quote) if quote.usable() => Some(quote),
+                _ => first,
+            },
         },
     }
 }
@@ -1812,11 +1825,14 @@ fn fetch_fresh_decision_quote(
             age_ms: quote.age_ms,
             sell_price_impact_pct: quote.sell_price_impact_pct,
             buy_price_impact_pct: Some(quote.buy_price_impact_pct),
-            round_trip_cost_fraction: None,
+            round_trip_cost_fraction: jupiter_round_trip_cost_fraction(
+                &quote, quote_size_lamports as f64),
             sell_depth_to_position_ratio: None,
         });
     if venue_quote_first {
-        curve_quote(client)
+        // Curve first, but a stale/unusable curve quote (e.g. the
+        // mint graduated) must not block a usable Jupiter quote.
+        pick_fresh_quote(curve_quote(client), || jupiter_quote(client))
     } else {
         pick_fresh_quote(jupiter_quote(client), || curve_quote(client))
     }
@@ -4328,9 +4344,24 @@ mod tests {
 
     #[test]
     fn fresh_quote_fallback_when_first_venue_stale_or_invalid() {
+        // Tuple-complete first quote wins without asking the second.
+        let mut complete = fresh_quote(100, 900, 0.1);
+        complete.buy_price_impact_pct = Some(0.2);
+        complete.round_trip_cost_fraction = Some(0.05);
+        complete.sell_depth_to_position_ratio = Some(3.0);
+        assert_eq!(
+            pick_fresh_quote(Some(complete), || panic!("must not ask")),
+            Some(complete));
+        // Usable but tuple-incomplete first (Jupiter, no depth) must
+        // not mask a tuple-complete second venue.
         assert_eq!(
             pick_fresh_quote(Some(fresh_quote(100, 900, 0.1)),
-                || panic!("must not ask")),
+                || Some(complete)),
+            Some(complete));
+        // Neither tuple validates: keep the first usable quote.
+        assert_eq!(
+            pick_fresh_quote(Some(fresh_quote(100, 900, 0.1)),
+                || Some(fresh_quote(90, 300, 0.2))),
             Some(fresh_quote(100, 900, 0.1)));
         assert_eq!(
             pick_fresh_quote(Some(fresh_quote(100, 2_000, 0.1)),

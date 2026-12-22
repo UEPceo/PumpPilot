@@ -217,6 +217,7 @@ def test_holder_top_n_is_max_across_dual_providers():
         "holder_supply_raw": "1000000",
         "holder_accounts": provider_a,
         "holder_accounts_by_provider": [provider_a, provider_b],
+        "funding_query_ok": True,
     })
     # Maximum across the agreement, not the first provider (10/5/1%).
     assert fields["top1_holder_pct"] == 30.0
@@ -541,7 +542,11 @@ def test_sell_depth_partial_and_unavailable_quotes():
     assert executable_sell_depth_ratio(two_sizes) == 2.0
     none_inside_cap = [_depth_quote(1, "3.0"), _depth_quote(2, "6.0")]
     assert executable_sell_depth_ratio(none_inside_cap) == 0.0
-    stale = [_depth_quote(1, "0.2", age_ms=20_000), _depth_quote(2, "0.4", age_ms=20_000)]
+    # Completed batch stays usable through the 40 s cache TTL;
+    # beyond it depth is missing, fail-closed.
+    cached = [_depth_quote(1, "0.2", age_ms=20_000), _depth_quote(2, "0.4", age_ms=20_000)]
+    assert executable_sell_depth_ratio(cached) == 2.0
+    stale = [_depth_quote(1, "0.2", age_ms=45_000), _depth_quote(2, "0.4", age_ms=45_000)]
     assert executable_sell_depth_ratio(stale) is None
     invented = [_depth_quote(1, "0.2"), _depth_quote(4, "0.2"), _depth_quote(10, "0.1")]
     assert executable_sell_depth_ratio(invented) is None
@@ -907,9 +912,9 @@ def test_ladder_cache_anchored_at_completion_not_request(monkeypatch):
         )
         assert cached is not None
         assert 8_000 <= cached[0]["age_ms"] <= 10_000
-        # Beyond the 15 s freshness bound depth is missing again.
+        # Beyond the 40 s freshness bound depth is missing again.
         stale = await quote_sell_depth_ladder(
-            "mint-a", 50_000_000, 30_000, wait_seconds=0.01,
+            "mint-a", 50_000_000, 55_000, wait_seconds=0.01,
         )
         assert stale is None
 
@@ -1011,6 +1016,23 @@ def test_execution_quorum_and_cost_complete_quorum():
     ]
 
 
+def test_execution_coverage_is_authority_agreement_not_graph_coverage():
+    # Graph coverage is event-decode agreement, structurally <100 under
+    # sampled admission; it must not gate the execution quorum when both
+    # providers agree on every authority field.
+    now = datetime.now(timezone.utc)
+    inputs = _quorum_inputs(now)
+    inputs["graph_coverage_pct"] = 37.5
+    fields = execution_quorum_and_costs(**inputs)
+    assert fields["provider_agreement_coverage_pct"] == 100.0
+    assert fields["matching_provider_count"] == 2
+    # One disagreeing authority field drops coverage below 100.
+    fields = execution_quorum_and_costs(
+        **_quorum_inputs(now, supply_raw="2000000000")
+    )
+    assert fields["provider_agreement_coverage_pct"] < 100.0
+
+
 def test_execution_quorum_blocked_provider_mirrors_vps_state():
     now = datetime.now(timezone.utc)
     fields = execution_quorum_and_costs(**_quorum_inputs(now, second_blocked=True))
@@ -1104,26 +1126,50 @@ def test_related_sold_bound_without_holders_and_curve_settlement_excluded(comple
 
 
 def test_census_accounted_replaces_residual_bound_only():
+    from collector.strategy_evidence import related_set_digest
     provider = [{"owner": f"a{i}", "amount_raw": "10000"} for i in range(20)]
-    fields = compute_strategy_evidence({
+    base = {
         "supply_raw": "1000000",
         "holder_supply_raw": "1000000",
         "holder_accounts": provider,
         "holder_accounts_by_provider": [provider, provider],
-        "holder_census_accounted_raw": "900000",
-    })
-    # Top-N unchanged (exact largest sample); residual bound drops
-    # from 80% to the census-proven 10% unseen supply.
+        "funding_query_ok": True,
+        "creator": "creator",
+    }
+    # Accounted-only census must NOT lower the bound: related
+    # wallets outside the top-20 hide inside the census total
+    # (60 x 0.5% cluster counterexample, 2026-12-22).
+    fields = compute_strategy_evidence(
+        {**base, "holder_census_accounted_raw": "900000"})
     assert fields["top10_holder_pct"] == 10.0
+    assert fields["related_wallet_residual_bound_pct"] == 80.0
+    # Owner-aware census: related summed by both witnesses and
+    # digest-matched to the current related set (empty here).
+    fields = compute_strategy_evidence({
+        **base,
+        "holder_census_accounted_raw": "900000",
+        "holder_census_related_raw": "0",
+        "holder_census_related_digest": related_set_digest("creator", set()),
+    })
     assert fields["holder_top20_accounted_pct"] == 90.0
     assert fields["related_wallet_residual_bound_pct"] == 10.0
-    # Census above supply is invalid evidence, bound stays top-20.
+    assert fields["creator_funding_cluster_detected"] is False
+    # Related cluster outside top-20 proven by census: bound counts
+    # it, detected true, even though top-20 observed is 0.
+    fields = compute_strategy_evidence({
+        **base,
+        "holder_census_accounted_raw": "1000000",
+        "holder_census_related_raw": "300000",
+        "holder_census_related_digest": related_set_digest("creator", set()),
+    })
+    assert fields["related_wallet_residual_bound_pct"] == 30.0
+    assert fields["creator_funding_cluster_detected"] is True
+    # Digest mismatch (related set changed since census): no proof.
     bad = compute_strategy_evidence({
-        "supply_raw": "1000000",
-        "holder_supply_raw": "1000000",
-        "holder_accounts": provider,
-        "holder_accounts_by_provider": [provider, provider],
-        "holder_census_accounted_raw": "1000001",
+        **base,
+        "holder_census_accounted_raw": "900000",
+        "holder_census_related_raw": "0",
+        "holder_census_related_digest": "0" * 64,
     })
     assert bad["related_wallet_residual_bound_pct"] == 80.0
 

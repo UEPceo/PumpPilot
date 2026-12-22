@@ -574,13 +574,18 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
     a, b = samples
     verdict = holder_agreement(a, b)
     if (charge_retry is not None
-            and verdict["reason"] == "holders_dual_disagreement:slot_spread"):
+            and verdict["reason"] in (
+                "holders_dual_disagreement:slot_spread",
+                "holders_dual_disagreement:account_overlap")):
         # Slot spread alone (2026-12-18 production: spread 35-128 from
-        # one provider answering an older confirmed slot) is a timing
-        # artifact, not a disagreement about holders: re-read the
-        # older-slot provider once, charged against the same monthly
-        # caps, and judge the new pair by the unchanged agreement bar.
-        older = 0 if int(a["slot"]) <= int(b["slot"]) else 1
+        # one provider answering an older confirmed slot) and account
+        # overlap alone (2026-12-22: top-20 boundary tie churn between
+        # providers at spread 0-1, top10/supply agreeing) are timing
+        # artifacts, not disagreement about holders: re-read one
+        # provider once, charged against the same monthly caps, and
+        # judge the new pair by the unchanged agreement bar.
+        older = (0 if int(a["slot"]) <= int(b["slot"]) else 1) \
+            if verdict["reason"].endswith("slot_spread") else 1
         if await charge_retry(providers[older]):
             try:
                 retry = await fetch_holder_sample(
@@ -739,6 +744,7 @@ async def fetch_holder_census(session, provider, mint: str, owner_program: str,
         raise HolderSampleError("census_account_cap_exceeded")
     supply = int(supply_raw)
     accounted = 0
+    owner_amounts: dict[str, int] = {}
     seen = set()
     for item in values:
         if not isinstance(item, dict) or not isinstance(item.get("pubkey"), str):
@@ -755,14 +761,17 @@ async def fetch_holder_census(session, provider, mint: str, owner_program: str,
         raw = base64.b64decode(encoded[0], validate=True)
         if len(raw) < 72 or raw[0:32] != _b58decode(mint):
             raise HolderSampleError("census_mint_mismatch")
-        accounted += int.from_bytes(raw[64:72], "little")
+        amount = int.from_bytes(raw[64:72], "little")
+        accounted += amount
+        owner = _b58encode(raw[32:64])
+        owner_amounts[owner] = owner_amounts.get(owner, 0) + amount
     if accounted > supply:
         raise HolderSampleError("census_accounted_exceeds_supply")
     return {
         "provider_id": provider.provider_id, "mint": mint, "slot": slot,
         "observed_at": datetime.now(timezone.utc),
         "accounted_raw": str(accounted), "account_count": len(values),
-        "supply_raw": str(supply),
+        "supply_raw": str(supply), "owner_amounts": owner_amounts,
     }
 
 
@@ -781,6 +790,20 @@ def census_agreement(first: dict, second: dict) -> dict:
             for x in (first, second)] if supply > 0 else []
     if len(pcts) != 2 or abs(pcts[0] - pcts[1]) > HOLDER_TOP10_TOLERANCE_PCT:
         reasons.append("accounted_tolerance")
+    # Owner-aware: both witnesses must have summed the same related
+    # set (digest) and agree on its total within tolerance. A census
+    # without related proof cannot lower the related bound.
+    related = [x.get("related_raw") for x in (first, second)]
+    digests = [x.get("related_digest") for x in (first, second)]
+    if any(v is None for v in related) or not all(
+            isinstance(d, str) and d for d in digests):
+        reasons.append("related_missing")
+    elif digests[0] != digests[1]:
+        reasons.append("related_digest")
+    elif supply > 0:
+        rpcts = [Decimal(int(v)) * 100 / Decimal(supply) for v in related]
+        if abs(rpcts[0] - rpcts[1]) > HOLDER_TOP10_TOLERANCE_PCT:
+            reasons.append("related_tolerance")
     agreement = not reasons
     return {
         "agreement": agreement,
@@ -789,6 +812,8 @@ def census_agreement(first: dict, second: dict) -> dict:
         "accounted_raw": str(min(int(first["accounted_raw"]),
                                  int(second["accounted_raw"]))) if agreement else None,
         "accounted_pct": str(min(pcts).quantize(Decimal("0.0001"))) if agreement else None,
+        "related_raw": str(max(int(v) for v in related)) if agreement else None,
+        "related_digest": digests[0] if agreement else None,
     }
 
 
@@ -799,12 +824,15 @@ async def _update_holder_census(conn, census: dict, status: str,
            SET census_accounted_raw=$3::numeric,census_account_count=$4,
                census_slot=$5,census_observed_at=$6,census_status=$7,
                census_reason=$8,census_provider_id=$9,
-               census_supply_raw=$10::numeric
+               census_supply_raw=$10::numeric,
+               census_related_raw=$11::numeric,
+               census_related_digest=$12
            WHERE mint=$1 AND provider_id=$2""",
         census["mint"], census.get("row_provider_id", census["provider_id"]),
         census.get("accounted_raw"), census.get("account_count"),
         census.get("slot"), census.get("observed_at"), status, reason,
         census["provider_id"], census.get("supply_raw"),
+        census.get("related_raw"), census.get("related_digest"),
     )
     # A census persisted onto a row that does not exist is silently
     # lost evidence (2026-12-18: substituted solana-public census
@@ -848,6 +876,78 @@ async def _persist_holder_census_pair(pool, censuses, status: str,
                 await _update_holder_census(conn, census, status, reason)
 
 
+async def _load_related_set(pool, mint: str):
+    """(creator, related_set, digest) or (None, None, None).
+
+    Same definition as strategy_evidence._related_set: funding links
+    agreement>=2 (creator->dest, funder-of-creator->dest) plus
+    provider-confirmed graph edges involving the creator. Excluded
+    venue wallets are not removed here, so related may overstate
+    (conservative), never understate.
+    """
+    async with pool.acquire() as conn:
+        creator = await conn.fetchval(
+            "SELECT creator FROM token_launches WHERE mint=$1", mint)
+        if not isinstance(creator, str) or not creator:
+            return None, None, None
+        links = await conn.fetch(
+            """SELECT source_wallet, destination_wallet
+               FROM collector_wallet_funding_links
+               WHERE provider_agreement_count >= 2
+                 AND (source_wallet=$1 OR destination_wallet=$1
+                      OR source_wallet IN (
+                          SELECT source_wallet
+                          FROM collector_wallet_funding_links
+                          WHERE provider_agreement_count >= 2
+                            AND destination_wallet=$1))
+               LIMIT 2001""", creator)
+        if len(links) > 2000:
+            return None, None, None
+        edges = await conn.fetch(
+            """SELECT from_entity_id, to_entity_id
+               FROM wallet_graph_edges e
+               WHERE relation IN ('funded_by','cluster_candidate')
+                 AND (from_entity_id=$1 OR to_entity_id=$1)
+                 AND (SELECT COUNT(DISTINCT provider_id)
+                      FROM wallet_graph_evidence ev
+                      WHERE ev.edge_id=e.id) >= 2
+               LIMIT 501""", creator)
+        if len(edges) > 500:
+            return None, None, None
+    sources = {r["source_wallet"] for r in links
+               if r["destination_wallet"] == creator}
+    related = {r["destination_wallet"] for r in links
+               if r["source_wallet"] == creator}
+    related |= {r["destination_wallet"] for r in links
+                if r["source_wallet"] in sources}
+    for edge in edges:
+        related |= {edge["from_entity_id"], edge["to_entity_id"]}
+    related = {w for w in related if isinstance(w, str) and w != creator}
+    from collector.strategy_evidence import related_set_digest
+    return creator, related, related_set_digest(creator, related)
+
+
+async def _census_fresh_existing(pool, mint, row_provider_ids, supply_raw):
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT provider_id, census_status, census_observed_at,
+                      census_supply_raw::text AS census_supply_raw,
+                      census_related_digest
+               FROM collector_holder_sample_observations
+               WHERE mint=$1 AND provider_id = ANY($2::text[])""",
+            mint, list(row_provider_ids))
+    if len(rows) != 2:
+        return False
+    now = datetime.now(timezone.utc)
+    return all(
+        r["census_status"] == "available"
+        and r["census_observed_at"] is not None
+        and 0 <= (now - r["census_observed_at"]).total_seconds() < 60
+        and r["census_supply_raw"] == str(supply_raw)
+        and r["census_related_digest"]
+        for r in rows)
+
+
 async def _observe_holder_census(pool, session, providers, mint, owner_program,
                                  supply_raw, sample_accounts) -> dict:
     """Census only when the top-20 bound cannot pass (accounted <=75%).
@@ -866,14 +966,13 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     # who actually enumerated; substituting the row identity too made
     # the UPDATE hit 0 rows and silently lost every census
     # (2026-12-18 production: bound stayed arithmetic at 80%).
-    # Sequential census order (2026-12-19): solana-public first,
-    # then the other witness (OrbitFlare in production). Firing both
-    # getProgramAccounts at once burst the free providers and made
-    # slot spread a race; sequential keeps each call inside its
-    # pacing gate and the pair still judged by spread <=32. Both
-    # attempts always run (a first failure never skips the second
-    # witness) and both charges are taken upfront, exactly as
-    # before, so quota spend is unchanged.
+    # Parallel census (2026-12-22): the two witnesses are distinct
+    # providers, each call still passes its own per-provider pacing
+    # gate in _rpc, and both charges are taken upfront, so quota
+    # spend is unchanged. Sequential enumeration added the first
+    # call's full latency to the slot spread judged at <=32 slots
+    # (~12.8 s), making agreement a latency race on dispersed
+    # mints; firing both together aligns the context slots.
     pairs = [
         (provider,
          HolderProvider("solana-public",
@@ -885,6 +984,16 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     pairs.sort(key=lambda pair: 0 if pair[1].kind == "solana-public" else 1)
     row_providers = [row for row, _actual in pairs]
     actual_providers = [actual for _row, actual in pairs]
+    # A fresh dual census (<60 s, same supply) is not re-spent: the
+    # gate allows 120 s, so re-enumerating every sample cycle only
+    # burns quota and risks overwriting valid evidence with a
+    # transient failure.
+    if await _census_fresh_existing(
+            pool, mint, [p.provider_id for p in row_providers], supply_raw):
+        return {"status": "available_fresh_existing"}
+    creator, related, digest = await _load_related_set(pool, mint)
+    if related is None:
+        return {"status": "failed", "reason": "census_related_set_unknown"}
     for provider in actual_providers:
         if not await _charge_holder_budget(
                 pool, provider, HOLDER_CENSUS_COSTS[provider.kind]):
@@ -892,15 +1001,16 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
                     "reason": f"census_monthly_cap_exhausted:{provider.kind}"}
     censuses, failures = [], []
     census_providers, census_actual = [], []
-    attempted_ids = set()
-    for row_provider, provider in zip(row_providers, actual_providers):
-        attempted_ids.add(provider.provider_id)
-        try:
-            result = await fetch_holder_census(
-                session, provider, mint, owner_program, supply_raw)
-        except Exception as exc:
+    attempted_ids = {provider.provider_id for provider in actual_providers}
+    results = await asyncio.gather(*(
+        fetch_holder_census(session, provider, mint, owner_program, supply_raw)
+        for provider in actual_providers
+    ), return_exceptions=True)
+    for row_provider, provider, result in zip(
+            row_providers, actual_providers, results):
+        if isinstance(result, Exception):
             failures.append({"provider_id": provider.provider_id,
-                             "reason": _safe_failure_reason(exc)})
+                             "reason": _safe_failure_reason(result)})
         else:
             censuses.append(result)
             census_providers.append(row_provider)
@@ -954,6 +1064,14 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
         reason = failures[0]["reason"] if failures else "census_partial"
         LOG.warning("holders_census_failed mint=%s failures=%s", mint[:10], failures)
         return {"status": "failed", "reason": reason, "failure_reasons": failures}
+    def _stamp(census):
+        amounts = census.get("owner_amounts") or {}
+        census["related_raw"] = str(
+            sum(amounts.get(w, 0) for w in related))
+        census["related_digest"] = digest
+        return census
+    for census in censuses:
+        _stamp(census)
     verdict = census_agreement(censuses[0], censuses[1])
     if verdict["reason"] == "census_dual_disagreement:slot_spread":
         # Same timing artifact as the holder sample (spread 35 > 32 in
@@ -971,8 +1089,8 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
                 pool, retry_provider, HOLDER_CENSUS_COSTS[retry_provider.kind]))
         if charged:
             try:
-                censuses[older] = await fetch_holder_census(
-                    session, retry_provider, mint, owner_program, supply_raw)
+                censuses[older] = _stamp(await fetch_holder_census(
+                    session, retry_provider, mint, owner_program, supply_raw))
                 verdict = census_agreement(censuses[0], censuses[1])
                 LOG.info(
                     "holders_census_slot_spread_retry mint=%s provider=%s "
@@ -988,6 +1106,13 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
                 for c in censuses)
     status = "available" if verdict["agreement"] and fresh else "failed"
     reason = verdict["reason"] or (None if fresh else "census_stale")
+    if status != "available" and await _census_fresh_existing(
+            pool, mint, [p.provider_id for p in census_providers],
+            supply_raw):
+        # Never overwrite a still-fresh dual census with a failed
+        # re-read; the fresh pair remains the evidence.
+        return {"status": "available_fresh_existing", "reason": reason,
+                **verdict}
     await _persist_holder_census_pair(
         pool,
         [{**census, "row_provider_id": provider.provider_id}

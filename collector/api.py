@@ -50,6 +50,7 @@ from .latency_aggregation import aggregate_latency_traces
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, build_launch_slot_coverage,
     compute_strategy_evidence, execution_quorum_and_costs, fetch_strategy_evidence_rows,
+    jupiter_round_trip_cost_fraction,
     missing_rust_completeness_fields,
 )
 from .execution_venue import (
@@ -4780,7 +4781,8 @@ async def _internal_strategy_input_evidence_uncached(
                       latest.census_accounted_raw,latest.census_account_count,
                       latest.census_slot,latest.census_observed_at,
                       latest.census_status,latest.census_reason,latest.census_provider_id,
-                      latest.census_supply_raw
+                      latest.census_supply_raw,latest.census_related_raw,
+                      latest.census_related_digest
                FROM unnest($2::text[]) AS wanted(provider_id)
                JOIN LATERAL (
                  SELECT provider_id,slot,observed_at,owner_program,supply_raw::text AS supply_raw,
@@ -4790,7 +4792,9 @@ async def _internal_strategy_input_evidence_uncached(
                         census_accounted_raw::text AS census_accounted_raw,
                         census_account_count,census_slot,census_observed_at,
                         census_status,census_reason,census_provider_id,
-                        census_supply_raw::text AS census_supply_raw
+                        census_supply_raw::text AS census_supply_raw,
+                        census_related_raw::text AS census_related_raw,
+                        census_related_digest
                  FROM collector_holder_sample_observations
                  WHERE mint=$1 AND provider_id=wanted.provider_id
                  ORDER BY observed_at DESC LIMIT 1
@@ -5253,7 +5257,8 @@ async def _internal_strategy_input_evidence_uncached(
             # accounted tolerance 0.50pp, census_supply_raw = sample
             # supply, freshness <=120 s): status alone never raises
             # the accounted bound.
-            census_ok, census_reason, census_accounted = \
+            census_ok, census_reason, census_accounted, \
+                census_related, census_digest = \
                 _census_revalidation(census_rows, now)
             if census_ok:
                 holder_data["census"] = {
@@ -5276,6 +5281,8 @@ async def _internal_strategy_input_evidence_uncached(
             holder_data_raw = {
                 **holder_data,
                 "census_accounted_raw": census_accounted,
+                "census_related_raw": census_related,
+                "census_related_digest": census_digest,
                 "accounts": first_holder["accounts"],
                 "accounts_by_provider": [
                     first_holder["accounts"], second_holder["accounts"]],
@@ -5558,6 +5565,24 @@ async def _internal_strategy_input_evidence_uncached(
         if graph is not None and int(graph["evidence_count"] or 0) > 0
         else None
     )
+    if quote_is_fresh:
+        # Tuple admissibility (2026-12-22): a fresh Jupiter quote
+        # whose measured cost is uncomputable/>0.20 or whose impacts
+        # exceed the entry bars must not mask a complete curve/
+        # PumpSwap tuple already fetched in parallel. Depth is
+        # ladder-derived later and cannot be judged here.
+        _jupiter_cost = jupiter_round_trip_cost_fraction(route_quote)
+        def _impact_ok(value, cap):
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                return False
+            return value == value and 0.0 <= value <= cap
+        quote_is_fresh = (
+            _jupiter_cost is not None and _jupiter_cost <= 0.20
+            and _impact_ok(route_quote["buy_price_impact_pct"], 3.0)
+            and _impact_ok(route_quote["sell_price_impact_pct"], 5.0)
+        )
     execution_data = None
     curve_quote = dict(curve_quote_rows[0]) if curve_quote_rows else None
     pumpswap_quote = (
@@ -6806,7 +6831,7 @@ def _holder_accounts_digest(first, second) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _census_revalidation(rows, now) -> tuple[bool, str | None, str | None]:
+def _census_revalidation(rows, now):
     """Revalidate a persisted dual census before it may raise the bound.
 
     The producer's status='available' is never trusted alone
@@ -6819,41 +6844,45 @@ def _census_revalidation(rows, now) -> tuple[bool, str | None, str | None]:
     """
     rows = [dict(row) for row in rows]
     if len(rows) != 2:
-        return False, "census_witness_count", None
+        return False, "census_witness_count", None, None, None
     witnesses = [row.get("census_provider_id") for row in rows]
     if not all(isinstance(w, str) and w for w in witnesses):
-        return False, "census_witness_missing", None
+        return False, "census_witness_missing", None, None, None
     if witnesses[0] == witnesses[1]:
-        return False, "census_witness_not_distinct", None
+        return False, "census_witness_not_distinct", None, None, None
     for row in rows:
         if row.get("census_status") != "available":
-            return False, row.get("census_reason") or "census_unavailable", None
+            return False, row.get("census_reason") or "census_unavailable", None, None, None
         observed = row.get("census_observed_at")
         if observed is None or not 0 <= (now - observed).total_seconds() <= 120:
-            return False, "census_stale", None
+            return False, "census_stale", None, None, None
         if row.get("census_accounted_raw") is None \
                 or row.get("census_slot") is None \
                 or row.get("census_supply_raw") is None:
-            return False, "census_fields_missing", None
+            return False, "census_fields_missing", None, None, None
         if str(row["census_supply_raw"]) != str(row.get("supply_raw")):
-            return False, "census_supply_mismatch", None
+            return False, "census_supply_mismatch", None, None, None
         try:
             accounted = int(row["census_accounted_raw"])
             supply = int(row["census_supply_raw"])
         except (TypeError, ValueError):
-            return False, "census_fields_unparseable", None
+            return False, "census_fields_unparseable", None, None, None
         if supply <= 0 or not 0 < accounted <= supply:
-            return False, "census_accounted_out_of_range", None
+            return False, "census_accounted_out_of_range", None, None, None
     verdict = census_agreement(
         {"slot": rows[0]["census_slot"],
          "supply_raw": str(rows[0]["census_supply_raw"]),
-         "accounted_raw": str(rows[0]["census_accounted_raw"])},
+         "accounted_raw": str(rows[0]["census_accounted_raw"]),
+         "related_raw": rows[0].get("census_related_raw"),
+         "related_digest": rows[0].get("census_related_digest")},
         {"slot": rows[1]["census_slot"],
          "supply_raw": str(rows[1]["census_supply_raw"]),
-         "accounted_raw": str(rows[1]["census_accounted_raw"])})
+         "accounted_raw": str(rows[1]["census_accounted_raw"]),
+         "related_raw": rows[1].get("census_related_raw"),
+         "related_digest": rows[1].get("census_related_digest")})
     if not verdict["agreement"]:
-        return False, verdict["reason"], None
-    return True, None, verdict["accounted_raw"]
+        return False, verdict["reason"], None, None, None
+    return True, None, verdict["accounted_raw"], verdict["related_raw"], verdict["related_digest"]
 
 
 async def internal_candidate_queue(request: web.Request) -> web.Response:
