@@ -12,7 +12,7 @@ def pair(index, *, treatment_landed=True, control_landed=True,
     control_dims = {**dims, "route": control_route}
     event_at = 1_800_000_000_000 + index * 2_000
     return {
-        "opportunity_id": f"op-{route}-{index}",
+        "pair_id": f"pair-{route}-{index}",
         "treatment": {**treatment_dims, "observed_at_ms": event_at + 100, "landed": treatment_landed,
                       "tip_lamports": tip, "realized_net_pnl_lamports": treatment_pnl,
                       "pnl_basis": "all_in_sealed_net_lamports"},
@@ -65,7 +65,7 @@ def test_unpaired_dimensions_and_duplicate_opportunities_are_rejected():
     report = calibrate_paired_observations([bad, pair(2), pair(2)])
     assert report["eligible_strata"] == 0
     assert report["excluded"]["paired_region_mismatch"] == 1
-    assert report["excluded"]["duplicate_opportunity"] == 1
+    assert report["excluded"]["duplicate_matched_pair"] == 1
 
 
 def test_hac_is_invariant_to_input_arrival_order():
