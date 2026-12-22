@@ -7,6 +7,7 @@ CurveMirror is a bounded, in-memory research mirror. Its state is never an execu
 - `invalidate_from_slot(N)`: removes every latest-per-mint state whose latest event is at or after N and updates the eviction index. States strictly before N remain.
 - `rebuild_from_verified_prefix(events)`: consumes an already globally ordered journal prefix in one linear pass, ordered strictly by `(slot, transaction_index, event_index)`. It does not sort or silently deduplicate: duplicate global positions return `ReplayConflict`, descending positions return `OutOfOrder`, missing transaction indexes fail closed, and any invalid input clears partial state. Work is capped at 200,000 events and the mirror at 50,000 mints.
 - `indicative_round_trip_at_slot(..., current_slot, max_slot_age)`: refuses a quote when the mirror state is ahead of the observed feed slot or older than the caller's slot-age bound. The daemon uses a 32-slot bound for its indicative diagnostic.
+- `apply_batch_transactional(events)`: applies a confirmed ordered page using an undo log bounded by touched mints, rather than cloning the full 50k-state mirror. If the PostgreSQL journal write fails, the daemon calls `rollback_batch`; on success it drops the undo token. Batch validation failures roll back internally.
 - Indicative quote fields always retain `execution_ready=false`. The quote excludes Block0 tax, Token-2022 transfer fees, network/priority costs, Jito and rent, and is not a transaction simulation or fill guarantee.
 
 ## Durable recovery boundary
