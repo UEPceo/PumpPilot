@@ -41,6 +41,7 @@ pub enum MirrorError {
     InvalidMint, InvalidSignature, Unconfirmed, ProviderQuorumMissing,
     TransactionIndexMissing, UnsupportedQuoteMint, InvalidReserves,
     InvalidFeeSchedule, OutOfOrder, ReplayConflict, Capacity, ArithmeticOverflow, InvalidAmount,
+    StateFromFuture, StaleState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +226,28 @@ impl CurveMirror {
             .ok_or(MirrorError::InvalidReserves)?;
         Ok(IndicativeQuote { input_lamports, output_raw: u64::try_from(out).map_err(|_| MirrorError::ArithmeticOverflow)?,
             fee_lamports: u64::try_from(fee).map_err(|_| MirrorError::ArithmeticOverflow)?, execution_ready: false })
+    }
+
+    /// Freshness-bounded indicative round trip.
+    ///
+    /// The caller supplies the latest independently observed finalized/current slot.
+    /// This prevents a valid-but-old mirror state from being mistaken for a current
+    /// market quote. It remains research-only and never authorizes execution.
+    pub fn indicative_round_trip_at_slot(
+        &self,
+        mint: &[u8; 32],
+        input_lamports: u64,
+        current_slot: u64,
+        max_slot_age: u64,
+    ) -> Result<IndicativeRoundTripQuote, MirrorError> {
+        let state = self.curves.get(mint).ok_or(MirrorError::InvalidMint)?;
+        if current_slot < state.slot {
+            return Err(MirrorError::StateFromFuture);
+        }
+        if current_slot - state.slot > max_slot_age {
+            return Err(MirrorError::StaleState);
+        }
+        self.indicative_round_trip(mint, input_lamports)
     }
 
     /// Indicative constant-product round trip using the latest confirmed mirror state.
@@ -453,6 +476,27 @@ mod tests {
         let events = vec![input(); MAX_REBUILD_EVENTS + 1];
         assert_eq!(mirror.rebuild_from_verified_prefix(&events), Err(MirrorError::Capacity));
         assert!(mirror.is_empty());
+    }
+
+    #[test]
+    fn freshness_bounded_round_trip_rejects_stale_and_future_mirror_state() {
+        let mut mirror = CurveMirror::new();
+        mirror.apply(input()).unwrap();
+
+        let current = mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 10, 0).unwrap();
+        assert!(!current.execution_ready);
+
+        let within_bound = mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 12, 2).unwrap();
+        assert!(!within_bound.execution_ready);
+
+        assert_eq!(
+            mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 13, 2),
+            Err(MirrorError::StaleState),
+        );
+        assert_eq!(
+            mirror.indicative_round_trip_at_slot(&[1; 32], 10_000, 9, 2),
+            Err(MirrorError::StateFromFuture),
+        );
     }
 
     #[test] fn indicative_round_trip_is_sequential_and_fails_closed_for_execution() {
