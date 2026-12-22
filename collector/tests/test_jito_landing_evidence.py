@@ -245,3 +245,25 @@ def test_randomized_matched_assignment_pair_is_persisted_idempotently():
     assert first["assignments_persisted"] is True
     assert second["treatment_assignment_id"] == treatment["assignment_id"]
     assert len(conn.rows) == 2
+
+
+def test_finalized_failed_direct_transaction_counts_as_landed_with_cost_evidence():
+    assignment = make_assignment()
+    assignment["arm"] = "control"
+    assignment["route"] = "direct_rpc"
+    assignment.pop("assignment_sha256")
+    assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
+        assignment, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    evidence = {"landed": True, "confirmation_status": "finalized",
+                "dual_rpc_reconciled": True, "all_attempt_cost_evidence_complete": True,
+                "evidence_sha256": "e" * 64, "observed_jito_tip_lamports": 0,
+                "landed_slot": 321, "reconciled_at_ms": 1_800_000_000_100,
+                "attempts": [{"attempt_status": "confirmed_failure", "dual_rpc_reconciled": True,
+                              "attempt_cost_evidence_complete": True, "provider_count": 2,
+                              "signature": "1" * 64, "slot": 321}]}
+    sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-failed",
+              "manifest_digest": "f" * 64, "net_lamports": -50_000}
+    row = build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
+    assert row["landed"] is True
+    assert row["realized_net_pnl_lamports"] == -50_000
