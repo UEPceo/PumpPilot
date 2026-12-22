@@ -425,7 +425,7 @@ mod tests {
         // Repeating a position under a different mint must not be normalized away.
         let mut conflicting_mint = earlier.clone();
         conflicting_mint.event.mint = [9; 32];
-        assert_eq!(mirror.rebuild_from_verified_prefix(&[earlier, conflicting_mint]), Err(MirrorError::ReplayConflict));
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[earlier.clone(), conflicting_mint]), Err(MirrorError::ReplayConflict));
         assert!(mirror.is_empty());
         assert!(mirror.eviction_order.is_empty());
 
