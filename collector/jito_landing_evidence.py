@@ -608,7 +608,27 @@ async def persist_calibration_arm_observation(
         )
         if sealed is None or int(sealed["attempt_count"]) <= 0:
             raise JitoLandingEvidenceError("jito_sealed_trade_outcome_not_found")
-        if stored["created_at"] >= sealed["first_execution_at"]:
+        pair_assignments = await conn.fetch(
+            """SELECT assignment_id,opportunity_id,mint,market_context_sha256,arm,
+                      route,region,urgency,regime,observed_at_ms,created_at
+               FROM jito_landing_experiment_assignments
+               WHERE matched_pair_id=$1 FOR SHARE""",
+            stored["matched_pair_id"],
+        )
+        pair_rows = [dict(item) for item in pair_assignments]
+        if len(pair_rows) != 2 or {item["arm"] for item in pair_rows} != {"treatment", "control"}:
+            raise JitoLandingEvidenceError("jito_experiment_assignment_pair_incomplete")
+        treatment_row = next(item for item in pair_rows if item["arm"] == "treatment")
+        control_row = next(item for item in pair_rows if item["arm"] == "control")
+        if (treatment_row["opportunity_id"] == control_row["opportunity_id"]
+                or treatment_row["mint"] != control_row["mint"]
+                or treatment_row["market_context_sha256"] != control_row["market_context_sha256"]
+                or treatment_row["route"] == control_row["route"]
+                or any(treatment_row[field] != control_row[field]
+                       for field in ("region", "urgency", "regime"))
+                or abs(treatment_row["observed_at_ms"] - control_row["observed_at_ms"]) > 1_000):
+            raise JitoLandingEvidenceError("jito_experiment_assignment_pair_mismatch")
+        if any(item["created_at"] >= sealed["first_execution_at"] for item in pair_rows):
             raise JitoLandingEvidenceError("jito_assignment_not_persisted_before_execution")
         sealed_outcome = {
             "sealed": True,
