@@ -60,6 +60,13 @@ A treatment and control are two distinct opportunities, not two executions of
 the same opportunity. The independent research scheduler supplies a randomized assignment pair.
 `persist_preexecution_assignment_pair` validates and durably records that
 pair before dispatch; it does not select routes or dispatch transactions.
+The BUY execution's existing `request_evidence` must also bind
+`jito_experiment_assignment_id`, `opportunity_id`, `mint`,
+`market_context_sha256` and `route`. The closeout persistence path checks
+those fields against the immutable assignment before accepting the trade.
+Missing or mismatched bindings are rejected; the current executor preserves
+optional request-evidence fields but no scheduler populates these fields yet.
+
 The pre-execution assignment rows must share:
 
 - `matched_pair_id` and exact mint;
