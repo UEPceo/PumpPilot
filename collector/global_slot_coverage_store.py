@@ -734,6 +734,145 @@ async def persist_terminal_decode_outcomes(
 
 
 
+async def bootstrap_empty_runtime_checkpoint(
+    pool, runtime_id: str, anchor_slot: int, anchor_blockhash: str,
+) -> dict:
+    """Start a new bounded CurveMirror research epoch after a dual-provider finalized anchor.
+
+    This is deliberately not a repair path for legacy data. The runtime must be
+    genuinely empty: zero journal rows, zero snapshot rows, zero ingest cursor,
+    and no prior snapshot generation. The anchor slot itself is the epoch
+    boundary and is excluded; only fully verified events from anchor_slot + 1
+    onward belong to this epoch.
+    """
+    if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+            or not isinstance(anchor_slot, int) or isinstance(anchor_slot, bool)
+            or anchor_slot <= 0
+            or not isinstance(anchor_blockhash, str) or not anchor_blockhash
+            or len(anchor_blockhash) > 128):
+        return {"status": "invalid_bootstrap_request", "promoted": False}
+
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            anchor = await conn.fetchrow(
+                """SELECT blockhash,block_provider_ids,block_operator_ids,
+                          block_endpoint_hosts,provider_finalized_slots,status
+                   FROM collector_global_finalized_slot_evidence
+                   WHERE slot=$1 AND blockhash=$2 AND status='complete'
+                   ORDER BY updated_at DESC LIMIT 1""",
+                anchor_slot, anchor_blockhash,
+            )
+            if anchor is None:
+                return {"status": "finalized_anchor_evidence_missing", "promoted": False}
+
+            block_providers = _decode_pair(anchor["block_provider_ids"] or ())
+            block_operators = sorted(
+                PROVIDER_OPERATOR_BY_ID[item] for item in block_providers or ()
+            )
+            block_hosts = list(anchor["block_endpoint_hosts"] or [])
+            finalized = _json_value(anchor["provider_finalized_slots"])
+            if (block_providers is None
+                    or list(anchor["block_operator_ids"] or []) != block_operators
+                    or len(block_hosts) != 2
+                    or any(not isinstance(host, str) or not host for host in block_hosts)
+                    or block_hosts != sorted(set(block_hosts))
+                    or not isinstance(finalized, dict)
+                    or set(finalized) != set(block_providers)
+                    or any(not isinstance(value, int) or isinstance(value, bool)
+                           or value < anchor_slot for value in finalized.values())):
+                return {"status": "finalized_anchor_provenance_invalid", "promoted": False}
+
+            # Create only a pristine cursor. ON CONFLICT never resets existing state.
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors(runtime_id)
+                   VALUES($1) ON CONFLICT(runtime_id) DO NOTHING""",
+                runtime_id,
+            )
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,
+                          checkpoint_version,snapshot_generation,mirror_state_count,
+                          safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
+                          provider_quorum_state,slot_coverage_state
+                   FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""",
+                runtime_id,
+            )
+            if cursor is None:
+                return {"status": "runtime_checkpoint_missing", "promoted": False}
+
+            journal_count = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            snapshot_count = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state
+                   WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            if (int(cursor["checkpoint_version"]) != 1
+                    or int(cursor["last_slot"]) != 0
+                    or int(cursor["last_transaction_index"]) != 0
+                    or int(cursor["last_event_index"]) != 0
+                    or int(cursor["snapshot_generation"]) != 0
+                    or int(cursor["mirror_state_count"]) != 0
+                    or int(cursor["safe_prefix_slot"]) != 0
+                    or bool(cursor["safe_prefix_valid"])
+                    or not bool(cursor["checkpoint_invalidated"])
+                    or int(journal_count or 0) != 0
+                    or int(snapshot_count or 0) != 0):
+                return {
+                    "status": "runtime_not_pristine_new_epoch_required",
+                    "promoted": False,
+                    "journal_event_count": int(journal_count or 0),
+                    "snapshot_mint_count": int(snapshot_count or 0),
+                }
+
+            provider_state = {
+                "block_provider_ids": list(block_providers),
+                "block_operator_ids": block_operators,
+                "block_endpoint_hosts": block_hosts,
+                "provider_finalized_slots": finalized,
+                "anchor_slot": anchor_slot,
+                "anchor_blockhash": anchor_blockhash,
+            }
+            epoch_state = {
+                "epoch_kind": "empty_mirror_after_finalized_anchor",
+                "epoch_anchor_slot": anchor_slot,
+                "epoch_anchor_blockhash": anchor_blockhash,
+                "first_included_slot": anchor_slot + 1,
+                "mint_scope": "all_dual_provider_confirmed_pump_trade_events_after_anchor",
+                "max_mirror_mints": MAX_MIRROR_STATE,
+                "anchor_slot_events_included": False,
+            }
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET safe_prefix_slot=$2,
+                       safe_prefix_transaction_index=$3,
+                       safe_prefix_event_index=$4,
+                       safe_prefix_valid=TRUE,
+                       checkpoint_invalidated=FALSE,
+                       invalidation_reason='verified_empty_epoch_anchor',
+                       provider_quorum_state=$5::jsonb,
+                       slot_coverage_state=$6::jsonb,
+                       checkpoint_updated_at=now()
+                   WHERE runtime_id=$1""",
+                runtime_id, anchor_slot, MAX_PG_BIGINT, MAX_PG_INTEGER,
+                _canonical(provider_state), _canonical(epoch_state),
+            )
+            return {
+                "status": "empty_epoch_bootstrapped",
+                "promoted": True,
+                "runtime_id": runtime_id,
+                "safe_prefix_slot": anchor_slot,
+                "first_included_slot": anchor_slot + 1,
+                "journal_event_count": 0,
+                "snapshot_mint_count": 0,
+                "max_mirror_mints": MAX_MIRROR_STATE,
+                "anchor_block_provider_ids": list(block_providers),
+            }
+
+
 async def verify_and_advance_runtime_checkpoint(pool, runtime_id: str, scan_id: str) -> dict:
     """Advance only from a previously trusted anchor after full journal/snapshot proof.
 
