@@ -55,7 +55,8 @@ async def _run(args: argparse.Namespace) -> dict:
                 existing = await conn.fetchrow(
                     """SELECT last_slot,last_transaction_index,last_event_index,
                               checkpoint_version,snapshot_generation,mirror_state_count,
-                              safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated
+                              safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated,
+                              provider_quorum_state,slot_coverage_state
                        FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
                     args.runtime_id,
                 )
@@ -78,6 +79,8 @@ async def _run(args: argparse.Namespace) -> dict:
                         and int(existing["safe_prefix_slot"]) == 0
                         and not existing["safe_prefix_valid"]
                         and existing["checkpoint_invalidated"]
+                        and existing["provider_quorum_state"] == {}
+                        and existing["slot_coverage_state"] == {}
                         and int(journal_count or 0) == 0
                         and int(snapshot_count or 0) == 0
                     )
