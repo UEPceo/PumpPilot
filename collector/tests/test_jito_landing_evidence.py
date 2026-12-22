@@ -86,7 +86,8 @@ def make_assignment():
 
 def test_arm_observation_requires_assignment_dual_evidence_and_sealed_all_in_outcome():
     assignment = make_assignment()
-    evidence = {"landed": True, "confirmation_status": "finalized", "dual_rpc_reconciled": True,
+    evidence = {"landed": True, "bundle_id": "ab" * 32,
+                "confirmation_status": "finalized", "dual_rpc_reconciled": True,
                 "all_attempt_cost_evidence_complete": True, "evidence_sha256": "a" * 64,
                 "observed_jito_tip_lamports": 100_000, "landed_slot": 123, "reconciled_at_ms": 1_800_000_000_100,
                 "attempts": [{"attempt_status": "confirmed_success", "dual_rpc_reconciled": True,
@@ -113,8 +114,8 @@ def test_bundle_ack_or_status_alone_cannot_build_a_calibration_observation():
 
 
 
-def make_not_landed_evidence():
-    proof = {"signatures": ["sig-1"], "last_valid_block_heights": [100],
+def make_not_landed_evidence(bundle_id=None):
+    proof = {"bundle_id": bundle_id, "signatures": ["sig-1"], "last_valid_block_heights": [100],
              "recent_blockhashes": ["11111111111111111111111111111111"], "finalized_block_height_a": 101,
              "finalized_block_height_b": 102, "provider_a": "rpc-a.example",
              "provider_b": "rpc-b.example",
@@ -124,14 +125,14 @@ def make_not_landed_evidence():
     digest = hashlib.sha256(json.dumps(
         proof, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode()).hexdigest()
-    return {"landed": False, "status": "confirmed_not_landed",
+    return {"landed": False, "status": "confirmed_not_landed", "bundle_id": bundle_id,
             "dual_rpc_reconciled": True, "not_landed_proof": proof,
             "not_landed_proof_sha256": digest}
 
 
 def test_assignment_digest_and_trade_binding_are_mandatory():
     assignment = make_assignment()
-    evidence = make_not_landed_evidence()
+    evidence = make_not_landed_evidence("ab" * 32)
     sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
               "manifest_digest": "b" * 64, "net_lamports": 100}
     assignment["assignment_sha256"] = "0" * 64
@@ -169,13 +170,14 @@ def test_matched_pair_builder_accepts_distinct_routes_and_sealed_outcomes():
     control["assignment_sha256"] = hashlib.sha256(json.dumps(
         control, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode()).hexdigest()
-    evidence = make_not_landed_evidence()
+    evidence = make_not_landed_evidence("ab" * 32)
+    control_evidence = make_not_landed_evidence()
     sealed_t = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
                 "manifest_digest": "b" * 64, "net_lamports": 100}
     sealed_c = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-2",
                 "manifest_digest": "c" * 64, "net_lamports": 80}
     pair = build_calibration_pair_observation(
-        treatment, evidence, sealed_t, control, evidence, sealed_c,
+        treatment, evidence, sealed_t, control, control_evidence, sealed_c,
     )
     assert pair["pair_id"] == "pair-1"
     assert pair["treatment_opportunity_id"] == "opp-1"
