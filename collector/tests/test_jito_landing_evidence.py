@@ -1,4 +1,6 @@
 import base64
+import hashlib
+import json
 
 import pytest
 from solders.hash import Hash
@@ -67,10 +69,20 @@ def test_missing_or_mismatched_bundle_status_is_not_a_non_landed_proof():
         validate_finalized_bundle_status(payload, bundle_id="ab" * 32, expected_signatures=["sig"])
 
 
-def test_arm_observation_requires_assignment_dual_evidence_and_sealed_all_in_outcome():
-    assignment = {"schema_version": 1, "opportunity_id": "opp-1", "arm": "treatment",
+def make_assignment():
+    assignment = {"schema_version": 1, "assignment_id": "assign-1",
+                  "opportunity_id": "opp-1", "trade_id": "trade-1", "arm": "treatment",
                   "route": "jito_bundle", "region": "eu", "urgency": "normal",
-                  "regime": "volatile", "observed_at_ms": 1_800_000_000_000}
+                  "regime": "volatile", "assignment_method": "randomized_pre_execution",
+                  "observed_at_ms": 1_800_000_000_000}
+    assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
+        assignment, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    return assignment
+
+
+def test_arm_observation_requires_assignment_dual_evidence_and_sealed_all_in_outcome():
+    assignment = make_assignment()
     evidence = {"landed": True, "confirmation_status": "finalized", "dual_rpc_reconciled": True,
                 "all_attempt_cost_evidence_complete": True, "evidence_sha256": "a" * 64,
                 "observed_jito_tip_lamports": 100_000, "landed_slot": 123, "reconciled_at_ms": 1_800_000_000_100}
@@ -86,11 +98,41 @@ def test_arm_observation_requires_assignment_dual_evidence_and_sealed_all_in_out
 
 
 def test_bundle_ack_or_status_alone_cannot_build_a_calibration_observation():
-    assignment = {"schema_version": 1, "opportunity_id": "opp-1", "arm": "treatment",
-                  "route": "jito_bundle", "region": "eu", "urgency": "normal",
-                  "regime": "volatile", "observed_at_ms": 1_800_000_000_000}
+    assignment = make_assignment()
     sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
               "manifest_digest": "b" * 64, "net_lamports": 1}
     with pytest.raises(JitoLandingEvidenceError, match="dual_rpc_proof_missing"):
         build_calibration_arm_observation(assignment, landing_evidence={"status": "submitted"},
                                           sealed_outcome=sealed)
+
+
+
+def test_assignment_digest_and_trade_binding_are_mandatory():
+    assignment = make_assignment()
+    evidence = {"landed": False, "status": "confirmed_not_landed",
+                "dual_rpc_reconciled": True, "not_landed_proof": {"finalized": True}}
+    sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
+              "manifest_digest": "b" * 64, "net_lamports": 100}
+    assignment["assignment_sha256"] = "0" * 64
+    with pytest.raises(JitoLandingEvidenceError, match="assignment_digest_mismatch"):
+        build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
+    assignment = make_assignment()
+    sealed["trade_id"] = "other-trade"
+    with pytest.raises(JitoLandingEvidenceError, match="sealed_outcome_not_complete"):
+        build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
+
+
+def test_control_arm_assignment_is_supported():
+    assignment = make_assignment()
+    assignment["arm"] = "control"
+    assignment["route"] = "direct_rpc"
+    assignment.pop("assignment_sha256")
+    assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
+        assignment, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    evidence = {"landed": False, "status": "confirmed_not_landed",
+                "dual_rpc_reconciled": True, "not_landed_proof": {"finalized": True}}
+    sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
+              "manifest_digest": "c" * 64, "net_lamports": -10}
+    row = build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
+    assert row["arm"] == "control" and row["landed"] is False
