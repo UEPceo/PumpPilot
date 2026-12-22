@@ -72,7 +72,9 @@ def test_missing_or_mismatched_bundle_status_is_not_a_non_landed_proof():
 
 def make_assignment():
     assignment = {"schema_version": 1, "assignment_id": "assign-1",
-                  "opportunity_id": "opp-1", "arm": "treatment",
+                  "matched_pair_id": "pair-1", "opportunity_id": "opp-1",
+                  "mint": "So11111111111111111111111111111111111111112",
+                  "market_context_sha256": "d" * 64, "arm": "treatment",
                   "route": "jito_bundle", "region": "eu", "urgency": "normal",
                   "regime": "volatile", "assignment_method": "randomized_pre_execution",
                   "observed_at_ms": 1_800_000_000_000}
@@ -160,7 +162,8 @@ def test_control_arm_assignment_is_supported():
 def test_matched_pair_builder_accepts_distinct_routes_and_sealed_outcomes():
     treatment = make_assignment()
     control = make_assignment()
-    control.update({"assignment_id": "assign-2", "arm": "control", "route": "direct_rpc",
+    control.update({"assignment_id": "assign-2", "opportunity_id": "opp-2",
+                    "arm": "control", "route": "direct_rpc",
                     "observed_at_ms": 1_800_000_000_050})
     control.pop("assignment_sha256")
     control["assignment_sha256"] = hashlib.sha256(json.dumps(
@@ -174,6 +177,8 @@ def test_matched_pair_builder_accepts_distinct_routes_and_sealed_outcomes():
     pair = build_calibration_pair_observation(
         treatment, evidence, sealed_t, control, evidence, sealed_c,
     )
-    assert pair["opportunity_id"] == "opp-1"
+    assert pair["pair_id"] == "pair-1"
+    assert pair["treatment_opportunity_id"] == "opp-1"
+    assert pair["control_opportunity_id"] == "opp-2"
     assert pair["treatment"]["route"] == "jito_bundle"
     assert pair["control"]["route"] == "direct_rpc"
