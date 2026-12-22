@@ -25,6 +25,14 @@ pub enum Stage {
     Decode,
     /// Decoded event -> curve mirror updated.
     MirrorUpdate,
+    /// PAPER daemon: confirmed trade-event page fetched from the internal API.
+    MirrorFeedFetch,
+    /// PAPER daemon: confirmed trade-event JSON decoded into typed CurveEvents.
+    MirrorEventDecode,
+    /// PAPER daemon: durable trade-event journal persistence request/commit response.
+    MirrorJournalPersist,
+    /// PAPER daemon: complete fetch/decode/apply/persist page duration.
+    MirrorFeedPage,
     /// Mirror updated -> entry/exit decision produced.
     Decision,
     /// Decision -> size-specific quote produced.
@@ -45,9 +53,13 @@ pub enum Stage {
     Cycle,
 }
 
-pub const STAGES: [Stage; 11] = [
+pub const STAGES: [Stage; 15] = [
     Stage::Decode,
     Stage::MirrorUpdate,
+    Stage::MirrorFeedFetch,
+    Stage::MirrorEventDecode,
+    Stage::MirrorJournalPersist,
+    Stage::MirrorFeedPage,
     Stage::Decision,
     Stage::Quote,
     Stage::TxBuild,
@@ -64,6 +76,10 @@ impl Stage {
         match self {
             Stage::Decode => "decode",
             Stage::MirrorUpdate => "mirror_update",
+            Stage::MirrorFeedFetch => "mirror_feed_fetch",
+            Stage::MirrorEventDecode => "mirror_event_decode",
+            Stage::MirrorJournalPersist => "mirror_journal_persist",
+            Stage::MirrorFeedPage => "mirror_feed_page",
             Stage::Decision => "decision",
             Stage::Quote => "quote",
             Stage::TxBuild => "tx_build",
