@@ -379,24 +379,6 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                      gap_reason='provider_block_disagreement'""",
                 list(providers),
             )
-        # Add an unindexed provider pair in the anchor slot. It must block a
-        # normal cursor, but a safe-prefix cursor at MAX/MAX has consumed the
-        # entire anchor slot and must not replay or be blocked by it.
-        async with self.pool.acquire() as conn:
-            for provider in providers:
-                await conn.execute(
-                    """INSERT INTO collector_pump_trade_events
-                       (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,fee_recipient,is_buy,
-                        sol_amount,token_amount,virtual_sol_reserves,virtual_token_reserves,
-                        real_sol_reserves,real_token_reserves,fee_basis_points,fee,creator,
-                        creator_fee_basis_points,creator_fee,block0_fee,quote_mint,ix_name,
-                        event_timestamp,observed_at,received_at,decoder_version)
-                       VALUES($1,2,$2,1234,NULL,$3,$4,$4,TRUE,100,200,1000,2000,900,1900,
-                              95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')
-                       ON CONFLICT(signature,event_index,provider_id) DO NOTHING""",
-                    "3" * 64, provider, MINT, WALLET, now,
-                )
-
         timestamp = str(int(datetime.now(timezone.utc).timestamp()))
         nonce = uuid.uuid4().hex
         signature = internal_request_signature(
@@ -417,6 +399,24 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(blocked["events"], [])
         self.assertEqual(blocked["blocking_gap"]["reason"], "slot_coverage_incomplete")
         self.assertEqual(blocked["blocking_gap"]["event_index"], 0)
+
+        # Add an unindexed provider pair in the anchor slot after the normal
+        # cursor check. A MAX/MAX safe-prefix cursor has consumed the whole slot
+        # and must not be blocked by these excluded anchor-slot rows.
+        async with self.pool.acquire() as conn:
+            for provider in providers:
+                await conn.execute(
+                    """INSERT INTO collector_pump_trade_events
+                       (signature,event_index,provider_id,slot,transaction_index,mint,user_wallet,fee_recipient,is_buy,
+                        sol_amount,token_amount,virtual_sol_reserves,virtual_token_reserves,
+                        real_sol_reserves,real_token_reserves,fee_basis_points,fee,creator,
+                        creator_fee_basis_points,creator_fee,block0_fee,quote_mint,ix_name,
+                        event_timestamp,observed_at,received_at,decoder_version)
+                       VALUES($1,2,$2,1234,NULL,$3,$4,$4,TRUE,100,200,1000,2000,900,1900,
+                              95,1,$4,30,1,2,NULL,'buy',1765000000,$5,$5,'integration-test')
+                       ON CONFLICT(signature,event_index,provider_id) DO NOTHING""",
+                    "3" * 64, provider, MINT, WALLET, now,
+                )
 
         safe_prefix_path = (
             path + "?limit=100&after_slot=1234"
@@ -695,7 +695,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     provider_id, signature, end_slot, PROGRAM,
                     json.dumps(raw_transaction),
                 )
-        anchor_signature = "4" * 64
+        anchor_signature = uuid.uuid4().hex * 2
         anchor_trade_event = {
             "event_index": 0, "mint": MINT, "user": WALLET,
             "fee_recipient": WALLET, "is_buy": True,
