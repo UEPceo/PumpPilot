@@ -146,15 +146,16 @@ def calibrate_paired_observations(rows):
 
     results = []
     for bucket, raw_observations in sorted(groups.items()):
-        ordered = sorted(raw_observations, key=lambda item: (item[0], item[1]))
-        observations = []
-        previous_at = None
+        ordered = sorted(raw_observations, key=lambda item: item[0])
+        timestamp_counts = defaultdict(int)
         for item in ordered:
-            if item[0] == previous_at:
+            timestamp_counts[item[0]] += 1
+        observations = []
+        for item in ordered:
+            if timestamp_counts[item[0]] > 1:
                 excluded["temporal_timestamp_collision"] += 1
                 continue
             observations.append(item)
-            previous_at = item[0]
 
         n = len(observations)
         landed = sum(item[2] for item in observations)
