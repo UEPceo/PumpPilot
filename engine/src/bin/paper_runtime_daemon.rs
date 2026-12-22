@@ -4993,6 +4993,20 @@ fn trade_event_cursor(event: &CurveEvent) -> (u64, u64, u32) {
     (event.slot, event.transaction_index.unwrap_or(0), event.event_index)
 }
 
+/// Resume the live observation feed after the verified safe prefix, not merely
+/// after the last journal event. A freshly bootstrapped empty epoch has no ingest
+/// cursor; using None would replay the entire chain from slot zero.
+fn trade_event_resume_cursor(
+    ingest_cursor: Option<(u64, u64, u32)>,
+    safe_prefix: (u64, u64, u32),
+) -> Option<(u64, u64, u32)> {
+    match ingest_cursor {
+        Some(cursor) => Some(cursor.max(safe_prefix)),
+        None if safe_prefix != (0, 0, 0) => Some(safe_prefix),
+        None => None,
+    }
+}
+
 fn restore_trade_event_mirror_state(
     client: &PaperLedgerClient, runtime_id: &str, mirror: &mut CurveMirror,
 ) -> Result<Option<(u64, u64, u32)>, String> {
@@ -5133,7 +5147,7 @@ fn restore_trade_event_mirror_state(
     if (expected_count == 0) != cursor.is_none() {
         return Err("trade_event_mirror_snapshot_cursor_state_mismatch".into());
     }
-    Ok(cursor)
+    Ok(trade_event_resume_cursor(cursor, expected_safe_prefix))
 }
 
 fn build_curve_mirror_observation_if_valid(
@@ -5929,6 +5943,25 @@ mod candidate_queue_json_tests {
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn trade_event_feed_resumes_after_safe_prefix_for_empty_or_behind_cursor() {
+        let safe = (910_000_000, i64::MAX as u64, i32::MAX as u32);
+        assert_eq!(super::trade_event_resume_cursor(None, safe), Some(safe));
+        assert_eq!(
+            super::trade_event_resume_cursor(Some((0, 0, 0)), safe),
+            Some(safe),
+        );
+        assert_eq!(
+            super::trade_event_resume_cursor(Some((safe.0 - 1, 7, 3)), safe),
+            Some(safe),
+        );
+        assert_eq!(
+            super::trade_event_resume_cursor(Some(safe), safe),
+            Some(safe),
+        );
+        assert_eq!(super::trade_event_resume_cursor(None, (0, 0, 0)), None);
+    }
 
     #[test]
     fn mirror_observations_are_suppressed_until_gap_free_sync() {
