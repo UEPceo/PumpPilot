@@ -1,0 +1,121 @@
+# Jito finalized landing evidence contract
+
+## Scope and safety boundary
+
+This is a research-only evidence path. It does not sign, submit, retry, rebroadcast,
+change the Jito sender, alter the LIVE strategy route, create PAPER fills, update
+learners, or change `execution_ready` / LIVE gates. The Jito sender remains
+disabled by default and is not connected to the LIVE executor by this work.
+
+A successful `sendBundle` response proves only Block Engine acceptance. It is
+not proof of landing. A missing `getBundleStatuses` result is not proof of
+non-inclusion.
+
+## Finalized landing evidence
+
+`collector/jito_landing_evidence.py` provides the read-only evidence path:
+
+1. Decode each signed bundle transaction locally and derive its first signature.
+   Reject unsigned transactions, duplicate signatures, malformed payloads and
+   bundle sizes outside the Jito limit.
+2. Query `getBundleStatuses` on the configured Jito Block Engine endpoint.
+   Require exact bundle ID, exact ordered signature list, a positive landed slot,
+   `confirmation_status=finalized` and `err=null`.
+3. Fetch every transaction at `commitment=finalized` from two independent
+   Mainnet RPC hosts. Require provider agreement on slot and metadata, exact
+   signature/payer binding, and every transaction's slot equal to the Jito bundle slot.
+4. Reuse the existing finalized-attempt reconciler for `meta.fee`,
+   Compute Budget priority attribution, observed SystemProgram Jito transfers,
+   ATA/rent deposits and refunds. Any incomplete cost evidence rejects the bundle.
+5. Produce a digest-bound diagnostic record with chain slot, per-signature attempt
+   evidence and a separate host `reconciled_at_ms` timestamp.
+
+The control-route counterpart reconciles one direct transaction with the same
+two-RPC finalized attempt reconciler. Both arms therefore use the same fee/rent
+accounting contract.
+
+## Proving a non-landed outcome
+
+A not-found Jito bundle status is insufficient. `prove_bundle_not_landed`
+(and the single-transaction control wrapper) require:
+
+- the signed transaction's exact recent blockhash to match its persisted
+  `last_valid_block_height` binding;
+- both Mainnet RPCs to report finalized block heights strictly beyond the
+  maximum expiry in the matched transaction set;
+- history-enabled `getSignatureStatuses` lookups from both providers
+  to return a correctly sized array containing only nulls.
+
+Any observed signature, provider disagreement, missing history response,
+unexpired blockhash or RPC failure remains UNKNOWN. No timeout or missing
+Jito status is converted into `landed=false`.
+
+## Matched experiment design
+
+A treatment and control are two distinct opportunities, not two executions of
+the same opportunity. The pre-execution assignment rows must share:
+
+- `matched_pair_id` and exact mint;
+- the same `market_context_sha256` over the normalized matching context;
+- region, urgency and market regime;
+- assignment timestamps within 1,000 ms.
+
+They must have different opportunity IDs, different trade IDs and different
+routes. Each assignment is immutable and records `randomized_pre_execution`.
+The assignment digest is a tamper-evident checksum, not a provider signature
+or proof that randomization actually occurred.
+
+`build_calibration_pair_observation` joins both arms only after each
+trade has a closed, immutable `live_closed_trade_outcomes` record and
+complete attempt-cost manifest. `persist_calibration_arm_observation`
+requires the assignment to have been persisted before execution and checks
+the sealed trade row again inside a transaction. The database trigger independently
+requires the stored net PnL and manifest digest to match the immutable closed outcome.
+Insert retries are idempotent only for identical evidence; assignment and
+observation rows reject UPDATE/DELETE.
+
+## PnL and clock semantics
+
+The calibration input basis is `all_in_sealed_net_lamports`. The closed
+trade manifest already accounts for network fees, priority fees (inside
+`meta.fee`), observed Jito tips, rent cashflows and every landed
+failed attempt. The calibrator therefore compares treatment net PnL minus
+control net PnL and does **not** subtract the Jito tip again. Tip amounts remain
+reported as diagnostics.
+
+These clocks are separate and must never be substituted for one another:
+
+- `observed_at_ms`: pre-execution assignment/opportunity observation
+  timestamp, used for matched-pair ordering and skew checks.
+- `landed_slot`: chain-derived inclusion/order evidence.
+- `blockTime`: chain-reported Unix time, when present; not a host clock.
+- `reconciled_at_ms`: local UTC epoch-millisecond time when
+  dual-provider reconciliation completed.
+
+Monotonic clocks are appropriate for local durations only; they must not be
+written into epoch timestamp fields.
+
+## Statistical gate
+
+Strata are keyed by treatment route, control route, region, urgency and regime.
+Landing uplift is treatment-minus-control binary outcome; incremental economic
+edge uses sealed all-in net PnL. Both confidence gates use event-time-ordered
+HAC estimates, with zero-variance sequences ineligible. One-sided Bonferroni
+correction applies across all reported strata. The minimum paired sample,
+treatment landing Wilson lower bound and positive lower confidence bounds
+remain mandatory.
+
+HAC still assumes a sufficiently stable series; non-stationary regime changes,
+serial dependence and selection bias require separate diagnostics. A confidence
+bound is not a causal guarantee.
+
+## Remaining integration blocker
+
+The code now has the read-only finalized evidence producer, arm/pair adapter,
+append-only schema and persistence validator. It deliberately does not create
+the randomized pre-execution assignment rows or route live opportunities into
+the experiment. There is no assignment scheduler or sender/executor wiring yet.
+Until an independently reviewed assignment producer exists and a real closed
+treatment/control sample has been persisted, the calibration report must remain
+`insufficient_data` / research-only. No Jito route or tip policy
+may be promoted from these diagnostics.
