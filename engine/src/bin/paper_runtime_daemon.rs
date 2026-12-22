@@ -5183,17 +5183,26 @@ fn curve_mirror_round_trip_json(
     let Ok(mint_bytes) = decode_base58_pubkey(mint) else { return "null".into(); };
     let Some(state) = mirror.get(&mint_bytes) else { return "null".into(); };
     let Some(current_feed_slot) = cursor.map(|value| value.0) else { return "null".into(); };
-    let Some(age_slots) = current_feed_slot.checked_sub(state.slot) else {
-        return "{\"status\":\"slot_order_invalid\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    let age_slots = match current_feed_slot.checked_sub(state.slot) {
+        Some(age) => age,
+        None => return "{\\"status\\":\\"slot_order_invalid\\",\\"execution_ready\\":false,\\"indicative_only\\":true}".into(),
     };
-    if age_slots > 32 {
-        return format!(
-            "{{\"status\":\"stale\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"execution_ready\":false,\"indicative_only\":true}}",
-            state.slot, current_feed_slot, age_slots
-        );
-    }
-    let Ok(quote) = mirror.indicative_round_trip(&mint_bytes, input_lamports) else {
-        return "{\"status\":\"unavailable\",\"execution_ready\":false,\"indicative_only\":true}".into();
+    let quote = match mirror.indicative_round_trip_at_slot(
+        &mint_bytes, input_lamports, current_feed_slot, 32,
+    ) {
+        Ok(quote) => quote,
+        Err(pumppilot_engine::curve_mirror::MirrorError::StaleState) => {
+            return format!(
+                "{{\\"status\\":\\"stale\\",\\"slot\\":{},\\"current_feed_slot\\":{},\\"age_slots\\":{},\\"execution_ready\\":false,\\"indicative_only\\":true}}",
+                state.slot, current_feed_slot, age_slots
+            );
+        }
+        Err(pumppilot_engine::curve_mirror::MirrorError::StateFromFuture) => {
+            return "{\\"status\\":\\"slot_order_invalid\\",\\"execution_ready\\":false,\\"indicative_only\\":true}".into();
+        }
+        Err(_) => {
+            return "{\\"status\\":\\"unavailable\\",\\"execution_ready\\":false,\\"indicative_only\\":true}".into();
+        }
     };
     format!(
         "{{\"status\":\"indicative\",\"source\":\"confirmed_dual_provider_curve_mirror\",\"mint\":\"{}\",\"signature\":\"{}\",\"slot\":{},\"current_feed_slot\":{},\"age_slots\":{},\"input_lamports\":{},\"tokens_out_raw\":{},\"gross_sell_lamports\":{},\"net_sell_lamports\":{},\"buy_fee_lamports\":{},\"sell_fee_lamports\":{},\"observed_fee_cost_bps\":{},\"fee_basis_points\":{},\"creator_fee_basis_points\":{},\"block0_fee_complete\":false,\"token_transfer_fee_complete\":false,\"network_costs_complete\":false,\"cash_requirements_complete\":false,\"simulation_complete\":false,\"execution_ready\":false,\"indicative_only\":true}}",
