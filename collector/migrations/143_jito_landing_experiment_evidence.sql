@@ -13,6 +13,9 @@ CREATE TABLE IF NOT EXISTS jito_landing_experiment_assignments (
     regime TEXT NOT NULL,
     assignment_method TEXT NOT NULL
         CHECK (assignment_method = 'randomized_pre_execution'),
+    randomization_algorithm TEXT NOT NULL
+        CHECK (randomization_algorithm = 'python_secrets_randbelow_v1'),
+    randomization_draw SMALLINT NOT NULL CHECK (randomization_draw IN (0,1)),
     observed_at_ms BIGINT NOT NULL CHECK (observed_at_ms > 0),
     assignment_sha256 TEXT NOT NULL CHECK (assignment_sha256 ~ '^[0-9a-f]{64}$'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
