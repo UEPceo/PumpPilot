@@ -11,7 +11,6 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import datetime, timezone
 from typing import Any, Sequence
 from urllib.parse import urlparse
 
@@ -20,7 +19,6 @@ import aiohttp
 from .jito_bundle_sender import MAX_RESPONSE_BYTES, parse_bundle_endpoints
 from .live_rpc import (
     MAINNET_GENESIS_HASH,
-    LiveExecutionError,
     RpcEndpoint,
     _rpc,
     _validate_rpc_pair,
@@ -284,11 +282,21 @@ def build_calibration_arm_observation(
     """Join immutable experiment assignment, landing proof and sealed net outcome."""
     if not isinstance(assignment, dict) or assignment.get("schema_version") != 1:
         raise JitoLandingEvidenceError("jito_experiment_assignment_missing")
-    required = ("opportunity_id", "arm", "route", "region", "urgency", "regime", "observed_at_ms")
+    required = ("assignment_id", "opportunity_id", "trade_id", "arm", "route",
+                "region", "urgency", "regime", "assignment_method")
     if any(not isinstance(assignment.get(key), str) or not assignment[key].strip()
-           for key in required[:-1]):
+           for key in required):
         raise JitoLandingEvidenceError("jito_experiment_assignment_invalid")
+    if assignment.get("assignment_method") != "randomized_pre_execution":
+        raise JitoLandingEvidenceError("jito_experiment_randomization_not_proven")
     _positive_int(assignment.get("observed_at_ms"), "jito_experiment_observed_at_invalid")
+    assignment_digest = assignment.get("assignment_sha256")
+    assignment_payload = {key: value for key, value in assignment.items() if key != "assignment_sha256"}
+    expected_digest = hashlib.sha256(json.dumps(
+        assignment_payload, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    if assignment_digest != expected_digest:
+        raise JitoLandingEvidenceError("jito_experiment_assignment_digest_mismatch")
     if assignment.get("arm") not in {"treatment", "control"}:
         raise JitoLandingEvidenceError("jito_experiment_arm_invalid")
     if not isinstance(landing_evidence, dict) or landing_evidence.get("dual_rpc_reconciled") is not True:
@@ -296,6 +304,8 @@ def build_calibration_arm_observation(
     if landing_evidence.get("landed") is True:
         if (landing_evidence.get("confirmation_status") != "finalized"
                 or landing_evidence.get("all_attempt_cost_evidence_complete") is not True
+                or not isinstance(landing_evidence.get("attempts"), list)
+                or not landing_evidence.get("attempts")
                 or not isinstance(landing_evidence.get("evidence_sha256"), str)):
             raise JitoLandingEvidenceError("jito_landing_finalized_evidence_incomplete")
     elif landing_evidence.get("status") != "confirmed_not_landed" or not isinstance(landing_evidence.get("not_landed_proof"), dict):
@@ -306,6 +316,7 @@ def build_calibration_arm_observation(
     manifest_digest = sealed_outcome.get("manifest_digest")
     net = sealed_outcome.get("net_lamports")
     if (not isinstance(trade_id, str) or not trade_id.strip()
+            or trade_id != assignment["trade_id"]
             or not isinstance(manifest_digest, str) or len(manifest_digest) != 64
             or any(c not in "0123456789abcdef" for c in manifest_digest)
             or isinstance(net, bool) or not isinstance(net, int)
@@ -316,6 +327,8 @@ def build_calibration_arm_observation(
     if isinstance(tip, bool) or not isinstance(tip, int) or tip < 0:
         raise JitoLandingEvidenceError("jito_observed_tip_invalid")
     return {
+        "assignment_id": assignment["assignment_id"],
+        "assignment_sha256": assignment_digest,
         "opportunity_id": assignment["opportunity_id"],
         "arm": assignment["arm"],
         "route": assignment["route"],
