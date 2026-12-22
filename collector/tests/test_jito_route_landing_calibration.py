@@ -8,11 +8,15 @@ def pair(index, *, treatment_landed=True, control_landed=True,
     if treatment_pnl is None:
         treatment_pnl = 2_000_000 + (index % 7) * 50_000
     dims = {"region": "eu", "urgency": "normal", "regime": "volatile"}
-    treatment_dims = {**dims, "route": route}
-    control_dims = {**dims, "route": control_route}
+    treatment_dims = {**dims, "route": route, "mint": "So11111111111111111111111111111111111111112",
+                      "market_context_sha256": "d" * 64}
+    control_dims = {**dims, "route": control_route, "mint": "So11111111111111111111111111111111111111112",
+                    "market_context_sha256": "d" * 64}
     event_at = 1_800_000_000_000 + index * 2_000
     return {
         "pair_id": f"pair-{route}-{index}",
+        "treatment_opportunity_id": f"treatment-opp-{route}-{index}",
+        "control_opportunity_id": f"control-opp-{route}-{index}",
         "treatment": {**treatment_dims, "observed_at_ms": event_at + 100, "landed": treatment_landed,
                       "tip_lamports": tip, "realized_net_pnl_lamports": treatment_pnl,
                       "pnl_basis": "all_in_sealed_net_lamports"},
