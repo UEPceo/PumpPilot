@@ -124,12 +124,12 @@ def calibrate_paired_observations(rows):
     groups, seen, excluded = defaultdict(list), set(), defaultdict(int)
     for raw in rows:
         try:
-            opportunity, bucket, event_at, t_landed, c_landed, net_delta, tip = _validate_pair(raw)
+            opportunity, bucket, event_at, t_landed, c_landed, net_delta, tip, control_tip = _validate_pair(raw)
             if opportunity in seen:
                 excluded["duplicate_opportunity"] += 1
                 continue
             seen.add(opportunity)
-            groups[bucket].append((event_at, opportunity, t_landed, c_landed, net_delta, tip))
+            groups[bucket].append((event_at, opportunity, t_landed, c_landed, net_delta, tip, control_tip))
         except (ValueError, TypeError, KeyError) as exc:
             excluded[str(exc)] += 1
 
