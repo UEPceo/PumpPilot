@@ -5977,18 +5977,18 @@ mod candidate_queue_json_tests {
         let fresh = super::curve_mirror_round_trip_json(
             true, mint, &mirror, Some((10, 2, 1)), 1_000,
         );
-        assert!(fresh.contains("\\"status\\":\\"indicative\\""));
-        assert!(fresh.contains("\\"execution_ready\\":false"));
+        assert!(fresh.contains(r#""status":"indicative""#));
+        assert!(fresh.contains(r#""execution_ready":false"#));
 
         let stale = super::curve_mirror_round_trip_json(
             true, mint, &mirror, Some((43, 0, 0)), 1_000,
         );
-        assert!(stale.contains("\\"status\\":\\"stale\\""));
+        assert!(stale.contains(r#""status":"stale""#));
 
         let future = super::curve_mirror_round_trip_json(
             true, mint, &mirror, Some((9, 0, 0)), 1_000,
         );
-        assert!(future.contains("\\"status\\":\\"slot_order_invalid\\""));
+        assert!(future.contains(r#""status":"slot_order_invalid""#));
     }
 
     #[test]
