@@ -416,6 +416,10 @@ class HotSetRouterTests(unittest.TestCase):
             sql.index("organic_buyers_30s >= 8"))
         self.assertIn(
             "WHERE rn <= $1::int AND reachability_tier < 4\n", sql)
+        # Re-probe stamp refreshes on promotion so rotation moves
+        # to the next proven-dead mint (2026-12-22).
+        self.assertIn("SELECT mint,proven_dead FROM ranked", sql)
+        self.assertIn("AND h.proven_dead", sql)
         # Demotion keeps the stamp only for proven-dead rows, so
         # the re-probe rotation persists across cycles; re-entry
         # is automatic

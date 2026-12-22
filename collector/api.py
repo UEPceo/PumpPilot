@@ -5441,7 +5441,7 @@ async def _internal_strategy_input_evidence_uncached(
     ordered_candles = list(reversed(candles))[-300:]
     # Trim to the newest contiguous suffix: one historical gap must not
     # invalidate an otherwise complete recent window.
-    suffix_start = len(ordered_candles)
+    suffix_start = max(len(ordered_candles) - 1, 0)
     for i in range(len(ordered_candles) - 1, 0, -1):
         if int((ordered_candles[i]["candle_opened_at"] - ordered_candles[i-1]["candle_opened_at"]).total_seconds()) != 60:
             break

@@ -360,7 +360,8 @@ def curve_authorization_failure(status: int) -> str | None:
 
 async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str, bearer: str, mint: str,
                      *, priority: str = "background",
-                     min_context_slot: int | None = None) -> CurveState:
+                     min_context_slot: int | None = None,
+                     aged: bool = False) -> CurveState:
     address = derive_bonding_curve(mint)
     config = {"encoding": "base64", "commitment": "confirmed"}
     if min_context_slot is not None:
@@ -370,7 +371,7 @@ async def _rpc_curve(session: aiohttp.ClientSession, provider_id: str, url: str,
         "params": [address, config],
     }
     headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
-    await wait_for_provider_slot(provider_id, priority=priority, caller="curve_quotes")
+    await wait_for_provider_slot(provider_id, priority=priority, caller="curve_quotes", aged=aged)
     async with session.post(url, json=request, headers=headers) as response:
         forbidden = curve_authorization_failure(response.status)
         if forbidden is not None:
@@ -455,10 +456,12 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str,
             break
         if a.slot < b.slot:
             a = await _rpc_curve(session, *configs[0], mint,
-                                 priority=priority, min_context_slot=b.slot)
+                                 priority=priority, min_context_slot=b.slot,
+                                 aged=True)
         else:
             b = await _rpc_curve(session, *configs[1], mint,
-                                 priority=priority, min_context_slot=a.slot)
+                                 priority=priority, min_context_slot=a.slot,
+                                 aged=True)
     if abs(a.slot - b.slot) > PUMP_PROVIDER_MAX_SLOT_GAP \
             or not _same_curve_state(a, b):
         raise RuntimeError("pump_curve_provider_quorum_conflict")

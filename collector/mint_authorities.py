@@ -73,7 +73,8 @@ MAX_SLOT_SPREAD = 32
 
 async def fetch_mint_account(session, provider, mint: str, *,
                              priority: str = "background",
-                             min_context_slot: int | None = None) -> dict:
+                             min_context_slot: int | None = None,
+                             aged: bool = False) -> dict:
     config = {"encoding": "base64", "commitment": "confirmed"}
     if min_context_slot is not None:
         if (isinstance(min_context_slot, bool)
@@ -84,7 +85,7 @@ async def fetch_mint_account(session, provider, mint: str, *,
     request = {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
                "params": [mint, config]}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
-    await wait_for_provider_slot(provider.provider_id, priority=priority, caller="mint_authorities")
+    await wait_for_provider_slot(provider.provider_id, priority=priority, caller="mint_authorities", aged=aged)
     async with session.post(provider.http_url, json=request, headers=headers) as response:
         if response.status == 429:
             record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
@@ -200,7 +201,7 @@ async def observe_mint_with_quorum(pool, session, providers, mint: str, *,
         try:
             retry = await fetch_mint_account(
                 session, providers[lagging], mint, priority=priority,
-                min_context_slot=leading_slot)
+                min_context_slot=leading_slot, aged=True)
         except Exception as exc:
             failures.append({
                 "provider_id": providers[lagging].provider_id,
