@@ -5940,6 +5940,57 @@ mod candidate_queue_json_tests {
     use std::time::Duration;
 
     #[test]
+    fn mirror_round_trip_uses_central_slot_freshness_guard() {
+        let mint = "4vJ9JU1bJJE96FWSJKvHsmmFADCg4gpZQff4P3bkLKi";
+        let event = pumppilot_engine::pump_trade_event::PumpTradeEvent {
+            mint: [1; 32],
+            sol_amount: 100,
+            token_amount: 200,
+            is_buy: true,
+            user: [2; 32],
+            timestamp: 1,
+            virtual_sol_reserves: 1_000_000,
+            virtual_token_reserves: 2_000_000,
+            real_sol_reserves: 300_000,
+            real_token_reserves: 1_500_000,
+            fee_recipient: [3; 32],
+            fee_basis_points: 95,
+            fee: 1,
+            creator: [4; 32],
+            creator_fee_basis_points: 30,
+            creator_fee: 1,
+            opaque_tail: vec![],
+        };
+        let mut mirror = pumppilot_engine::curve_mirror::CurveMirror::new();
+        mirror.apply(pumppilot_engine::curve_mirror::CurveEvent {
+            signature: "mirror-freshness-test".into(),
+            slot: 10,
+            transaction_index: Some(2),
+            event_index: 1,
+            provider_agreement_count: 2,
+            confirmed: true,
+            quote_mint: None,
+            event,
+        }).unwrap();
+
+        let fresh = super::curve_mirror_round_trip_json(
+            true, mint, &mirror, Some((10, 2, 1)), 1_000,
+        );
+        assert!(fresh.contains("\\"status\\":\\"indicative\\""));
+        assert!(fresh.contains("\\"execution_ready\\":false"));
+
+        let stale = super::curve_mirror_round_trip_json(
+            true, mint, &mirror, Some((43, 0, 0)), 1_000,
+        );
+        assert!(stale.contains("\\"status\\":\\"stale\\""));
+
+        let future = super::curve_mirror_round_trip_json(
+            true, mint, &mirror, Some((9, 0, 0)), 1_000,
+        );
+        assert!(future.contains("\\"status\\":\\"slot_order_invalid\\""));
+    }
+
+    #[test]
     fn mirror_observations_are_suppressed_until_gap_free_sync() {
         let mirror = pumppilot_engine::curve_mirror::CurveMirror::new();
         assert!(super::build_curve_mirror_observation_if_valid(
