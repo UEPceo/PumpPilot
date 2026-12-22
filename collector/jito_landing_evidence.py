@@ -502,7 +502,7 @@ async def reconcile_finalized_direct_transaction(
 ) -> dict[str, Any]:
     """Read-only dual-RPC finalized evidence for a non-bundle control route."""
     _validate_rpc_pair(rpc_a.url, rpc_b.url)
-    genesis_a, genesis_b = await __import__("asyncio").gather(
+    genesis_a, genesis_b = await asyncio.gather(
         _rpc(session, rpc_a, "getGenesisHash", []),
         _rpc(session, rpc_b, "getGenesisHash", []),
     )
