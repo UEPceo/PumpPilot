@@ -15,6 +15,7 @@ from solders.transaction import VersionedTransaction
 from collector.jito_landing_evidence import (
     JitoLandingEvidenceError, _bundle_signatures,
     build_calibration_arm_observation, build_calibration_pair_observation,
+    build_persisted_calibration_pairs,
     persist_preexecution_assignment_pair,
     validate_absent_bundle_status, validate_finalized_bundle_status,
 )
@@ -267,3 +268,23 @@ def test_finalized_failed_direct_transaction_counts_as_landed_with_cost_evidence
     row = build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
     assert row["landed"] is True
     assert row["realized_net_pnl_lamports"] == -50_000
+
+
+
+def test_persisted_loader_only_emits_complete_two_arm_pairs():
+    common = {"matched_pair_id": "pair-db-1", "region": "eu", "urgency": "normal",
+              "regime": "volatile", "mint": "So11111111111111111111111111111111111111112",
+              "market_context_sha256": "d" * 64, "observation_present": True,
+              "landing_status": "finalized_landed", "landed": True,
+              "pnl_basis": "all_in_sealed_net_lamports"}
+    treatment = {**common, "opportunity_id": "opp-t", "arm": "treatment",
+                 "route": "jito_bundle", "observed_at_ms": 1_800_000_000_000,
+                 "observed_jito_tip_lamports": 100_000, "realized_net_pnl_lamports": 900_000}
+    control = {**common, "opportunity_id": "opp-c", "arm": "control",
+               "route": "direct_rpc", "observed_at_ms": 1_800_000_000_050,
+               "observed_jito_tip_lamports": 0, "realized_net_pnl_lamports": 950_000}
+    pairs, incomplete = build_persisted_calibration_pairs([treatment, control])
+    assert incomplete == 0 and len(pairs) == 1
+    assert pairs[0]["treatment"]["pnl_basis"] == "all_in_sealed_net_lamports"
+    pairs, incomplete = build_persisted_calibration_pairs([treatment, {**control, "observation_present": False}])
+    assert incomplete == 1 and pairs == []
