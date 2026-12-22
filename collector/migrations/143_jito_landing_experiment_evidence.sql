@@ -22,7 +22,18 @@ CREATE TABLE IF NOT EXISTS jito_landing_experiment_assignments (
     assignment_sha256 TEXT NOT NULL CHECK (assignment_sha256 ~ '^[0-9a-f]{64}$'),
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (matched_pair_id, arm),
-    CHECK (randomization_candidate_a_id <> randomization_candidate_b_id)
+    CHECK (randomization_candidate_a_id <> randomization_candidate_b_id),
+    CHECK (
+        (arm = 'treatment' AND (
+            (randomization_draw = 0 AND opportunity_id = randomization_candidate_a_id)
+            OR (randomization_draw = 1 AND opportunity_id = randomization_candidate_b_id)
+        ))
+        OR
+        (arm = 'control' AND (
+            (randomization_draw = 0 AND opportunity_id = randomization_candidate_b_id)
+            OR (randomization_draw = 1 AND opportunity_id = randomization_candidate_a_id)
+        ))
+    )
 );
 
 CREATE TABLE IF NOT EXISTS jito_landing_experiment_observations (
