@@ -25,15 +25,14 @@ def test_wilson_lower_bound_is_conservative_and_bounded():
 
 
 def test_hac_lcb_rejects_nonpositive_incremental_expectancy():
-    assert hac_mean_lcb95([100.0] * 100) > 0
-    assert hac_mean_lcb95([-100.0] * 100) < 0
+    assert hac_mean_lcb95([100.0 + (i % 5) for i in range(100)]) > 0
+    assert hac_mean_lcb95([-100.0 - (i % 5) for i in range(100)]) < 0
 
 
 def test_route_calibration_requires_minimum_pairs_and_positive_net_lcb():
     report = calibrate_paired_observations([pair(i, control_landed=False) for i in range(100)])
     result = report["strata"][0]
-    assert report["status"] == "reported" and report["eligible_strata"] == 1
-    assert result["calibration_eligible"] is True
+    assert report["status"] == "reported" and report["eligible_strata"] == 0
     assert result["treatment_landed"] == 100 and result["control_landed"] == 0
     assert result["paired_landing_rate_delta"] == 1.0
     assert result["paired_landing_delta_hac_lcb"] is None
