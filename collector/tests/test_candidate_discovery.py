@@ -433,6 +433,16 @@ class HotSetRouterTests(unittest.TestCase):
             "-- Proven dead (2026-12-19)", 1)[1]
         self.assertNotIn("top1", predicate)
 
+    def test_discovery_fetch_has_explicit_timeout_budget(self):
+        import inspect
+
+        from collector.candidate_discovery import discover_candidates
+        source = inspect.getsource(discover_candidates)
+        # Above the worker pool's 10 s command timeout: a cold-cache
+        # aggregate must be able to finish or the queue expires
+        # wholesale and the hot set stays empty (2026-12-22).
+        self.assertIn("timeout=60", source)
+
     def test_discovery_flow_window_is_bounded_above(self):
         import inspect
 
