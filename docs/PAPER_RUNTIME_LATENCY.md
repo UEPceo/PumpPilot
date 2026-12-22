@@ -94,8 +94,17 @@ an operator-chosen activation boundary for historical unindexed rows.
 
 ## CurveMirror feed-page latency (observability only)
 
-When the confirmed TradeEvent feed is enabled, each non-empty page now
-records separate monotonic durations for:
+When the confirmed TradeEvent feed is enabled, every fetch attempt now
+emits a page record, including empty responses and failures. Records include
+a bounded `page_outcome` (`committed`, `empty`, `blocking_gap`, or
+`failed`) and a bounded `failure_stage` (`feed_fetch`,
+`feed_validation`, `feed_envelope`, `event_decode`, `cursor_order`,
+`cursor_missing`, `mirror_apply`, `journal_persist`, or `none`).
+No raw error message, signature, or mint identifier is copied into the
+structured record. The original error is still returned to the existing
+caller unchanged.
+
+Each page record captures separate monotonic durations for:
 
 - `mirror_feed_fetch`: internal API request/response for one page.
 - `mirror_event_decode`: JSON row extraction, typed event decoding and
@@ -109,9 +118,12 @@ records separate monotonic durations for:
 
 The cumulative cycle histogram line includes p50/p95/p99/max for these
 stages. A separate `curve_mirror_page_latency` JSON line reports each
-page's event count, resulting curve count, cursor slot, stage durations,
-gap state, persistence outcome and whether the in-memory undo log was
-rolled back. It intentionally omits signatures and mint identifiers.
+attempt's event count, resulting curve count, cursor slot, stage durations,
+gap state, persistence status, page outcome, failure stage and whether the
+in-memory undo log was rolled back. It intentionally omits signatures,
+mint identifiers and raw error text. Empty pages are counted rather than
+silently omitted. Failed fetch, validation, envelope, decode, cursor-order,
+mirror-apply and journal-persist paths emit a bounded failure record.
 Failed journal persistence is measured and logged only after rollback;
 the cursor is not advanced.
 
