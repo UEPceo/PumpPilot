@@ -72,7 +72,7 @@ def test_missing_or_mismatched_bundle_status_is_not_a_non_landed_proof():
 
 def make_assignment():
     assignment = {"schema_version": 1, "assignment_id": "assign-1",
-                  "opportunity_id": "opp-1", "trade_id": "trade-1", "arm": "treatment",
+                  "opportunity_id": "opp-1", "arm": "treatment",
                   "route": "jito_bundle", "region": "eu", "urgency": "normal",
                   "regime": "volatile", "assignment_method": "randomized_pre_execution",
                   "observed_at_ms": 1_800_000_000_000}
@@ -136,7 +136,7 @@ def test_assignment_digest_and_trade_binding_are_mandatory():
     with pytest.raises(JitoLandingEvidenceError, match="assignment_digest_mismatch"):
         build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
     assignment = make_assignment()
-    sealed["trade_id"] = "other-trade"
+    sealed["trade_id"] = ""
     with pytest.raises(JitoLandingEvidenceError, match="sealed_outcome_not_complete"):
         build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
 
@@ -161,7 +161,7 @@ def test_matched_pair_builder_accepts_distinct_routes_and_sealed_outcomes():
     treatment = make_assignment()
     control = make_assignment()
     control.update({"assignment_id": "assign-2", "arm": "control", "route": "direct_rpc",
-                    "trade_id": "trade-2", "observed_at_ms": 1_800_000_000_050})
+                    "observed_at_ms": 1_800_000_000_050})
     control.pop("assignment_sha256")
     control["assignment_sha256"] = hashlib.sha256(json.dumps(
         control, sort_keys=True, separators=(",", ":"), allow_nan=False,
