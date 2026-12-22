@@ -114,6 +114,10 @@ def _validate_pair(pair):
         left, right = str(treatment.get(field) or "").strip(), str(control.get(field) or "").strip()
         if not left or left != right:
             raise ValueError(f"paired_{field}_mismatch")
+    context_digest = str(treatment.get("market_context_sha256") or "")
+    if (len(context_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in context_digest)):
+        raise ValueError("market_context_digest_invalid")
     dimensions = ("region", "urgency", "regime")
     for field in dimensions:
         left, right = str(treatment.get(field) or "").strip(), str(control.get(field) or "").strip()
