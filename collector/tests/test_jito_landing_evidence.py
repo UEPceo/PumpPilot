@@ -14,7 +14,7 @@ from solders.transaction import VersionedTransaction
 from collector.jito_landing_evidence import (
     JitoLandingEvidenceError, _bundle_signatures,
     build_calibration_arm_observation, build_calibration_pair_observation,
-    validate_finalized_bundle_status,
+    validate_absent_bundle_status, validate_finalized_bundle_status,
 )
 
 
@@ -115,7 +115,8 @@ def test_bundle_ack_or_status_alone_cannot_build_a_calibration_observation():
 
 
 def make_not_landed_evidence(bundle_id=None):
-    proof = {"bundle_id": bundle_id, "signatures": ["1" * 64], "last_valid_block_heights": [100],
+    proof = {"bundle_id": bundle_id, "jito_bundle_status_absent": bundle_id is not None,
+             "signatures": ["1" * 64], "last_valid_block_heights": [100],
              "recent_blockhashes": ["11111111111111111111111111111111"], "finalized_block_height_a": 101,
              "finalized_block_height_b": 102, "provider_a": "rpc-a.example",
              "provider_b": "rpc-b.example",
@@ -184,3 +185,13 @@ def test_matched_pair_builder_accepts_distinct_routes_and_sealed_outcomes():
     assert pair["control_opportunity_id"] == "opp-2"
     assert pair["treatment"]["route"] == "jito_bundle"
     assert pair["control"]["route"] == "direct_rpc"
+
+
+
+def test_bundle_absence_requires_explicit_null_status():
+    validate_absent_bundle_status({"result": {"value": [None]}}, bundle_id="ab" * 32)
+    with pytest.raises(JitoLandingEvidenceError, match="status_not_absent_unknown"):
+        validate_absent_bundle_status({"result": {"value": []}}, bundle_id="ab" * 32)
+    with pytest.raises(JitoLandingEvidenceError, match="status_not_absent_unknown"):
+        validate_absent_bundle_status({"result": {"value": [{"confirmation_status": "finalized"}]}},
+                                      bundle_id="ab" * 32)
