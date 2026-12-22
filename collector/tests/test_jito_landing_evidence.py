@@ -13,7 +13,8 @@ from solders.transaction import VersionedTransaction
 
 from collector.jito_landing_evidence import (
     JitoLandingEvidenceError, _bundle_signatures,
-    build_calibration_arm_observation, validate_finalized_bundle_status,
+    build_calibration_arm_observation, build_calibration_pair_observation,
+    validate_finalized_bundle_status,
 )
 
 
@@ -153,3 +154,26 @@ def test_control_arm_assignment_is_supported():
               "manifest_digest": "c" * 64, "net_lamports": -10}
     row = build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
     assert row["arm"] == "control" and row["landed"] is False
+
+
+
+def test_matched_pair_builder_accepts_distinct_routes_and_sealed_outcomes():
+    treatment = make_assignment()
+    control = make_assignment()
+    control.update({"assignment_id": "assign-2", "arm": "control", "route": "direct_rpc",
+                    "trade_id": "trade-2", "observed_at_ms": 1_800_000_000_050})
+    control.pop("assignment_sha256")
+    control["assignment_sha256"] = hashlib.sha256(json.dumps(
+        control, sort_keys=True, separators=(",", ":"), allow_nan=False,
+    ).encode()).hexdigest()
+    evidence = make_not_landed_evidence()
+    sealed_t = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
+                "manifest_digest": "b" * 64, "net_lamports": 100}
+    sealed_c = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-2",
+                "manifest_digest": "c" * 64, "net_lamports": 80}
+    pair = build_calibration_pair_observation(
+        treatment, evidence, sealed_t, control, evidence, sealed_c,
+    )
+    assert pair["opportunity_id"] == "opp-1"
+    assert pair["treatment"]["route"] == "jito_bundle"
+    assert pair["control"]["route"] == "direct_rpc"
