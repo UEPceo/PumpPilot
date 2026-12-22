@@ -82,6 +82,8 @@ def build_randomized_assignment_pair(
             "assignment_method": ASSIGNMENT_METHOD,
             "randomization_algorithm": RANDOMIZATION_ALGORITHM,
             "randomization_draw": draw,
+            "randomization_candidate_a_id": id_a,
+            "randomization_candidate_b_id": id_b,
             "observed_at_ms": candidate["observed_at_ms"],
         }
         assignment["assignment_sha256"] = hashlib.sha256(json.dumps(
