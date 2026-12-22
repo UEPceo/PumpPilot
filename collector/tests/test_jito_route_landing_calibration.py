@@ -4,7 +4,9 @@ from collector.jito_route_landing_calibration import (
 
 
 def pair(index, *, treatment_landed=True, control_landed=True,
-         treatment_pnl=2_000_000, control_pnl=500_000, tip=100_000, route="pumpswap"):
+         treatment_pnl=None, control_pnl=500_000, tip=100_000, route="pumpswap"):
+    if treatment_pnl is None:
+        treatment_pnl = 2_000_000 + (index % 7) * 50_000
     dims = {"route": route, "region": "eu", "urgency": "normal", "regime": "volatile"}
     event_at = 1_800_000_000_000 + index * 2_000
     return {
