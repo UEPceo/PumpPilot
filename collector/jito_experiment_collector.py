@@ -25,7 +25,8 @@ WHERE e.relation='bought' AND e.received_at>=now()-interval '30 seconds'
  AND d.actor_wallet=e.actor_wallet AND d.relation='bought' AND d.direction_consistent=TRUE AND d.token_delta_raw>0)
  AND (SELECT count(DISTINCT src.provider_id) FROM collector_decoded_event_sources src
  WHERE src.signature=e.signature AND src.event_index=e.event_index AND src.program_id=e.program_id
- AND src.slot=e.slot AND src.mint=e.mint AND src.actor_wallet=e.actor_wallet AND src.relation=e.relation)>=2
+ AND src.slot=e.slot AND src.mint=e.mint AND src.actor_wallet=e.actor_wallet AND src.relation=e.relation
+ AND src.provider_id=ANY($2::text[]))>=2
  AND NOT EXISTS (SELECT 1 FROM jito_landing_experiment_assignments a
  WHERE a.opportunity_id=e.signature||':'||e.event_index::text||':'||e.program_id)
 ORDER BY e.received_at DESC LIMIT $1
@@ -61,19 +62,19 @@ def build_observed_opportunities(rows,region):
    "urgency":"normal","regime":"unclassified","observed_at_ms":ts})
  return out
 
-async def collect_jito_experiment_opportunities(pool,region):
- async with pool.acquire() as conn: rows=await conn.fetch(SQL,200)
+async def collect_jito_experiment_opportunities(pool,region,provider_ids):
+ async with pool.acquire() as conn: rows=await conn.fetch(SQL,200,provider_ids)
  candidates=build_observed_opportunities(rows,region)
  if len(candidates)<2: return {"observed_candidates":len(candidates),"matched_pairs_persisted":0,"unmatched_candidates":len(candidates),"dispatch_performed":False}
  async with pool.acquire() as conn: result=await persist_randomized_opportunity_batch(conn,candidates)
  return {"observed_candidates":len(candidates),**result}
 
-async def jito_experiment_scheduler_loop(pool,*,interval_seconds,region):
+async def jito_experiment_scheduler_loop(pool,*,interval_seconds,region,provider_ids):
  LOG.warning("jito_experiment_scheduler_started research_only=true region=%s dispatch_enabled=false",region)
  while True:
   started=asyncio.get_running_loop().time()
   try:
-   result=await collect_jito_experiment_opportunities(pool,region)
+   result=await collect_jito_experiment_opportunities(pool,region,provider_ids)
    LOG.info("jito_experiment_assignment_cycle region=%s observed=%s matched=%s unmatched=%s dispatch_performed=false",region,result.get("observed_candidates",0),result.get("matched_pairs_persisted",0),result.get("unmatched_candidates",0))
   except asyncio.CancelledError: raise
   except Exception as exc: LOG.warning("jito_experiment_assignment_cycle_failed error_type=%s",type(exc).__name__)
