@@ -685,6 +685,14 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bootstrapped["status"], "empty_epoch_bootstrapped")
         self.assertTrue(bootstrapped["promoted"])
         self.assertEqual(bootstrapped["first_included_slot"], anchor_slot + 1)
+        repeated_bootstrap = await bootstrap_empty_runtime_checkpoint(
+            self.pool, runtime_id, anchor_slot, anchor_evidence["blockhash"],
+        )
+        self.assertEqual(
+            repeated_bootstrap["status"],
+            "runtime_not_pristine_new_epoch_required",
+        )
+        self.assertFalse(repeated_bootstrap["promoted"])
 
         block = {
             "status": "enumerated", "complete": False, "slot": end_slot,
