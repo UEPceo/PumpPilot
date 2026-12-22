@@ -929,12 +929,11 @@ async def bootstrap_empty_runtime_checkpoint(
             block_hosts = list(anchor["block_endpoint_hosts"] or [])
             finalized = _json_value(anchor["provider_finalized_slots"])
             decode_providers = _decode_pair(anchor["decode_provider_ids"] or ())
-            configured_decode_providers = _decode_pair(configured_provider_ids())
             anchor_transactions = _json_value(anchor["pump_transactions"])
             anchor_outcomes = _json_value(anchor["terminal_outcomes"])
             anchor_event_sets = _json_value(anchor["provider_event_sets"])
             anchor_signature_count = int(anchor["signature_count"])
-            if (decode_providers is None or decode_providers != configured_decode_providers
+            if (decode_providers is None
                     or not isinstance(anchor_transactions, list)
                     or not isinstance(anchor_outcomes, dict)
                     or not isinstance(anchor_event_sets, dict)):
