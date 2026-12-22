@@ -91,6 +91,11 @@ def _validate_pair(pair):
     pair_id = str(pair.get("pair_id") or "").strip()
     if not pair_id:
         raise ValueError("matched_pair_id_missing")
+    treatment_opportunity = str(pair.get("treatment_opportunity_id") or "").strip()
+    control_opportunity = str(pair.get("control_opportunity_id") or "").strip()
+    if (not treatment_opportunity or not control_opportunity
+            or treatment_opportunity == control_opportunity):
+        raise ValueError("distinct_matched_opportunities_required")
     treatment, control = pair.get("treatment"), pair.get("control")
     if not isinstance(treatment, dict) or not isinstance(control, dict):
         raise ValueError("paired_arms_required")
@@ -103,6 +108,12 @@ def _validate_pair(pair):
     control_route = str(control.get("route") or "").strip()
     if not treatment_route or not control_route:
         raise ValueError("paired_route_missing")
+    if treatment_route == control_route:
+        raise ValueError("paired_routes_identical")
+    for field in ("mint", "market_context_sha256"):
+        left, right = str(treatment.get(field) or "").strip(), str(control.get(field) or "").strip()
+        if not left or left != right:
+            raise ValueError(f"paired_{field}_mismatch")
     dimensions = ("region", "urgency", "regime")
     for field in dimensions:
         left, right = str(treatment.get(field) or "").strip(), str(control.get(field) or "").strip()
