@@ -174,9 +174,9 @@ Treatment and control must each carry epoch-millisecond `observed_at_ms`
 timestamps from the same documented observation boundary, within 1,000 ms.
 Do not mix these clocks:
 
-- `decision_observed_at_ms`: local monotonic-derived elapsed-time anchor or
-  wall-clock receipt timestamp for the decision observation; must identify
-  the precise boundary and clock source.
+- `decision_observed_at_ms`: UTC epoch-millisecond wall-clock timestamp at
+  the precisely defined decision-observation boundary. Use monotonic clocks
+  separately for durations; never store a monotonic counter in this epoch field.
 - `submission_ack_at_ms`: local wall-clock timestamp when Jito returns the
   bundle id; acceptance is not inclusion.
 - `landed_slot` / `landed_block_time`: chain-derived inclusion evidence
