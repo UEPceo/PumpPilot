@@ -5263,15 +5263,16 @@ fn sync_confirmed_trade_events(
             decoded.push(event);
         }
         let end = last.ok_or("trade_event_feed_cursor_missing")?;
-        // Stage the entire page on a clone first. A semantic failure must not
-        // leave a partially advanced in-memory mirror after the journal commit.
-        let mut staged_mirror = mirror.clone();
-        for event in decoded {
-            staged_mirror.apply(event).map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        // Apply with a bounded undo log rather than cloning the full 50k-mint
+        // mirror for every 50-event page. Roll back in-memory state if the durable
+        // journal commit fails; successful persistence commits by dropping undo.
+        let (_applied, undo) = mirror.apply_batch_transactional(&decoded)
+            .map_err(|error| format!("curve_mirror_apply_failed:{error:?}"))?;
+        if let Err(error) = client.persist_trade_event_batch(runtime_id, array, end) {
+            mirror.rollback_batch(undo);
+            return Err(format!("trade_event_journal_persist_failed:{error}"));
         }
-        client.persist_trade_event_batch(runtime_id, array, end)
-            .map_err(|error| format!("trade_event_journal_persist_failed:{error}"))?;
-        *mirror = staged_mirror;
+        drop(undo);
         cursor = Some(end);
         total += objects.len();
         pages += 1;
