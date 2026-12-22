@@ -22,6 +22,7 @@ from collector.global_slot_coverage_store import (
     persist_finalized_range, persist_terminal_decode_outcomes,
     persist_unresolved_range, verify_and_advance_runtime_checkpoint,
     bootstrap_empty_runtime_checkpoint, persist_finalized_anchor,
+    _raw_transaction_matches,
 )
 from collector.pumpfun_net_quote import PumpFeeRates
 
@@ -728,6 +729,18 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     provider_id, anchor_signature, anchor_slot, PROGRAM,
                     json.dumps(anchor_raw_transaction),
                 )
+            stored_anchor_rows = await conn.fetch(
+                """SELECT provider_id,signature,slot,decode_status,transaction_index,raw_transaction
+                   FROM collector_raw_notifications WHERE signature=$1""",
+                anchor_signature,
+            )
+            self.assertEqual(len(stored_anchor_rows), 2)
+            for stored in stored_anchor_rows:
+                self.assertEqual(stored["decode_status"], "decoded")
+                self.assertEqual(stored["transaction_index"], 0)
+                self.assertTrue(_raw_transaction_matches(
+                    stored["raw_transaction"], anchor_signature, anchor_slot,
+                ))
         anchor_evidence = {
             "status": "enumerated", "complete": False,
             "slot": anchor_slot,
@@ -757,10 +770,11 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         }), patch(
             "collector.global_slot_coverage_store.decode_transaction_trade_events",
             return_value=[anchor_trade_event],
-        ):
+        ) as decode_mock:
             anchor_terminal = await persist_terminal_decode_outcomes(
                 self.pool, anchor_slot, anchor_evidence["blockhash"], providers,
             )
+        self.assertEqual(decode_mock.call_count, 2)
         self.assertTrue(anchor_terminal["complete"], anchor_terminal)
         bootstrapped = await bootstrap_empty_runtime_checkpoint(
             self.pool, runtime_id, anchor_slot, anchor_evidence["blockhash"],
