@@ -79,7 +79,10 @@ requires the assignment to have been persisted before execution and checks
 the sealed trade row again inside a transaction. The database trigger independently
 requires the stored net PnL and manifest digest to match the immutable closed outcome.
 Insert retries are idempotent only for identical evidence; assignment and
-observation rows reject UPDATE/DELETE.
+observation rows reject UPDATE/DELETE. `calibrate_persisted_jito_observations`
+loads only complete two-arm pairs from those immutable rows and passes their
+sealed all-in net PnL to the research calibrator. One-sided or unresolved pairs
+are counted as incomplete and never imputed.
 
 ## PnL and clock semantics
 
