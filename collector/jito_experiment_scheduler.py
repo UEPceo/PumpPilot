@@ -63,6 +63,11 @@ def build_randomized_assignment_pair(
     digest = values_a["market_context_sha256"]
     if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
         raise JitoLandingEvidenceError("jito_scheduler_market_context_digest_invalid")
+    try:
+        from solders.pubkey import Pubkey
+        Pubkey.from_string(values_a["mint"])
+    except Exception:
+        raise JitoLandingEvidenceError("jito_scheduler_mint_invalid") from None
 
     draw = secrets.randbelow(2)
     treatment_candidate, control_candidate = (
@@ -144,6 +149,14 @@ def match_opportunity_candidates(
         timestamp = candidate.get("observed_at_ms")
         if type(timestamp) is not int or timestamp <= 0:
             raise JitoLandingEvidenceError("jito_scheduler_pair_timestamp_invalid")
+        digest = key[1]
+        if len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
+            raise JitoLandingEvidenceError("jito_scheduler_market_context_digest_invalid")
+        try:
+            from solders.pubkey import Pubkey
+            Pubkey.from_string(key[0])
+        except Exception:
+            raise JitoLandingEvidenceError("jito_scheduler_mint_invalid") from None
         grouped[key].append(candidate)
 
     pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -172,8 +185,9 @@ async def persist_randomized_opportunity_batch(
     """Match and persist a research batch; never dispatch any execution."""
     candidates, unmatched = match_opportunity_candidates(opportunities)
     persisted = []
-    for first, second in candidates:
-        persisted.append(await persist_randomized_opportunity_pair(conn, first, second))
+    async with conn.transaction():
+        for first, second in candidates:
+            persisted.append(await persist_randomized_opportunity_pair(conn, first, second))
     return {
         "matched_pairs_persisted": len(persisted),
         "unmatched_candidates": unmatched,
