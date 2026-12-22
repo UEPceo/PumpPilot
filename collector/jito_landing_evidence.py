@@ -286,7 +286,7 @@ def build_calibration_arm_observation(
     """Join immutable experiment assignment, landing proof and sealed net outcome."""
     if not isinstance(assignment, dict) or assignment.get("schema_version") != 1:
         raise JitoLandingEvidenceError("jito_experiment_assignment_missing")
-    required = ("assignment_id", "opportunity_id", "trade_id", "arm", "route",
+    required = ("assignment_id", "opportunity_id", "arm", "route",
                 "region", "urgency", "regime", "assignment_method")
     if any(not isinstance(assignment.get(key), str) or not assignment[key].strip()
            for key in required):
@@ -354,7 +354,6 @@ def build_calibration_arm_observation(
     manifest_digest = sealed_outcome.get("manifest_digest")
     net = sealed_outcome.get("net_lamports")
     if (not isinstance(trade_id, str) or not trade_id.strip()
-            or trade_id != assignment["trade_id"]
             or not isinstance(manifest_digest, str) or len(manifest_digest) != 64
             or any(c not in "0123456789abcdef" for c in manifest_digest)
             or isinstance(net, bool) or not isinstance(net, int)
@@ -380,7 +379,10 @@ def build_calibration_arm_observation(
         "pnl_basis": "all_in_sealed_net_lamports",
         "sealed_trade_id": trade_id,
         "manifest_digest": manifest_digest,
-        "landing_evidence_sha256": landing_evidence.get("evidence_sha256"),
+        "landing_evidence_sha256": (
+            landing_evidence.get("evidence_sha256")
+            or landing_evidence.get("not_landed_proof_sha256")
+        ),
         "landed_slot": landing_evidence.get("landed_slot"),
         "reconciled_at_ms": landing_evidence.get("reconciled_at_ms"),
     }
@@ -498,6 +500,7 @@ async def persist_calibration_arm_observation(
     conn,
     assignment: dict[str, Any],
     *,
+    trade_id: str,
     landing_evidence: dict[str, Any],
 ) -> dict[str, Any]:
     """Persist only when pre-existing assignment and immutable sealed trade agree.
@@ -523,8 +526,7 @@ async def persist_calibration_arm_observation(
             expected = str(stored[key]) if key == "assignment_id" else stored[key]
             if assignment.get(key) != expected:
                 raise JitoLandingEvidenceError("jito_experiment_assignment_store_mismatch")
-        trade_id = assignment.get("trade_id")
-        if not isinstance(trade_id, str) or not trade_id:
+        if not isinstance(trade_id, str) or not trade_id.strip():
             raise JitoLandingEvidenceError("jito_experiment_trade_binding_missing")
         sealed = await conn.fetchrow(
             """SELECT o.trade_id,o.manifest_digest,o.net_lamports,
