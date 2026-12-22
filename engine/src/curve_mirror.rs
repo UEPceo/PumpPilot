@@ -75,6 +75,20 @@ pub struct CurveMirror {
     eviction_order: BTreeSet<(u64, u64, u32, [u8; 32])>,
 }
 
+#[derive(Clone)]
+struct MirrorUndoStep {
+    mint: [u8; 32],
+    previous_state: Option<CurveState>,
+    evicted_state: Option<([u8; 32], CurveState)>,
+}
+
+/// Undo token for a transactional in-memory batch. Drop it to commit the
+/// in-memory state; call `rollback_batch` if the durable journal write fails.
+#[must_use = "rollback the mirror batch if its durable journal write fails"]
+pub struct CurveMirrorBatchUndo {
+    steps: Vec<MirrorUndoStep>,
+}
+
 impl CurveMirror {
     pub fn new() -> Self { Self::default() }
     pub fn len(&self) -> usize { self.curves.len() }
@@ -145,6 +159,100 @@ impl CurveMirror {
             previous_key = Some(key);
         }
         Ok(self.len())
+    }
+
+    /// Apply a globally ordered batch without cloning the full 50k-mint mirror.
+    ///
+    /// The bounded undo log stores only touched mint states and any states evicted
+    /// during the batch. The caller must roll it back if the durable journal commit
+    /// fails; dropping the token after a successful commit keeps the new state.
+    pub fn apply_batch_transactional(
+        &mut self, events: &[CurveEvent],
+    ) -> Result<(usize, CurveMirrorBatchUndo), MirrorError> {
+        if events.len() > MAX_REBUILD_EVENTS {
+            return Err(MirrorError::Capacity);
+        }
+        let mut undo = CurveMirrorBatchUndo {
+            steps: Vec::with_capacity(events.len()),
+        };
+        let mut previous_key: Option<(u64, u64, u32)> = None;
+        let mut applied = 0usize;
+
+        for input in events {
+            let tx_index = match input.transaction_index {
+                Some(index) => index,
+                None => {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::TransactionIndexMissing);
+                }
+            };
+            let key = (input.slot, tx_index, input.event_index);
+            if let Some(previous) = previous_key {
+                if key == previous {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::ReplayConflict);
+                }
+                if key < previous {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::OutOfOrder);
+                }
+            }
+            previous_key = Some(key);
+
+            let mint = input.event.mint;
+            let previous_state = self.curves.get(&mint).cloned();
+            let evicted_state = if previous_state.is_none() && self.curves.len() >= MAX_CURVES {
+                let Some(oldest) = self.eviction_order.iter().next().copied() else {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::Capacity);
+                };
+                let Some(state) = self.curves.get(&oldest.3).cloned() else {
+                    self.rollback_batch(undo);
+                    return Err(MirrorError::Capacity);
+                };
+                Some((oldest.3, state))
+            } else {
+                None
+            };
+
+            match self.apply(input.clone()) {
+                Ok(true) => {
+                    undo.steps.push(MirrorUndoStep {
+                        mint, previous_state, evicted_state,
+                    });
+                    applied += 1;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    self.rollback_batch(undo);
+                    return Err(error);
+                }
+            }
+        }
+        Ok((applied, undo))
+    }
+
+    /// Restore the exact pre-batch mirror after a failed durable journal commit.
+    pub fn rollback_batch(&mut self, undo: CurveMirrorBatchUndo) {
+        for step in undo.steps.into_iter().rev() {
+            if let Some(current) = self.curves.remove(&step.mint) {
+                self.eviction_order.remove(&(
+                    current.slot, current.transaction_index, current.event_index, step.mint,
+                ));
+            }
+            if let Some(previous) = step.previous_state {
+                self.eviction_order.insert((
+                    previous.slot, previous.transaction_index, previous.event_index, step.mint,
+                ));
+                self.curves.insert(step.mint, previous);
+            }
+            if let Some((evicted_mint, evicted)) = step.evicted_state {
+                self.eviction_order.insert((
+                    evicted.slot, evicted.transaction_index, evicted.event_index, evicted_mint,
+                ));
+                self.curves.insert(evicted_mint, evicted);
+            }
+        }
     }
 
     pub fn apply(&mut self, input: CurveEvent) -> Result<bool, MirrorError> {
