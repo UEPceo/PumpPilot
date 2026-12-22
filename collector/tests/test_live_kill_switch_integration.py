@@ -33,7 +33,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
         self.internal_secret = "integration-internal-secret-32-chars!!"
         self.client = TestClient(
-            TestServer(create_app(self.pool, JWT_SECRET, self.internal_secret))
+            TestServer(create_app(self.pool, JWT_SECRET, self.internal_secret, internal_live_secret=self.live_secret))
         )
         await self.client.start_server()
         self.research_id = await create_paper_account(
@@ -124,11 +124,11 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 action,
             )
 
-    def _signed_headers(self, method, path, body: bytes):
+    def _signed_headers(self, method, path, body: bytes, secret=None):
         timestamp = str(int(time.time()))
         nonce = uuid.uuid4().hex
         signature = internal_request_signature(
-            self.internal_secret, timestamp, nonce, method, path, body,
+            secret or self.internal_secret, timestamp, nonce, method, path, body,
         )
         return {
             "X-PumpPilot-Timestamp": timestamp,
@@ -236,7 +236,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         status_path = "/internal/v1/live/kill-switch/status"
         status = await self.client.get(
-            status_path, headers=self._signed_headers("GET", status_path, b""),
+            status_path, headers=self._signed_headers("GET", status_path, b"", self.live_secret),
         )
         self.assertEqual(status.status, 200)
         status_body = await status.json()
@@ -249,7 +249,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ).encode()
         invalid = await self.client.post(
             release_path, data=short_reason,
-            headers=self._signed_headers("POST", release_path, short_reason),
+            headers=self._signed_headers("POST", release_path, short_reason, self.live_secret),
         )
         self.assertEqual(invalid.status, 400)
 
@@ -258,7 +258,7 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         ).encode()
         released = await self.client.post(
             release_path, data=confirmed,
-            headers=self._signed_headers("POST", release_path, confirmed),
+            headers=self._signed_headers("POST", release_path, confirmed, self.live_secret),
         )
         self.assertEqual(released.status, 200)
         released_body = await released.json()

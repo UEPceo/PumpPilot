@@ -550,37 +550,14 @@ class ProviderDispersionTests(unittest.TestCase):
 
 
 class DecisionEndpointSharedGateTests(unittest.IsolatedAsyncioTestCase):
-    async def test_inside_75s_window_409_zero_fetch(self):
-        from aiohttp import web
+    async def test_no_shared_attempt_age_gate_blocks_fresh_quote(self):
+        # Improvement plan: daemon demand gate + atomic claim remain;
+        # a poller attempt 10 s ago must not 409 the decision quote.
+        import inspect
         from collector import api
-
-        mint = "So11111111111111111111111111111111111111112"
-        size = int(curve.QUOTE_SIZE_SOL * curve.LAMPORTS_PER_SOL)
-
-        class _Request:
-            match_info = {"mint": mint}
-            query = {"size_lamports": str(size)}
-            app = {api.POOL_KEY: object()}
-
-            async def read(self):
-                return b""
-
-        api._curve_decision_quote_last_success.clear()
-        with patch.object(api, "authenticate_internal_paper",
-                          new=AsyncMock(return_value=None)), \
-             patch.object(api, "_persisted_decision_quote",
-                          new=AsyncMock(return_value=None)), \
-             patch.object(api, "record_acceptance_event",
-                          new=AsyncMock(return_value=None)) as acceptance, \
-             patch.object(curve, "shared_quote_last_attempt_age_seconds",
-                          new=AsyncMock(return_value=10.0)), \
-             patch.object(curve, "observe_curve_mint",
-                          new=AsyncMock(return_value="ok")) as observe:
-            with self.assertRaises(web.HTTPConflict) as ctx:
-                await api.internal_paper_curve_round_trip_quote(_Request())
-        self.assertIn("quote_claim_held", ctx.exception.text)
-        observe.assert_not_awaited()
-        self.assertTrue(acceptance.await_args.kwargs["duplicate"])
+        src = inspect.getsource(api.internal_paper_curve_round_trip_quote)
+        self.assertNotIn("DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS", src)
+        self.assertIn("observe_curve_mint", src)
 
 
 class GraphFinalizationFetchTests(unittest.IsolatedAsyncioTestCase):

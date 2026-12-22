@@ -3242,9 +3242,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
     except ValueError:
         raise web.HTTPBadRequest(text="invalid_quote_size")
     from .pumpfun_curve_quotes import (
-        DECISION_QUOTE_MIN_ATTEMPT_AGE_SECONDS, LAMPORTS_PER_SOL,
+        LAMPORTS_PER_SOL,
         QUOTE_CLAIM_HELD, QUOTE_SIZE_SOL, observe_curve_mint,
-        record_quote_poll_result, shared_quote_last_attempt_age_seconds,
+        record_quote_poll_result,
     )
     from decimal import ROUND_CEILING
     producer_size = int(
