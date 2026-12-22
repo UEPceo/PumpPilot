@@ -153,9 +153,12 @@ impl LiveCalibrationRiskPolicy {
         Ok(policy)
     }
 
-    /// Invariant check for a policy built by any path. Fails closed: any
-    /// non-finite, non-positive, or incoherent limit is rejected, never
-    /// repaired.
+    /// Invariant check for a policy built by any path. Fails closed: the
+    /// policy is not a runtime knob, so capital must stay inside the
+    /// approved $50-$100 range and every limit must equal the approved
+    /// fraction of that capital (exactly one open position, 60-day
+    /// window), mirroring `validate_policy` in collector/live_risk.py.
+    /// A hand-widened limit is rejected, never repaired.
     pub fn validate(&self) -> Result<(), &'static str> {
         let amounts = [
             self.initial_capital_usd,
@@ -169,18 +172,26 @@ impl LiveCalibrationRiskPolicy {
         if amounts.iter().any(|v| !v.is_finite() || *v <= 0.0) {
             return Err("live_risk_policy_amount_invalid");
         }
-        if self.max_open_positions == 0 {
+        if self.initial_capital_usd < MIN_CALIBRATION_CAPITAL_USD
+            || self.initial_capital_usd > MAX_CALIBRATION_CAPITAL_USD
+        {
+            return Err("live_risk_policy_capital_outside_calibration_range");
+        }
+        if self.max_open_positions != MAX_OPEN_POSITIONS {
             return Err("live_risk_policy_max_open_positions_invalid");
         }
-        if self.calibration_window_days == 0 || self.calibration_window_days > 90 {
+        if self.calibration_window_days != CALIBRATION_WINDOW_DAYS {
             return Err("live_risk_policy_window_invalid");
         }
-        if self.max_trade_notional_usd > self.max_aggregate_exposure_usd
-            || self.max_bucket_open_exposure_usd > self.max_aggregate_exposure_usd
-            || self.daily_loss_limit_usd > self.total_loss_limit_usd
-            || self.max_bucket_realized_loss_usd > self.total_loss_limit_usd
+        let capital = self.initial_capital_usd;
+        if self.max_trade_notional_usd != capital * MAX_TRADE_NOTIONAL_FRACTION
+            || self.max_aggregate_exposure_usd != capital * MAX_AGGREGATE_EXPOSURE_FRACTION
+            || self.max_bucket_open_exposure_usd != capital * MAX_BUCKET_OPEN_EXPOSURE_FRACTION
+            || self.max_bucket_realized_loss_usd != capital * MAX_BUCKET_REALIZED_LOSS_FRACTION
+            || self.daily_loss_limit_usd != capital * DAILY_LOSS_LIMIT_FRACTION
+            || self.total_loss_limit_usd != capital * TOTAL_LOSS_LIMIT_FRACTION
         {
-            return Err("live_risk_policy_limits_incoherent");
+            return Err("live_risk_policy_not_approved_fractions");
         }
         Ok(())
     }
@@ -701,17 +712,43 @@ mod tests {
         p.daily_loss_limit_usd = 60.0; // daily above total
         assert_eq!(
             p.validate().unwrap_err(),
-            "live_risk_policy_limits_incoherent"
+            "live_risk_policy_not_approved_fractions"
         );
         let mut p = policy_100();
         p.max_trade_notional_usd = 11.0; // trade above aggregate
         assert_eq!(
             p.validate().unwrap_err(),
-            "live_risk_policy_limits_incoherent"
+            "live_risk_policy_not_approved_fractions"
         );
         let mut p = policy_100();
         p.total_loss_limit_usd = f64::NAN;
         assert_eq!(p.validate().unwrap_err(), "live_risk_policy_amount_invalid");
+    }
+
+    #[test]
+    fn tampered_fractions_positions_and_window_are_rejected() {
+        let mut p = policy_100();
+        p.max_open_positions = 5;
+        assert_eq!(
+            p.validate().unwrap_err(),
+            "live_risk_policy_max_open_positions_invalid"
+        );
+        let mut p = policy_100();
+        p.calibration_window_days = 90;
+        assert_eq!(p.validate().unwrap_err(), "live_risk_policy_window_invalid");
+        let mut p = policy_100();
+        p.initial_capital_usd = 1_000.0;
+        assert_eq!(
+            p.validate().unwrap_err(),
+            "live_risk_policy_capital_outside_calibration_range"
+        );
+        // Any single limit off its approved fraction refuses.
+        let mut p = policy_100();
+        p.max_bucket_realized_loss_usd = 19.99;
+        assert_eq!(
+            p.validate().unwrap_err(),
+            "live_risk_policy_not_approved_fractions"
+        );
     }
 
     #[test]

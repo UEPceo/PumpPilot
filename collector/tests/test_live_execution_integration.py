@@ -21,6 +21,7 @@ from collector.live_execution_journal import (
     transition_execution,
 )
 from collector.live_gates import evaluate_live_gate, load_live_gate_state
+from collector.live_risk import initialize_live_calibration_risk
 from collector.live_kill_switch import engage_kill_switch, release_kill_switch
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
@@ -114,6 +115,9 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 evaluate_live_gate(state)["reason"], "live_gate_mode_not_armed",
             )
+            await initialize_live_calibration_risk(
+                self.pool, self.account_id, operator="int-test",
+                reason="initialize live calibration risk for arm test")
             # Arming does not consult the kill switch (the gate is the
             # enforcement point), so it succeeds while the switch is engaged.
             with patch.dict(os.environ, {
@@ -125,7 +129,7 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     operator="int-test", reason="integration arm, approved test",
                     cluster="mainnet-beta", capital_sol=Decimal("100"),
                     max_trade_sol=Decimal("0.5"), max_daily_loss_sol=Decimal("1"),
-                    max_open_positions=2,
+                    max_open_positions=1,
                 )
             self.assertEqual(result["status"], "armed")
             state = await load_live_gate_state(conn, str(self.account_id))

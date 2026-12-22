@@ -220,8 +220,9 @@ class ProvenanceTests(unittest.TestCase):
         # Real blockers stay explicit and hard-blocking.
         self.assertIn('"feed_gap_detected": not feed_healthy',
                       launch_block)
+        # NULL demand counts (related unknown) stay None, never 0.
         self.assertIn(
-            '"organic_buyers_30s": int(launch_flow["organic_buyers_30s"] or 0) if feed_healthy else None',
+            '"organic_buyers_30s": int(launch_flow["organic_buyers_30s"]) if feed_healthy and launch_flow["organic_buyers_30s"] is not None else None',
             launch_block)
 
 

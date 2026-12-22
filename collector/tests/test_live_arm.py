@@ -155,12 +155,26 @@ class LiveArmDecisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "live_arm_daily_loss_limit_exceeds_capital"):
             decide_arm(**_kwargs(max_daily_loss_sol=Decimal("101")))
 
-    def test_position_limit_is_bounded_by_the_paper_ceiling(self):
-        with self.assertRaisesRegex(ValueError, "live_arm_position_limit_required"):
-            decide_arm(**_kwargs(max_open_positions=0))
-        with self.assertRaisesRegex(ValueError, "live_arm_position_limit_required"):
-            decide_arm(**_kwargs(max_open_positions=6))
-        self.assertEqual(decide_arm(**_kwargs(max_open_positions=5)), "armed")
+    def test_trade_and_daily_loss_are_capped_at_ten_percent_of_capital(self):
+        # Approved calibration fractions, in SOL terms: capital 100 ->
+        # trade and daily loss each at most 10, boundary included.
+        self.assertEqual(
+            decide_arm(**_kwargs(max_trade_sol=Decimal("10"),
+                                 max_daily_loss_sol=Decimal("10"))),
+            "armed",
+        )
+        with self.assertRaisesRegex(
+                ValueError, "live_arm_trade_limit_exceeds_calibration_fraction"):
+            decide_arm(**_kwargs(max_trade_sol=Decimal("10.01")))
+        with self.assertRaisesRegex(
+                ValueError, "live_arm_daily_loss_limit_exceeds_calibration_fraction"):
+            decide_arm(**_kwargs(max_daily_loss_sol=Decimal("50")))
+
+    def test_position_limit_is_exactly_one(self):
+        for positions in (0, 2, 5, 6, True):
+            with self.assertRaisesRegex(ValueError, "live_arm_position_limit_required"):
+                decide_arm(**_kwargs(max_open_positions=positions))
+        self.assertEqual(decide_arm(**_kwargs(max_open_positions=1)), "armed")
 
     def test_arm_refuses_an_unhealthy_quorum_or_a_paused_account(self):
         with self.assertRaisesRegex(ValueError, "live_arm_provider_quorum_unhealthy"):

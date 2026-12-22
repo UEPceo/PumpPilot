@@ -4,7 +4,10 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
-from collector.market_observer import claim_tokens, decimal_or_none, int_or_none, parse_pair, run_with_pool
+from collector.market_observer import (
+    claim_tokens, decimal_or_none, int_or_none, parse_pair,
+    period_sleep_seconds, run_with_pool,
+)
 
 TOKEN = "TokenMint111111111111111111111111111111111"
 QUOTE = "So11111111111111111111111111111111111111112"
@@ -90,6 +93,10 @@ class MarketObserverShadowPriorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("c.priority ASC,p.last_polled_at ASC NULLS FIRST", query)
         self.assertIn("awaiting_engine_input' THEN 0", query)
         self.assertEqual(pool.conn.params[1], 30)
+        # Hot due window is 2 s minus the 250 ms boundary-jitter
+        # allowance; the period-bound loop caps the actual rate.
+        self.assertEqual(pool.conn.params[2], 1750)
+        self.assertIn("$3::int * interval '1 millisecond'", query)
         self.assertTrue(any("collector_market_poll_state" in q for q, _ in pool.conn.executed))
 
 
@@ -205,6 +212,73 @@ class MarketObserverWatchConstraintTests(unittest.IsolatedAsyncioTestCase):
         for query in inserts:
             self.assertIn("'Watch',$4,FALSE,0,7", query)
 
+
+
+class PeriodBoundHotLaneTests(unittest.IsolatedAsyncioTestCase):
+    def test_period_sleep_is_remainder_never_negative(self):
+        self.assertAlmostEqual(
+            period_sleep_seconds(100.0, 2.0, now_monotonic=100.5), 1.5)
+        self.assertEqual(
+            period_sleep_seconds(100.0, 2.0, now_monotonic=103.0), 0.0)
+
+    async def test_loop_period_bound_and_observed_at_at_fetch_start(self):
+        # Work (fetch) takes ~80 ms of a 200 ms period: the next
+        # claim must start ~200 ms after the previous period start,
+        # not 200 ms after the work finished. observed_at is stamped
+        # before the fetch starts, so source lag is honest.
+        import time as time_module
+
+        claim_starts = []
+        fetch_starts = []
+        persisted = []
+
+        async def fake_claim(pool):
+            claim_starts.append(time_module.monotonic())
+            if len(claim_starts) >= 3:
+                raise asyncio.CancelledError
+            return [TOKEN]
+
+        async def fake_fetch(session, mints):
+            fetch_starts.append(datetime.now(timezone.utc))
+            await asyncio.sleep(0.08)
+            return []
+
+        async def fake_persist(pool, mints, pairs, observed_at):
+            persisted.append(observed_at)
+            return 0
+
+        async def _noop():
+            return None
+
+        fake_task = asyncio.create_task(_noop())
+        await fake_task
+        with (
+            patch("collector.market_observer.aiohttp.ClientSession",
+                  return_value=FakeSessionContext(object())),
+            patch("collector.market_observer.claim_tokens", side_effect=fake_claim),
+            patch("collector.market_observer.fetch_pairs", side_effect=fake_fetch),
+            patch("collector.market_observer.persist_batch", side_effect=fake_persist),
+            patch("collector.market_observer.ensure_learning_calibration_session",
+                  new=AsyncMock()),
+            patch("collector.market_observer.start_ohlcv_task",
+                  new=AsyncMock(return_value=fake_task)),
+            patch("collector.market_observer.persist_preselection_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.label_matured_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.label_matured_ohlcv_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.POLL_INTERVAL_SECONDS", 0.2),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await run_with_pool(object())
+        self.assertEqual(len(persisted), 2)
+        for observed_at, fetch_start in zip(persisted, fetch_starts):
+            self.assertLessEqual(observed_at, fetch_start)
+        period = claim_starts[1] - claim_starts[0]
+        self.assertGreaterEqual(period, 0.19)
+        # Period-bound: well under period + work (0.28 s).
+        self.assertLess(period, 0.25)
 
 class IndexPredicateAndDecouplingTests(unittest.TestCase):
     def test_preselection_dedup_repeats_partial_index_predicate(self):

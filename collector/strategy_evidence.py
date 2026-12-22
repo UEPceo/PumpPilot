@@ -24,6 +24,12 @@ from .token2022_extensions import TOKEN_2022_PROGRAM, TOKEN_PROGRAM
 LARGEST_ACCOUNT_CAP = 20
 PRIOR_DETAIL_LIMIT = 40
 EVENT_ROW_LIMIT = 2_000
+# Creator graph edges fetched for the related set; one extra row is
+# probed so truncation is flagged instead of silently dropping
+# related wallets (mirrors holder_samples._load_related_set).
+GRAPH_EDGE_LIMIT = 500
+# Wash funding walk seeds round-trippers only, never every actor.
+WASH_SEED_LIMIT = 256
 LOOKBACK_60M_MS = 60 * 60 * 1000
 WINDOW_60S_MS = 60_000
 WINDOW_5M_MS = 300_000
@@ -339,6 +345,137 @@ def _in_window(row: dict, start: int, end: int) -> bool:
     return isinstance(observed, int) and start <= observed <= end
 
 
+def _related_known(evidence: dict) -> bool:
+    """Related set is exact only when neither source was truncated.
+
+    A truncated funding fetch (funding_query_ok False) or a truncated
+    creator graph-edge fetch means related wallets may be missing:
+    absence claims and exact related sums are then unknown, and only
+    conservative bounds (all first-slot buys, total sold) may be used.
+    """
+    return (
+        evidence.get("funding_query_ok") is True
+        and not evidence.get("graph_edges_truncated")
+    )
+
+
+def _launch_aggregate(evidence: dict, section: str) -> dict | None:
+    """Exact SQL aggregate section computed when row fetches truncated.
+
+    Present only when fetch_strategy_evidence_rows ran the aggregate
+    queries for a >EVENT_ROW_LIMIT launch window; values are exact
+    over the same tables/filters as the row fetches, so they replace
+    the truncated rows without weakening any gate.
+    """
+    aggregates = evidence.get("launch_aggregates")
+    if not isinstance(aggregates, dict):
+        return None
+    value = aggregates.get(section)
+    return value if isinstance(value, dict) else None
+
+
+def _agg_int(section: dict, key: str) -> int | None:
+    value = _whole(section.get(key))
+    return value if value is not None and value >= 0 else None
+
+
+def _round_trippers_from_rows(rows) -> dict | None:
+    """Wallets that sold >=80% of what they bought, inventory-matched.
+
+    Rows are normalized window deltas already restricted to the
+    window. Returns None when any bought/sold row is incomplete or
+    malformed (unknown), else {actor: {buy_at, sell_at, bought,
+    sold}} with sell_at the first inventory-matched sell.
+    """
+    by_actor: dict[str, dict[str, list[tuple[int, int]]]] = {}
+    for row in rows or []:
+        actor = row.get("actor")
+        relation = row.get("relation")
+        if relation not in ("bought", "sold"):
+            continue
+        signature = row.get("signature")
+        observed = row.get("observed_at_ms")
+        amount = _delta_amount(row, relation)
+        if (
+            not isinstance(actor, str) or not actor
+            or not isinstance(signature, str) or not signature
+            or not isinstance(observed, int) or amount is None
+        ):
+            return None
+        entry = by_actor.setdefault(actor, {"bought": [], "sold": []})
+        entry[relation].append((observed, amount))
+    round_trippers = {}
+    for actor, events in by_actor.items():
+        buys, sells = sorted(events["bought"]), sorted(events["sold"])
+        if not buys or not sells:
+            continue
+        bought = sum(amount for _, amount in buys)
+        inventory = 0
+        sold_after_buy = 0
+        first_sell_after_buy = None
+        timeline = sorted(
+            [(at, "buy", amount) for at, amount in buys]
+            + [(at, "sell", amount) for at, amount in sells],
+            key=lambda item: (item[0], 0 if item[1] == "buy" else 1),
+        )
+        for observed_at, side, amount in timeline:
+            if side == "buy":
+                inventory += amount
+            elif inventory > 0:
+                matched = min(inventory, amount)
+                inventory -= matched
+                sold_after_buy += matched
+                if first_sell_after_buy is None:
+                    first_sell_after_buy = observed_at
+        if bought > 0 and sold_after_buy * 100 >= bought * 80 and first_sell_after_buy is not None:
+            round_trippers[actor] = {
+                "buy_at": min(at for at, _ in buys),
+                "sell_at": first_sell_after_buy,
+                "bought": bought,
+                "sold": sold_after_buy,
+            }
+    return round_trippers
+
+
+def _creator_sold_aggregate(evidence, aggregate, window_ms, created, end,
+                            now_ms, supply):
+    """_creator_sold over exact aggregates when rows truncated >2000."""
+    suffix = "60s" if window_ms == WINDOW_60S_MS else "5m"
+    if window_ms not in (WINDOW_60S_MS, WINDOW_5M_MS):
+        return None, None
+    sold_raw = _agg_int(aggregate, f"creator_sold_{suffix}_raw")
+    complete_count = _agg_int(aggregate, f"creator_sold_{suffix}_complete_count")
+    flag_incomplete = _agg_int(
+        aggregate, f"creator_sold_{suffix}_flag_incomplete_count")
+    invalid_count = _agg_int(aggregate, f"creator_sold_{suffix}_invalid_count")
+    reconciled = _agg_int(aggregate, f"creator_flow_{suffix}_reconciled_count")
+    unreconciled = _agg_int(
+        aggregate, f"creator_flow_{suffix}_unreconciled_count")
+    if None in (sold_raw, complete_count, flag_incomplete, invalid_count,
+                reconciled, unreconciled):
+        return None, None
+    covered = (
+        now_ms >= end
+        and evidence.get("launch_completeness") == "complete"
+        and _slot_covered(evidence, evidence.get("created_slot"))
+    )
+    if reconciled or complete_count:
+        sold = True
+    elif unreconciled or flag_incomplete:
+        return None, None
+    elif covered:
+        sold = False
+    else:
+        return None, None
+    if supply is None or supply <= 0 or not covered:
+        return sold, None
+    if unreconciled or flag_incomplete or invalid_count:
+        return sold, None
+    if reconciled and complete_count < reconciled:
+        return sold, None
+    return sold, _pct_bound(sold_raw, supply)
+
+
 def _creator_sold(evidence: dict, window_ms: int) -> tuple[bool | None, float | None]:
     created = evidence.get("created_at_ms")
     creator = evidence.get("creator")
@@ -349,6 +486,11 @@ def _creator_sold(evidence: dict, window_ms: int) -> tuple[bool | None, float | 
     if not isinstance(now_ms, int):
         return None, None
     end = created + window_ms
+    if evidence.get("window_deltas_truncated") or evidence.get("flows_truncated"):
+        aggregate = _launch_aggregate(evidence, "window")
+        if aggregate is not None:
+            return _creator_sold_aggregate(
+                evidence, aggregate, window_ms, created, end, now_ms, supply)
     deltas = [
         row for row in evidence.get("window_deltas") or []
         if row.get("actor") == creator and row.get("relation") == "sold" and _in_window(row, created, end)
@@ -387,6 +529,38 @@ def _creator_sold(evidence: dict, window_ms: int) -> tuple[bool | None, float | 
     return sold, _pct_bound(sold_raw, supply)
 
 
+def _bundle_and_snipers_aggregate(evidence, aggregate, created_slot,
+                                  supply, unknown):
+    """Bundle/snipers over exact aggregates when rows truncated >2000.
+
+    The aggregate bundle sum already encodes the related semantics:
+    creator+related first-slot buys when the related set was exact,
+    every first-slot buy (conservative bound) when it was unknown.
+    """
+    provider_incomplete = _agg_int(
+        aggregate, "bought_provider_incomplete_count")
+    if provider_incomplete is None or provider_incomplete > 0:
+        return unknown
+    result = dict(unknown)
+    if _slot_covered(evidence, created_slot):
+        result["first_block_external_buyers"] = _u32(_agg_int(
+            aggregate, "first_block_external_buyers"))
+    if all(_slot_covered(evidence, created_slot + offset)
+           for offset in (0, 1, 2)):
+        result["sniper_wallets_first_3_blocks"] = _u32(_agg_int(
+            aggregate, "sniper_wallets_first_3_blocks"))
+    if result["first_block_external_buyers"] is None:
+        return result
+    if supply is None or supply <= 0:
+        return result
+    bundle_raw = _agg_int(aggregate, "bundle_raw")
+    bundle_incomplete = _agg_int(aggregate, "bundle_incomplete_count")
+    if bundle_raw is None or bundle_incomplete is None or bundle_incomplete:
+        return result
+    result["creator_bundle_supply_pct"] = _pct_bound(bundle_raw, supply)
+    return result
+
+
 def _bundle_and_snipers(evidence: dict) -> dict:
     unknown = {
         "creator_bundle_supply_pct": None,
@@ -399,7 +573,11 @@ def _bundle_and_snipers(evidence: dict) -> dict:
     if not isinstance(created_slot, int) or not isinstance(creator, str) or not creator:
         return unknown
     if evidence.get("first_block_truncated"):
-        return unknown
+        aggregate = _launch_aggregate(evidence, "first_block")
+        if aggregate is None:
+            return unknown
+        return _bundle_and_snipers_aggregate(
+            evidence, aggregate, created_slot, supply, unknown)
     watched = {created_slot, created_slot + 1, created_slot + 2}
     events = [
         row for row in evidence.get("first_block_events") or []
@@ -431,8 +609,9 @@ def _bundle_and_snipers(evidence: dict) -> dict:
         }))
     if first_buys is None or supply is None or supply <= 0:
         return result
-    if not evidence.get("funding_query_ok"):
-        # Funding unknown: bound the bundle by every first-slot buy.
+    if not _related_known(evidence):
+        # Related unknown (funding or graph truncated): bound the
+        # bundle by every first-slot buy.
         # Overstates creator bundle share; thresholds protect at least
         # as much as the exact related-wallet figure would.
         bundle_wallets = {row.get("actor") for row in first_buys}
@@ -537,7 +716,7 @@ def _funding_cluster(evidence: dict, concentration: dict | None):
     census_digest = evidence.get("holder_census_related_digest")
     if (census_accounted is not None and census_related is not None
             and isinstance(census_digest, str)
-            and evidence.get("funding_query_ok") is True
+            and _related_known(evidence)
             and census_digest == related_set_digest(
                 creator, _related_set(evidence))
             and 0 < census_accounted <= supply
@@ -550,10 +729,16 @@ def _funding_cluster(evidence: dict, concentration: dict | None):
             return True, census_bound, census_observed, census_accounted_pct
         return False, census_bound, census_observed, census_accounted_pct
     if positive:
+        if evidence.get("graph_edges_truncated"):
+            # Observed related holders are real, but a truncated
+            # graph may hide more related holders inside the
+            # accounted top-20, so held+residual could understate
+            # the bound. Detected stays true; the bound is unknown.
+            return True, None, observed, accounted_pct
         return True, bound, observed, accounted_pct
-    if evidence.get("funding_query_ok") is not True:
-        # Truncated/unknown funding fetch: absence of observed
-        # related wallets is not proof of absence.
+    if not _related_known(evidence):
+        # Truncated/unknown funding or graph fetch: absence of
+        # observed related wallets is not proof of absence.
         return None, None, observed, accounted_pct
     if creator_funding_known or bound is not None:
         # No related wallet observed; the residual bound is the honest
@@ -564,59 +749,50 @@ def _funding_cluster(evidence: dict, concentration: dict | None):
 
 
 def _related_sold_pct(evidence: dict, related: set[str] | None, detected: bool | None) -> float | None:
-    if detected is not True:
-        # Bound by total sold in the window: related sold cannot exceed
-        # everything sold. Churn prevents a residual bound, not this one.
-        created = evidence.get("created_at_ms"); now_ms = evidence.get("now_ms")
-        supply = _whole(evidence.get("supply_raw"))
-        if not isinstance(created, int) or not isinstance(now_ms, int) or supply is None or supply <= 0:
-            return None
-        if now_ms < created + WINDOW_5M_MS or evidence.get("window_deltas_truncated"):
-            return None
-        if evidence.get("launch_completeness") != "complete" or not _slot_covered(evidence, evidence.get("created_slot")):
-            return None
-        total = 0
-        for row in evidence.get("window_deltas") or []:
-            if row.get("relation") != "sold" or not _in_window(row, created, created + WINDOW_5M_MS):
-                continue
-            amount = _delta_amount(row, "sold")
-            if amount is None:
-                return None
-            total += amount
-        return _pct_bound(total, supply)
-    if detected is not True or not related:
-        return None
     created = evidence.get("created_at_ms")
     now_ms = evidence.get("now_ms")
     supply = _whole(evidence.get("supply_raw"))
     if not isinstance(created, int) or not isinstance(now_ms, int) or supply is None or supply <= 0:
         return None
-    if now_ms < created + WINDOW_5M_MS or evidence.get("window_deltas_truncated"):
+    if now_ms < created + WINDOW_5M_MS:
         return None
     if evidence.get("launch_completeness") != "complete" or not _slot_covered(evidence, evidence.get("created_slot")):
         return None
+    # Exact related sum only when the related set itself is exact
+    # (funding and graph untruncated) and a cluster was detected.
+    # Otherwise bound by total sold in the window: related sold
+    # cannot exceed everything sold. Churn prevents a residual
+    # bound, not this one.
+    exact_related = detected is True and bool(related) and _related_known(evidence)
+    if evidence.get("window_deltas_truncated"):
+        aggregate = _launch_aggregate(evidence, "window")
+        if aggregate is None:
+            return None
+        prefix = "related_sold_5m" if exact_related else "total_sold_5m"
+        sold_raw = _agg_int(aggregate, f"{prefix}_raw")
+        incomplete = _agg_int(aggregate, f"{prefix}_incomplete_count")
+        if sold_raw is None or incomplete is None or incomplete:
+            return None
+        return _pct_bound(sold_raw, supply)
     end = created + WINDOW_5M_MS
-    amounts = []
+    total = 0
     for row in evidence.get("window_deltas") or []:
-        if row.get("actor") not in related or row.get("relation") != "sold":
+        if row.get("relation") != "sold" or not _in_window(row, created, end):
             continue
-        if not _in_window(row, created, end):
+        if exact_related and row.get("actor") not in related:
             continue
         amount = _delta_amount(row, "sold")
         if amount is None:
             return None
-        amounts.append(amount)
-    return _pct_bound(sum(amounts), supply)
+        total += amount
+    return _pct_bound(total, supply)
 
 
 def _wash_trade(evidence: dict) -> bool | None:
     """High-precision coordinated wash signal; a single round-trip is not proof."""
     created = evidence.get("created_at_ms")
     now_ms = evidence.get("now_ms")
-    if (
-        evidence.get("flows_truncated") or evidence.get("window_deltas_truncated")
-        or not isinstance(created, int) or not isinstance(now_ms, int)
-    ):
+    if not isinstance(created, int) or not isinstance(now_ms, int):
         return None
     end = created + WINDOW_5M_MS
     covered = (
@@ -631,56 +807,33 @@ def _wash_trade(evidence: dict) -> bool | None:
     # deltas (pre/post) are sufficient and do not need a reconciled
     # quote leg, which native-SOL bonding-curve trades never produce.
     # Any incomplete token delta in the window makes it unknown.
-    by_actor: dict[str, dict[str, list[tuple[int, int]]]] = {}
-    for row in evidence.get("window_deltas") or []:
-        if not _in_window(row, created, end):
-            continue
-        actor = row.get("actor")
-        relation = row.get("relation")
-        if relation not in ("bought", "sold"):
-            continue
-        signature = row.get("signature")
-        observed = row.get("observed_at_ms")
-        amount = _delta_amount(row, relation)
-        if (
-            not isinstance(actor, str) or not actor
-            or not isinstance(signature, str) or not signature
-            or not isinstance(observed, int) or amount is None
-        ):
+    # When the row fetch truncated (>2000), the exact SQL aggregate
+    # round-tripper list replaces the rows; without it, unknown.
+    if evidence.get("window_deltas_truncated") or evidence.get("flows_truncated"):
+        aggregate = _launch_aggregate(evidence, "wash")
+        if aggregate is None or aggregate.get("round_trippers_truncated"):
             return None
-        entry = by_actor.setdefault(actor, {"bought": [], "sold": []})
-        entry[relation].append((observed, amount))
-
-    round_trippers = {}
-    for actor, events in by_actor.items():
-        buys, sells = sorted(events["bought"]), sorted(events["sold"])
-        if not buys or not sells:
-            continue
-        bought = sum(amount for _, amount in buys)
-        inventory = 0
-        sold_after_buy = 0
-        first_sell_after_buy = None
-        timeline = sorted(
-            [(at, "buy", amount) for at, amount in buys]
-            + [(at, "sell", amount) for at, amount in sells],
-            key=lambda item: (item[0], 0 if item[1] == "buy" else 1),
-        )
-        for observed_at, side, amount in timeline:
-            if side == "buy":
-                inventory += amount
-            elif inventory > 0:
-                matched = min(inventory, amount)
-                inventory -= matched
-                sold_after_buy += matched
-                if first_sell_after_buy is None:
-                    first_sell_after_buy = observed_at
-        if bought > 0 and sold_after_buy * 100 >= bought * 80 and first_sell_after_buy is not None:
-            round_trippers[actor] = {
-                "buy_at": min(at for at, _ in buys),
-                "sell_at": first_sell_after_buy,
-                "bought": bought,
-                "sold": sold_after_buy,
-            }
+        incomplete = _agg_int(aggregate, "incomplete_count")
+        rows = aggregate.get("round_trippers")
+        if incomplete is None or incomplete or not isinstance(rows, list):
+            return None
+        round_trippers = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                return None
+            actor = row.get("actor")
+            buy_at = _whole(row.get("buy_at_ms"))
+            sell_at = _whole(row.get("sell_at_ms"))
+            if not isinstance(actor, str) or not actor or buy_at is None or sell_at is None:
+                return None
+            round_trippers[actor] = {"buy_at": buy_at, "sell_at": sell_at}
+    else:
+        round_trippers = _round_trippers_from_rows([
+            row for row in evidence.get("window_deltas") or []
+            if _in_window(row, created, end)
+        ])
+        if round_trippers is None:
+            return None
 
     # Require at least three independent round-tripping wallets, tightly
     # synchronized entry/exit activity, and a provider-confirmed common funder.
@@ -1465,8 +1618,66 @@ async def fetch_strategy_evidence_rows(
         "funding_links": [],
         "funding_query_ok": False,
         "graph_edges": [],
+        "graph_edges_truncated": False,
+        "launch_aggregates": None,
         "liquidity_then": None,
     }
+    async def _wash_funding_walk(seed_wallets):
+        """Shared-funder walk seeded by round-trippers only.
+
+        _wash_trade only ever asks whether round-trippers share a
+        funder, so seeding every window actor wasted the walk and
+        truncated it (>256 actors) exactly on busy launches where
+        wash matters. Failure stays fail-closed (query_ok False).
+        """
+        seed = sorted(seed_wallets)
+        if not seed:
+            fetched["wash_funding_links"] = []
+            fetched["wash_funding_query_ok"] = True
+            return
+        if len(seed) > WASH_SEED_LIMIT:
+            fetched["wash_funding_truncated"] = True
+            fetched["wash_funding_query_ok"] = False
+            return
+        try:
+            wash_links = [dict(row) for row in await _q("wash_funding", "fetch",
+                """WITH RECURSIVE funding_walk AS (
+                     SELECT wallet AS target_wallet, wallet AS current_wallet,
+                            ARRAY[wallet]::text[] AS path, 0::int AS hops
+                     FROM unnest($1::text[]) AS seed(wallet)
+                     UNION ALL
+                     SELECT walk.target_wallet, link.source_wallet,
+                            walk.path || link.source_wallet, walk.hops + 1
+                     FROM funding_walk walk
+                     JOIN LATERAL (
+                       SELECT source_wallet
+                       FROM collector_wallet_funding_links
+                       WHERE destination_wallet=walk.current_wallet
+                         AND provider_agreement_count=2
+                         AND evidence_status='direct_transfer'
+                         AND transfer_kind IN ('system_sol','wrapped_sol')
+                         AND observed_at >= now()-interval '7 days'
+                         AND observed_at <= now()
+                       ORDER BY observed_at DESC
+                       LIMIT 20
+                     ) link ON TRUE
+                     WHERE walk.hops < 2
+                       AND link.source_wallet <> ALL(walk.path)
+                   )
+                   SELECT current_wallet AS source_wallet,
+                          target_wallet AS destination_wallet,
+                          2 AS provider_agreement_count, MIN(hops) AS hops
+                   FROM funding_walk
+                   WHERE hops > 0
+                   GROUP BY current_wallet,target_wallet
+                   LIMIT $2""",
+                seed, EVENT_ROW_LIMIT + 1,
+            )]
+            fetched["wash_funding_truncated"] = len(wash_links) > EVENT_ROW_LIMIT
+            fetched["wash_funding_links"] = wash_links[:EVENT_ROW_LIMIT]
+            fetched["wash_funding_query_ok"] = not fetched["wash_funding_truncated"]
+        except Exception:
+            fetched["wash_funding_query_ok"] = False
     async def _priors_group():
         if isinstance(creator, str) and creator and isinstance(created_at, datetime):
             # Priors are launches BEFORE this mint (2026-12-18): the
@@ -1589,52 +1800,15 @@ async def fetch_strategy_evidence_rows(
             )]
             fetched["window_deltas_truncated"] = len(deltas) > EVENT_ROW_LIMIT
             fetched["window_deltas"] = deltas[:EVENT_ROW_LIMIT]
-            wash_actors = sorted({
-                row.get("actor_wallet") for row in fetched.get("window_deltas", [])
-                if isinstance(row.get("actor_wallet"), str) and row.get("actor_wallet")
-            })
-            if len(wash_actors) > 256:
-                fetched["wash_funding_truncated"] = True
-            elif wash_actors:
-                try:
-                    wash_links = [dict(row) for row in await _q("wash_funding", "fetch",
-                        """WITH RECURSIVE funding_walk AS (
-                             SELECT wallet AS target_wallet, wallet AS current_wallet,
-                                    ARRAY[wallet]::text[] AS path, 0::int AS hops
-                             FROM unnest($1::text[]) AS seed(wallet)
-                             UNION ALL
-                             SELECT walk.target_wallet, link.source_wallet,
-                                    walk.path || link.source_wallet, walk.hops + 1
-                             FROM funding_walk walk
-                             JOIN LATERAL (
-                               SELECT source_wallet
-                               FROM collector_wallet_funding_links
-                               WHERE destination_wallet=walk.current_wallet
-                                 AND provider_agreement_count=2
-                                 AND evidence_status='direct_transfer'
-                                 AND transfer_kind IN ('system_sol','wrapped_sol')
-                                 AND observed_at >= now()-interval '7 days'
-                                 AND observed_at <= now()
-                               ORDER BY observed_at DESC
-                               LIMIT 20
-                             ) link ON TRUE
-                             WHERE walk.hops < 2
-                               AND link.source_wallet <> ALL(walk.path)
-                           )
-                           SELECT current_wallet AS source_wallet,
-                                  target_wallet AS destination_wallet,
-                                  2 AS provider_agreement_count, MIN(hops) AS hops
-                           FROM funding_walk
-                           WHERE hops > 0
-                           GROUP BY current_wallet,target_wallet
-                           LIMIT $2""",
-                        wash_actors, EVENT_ROW_LIMIT + 1,
-                    )]
-                    fetched["wash_funding_truncated"] = len(wash_links) > EVENT_ROW_LIMIT
-                    fetched["wash_funding_links"] = wash_links[:EVENT_ROW_LIMIT]
-                    fetched["wash_funding_query_ok"] = not fetched["wash_funding_truncated"]
-                except Exception:
-                    fetched["wash_funding_query_ok"] = False
+            if not fetched["window_deltas_truncated"]:
+                # Seed the shared-funder walk with round-trippers
+                # only; incomplete rows make wash unknown anyway.
+                round_trippers = _round_trippers_from_rows(
+                    [_delta_row(row) for row in fetched["window_deltas"]])
+                if round_trippers is not None:
+                    await _wash_funding_walk(round_trippers.keys())
+            # Truncated window: exact round-trippers come from the
+            # aggregate phase below, which seeds the walk then.
     async def _flows_group():
         if isinstance(created_at, datetime):
             window_end = created_at + timedelta(minutes=5)
@@ -1689,9 +1863,304 @@ async def fetch_strategy_evidence_rows(
                    WHERE relation IN ('funded_by','cluster_candidate')
                      AND (from_entity_id=$1 OR to_entity_id=$1)
                    LIMIT $2""",
-                creator, 500,
+                creator, GRAPH_EDGE_LIMIT + 1,
             )]
-            fetched["graph_edges"] = edges
+            fetched["graph_edges_truncated"] = len(edges) > GRAPH_EDGE_LIMIT
+            fetched["graph_edges"] = edges[:GRAPH_EDGE_LIMIT]
+    async def _launch_aggregates_group():
+        """Exact aggregates when a launch row fetch truncated >2000.
+
+        Row caps keep the envelope bounded, but a busy launch then
+        lost creator/related/bundle/wash fields entirely (None).
+        These aggregates run only on truncation, over the same
+        tables/filters as the row fetches, and are exact: creator
+        sold, related/total sold, bundle/snipers, and the wash
+        round-tripper list that seeds the shared-funder walk.
+        Related semantics mirror compute: exact creator+related
+        when funding+graph were untruncated, conservative bounds
+        (all first-slot buys / total sold) when unknown. Venue
+        wallets are not excluded here, so related may overstate
+        (conservative), never understate. Any failure leaves
+        launch_aggregates None and the fields fail-closed.
+        """
+        if not (isinstance(creator, str) and creator
+                and isinstance(created_at, datetime)):
+            return
+        if not (fetched["first_block_truncated"]
+                or fetched["window_deltas_truncated"]
+                or fetched["flows_truncated"]):
+            return
+        related_known = bool(
+            fetched.get("funding_query_ok")
+            and not fetched.get("graph_edges_truncated"))
+        related = []
+        if related_known:
+            related = sorted(_related_set({
+                "creator": creator,
+                "funding_links": [{
+                    "source": row.get("source_wallet"),
+                    "destination": row.get("destination_wallet"),
+                    "agreement": row.get("provider_agreement_count"),
+                } for row in fetched.get("funding_links") or []],
+                "graph_edges": [{
+                    "a": row.get("from_entity_id"),
+                    "b": row.get("to_entity_id"),
+                    "relation": row.get("relation"),
+                    "provider_confirmed": (
+                        _whole(row.get("provider_count")) or 0) >= 2,
+                } for row in fetched.get("graph_edges") or []],
+            }))
+        window_end = created_at + timedelta(minutes=5)
+        created_60 = created_at + timedelta(seconds=60)
+        aggregates: dict = {}
+        try:
+            if fetched["window_deltas_truncated"] or fetched["flows_truncated"]:
+                window_row = await _q("launch_aggregate_window", "fetchrow",
+                    """WITH rows AS (
+                         SELECT actor_wallet AS actor, relation, observed_at,
+                                token_delta_raw AS delta,
+                                (balance_status IN ('complete','quote_delta_missing',
+                                    'quote_delta_ambiguous','quote_direction_mismatch')
+                                 AND direction_consistent IS TRUE
+                                 AND token_delta_raw IS NOT NULL) AS flag_complete,
+                                (balance_status IN ('complete','quote_delta_missing',
+                                    'quote_delta_ambiguous','quote_direction_mismatch')
+                                 AND direction_consistent IS TRUE
+                                 AND ((relation='sold' AND token_delta_raw<=0)
+                                      OR (relation='bought' AND token_delta_raw>0)))
+                                  AS complete
+                         FROM collector_event_balance_deltas
+                         WHERE mint=$1 AND observed_at >= $3 AND observed_at <= $4
+                       )
+                       SELECT
+                         COALESCE(SUM(ABS(delta)) FILTER (WHERE actor=$2 AND relation='sold'
+                           AND observed_at <= $6 AND complete),0)::text
+                           AS creator_sold_60s_raw,
+                         COUNT(*) FILTER (WHERE actor=$2 AND relation='sold'
+                           AND observed_at <= $6 AND complete)
+                           AS creator_sold_60s_complete_count,
+                         COUNT(*) FILTER (WHERE actor=$2 AND relation='sold'
+                           AND observed_at <= $6 AND NOT flag_complete)
+                           AS creator_sold_60s_flag_incomplete_count,
+                         COUNT(*) FILTER (WHERE actor=$2 AND relation='sold'
+                           AND observed_at <= $6 AND flag_complete AND NOT complete)
+                           AS creator_sold_60s_invalid_count,
+                         COALESCE(SUM(ABS(delta)) FILTER (WHERE actor=$2 AND relation='sold'
+                           AND complete),0)::text AS creator_sold_5m_raw,
+                         COUNT(*) FILTER (WHERE actor=$2 AND relation='sold' AND complete)
+                           AS creator_sold_5m_complete_count,
+                         COUNT(*) FILTER (WHERE actor=$2 AND relation='sold'
+                           AND NOT flag_complete)
+                           AS creator_sold_5m_flag_incomplete_count,
+                         COUNT(*) FILTER (WHERE actor=$2 AND relation='sold'
+                           AND flag_complete AND NOT complete)
+                           AS creator_sold_5m_invalid_count,
+                         COALESCE(SUM(ABS(delta)) FILTER (WHERE relation='sold'
+                           AND actor=ANY($5::text[]) AND complete),0)::text
+                           AS related_sold_5m_raw,
+                         COUNT(*) FILTER (WHERE relation='sold'
+                           AND actor=ANY($5::text[]) AND NOT complete)
+                           AS related_sold_5m_incomplete_count,
+                         COALESCE(SUM(ABS(delta)) FILTER (WHERE relation='sold'
+                           AND complete),0)::text AS total_sold_5m_raw,
+                         COUNT(*) FILTER (WHERE relation='sold' AND NOT complete)
+                           AS total_sold_5m_incomplete_count,
+                         COUNT(*) FILTER (WHERE relation IN ('bought','sold')
+                           AND NOT complete) AS wash_incomplete_count
+                       FROM rows""",
+                    mint, creator, created_at, window_end, related, created_60,
+                )
+                flows_row = await _q("launch_aggregate_flows", "fetchrow",
+                    """WITH creator_flows AS (
+                         SELECT f.observed_at,
+                                (f.attribution_status IN (
+                                   'single_swap_quote_reconciled',
+                                   'single_swap_instruction_quote_exact')
+                                 AND EXISTS (SELECT 1
+                                   FROM collector_decoded_event_sources s
+                                   WHERE s.signature=f.signature
+                                     AND s.event_index=f.event_index
+                                     AND s.program_id=f.program_id
+                                     AND s.provider_id=($5::text[])[1]
+                                     AND s.slot=f.slot AND s.mint=f.token_mint
+                                     AND s.actor_wallet=f.actor_wallet
+                                     AND s.relation='sold')
+                                 AND EXISTS (SELECT 1
+                                   FROM collector_decoded_event_sources s
+                                   WHERE s.signature=f.signature
+                                     AND s.event_index=f.event_index
+                                     AND s.program_id=f.program_id
+                                     AND s.provider_id=($5::text[])[2]
+                                     AND s.slot=f.slot AND s.mint=f.token_mint
+                                     AND s.actor_wallet=f.actor_wallet
+                                     AND s.relation='sold')) AS reconciled
+                         FROM collector_capital_flow_events f
+                         WHERE f.token_mint=$1 AND f.actor_wallet=$2
+                           AND f.direction='outflow_from_token'
+                           AND f.observed_at >= $3 AND f.observed_at <= $4
+                       )
+                       SELECT
+                         COUNT(*) FILTER (WHERE observed_at <= $6 AND reconciled)
+                           AS creator_flow_60s_reconciled_count,
+                         COUNT(*) FILTER (WHERE observed_at <= $6 AND NOT reconciled)
+                           AS creator_flow_60s_unreconciled_count,
+                         COUNT(*) FILTER (WHERE reconciled)
+                           AS creator_flow_5m_reconciled_count,
+                         COUNT(*) FILTER (WHERE NOT reconciled)
+                           AS creator_flow_5m_unreconciled_count
+                       FROM creator_flows""",
+                    mint, creator, created_at, window_end,
+                    list(provider_ids), created_60,
+                )
+                if window_row is None or flows_row is None:
+                    return
+                aggregates["window"] = {**dict(window_row), **dict(flows_row)}
+                wash_incomplete = _agg_int(
+                    aggregates["window"], "wash_incomplete_count")
+                if fetched["window_deltas_truncated"]:
+                    tripper_rows = [dict(row) for row in await _q(
+                        "launch_aggregate_wash", "fetch",
+                        """WITH rows AS (
+                             SELECT actor_wallet AS actor, relation,
+                                    observed_at, signature,
+                                    token_delta_raw AS delta
+                             FROM collector_event_balance_deltas
+                             WHERE mint=$1 AND observed_at >= $2
+                               AND observed_at <= $3
+                               AND balance_status IN ('complete',
+                                 'quote_delta_missing','quote_delta_ambiguous',
+                                 'quote_direction_mismatch')
+                               AND direction_consistent IS TRUE
+                               AND ((relation='sold' AND token_delta_raw<=0)
+                                    OR (relation='bought' AND token_delta_raw>0))
+                           ), ordered AS (
+                             SELECT actor, relation, observed_at, delta,
+                                    SUM(delta) OVER (
+                                      PARTITION BY actor
+                                      ORDER BY observed_at,
+                                        CASE WHEN relation='bought'
+                                             THEN 0 ELSE 1 END,
+                                        signature
+                                      ROWS UNBOUNDED PRECEDING) AS prefix
+                             FROM rows
+                           ), per_actor AS (
+                             SELECT actor,
+                                    COALESCE(SUM(delta) FILTER (
+                                      WHERE relation='bought'),0) AS bought,
+                                    COALESCE(-SUM(delta) FILTER (
+                                      WHERE relation='sold'),0)
+                                      + LEAST(MIN(prefix),0) AS matched_sold,
+                                    MIN(observed_at) FILTER (
+                                      WHERE relation='bought') AS buy_at
+                             FROM ordered GROUP BY actor
+                           )
+                           SELECT p.actor, p.buy_at,
+                                  (SELECT MIN(r.observed_at) FROM rows r
+                                    WHERE r.actor=p.actor
+                                      AND r.relation='sold'
+                                      AND r.observed_at >= p.buy_at)
+                                    AS sell_at
+                           FROM per_actor p
+                           WHERE p.bought > 0
+                             AND p.matched_sold * 100 >= p.bought * 80
+                           LIMIT $4""",
+                        mint, created_at, window_end, 1001,
+                    )]
+                    aggregates["wash"] = {
+                        "incomplete_count": wash_incomplete,
+                        "round_trippers_truncated": len(tripper_rows) > 1000,
+                        "round_trippers": [{
+                            "actor": row.get("actor"),
+                            "buy_at_ms": _ms(row.get("buy_at")),
+                            "sell_at_ms": _ms(row.get("sell_at")),
+                        } for row in tripper_rows[:1000]],
+                    }
+                    if wash_incomplete == 0 and len(tripper_rows) <= 1000:
+                        await _wash_funding_walk(
+                            [row.get("actor") for row in tripper_rows
+                             if isinstance(row.get("actor"), str)])
+                else:
+                    # Flows truncated only: window rows are exact, so
+                    # round-trippers come from them (walk already seeded).
+                    round_trippers = _round_trippers_from_rows(
+                        [_delta_row(row)
+                         for row in fetched["window_deltas"]]) or {}
+                    aggregates["wash"] = {
+                        "incomplete_count": wash_incomplete,
+                        "round_trippers_truncated": False,
+                        "round_trippers": [{
+                            "actor": actor,
+                            "buy_at_ms": item["buy_at"],
+                            "sell_at_ms": item["sell_at"],
+                        } for actor, item in round_trippers.items()],
+                    }
+            if fetched["first_block_truncated"] and isinstance(created_slot, int):
+                first_row = await _q("launch_aggregate_first_block", "fetchrow",
+                    """WITH events AS (
+                         SELECT e.slot, e.relation, e.actor_wallet AS actor,
+                                d.token_delta_raw AS delta,
+                                (d.balance_status IN ('complete',
+                                   'quote_delta_missing','quote_delta_ambiguous',
+                                   'quote_direction_mismatch')
+                                 AND d.direction_consistent IS TRUE
+                                 AND d.token_delta_raw > 0) AS complete,
+                                (EXISTS (SELECT 1
+                                   FROM collector_decoded_event_sources s
+                                   WHERE s.signature=e.signature
+                                     AND s.event_index=e.event_index
+                                     AND s.program_id=e.program_id
+                                     AND s.provider_id=($6::text[])[1]
+                                     AND s.slot=e.slot AND s.mint=e.mint
+                                     AND s.actor_wallet=e.actor_wallet
+                                     AND s.relation=e.relation))::int
+                                + (EXISTS (SELECT 1
+                                   FROM collector_decoded_event_sources s
+                                   WHERE s.signature=e.signature
+                                     AND s.event_index=e.event_index
+                                     AND s.program_id=e.program_id
+                                     AND s.provider_id=($6::text[])[2]
+                                     AND s.slot=e.slot AND s.mint=e.mint
+                                     AND s.actor_wallet=e.actor_wallet
+                                     AND s.relation=e.relation))::int
+                                  AS provider_count
+                         FROM collector_decoded_events e
+                         LEFT JOIN collector_event_balance_deltas d
+                           ON d.signature=e.signature
+                          AND d.event_index=e.event_index
+                          AND d.program_id=e.program_id
+                         WHERE e.mint=$1 AND e.slot BETWEEN $3 AND $3 + 2
+                       )
+                       SELECT
+                         COUNT(*) FILTER (WHERE relation='bought'
+                           AND provider_count <> 2)
+                           AS bought_provider_incomplete_count,
+                         COUNT(DISTINCT actor) FILTER (WHERE slot=$3
+                           AND relation='bought' AND actor <> $2)
+                           AS first_block_external_buyers,
+                         COUNT(DISTINCT actor) FILTER (WHERE relation='bought'
+                           AND actor <> $2)
+                           AS sniper_wallets_first_3_blocks,
+                         COALESCE(SUM(delta) FILTER (WHERE slot=$3
+                           AND relation='bought' AND complete
+                           AND (NOT $5 OR actor=$2
+                                OR actor=ANY($4::text[]))),0)::text
+                           AS bundle_raw,
+                         COUNT(*) FILTER (WHERE slot=$3 AND relation='bought'
+                           AND NOT complete
+                           AND (NOT $5 OR actor=$2
+                                OR actor=ANY($4::text[])))
+                           AS bundle_incomplete_count
+                       FROM events""",
+                    mint, creator, created_slot, related, related_known,
+                    list(provider_ids),
+                )
+                if first_row is None:
+                    return
+                aggregates["first_block"] = dict(first_row)
+        except Exception:
+            fetched["launch_aggregates"] = None
+            return
+        fetched["launch_aggregates"] = aggregates or None
     async def _liquidity_group():
         if isinstance(pair_address, str) and pair_address and isinstance(quote_mint, str):
             target = now - timedelta(seconds=60)
@@ -1710,6 +2179,9 @@ async def fetch_strategy_evidence_rows(
         _priors_group(), _first_block_group(), _window_group(), _flows_group(),
         _funding_group(), _liquidity_group(),
     )
+    # Exact aggregates only when a launch fetch truncated; depends on
+    # funding/graph for the related set, so it runs after the gather.
+    await _launch_aggregates_group()
     return fetched
 
 
@@ -1886,6 +2358,10 @@ def build_evidence_input(
             "relation": row.get("relation"),
             "provider_confirmed": (_whole(row.get("provider_count")) or 0) >= 2,
         } for row in fetched.get("graph_edges") or []],
+        "graph_edges_truncated": bool(fetched.get("graph_edges_truncated")),
+        "launch_aggregates": (
+            fetched.get("launch_aggregates")
+            if isinstance(fetched.get("launch_aggregates"), dict) else None),
         "market_age_ms": market_age,
         "liquidity_now_quote": market.get("liquidity_quote"),
         "liquidity_then_quote": None if then is None else then.get("liquidity_quote"),

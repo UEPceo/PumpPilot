@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -28,6 +29,28 @@ POLL_INTERVAL_SECONDS = max(2, int(os.getenv("MARKET_POLL_INTERVAL_SECONDS", "2"
 CLAIM_RETRY_DELAY_SECONDS = 5
 TOKEN_REFRESH_SECONDS = max(15, int(os.getenv("MARKET_TOKEN_REFRESH_SECONDS", "30")))
 SHADOW_LABEL_INTERVAL_SECONDS = max(15, int(os.getenv("SHADOW_LABEL_INTERVAL_SECONDS", "30")))
+# Hot-tier due window: the strategy rejects source_lag_ms > 2000, so
+# the hot lane is period-bound at POLL_INTERVAL_SECONDS (2 s): the
+# loop sleeps only the remainder of the period after claim+fetch+
+# persist instead of a full interval on top of the work, which made
+# the real cadence 2 s + work and only a fraction of envelopes saw
+# lag <= 2000 ms. One DexScreener batch request per period either
+# way; the free-tier rate is unchanged in kind (<=30 batches/min).
+HOT_DUE_SECONDS = 2
+# Jitter allowance on the hot due check only: observed_at is stamped
+# at fetch start (see run_with_pool), a few ms after the period
+# starts, so a strict 2 s due check at the next period boundary
+# would skip the hot mint for a whole extra period. The allowance
+# never raises the request rate -- the period-bound loop is the
+# binding cadence -- it only stops a boundary miss.
+HOT_DUE_JITTER_MS = 250
+
+
+def period_sleep_seconds(started_monotonic: float, period_seconds: float,
+                         *, now_monotonic: float | None = None) -> float:
+    """Remainder of a period-bound loop iteration; never negative."""
+    now = time.monotonic() if now_monotonic is None else now_monotonic
+    return max(0.0, period_seconds - (now - started_monotonic))
 
 
 
@@ -171,10 +194,14 @@ CLAIM_TOKENS_SQL = """WITH candidate_sources AS (
                       -- source_lag_ms > 2000, so a 30 s refresh made only
                       -- ~7% of evaluations pass that gate by luck. DexScreener
                       -- batch is 30 mints per request, so the hot set costs
-                      -- one request per poll interval.
+                      -- one request per poll interval. The 250 ms jitter
+                      -- allowance (HOT_DUE_JITTER_MS) only absorbs the
+                      -- fetch-start stamp offset at the period boundary;
+                      -- the period-bound loop caps the actual rate.
                       OR p.last_polled_at < now() - (
-                           CASE WHEN c.priority=0 THEN 2 ELSE $1::int END
-                           * interval '1 second')
+                           CASE WHEN c.priority=0
+                                THEN ($3::int * interval '1 millisecond')
+                                ELSE ($1::int * interval '1 second') END)
                    ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
                             c.score DESC,c.last_seen DESC,c.mint ASC
                    LIMIT $2"""
@@ -187,6 +214,7 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
             rows = await conn.fetch(
                 CLAIM_TOKENS_SQL,
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
+                HOT_DUE_SECONDS * 1000 - HOT_DUE_JITTER_MS,
             )
             mints = [row["mint"] for row in rows]
             for mint in mints:
@@ -439,6 +467,11 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
             tasks.append(asyncio.create_task(_preselection_loop(pool)))
             tasks.append(asyncio.create_task(_shadow_label_loop(pool)))
             while True:
+                # Period-bound hot lane: the period starts here and
+                # the loop sleeps only its remainder, so hot mints
+                # refresh every POLL_INTERVAL_SECONDS start-to-start
+                # instead of interval + claim/fetch/persist work.
+                period_started = time.monotonic()
                 try:
                     mints = await claim_tokens(pool)
                 except asyncio.CancelledError:
@@ -452,8 +485,15 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
                     continue
                 if mints:
                     try:
-                        pairs = await fetch_pairs(session, mints)
+                        # observed_at at fetch start, not after the
+                        # response lands: the snapshot describes the
+                        # market as requested, and stamping it at
+                        # persist time understated source_lag_ms by
+                        # the fetch+persist duration. Honest lag plus
+                        # the period-bound cadence is what the 2 s
+                        # strategy gate actually sees.
                         observed_at = datetime.now(timezone.utc)
+                        pairs = await fetch_pairs(session, mints)
                         inserted = await persist_batch(pool, mints, pairs, observed_at)
                         LOG.info("market snapshot batch tokens=%d pairs=%d", len(mints), inserted)
                     except asyncio.CancelledError:
@@ -464,7 +504,8 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
                         except Exception:
                             pass
                         LOG.warning("market snapshot batch failed type=%s", type(exc).__name__)
-                await asyncio.sleep(POLL_INTERVAL_SECONDS)
+                await asyncio.sleep(period_sleep_seconds(
+                    period_started, POLL_INTERVAL_SECONDS))
     finally:
         for task in tasks:
             task.cancel()

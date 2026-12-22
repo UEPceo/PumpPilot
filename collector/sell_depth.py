@@ -42,16 +42,20 @@ DEPTH_BATCH_MAX_MS = 15_000
 # Cache TTL aligned with the 45 s refire throttle (2026-12-22):
 # at 10 s the cached ratio was usable only ~10/56 s of each refire
 # cycle, so a hot Jupiter mint usually presented depth=None at
-# envelope time although a ladder had just been paid for. 40 s is
-# still well inside the 120 s component freshness the gate
+# envelope time although a ladder had just been paid for. 55 s
+# (raised from 40 s, 2026-12-22 batch 2) covers the full refire
+# cycle plus the ~11 s ladder itself, so depth duty cycle is
+# continuous instead of expiring before the next ladder can land;
+# it is still well inside the 120 s component freshness the gate
 # enforces, and the fresh size-specific exit quote remains a
-# separate requirement; no threshold changes.
-CACHE_TTL_MS = 40_000
+# separate requirement; no threshold changes. Fewer ladders are
+# fired, so Jupiter free-tier pacing is unchanged or lighter.
+CACHE_TTL_MS = 55_000
 # Evidence age bound for a completed ladder batch. DEPTH_BATCH_MAX_MS
 # bounds the fetch span (legs must be near-simultaneous); reusing it
-# as the evidence age made the 40 s cache unusable after 15 s, so
-# depth duty cycle was ~15/45 s despite a paid ladder (2026-12-22).
-# 40 s stays inside the 120 s component freshness; the fresh
+# as the evidence age made the cache unusable after 15 s, so depth
+# duty cycle was ~15/45 s despite a paid ladder (2026-12-22).
+# 55 s stays inside the 120 s component freshness; the fresh
 # size-specific exit quote (<=3 s) is a separate gate.
 DEPTH_EVIDENCE_MAX_AGE_MS = CACHE_TTL_MS
 # A ladder is five paced Jupiter requests: at the keyless 2.1 s interval it
@@ -309,7 +313,7 @@ async def _run_ladder(key: tuple, mint: str, position_lamports: int, now_ms: int
     # than CACHE_TTL_MS when stored and background completion could never
     # serve a later cycle. Quote age_ms is measured from batch start and
     # _cached_ladder adds cache age on top, so completion anchoring keeps
-    # the reported age exact and the 15 s freshness bound unchanged.
+    # the reported age exact against the evidence age bound.
     completed_now_ms = now_ms + int((time.monotonic() - started) * 1000)
     async with _cache_lock:
         _cache[key] = (completed_now_ms, payload)

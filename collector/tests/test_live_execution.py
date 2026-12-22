@@ -1,8 +1,10 @@
 import base64
 import hashlib
 import os
+import asyncio
 import unittest
 from contextlib import ExitStack, contextmanager
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
@@ -19,11 +21,15 @@ from collector.live_execution import (
     JUPITER_AGGREGATOR_PROGRAM_ID,
     LiveExecutionError,
     LiveSubmissionPermit,
+    _buy_risk_terms,
+    _live_risk_pnl_usd,
+    _try_record_live_risk_close,
     _validate_unsigned_live_plan,
     execute_live_order,
     recover_live_execution,
     validate_live_submission_receipt,
 )
+from collector.live_risk import LiveRiskBlocked
 from collector.live_execution_journal import validate_status_transition
 from collector.live_gates import MAINNET_GENESIS_HASH, LiveGateError, LiveGateState
 from collector.live_rpc import MAINNET_GENESIS_HASH as RPC_GENESIS
@@ -48,6 +54,18 @@ def _unsigned_memo_b64():
     return base64.b64encode(bytes(unsigned)).decode("ascii")
 
 
+def _risk_evidence(**overrides):
+    evidence = {
+        "decision_digest": "a" * 64,
+        "bucket": "regime=2/setup=5",
+        "sol_usd_price": "100",
+        "sol_usd_observed_at": datetime.now(timezone.utc).isoformat(),
+        "sol_usd_source": "test-price-source",
+    }
+    evidence.update(overrides)
+    return evidence
+
+
 def _buy_request(**overrides):
     request = {
         "execution_id": str(uuid4()),
@@ -62,7 +80,7 @@ def _buy_request(**overrides):
         "output_mint": MINT,
         "input_amount_raw": "1000000",
         "minimum_output_raw": "900000",
-        "request_evidence": {"decision_digest": "a" * 64},
+        "request_evidence": _risk_evidence(),
     }
     request.update(overrides)
     return request
@@ -106,6 +124,17 @@ class _MemoryJournal:
     def __init__(self):
         self.rows = {}
         self.events = []
+        self.risk_opens = []
+        self.risk_closes = []
+
+    async def risk_open(self, conn, account_id, **kwargs):
+        self.risk_opens.append({"conn": conn, "account_id": account_id, **kwargs})
+        return {"status": "opened", "position_id": kwargs["position_id"],
+                "position_status": "open"}
+
+    async def risk_close(self, conn, account_id, **kwargs):
+        self.risk_closes.append({"conn": conn, "account_id": account_id, **kwargs})
+        return {"status": "closed", "events": [], "halted": False}
 
     async def reserve(self, conn, request):
         key = request["idempotency_key"]
@@ -320,6 +349,8 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
             patch("collector.live_execution.live_daily_realized_pnl_lamports",
                   new=AsyncMock(return_value=pnl)),
             patch("collector.live_execution._sign_live_plan", _fake_sign_live_plan),
+            patch("collector.live_execution.record_live_open_conn", journal.risk_open),
+            patch("collector.live_execution.record_live_close_conn", journal.risk_close),
         ]
         if gate_error is not None:
             async def _deny(*args, **kwargs):
@@ -366,6 +397,14 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
                 _jupiter_plan(request)["unsigned_transaction_base64"], validate=True,
             )).hexdigest(),
         )
+        # USD risk reservation: same conn as the journal, position is the
+        # execution, notional 0.001 SOL at $100 = $0.10, bucket carried.
+        self.assertEqual(len(journal.risk_opens), 1)
+        self.assertEqual(journal.risk_opens[0]["position_id"], request["execution_id"])
+        self.assertEqual(journal.risk_opens[0]["bucket"], "regime=2/setup=5")
+        self.assertEqual(journal.risk_opens[0]["notional_usd"], Decimal("0.10"))
+        self.assertEqual(result["live_risk_notional_usd"], "0.10")
+        self.assertEqual(journal.risk_closes, [])
         event_types = [e["event_type"] for e in journal.events]
         for expected in ("gate_passed", "unsigned_dual_simulation_passed", "turnkey_signed",
                          "dual_simulation_passed", "broadcast_accepted",
@@ -460,6 +499,11 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["broadcasted"])
         self.assertEqual(journal.rows[request["execution_id"]]["status"], "failed")
         self.assertIn("gate_denied", [e["event_type"] for e in journal.events])
+        self.assertTrue(result["live_risk_reservation_released"])
+        self.assertEqual(len(journal.risk_closes), 1)
+        self.assertEqual(journal.risk_closes[0]["realized_net_pnl_usd"], Decimal("0"))
+        self.assertTrue(
+            journal.risk_closes[0]["idempotency_key"].startswith("live-void:"))
 
     async def test_open_position_limit_blocks_a_new_buy(self):
         journal = _MemoryJournal()
@@ -505,6 +549,8 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result["broadcasted"])
         self.assertFalse(session.sent)
         self.assertEqual(journal.rows[request["execution_id"]]["status"], "simulated")
+        self.assertEqual(len(journal.risk_opens), 1)
+        self.assertEqual(journal.risk_closes, [])
 
     async def test_sell_requires_a_reconciled_buy_for_the_exact_quantity(self):
         journal = _MemoryJournal()
@@ -576,6 +622,230 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["recovered"])
         self.assertFalse(result["rebroadcasted"])
         self.assertEqual(journal.rows[request["execution_id"]]["status"], "reconciled")
+
+
+
+class LiveRiskWiringTests(unittest.IsolatedAsyncioTestCase):
+    """Frente D: USD limits wired into the executor, mocks only."""
+
+    def _patched(self, journal, **kwargs):
+        return LiveRunnerTests()._patched(journal, **kwargs)
+
+    async def test_buy_without_bucket_or_price_refuses_before_journal(self):
+        for evidence, code in (
+            ({"decision_digest": "a" * 64}, "live_risk_bucket_required"),
+            (_risk_evidence(bucket="bad bucket"), "live_risk_bucket_invalid"),
+            (_risk_evidence(sol_usd_price=None), "live_sol_usd_price_invalid"),
+            ({k: v for k, v in _risk_evidence().items() if k != "sol_usd_price"},
+             "live_sol_usd_price_required"),
+        ):
+            journal = _MemoryJournal()
+            request = _buy_request(request_evidence=evidence)
+            plan = _jupiter_plan(request)
+            session = _FakeRpcSession(signature="1" * 64)
+            with self._patched(journal):
+                with patch("collector.live_execution._sign_live_plan",
+                           new_callable=AsyncMock) as signer:
+                    with self.assertRaisesRegex(LiveExecutionError, code):
+                        await execute_live_order(
+                            None, request=request, unsigned_plan=plan,
+                            session=session, rpc_a=RPC_A, rpc_b=RPC_B,
+                            confirm_live_execution=True,
+                        )
+            self.assertEqual(journal.rows, {})
+            self.assertEqual(journal.risk_opens, [])
+            signer.assert_not_awaited()
+
+    async def test_buy_with_stale_price_fails_and_releases_reservation(self):
+        journal = _MemoryJournal()
+        stale = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+        request = _buy_request(
+            request_evidence=_risk_evidence(sol_usd_observed_at=stale))
+        plan = _jupiter_plan(request)
+        session = _FakeRpcSession(signature="1" * 64)
+        with self._patched(journal):
+            with patch("collector.live_execution._sign_live_plan",
+                       new_callable=AsyncMock) as signer:
+                result = await execute_live_order(
+                    None, request=request, unsigned_plan=plan, session=session,
+                    rpc_a=RPC_A, rpc_b=RPC_B, confirm_live_execution=True,
+                )
+        self.assertEqual(result["status"], "failed_before_broadcast")
+        self.assertEqual(result["failure_code"], "live_sol_usd_price_stale")
+        self.assertTrue(result["live_risk_reservation_released"])
+        self.assertEqual(len(journal.risk_opens), 1)
+        self.assertEqual(len(journal.risk_closes), 1)
+        signer.assert_not_awaited()
+        self.assertFalse(session.sent)
+
+    async def test_risk_block_or_missing_policy_refuses_before_signing(self):
+        for side_effect, code in (
+            (LiveRiskBlocked("live_risk_daily_loss_limit"),
+             "live_risk_daily_loss_limit"),
+            (LiveRiskBlocked("live_risk_max_open_positions"),
+             "live_risk_max_open_positions"),
+            (ValueError("live_risk_not_initialized"), "live_risk_not_initialized"),
+        ):
+            journal = _MemoryJournal()
+            request = _buy_request()
+            plan = _jupiter_plan(request)
+            session = _FakeRpcSession(signature="1" * 64)
+            with self._patched(journal):
+                with patch("collector.live_execution.record_live_open_conn",
+                           new=AsyncMock(side_effect=side_effect)), \
+                     patch("collector.live_execution._sign_live_plan",
+                           new_callable=AsyncMock) as signer:
+                    with self.assertRaisesRegex(LiveExecutionError, code):
+                        await execute_live_order(
+                            None, request=request, unsigned_plan=plan,
+                            session=session, rpc_a=RPC_A, rpc_b=RPC_B,
+                            confirm_live_execution=True,
+                        )
+            signer.assert_not_awaited()
+            self.assertFalse(session.sent)
+
+    async def test_concurrent_buys_only_one_reserves_and_signs(self):
+        journal = _MemoryJournal()
+        lock = asyncio.Lock()
+        opened = []
+
+        async def one_open_only(conn, account_id, **kwargs):
+            async with lock:
+                if opened:
+                    raise LiveRiskBlocked("live_risk_max_open_positions")
+                opened.append(kwargs["position_id"])
+                return {"status": "opened",
+                        "position_id": kwargs["position_id"],
+                        "position_status": "open"}
+
+        async def run_one():
+            request = _buy_request()
+            plan = _jupiter_plan(request)
+            unsigned = base64.b64decode(
+                plan["unsigned_transaction_base64"], validate=True)
+            signed = VersionedTransaction(
+                VersionedTransaction.from_bytes(unsigned).message,
+                [WALLET_KEYPAIR])
+            session = _FakeRpcSession(signature=str(signed.signatures[0]))
+            return await execute_live_order(
+                None, request=request, unsigned_plan=plan, session=session,
+                rpc_a=RPC_A, rpc_b=RPC_B, confirm_live_execution=True,
+            )
+
+        with patch.dict(os.environ,
+                        {"PUMPPILOT_LIVE_BROADCAST_APPROVED": "true"}, clear=False):
+            with self._patched(journal):
+                with patch("collector.live_execution.record_live_open_conn",
+                           one_open_only):
+                    results = await asyncio.gather(
+                        run_one(), run_one(), return_exceptions=True)
+        reconciled = [r for r in results
+                      if isinstance(r, dict) and r["status"] == "reconciled"]
+        refused = [r for r in results if isinstance(r, LiveExecutionError)]
+        self.assertEqual(len(reconciled), 1)
+        self.assertEqual(len(refused), 1)
+        self.assertEqual(str(refused[0]), "live_risk_max_open_positions")
+        self.assertEqual(len(opened), 1)
+
+    async def test_sell_reconciled_records_usd_risk_close(self):
+        journal = _MemoryJournal()
+        buy_id = str(uuid4())
+        request = _buy_request(
+            leg="sell", input_mint=MINT, output_mint=SOL,
+            closes_execution_id=buy_id,
+            input_amount_raw="950000", minimum_output_raw="900000",
+        )
+        plan = _jupiter_plan(request)
+        plan.update({"leg": "sell", "input_mint": MINT, "output_mint": SOL,
+                     "input_amount_raw": "950000"})
+        unsigned = base64.b64decode(plan["unsigned_transaction_base64"], validate=True)
+        signed = VersionedTransaction(
+            VersionedTransaction.from_bytes(unsigned).message, [WALLET_KEYPAIR])
+        session = _FakeRpcSession(signature=str(signed.signatures[0]))
+        buy = {
+            "status": "reconciled", "input_amount_raw": "1000000",
+            "final_evidence": {
+                "actual_output_amount_raw": "950000",
+                "all_in_cost_complete": True,
+                "network_fee_lamports": 5000, "jito_tip_paid_lamports": 0,
+                "rent_deposit_lamports": 0, "rent_refund_lamports": 0,
+            },
+        }
+        attempt = {
+            "attempt_status": "confirmed_success", "finalized_slot": 123,
+            "network_fee_lamports": 5000, "jito_tip_paid_lamports": 0,
+            "rent_deposit_lamports": 0, "rent_refund_lamports": 0,
+            "dual_rpc_reconciled": True,
+        }
+        reconciled = {
+            "finalized_slot": 123, "network_fee_lamports": 5000,
+            "wallet_native_delta_lamports": 895000,
+            "input_amount_raw": 950000, "actual_output_amount_raw": 900000,
+            "minimum_output_raw": 900000,
+        }
+        with patch.dict(os.environ,
+                        {"PUMPPILOT_LIVE_BROADCAST_APPROVED": "true"}, clear=False):
+            with self._patched(journal):
+                with patch("collector.live_execution.load_open_buy_for_sell",
+                           new=AsyncMock(return_value=buy)), \
+                     patch("collector.live_execution_journal.is_buy_closed",
+                           new=AsyncMock(return_value=False)), \
+                     patch("collector.live_execution.reconcile_dual_finalized_attempts",
+                           return_value=attempt), \
+                     patch("collector.live_execution.reconcile_dual_finalized_swaps",
+                           return_value=reconciled), \
+                     patch("collector.live_execution._persist_attempt_cost",
+                           new=AsyncMock(return_value=True)):
+                    result = await execute_live_order(
+                        None, request=request, unsigned_plan=plan,
+                        session=session, rpc_a=RPC_A, rpc_b=RPC_B,
+                        confirm_live_execution=True,
+                    )
+        self.assertEqual(result["status"], "reconciled")
+        self.assertFalse(result["live_risk_close_pending"])
+        # 900000 - 1000000 - 5000 - 5000 = -110000 lamports at $100/SOL
+        # = -$0.011, floored to -$0.02 (never flattering the ledger).
+        self.assertEqual(result["realized_net_pnl_usd"], "-0.02")
+        self.assertEqual(len(journal.risk_closes), 1)
+        self.assertEqual(journal.risk_closes[0]["position_id"], buy_id)
+        self.assertEqual(
+            journal.risk_closes[0]["realized_net_pnl_usd"], Decimal("-0.02"))
+
+    async def test_risk_close_pends_without_fresh_price_or_complete_costs(self):
+        buy = {
+            "input_amount_raw": "100000000",
+            "final_evidence": {
+                "all_in_cost_complete": True,
+                "network_fee_lamports": 5000, "jito_tip_paid_lamports": 0,
+                "rent_deposit_lamports": 0, "rent_refund_lamports": 0,
+            },
+        }
+        attempt = {"network_fee_lamports": 5000, "jito_tip_paid_lamports": 0,
+                   "rent_deposit_lamports": 0, "rent_refund_lamports": 0}
+        request = _buy_request(leg="sell", closes_execution_id=str(uuid4()))
+        with patch("collector.live_execution.record_live_close_conn",
+                   new_callable=AsyncMock) as close:
+            pending = await _try_record_live_risk_close(
+                None, request=request, sell_price=None, buy=buy,
+                sell_actual_output_raw=90_000_000, sell_attempt=attempt,
+                sell_cost_complete=True)
+            self.assertTrue(pending["live_risk_close_pending"])
+            close.assert_not_awaited()
+            pending = await _try_record_live_risk_close(
+                None, request=request, sell_price=Decimal("100"), buy=buy,
+                sell_actual_output_raw=90_000_000, sell_attempt=attempt,
+                sell_cost_complete=False)
+            self.assertTrue(pending["live_risk_close_pending"])
+            close.assert_not_awaited()
+
+    def test_notional_rounds_up_and_pnl_rounds_down(self):
+        terms = _buy_risk_terms(_buy_request(input_amount_raw="1"))
+        self.assertEqual(terms["notional_usd"], Decimal("0.01"))
+        self.assertTrue(terms["price_fresh"])
+        self.assertEqual(
+            _live_risk_pnl_usd(-10_010_000, Decimal("100")), Decimal("-1.01"))
+        self.assertEqual(
+            _live_risk_pnl_usd(10_010_000, Decimal("100")), Decimal("1.00"))
 
 
 if __name__ == "__main__":

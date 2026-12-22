@@ -4,7 +4,12 @@ Accepts a single exact unsigned swap plan (Jupiter order or Pump/PumpSwap).
 It validates the plan against the execution request, re-checks the durable
 LIVE gate immediately before signing and immediately before broadcast,
 enforces the dynamic risk limits (open positions, daily realized loss,
-exact-quantity exits), signs via Turnkey Mainnet, dual-simulates, broadcasts
+exact-quantity exits) and the USD calibration policy (collector/live_risk.py:
+every BUY must carry a learner bucket and a fresh SOL/USD price in its
+request evidence and reserves its USD notional against the $50-$100 policy
+in the same transaction as the journal reservation, before signing; a
+reconciled SELL records the realized USD PnL close), signs via Turnkey
+Mainnet, dual-simulates, broadcasts
 at most once, then reconciles finalized metadata from two independent
 Mainnet RPCs. It never writes PAPER fills and never invents a fill: a fill
 exists only after two providers agree on finalized metadata.
@@ -18,8 +23,10 @@ import base64
 import hashlib
 import os
 import re
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -59,6 +66,12 @@ from .live_rpc import (
     simulate_unsigned_on_two_rpcs,
     verify_signed_transaction_pair,
     wait_finalized_on_two_rpcs,
+)
+from .live_risk import (
+    LiveRiskBlocked,
+    record_live_close_conn,
+    record_live_open_conn,
+    validate_bucket,
 )
 from .live_sell_preflight import reconcile_dual_rpc_owner_token_balance
 
@@ -725,7 +738,237 @@ async def _gate_or_deny(conn, execution_id: UUID, account_id: str, *, phase: str
         raise LiveExecutionError(exc.code) from None
 
 
-async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> None:
+# --- USD calibration risk wiring (collector/live_risk.py) -------------------
+# A BUY request must name its learner bucket and a fresh SOL/USD price in
+# request_evidence (persisted and idempotency-bound by the journal):
+#   {"bucket": "regime=2/setup=5", "sol_usd_price": "123.45",
+#    "sol_usd_observed_at": "<ISO-8601 with timezone>",
+#    "sol_usd_source": "<price source label>"}
+# No price source is invented here: without a fresh caller-supplied price
+# the USD notional cannot be checked against the $50-$100 policy, so the
+# BUY refuses before anything is signed. A SELL is an exit and is never
+# blocked by a missing/stale price; its risk close is then left pending
+# (position stays open in the risk ledger, blocking new BUYs) until an
+# operator records it with a defensible price.
+SOL_USD_MAX_AGE_SECONDS = 60
+SOL_USD_MAX_FUTURE_SKEW_SECONDS = 5
+_CENT = Decimal("0.01")
+
+
+def _parse_sol_usd_price(evidence: Any) -> Decimal:
+    if not isinstance(evidence, dict) or "sol_usd_price" not in evidence:
+        raise LiveExecutionError("live_sol_usd_price_required")
+    raw = evidence["sol_usd_price"]
+    if isinstance(raw, bool):
+        raise LiveExecutionError("live_sol_usd_price_invalid")
+    try:
+        price = Decimal(str(raw))
+    except (InvalidOperation, ValueError, TypeError):
+        raise LiveExecutionError("live_sol_usd_price_invalid") from None
+    if not price.is_finite() or price <= 0 or price > Decimal("100000"):
+        raise LiveExecutionError("live_sol_usd_price_invalid")
+    return price
+
+
+def _sol_usd_price_is_fresh(evidence: Any, *, now: datetime | None = None) -> bool:
+    """Fresh = sourced, timestamped, at most 60s old, not from the future."""
+    if not isinstance(evidence, dict):
+        return False
+    source = evidence.get("sol_usd_source")
+    if (not isinstance(source, str) or not 1 <= len(source) <= 64
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in source)):
+        return False
+    observed_raw = evidence.get("sol_usd_observed_at")
+    if not isinstance(observed_raw, str):
+        return False
+    try:
+        observed = datetime.fromisoformat(observed_raw.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if observed.tzinfo is None:
+        return False
+    age = ((now or datetime.now(timezone.utc)) - observed).total_seconds()
+    return -SOL_USD_MAX_FUTURE_SKEW_SECONDS <= age <= SOL_USD_MAX_AGE_SECONDS
+
+
+def _buy_risk_terms(request: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+    """Bucket + USD notional for a BUY, or raise before any reservation.
+
+    Missing/invalid bucket or price is a malformed request and raises
+    here, before the journal. Staleness is reported, not raised: a
+    resumed signed/simulated execution was already reserved under a
+    fresh price, while a still-planned one is failed and its reservation
+    released by the runner. Notional rounds up to the cent so the USD
+    caps are never undercounted.
+    """
+    evidence = request.get("request_evidence")
+    if not isinstance(evidence, dict) or "bucket" not in evidence:
+        raise LiveExecutionError("live_risk_bucket_required")
+    try:
+        validate_bucket(evidence["bucket"])
+    except LiveRiskBlocked as exc:
+        raise LiveExecutionError(exc.reason) from None
+    price = _parse_sol_usd_price(evidence)
+    try:
+        input_lamports = int(request["input_amount_raw"])
+    except (TypeError, ValueError):
+        raise LiveExecutionError("live_risk_notional_invalid") from None
+    if isinstance(request["input_amount_raw"], bool) or input_lamports <= 0:
+        raise LiveExecutionError("live_risk_notional_invalid")
+    notional = (
+        Decimal(input_lamports) / LAMPORTS_PER_SOL * price
+    ).quantize(_CENT, rounding=ROUND_CEILING)
+    return {
+        "bucket": evidence["bucket"],
+        "sol_usd_price": price,
+        "notional_usd": notional,
+        "price_fresh": _sol_usd_price_is_fresh(evidence, now=now),
+    }
+
+
+def _fresh_sell_sol_usd_price(request: dict[str, Any], *,
+                              now: datetime | None = None) -> Decimal | None:
+    """Usable SELL conversion price, or None (exit proceeds, close pends)."""
+    evidence = request.get("request_evidence")
+    try:
+        price = _parse_sol_usd_price(evidence)
+    except LiveExecutionError:
+        return None
+    return price if _sol_usd_price_is_fresh(evidence, now=now) else None
+
+
+def _stored_sol_usd_price(evidence: Any) -> Decimal | None:
+    try:
+        return _parse_sol_usd_price(evidence)
+    except LiveExecutionError:
+        return None
+
+
+def _attempt_cash_cost_lamports(evidence: Any) -> int | None:
+    """Cash costs of one landed attempt, or None if evidence is incomplete.
+
+    Network fee (priority fee is an attribution inside it, never added
+    twice) + Jito tip + rent deposit - rent refund.
+    """
+    if not isinstance(evidence, dict):
+        return None
+    fields = ("network_fee_lamports", "jito_tip_paid_lamports",
+              "rent_deposit_lamports", "rent_refund_lamports")
+    values = []
+    for field in fields:
+        value = evidence.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        values.append(value)
+    return values[0] + values[1] + values[2] - values[3]
+
+
+def _live_risk_pnl_usd(pnl_lamports: int, sol_usd_price: Decimal) -> Decimal:
+    """Lamport PnL to USD cents, rounded conservatively (floor): gains
+    round down, losses round away from zero, never flattering the ledger."""
+    return (Decimal(pnl_lamports) / LAMPORTS_PER_SOL * sol_usd_price).quantize(
+        _CENT, rounding=ROUND_FLOOR)
+
+
+async def _release_live_risk_reservation(conn, *, account_id: str,
+                                         execution_id: UUID,
+                                         realized_net_pnl_usd: Decimal,
+                                         key_prefix: str) -> dict[str, Any]:
+    """Close a BUY risk reservation that will never become a position.
+
+    Used when a BUY definitively never landed (failed before broadcast:
+    PnL 0; confirmed not landed: PnL 0; on-chain failure: PnL is the
+    measured cash cost). A failure here leaves the position open in the
+    risk ledger, which blocks new BUYs fail-closed until an operator
+    records the close; it never masks the execution outcome.
+    """
+    try:
+        result = await record_live_close_conn(
+            conn, UUID(str(account_id)), position_id=str(execution_id),
+            idempotency_key=f"{key_prefix}:{execution_id}",
+            realized_net_pnl_usd=realized_net_pnl_usd,
+        )
+    except Exception as exc:
+        if str(exc) == "live_risk_position_not_open":
+            # No open reservation (legacy pre-wiring row, or already
+            # released): nothing is blocking the account.
+            return {"live_risk_reservation_released": True,
+                    "live_risk_close_status": "no_open_reservation",
+                    "live_risk_close_pending": False}
+        return {"live_risk_reservation_released": False,
+                "live_risk_close_pending": True,
+                "live_risk_close_error": _failure(exc)}
+    return {"live_risk_reservation_released": True,
+            "live_risk_close_status": result["status"],
+            "live_risk_close_pending": False}
+
+
+async def _try_record_live_risk_close(conn, *, request: dict[str, Any],
+                                      sell_price: Decimal | None, buy: dict | None,
+                                      sell_actual_output_raw: Any,
+                                      sell_attempt: dict | None,
+                                      sell_cost_complete: bool) -> dict[str, Any]:
+    """Record the USD close for a reconciled SELL, or leave it pending.
+
+    Pending is fail-closed for entries (the risk position stays open and
+    blocks new BUYs) without ever trapping the exit that already landed.
+    PnL is sell proceeds minus buy input minus both legs' measured cash
+    costs, converted at the SELL's fresh SOL/USD price.
+    """
+    position_id = str(request["closes_execution_id"])
+    pending = {"live_risk_close_status": "pending",
+               "live_risk_close_pending": True,
+               "live_risk_position_id": position_id}
+    if sell_price is None:
+        return {**pending, "live_risk_close_error": "live_sol_usd_price_missing_or_stale"}
+    buy_evidence = (buy or {}).get("final_evidence") or {}
+    buy_costs = _attempt_cash_cost_lamports(buy_evidence)
+    sell_costs = _attempt_cash_cost_lamports(sell_attempt)
+    if (buy is None or not sell_cost_complete
+            or buy_evidence.get("all_in_cost_complete") is not True
+            or buy_costs is None or sell_costs is None
+            or sell_actual_output_raw is None
+            or buy.get("input_amount_raw") is None):
+        return {**pending, "live_risk_close_error": "live_risk_close_costs_incomplete"}
+    pnl_lamports = (
+        int(sell_actual_output_raw) - int(buy["input_amount_raw"])
+        - buy_costs - sell_costs
+    )
+    pnl_usd = _live_risk_pnl_usd(pnl_lamports, sell_price)
+    try:
+        result = await record_live_close_conn(
+            conn, UUID(str(request["account_id"])), position_id=position_id,
+            idempotency_key=f"live-close:{request['execution_id']}",
+            realized_net_pnl_usd=pnl_usd,
+        )
+    except Exception as exc:
+        return {**pending, "live_risk_close_error": _failure(exc)}
+    return {
+        "live_risk_close_status": result["status"],
+        "live_risk_close_pending": False,
+        "live_risk_position_id": position_id,
+        "realized_net_pnl_usd": str(pnl_usd),
+        "live_risk_close_events": result.get("events", []),
+        "live_risk_halted": result.get("halted", False),
+    }
+
+
+@asynccontextmanager
+async def _conn_transaction(conn):
+    """Caller transaction when a real connection is present.
+
+    Production always passes an asyncpg connection; the journal and the
+    risk reservation then commit or roll back together. The None path
+    exists only for unit tests that mock every journal/risk function.
+    """
+    if conn is not None and hasattr(conn, "transaction"):
+        async with conn.transaction():
+            yield
+    else:
+        yield
+
+
+async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> dict | None:
     """Per-trade dynamic limits, enforced before signing.
 
     BUYs: open positions and daily realized loss. SELLs are exits and are
@@ -748,7 +991,7 @@ async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> No
         max_loss_lamports = int(state.max_daily_loss_sol * LAMPORTS_PER_SOL)
         if pnl <= -max_loss_lamports:
             raise LiveExecutionError("live_daily_loss_limit_reached")
-        return
+        return None
     buy = await load_open_buy_for_sell(
         conn, buy_execution_id=str(request["closes_execution_id"]),
         account_id=str(request["account_id"]),
@@ -761,6 +1004,7 @@ async def _enforce_dynamic_limits(conn, *, state, request: dict[str, Any]) -> No
         raise LiveExecutionError("live_sell_amount_mismatch")
     if await is_buy_closed(conn, str(request["closes_execution_id"])):
         raise LiveExecutionError("live_buy_already_closed")
+    return buy
 
 
 async def _sign_live_plan(
@@ -823,13 +1067,46 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                              session: aiohttp.ClientSession,
                              rpc_a: RpcEndpoint | None = None, rpc_b: RpcEndpoint | None = None,
                              confirm_live_execution: bool = False) -> dict[str, Any]:
-    """Execute one exact Mainnet order end to end, behind the LIVE gates."""
+    """Execute one exact Mainnet order end to end, behind the LIVE gates.
+
+    A BUY first reserves its USD calibration position
+    (collector/live_risk.py) in the same transaction as the journal
+    reservation, before any signing: no bucket, no fresh SOL/USD price,
+    no initialized USD policy, a halted/daily/bucket limit, or a second
+    open position all refuse with nothing signed and (on refusal) no
+    journal row either. A SELL never waits on a price to exit; its USD
+    risk close is recorded after reconciliation when a fresh price and
+    complete costs allow, and otherwise left pending, which keeps the
+    risk position open and blocks new BUYs fail-closed.
+    """
     _validate_unsigned_live_plan(unsigned_plan, request)
     if rpc_a is None or rpc_b is None:
         rpc_a, rpc_b = resolve_mainnet_rpc_endpoints()
-    reservation = await reserve_execution(conn, request)
     eid = UUID(str(request["execution_id"]))
-    phase = reservation["status"]
+    buy_terms = _buy_risk_terms(request) if request["leg"] == "buy" else None
+    sell_price = (
+        _fresh_sell_sol_usd_price(request) if request["leg"] == "sell" else None)
+    risk_reservation = None
+    try:
+        async with _conn_transaction(conn):
+            reservation = await reserve_execution(conn, request)
+            phase = reservation["status"]
+            if request["leg"] == "buy" and phase in {"planned", "signed", "simulated"}:
+                risk_reservation = await record_live_open_conn(
+                    conn, UUID(str(request["account_id"])),
+                    position_id=str(eid),
+                    idempotency_key=f"live-open:{eid}",
+                    notional_usd=buy_terms["notional_usd"],
+                    bucket=buy_terms["bucket"],
+                )
+                if risk_reservation.get("position_status") != "open":
+                    raise LiveExecutionError("live_risk_position_not_open")
+    except LiveRiskBlocked as exc:
+        raise LiveExecutionError(exc.reason) from None
+    except ValueError as exc:
+        if str(exc).startswith("live_risk_"):
+            raise LiveExecutionError(str(exc)) from None
+        raise
     if phase not in {"planned", "signed", "simulated"}:
         return {"status": "existing_execution_requires_recovery", "execution_id": reservation["execution_id"],
                 "stored_status": phase, "broadcasted": False}
@@ -839,7 +1116,14 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     signature = stored.get("signature")
     attempt = None
     expiry_bound = False
+    sell_buy = None
     try:
+        if buy_terms is not None and phase == "planned" and not buy_terms["price_fresh"]:
+            # The USD notional was reserved at a stale price: fail before
+            # signing and release the reservation (except handler). A
+            # signed/simulated resume is exempt: it was reserved fresh
+            # and the exact transaction is already bound.
+            raise LiveExecutionError("live_sol_usd_price_stale")
         # Bind the original blockhash expiry durably before any signing request.
         # This value is immutable and is the only expiry allowed in later
         # dual-RPC confirmed-not-landed recovery.
@@ -859,7 +1143,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             conn, eid, "gate_passed", "live_gate",
             {"phase": phase, "step": "pre_sign", "max_trade_sol": str(state.max_trade_sol)},
         )
-        await _enforce_dynamic_limits(conn, state=state, request=request)
+        sell_buy = await _enforce_dynamic_limits(conn, state=state, request=request)
         if unsigned_plan["venue"] in {"pump", "pumpswap"}:
             account_quorum = await verify_pump_mainnet_accounts_on_two_rpcs(
                 session, rpc_a, rpc_b, unsigned_plan,
@@ -1015,12 +1299,31 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 conn, eid, "execution_failed", "dual_rpc", failure_evidence,
                 signature=signature, slot=attempt["finalized_slot"],
             )
+            if request["leg"] == "buy":
+                cash_costs = _attempt_cash_cost_lamports(attempt)
+                if cost_complete and cash_costs is not None:
+                    risk_release = await _release_live_risk_reservation(
+                        conn, account_id=str(request["account_id"]),
+                        execution_id=eid,
+                        realized_net_pnl_usd=_live_risk_pnl_usd(
+                            -cash_costs, buy_terms["sol_usd_price"]),
+                        key_prefix="live-failed",
+                    )
+                else:
+                    risk_release = {"live_risk_reservation_released": False,
+                                    "live_risk_close_pending": True,
+                                    "live_risk_close_error": "live_risk_close_costs_incomplete"}
+            else:
+                # The exit failed on chain: the position is still held,
+                # so the risk position correctly stays open.
+                risk_release = {"live_risk_position_still_open": True,
+                                "live_risk_close_pending": False}
             return {
                 "status": "failed_on_chain", "execution_id": str(eid),
                 "signature": signature, "broadcasted": True,
                 "network_fee_lamports": attempt["network_fee_lamports"],
                 "all_in_cost_complete": cost_complete, "paper_fill_created": False,
-                "live_enabled": False,
+                "live_enabled": False, **risk_release,
             }
         cost_complete = await _persist_attempt_cost(
             conn, attempt, execution_id=eid,
@@ -1071,8 +1374,23 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                   "closed_trade_manifest_digest": None,
                   "closed_trade_outcome_pending": False}
         )
+        if request["leg"] == "sell":
+            risk_close = await _try_record_live_risk_close(
+                conn, request=request, sell_price=sell_price, buy=sell_buy,
+                sell_actual_output_raw=reconciled.get("actual_output_amount_raw"),
+                sell_attempt=attempt, sell_cost_complete=cost_complete,
+            )
+        else:
+            risk_close = {
+                "live_risk_position_id": str(eid),
+                "live_risk_bucket": buy_terms["bucket"],
+                "live_risk_notional_usd": str(buy_terms["notional_usd"]),
+                "live_risk_reservation_status": (
+                    risk_reservation or {}).get("status"),
+                "live_risk_close_pending": False,
+            }
         return {"status": "reconciled", "execution_id": str(eid), "signature": signature,
-                "broadcasted": True, **reconciled, **closeout,
+                "broadcasted": True, **reconciled, **closeout, **risk_close,
                 "paper_fill_created": False, "live_enabled": False}
     except Exception as exc:
         code = _failure(exc)
@@ -1122,11 +1440,23 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 )
             except Exception:
                 pass
+            risk_release = {}
+            if (request["leg"] == "buy" and signature is None
+                    and risk_reservation is not None):
+                # Definitively never signed/broadcast: release the USD
+                # reservation at PnL 0 so a refused attempt cannot block
+                # the account forever. With a signature the outcome is
+                # unknown and the reservation correctly stays open.
+                risk_release = await _release_live_risk_reservation(
+                    conn, account_id=str(request["account_id"]),
+                    execution_id=eid, realized_net_pnl_usd=Decimal("0"),
+                    key_prefix="live-void",
+                )
             return {
                 "status": "unknown_requires_recovery" if signature is not None else "failed_before_broadcast",
                 "execution_id": str(eid), "signature": signature,
                 "failure_code": code, "broadcasted": False,
-                "recovery_required": signature is not None,
+                "recovery_required": signature is not None, **risk_release,
             }
         if phase in {"broadcast", "finalized"}:
             try:
@@ -1204,9 +1534,16 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
             {"failure_code": "live_attempt_abandoned_before_signing",
              "broadcasted": False, "signature_persisted": False},
         )
+        risk_release = {}
+        if execution.get("leg") == "buy":
+            risk_release = await _release_live_risk_reservation(
+                conn, account_id=str(execution["account_id"]),
+                execution_id=UUID(str(execution_id)),
+                realized_net_pnl_usd=Decimal("0"), key_prefix="live-void",
+            )
         return {
             "status": "failed_before_signing", "execution_id": str(execution_id),
-            "signature": None, "rebroadcasted": False,
+            "signature": None, "rebroadcasted": False, **risk_release,
         }
     if not signature or status == "failed":
         return {"status": "not_submitted_or_not_recoverable", "execution_id": str(execution_id),
@@ -1260,12 +1597,21 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                     conn, execution_id, status, "failed", final_evidence=evidence,
                     failure_code="live_confirmed_not_landed",
                 )
+                risk_release = {}
+                if execution.get("leg") == "buy":
+                    risk_release = await _release_live_risk_reservation(
+                        conn, account_id=str(execution["account_id"]),
+                        execution_id=UUID(str(execution_id)),
+                        realized_net_pnl_usd=Decimal("0"),
+                        key_prefix="live-void",
+                    )
                 return {
                     "status": "confirmed_not_landed",
                     "execution_id": str(execution_id), "signature": signature,
                     "last_valid_block_height": int(expiry),
                     "recent_blockhash": execution["recent_blockhash"],
                     "all_in_cost_complete": True, "rebroadcasted": False,
+                    **risk_release,
                 }
             return {"status": "not_observed_no_rebroadcast", "execution_id": str(execution_id),
                     "signature": signature, "rebroadcasted": False,
@@ -1320,12 +1666,33 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                 conn, execution_id, "execution_failed", "dual_rpc", failure_evidence,
                 signature=signature, slot=attempt["finalized_slot"],
             )
+            if execution.get("leg") == "buy":
+                # The BUY price in stored evidence was freshness-checked
+                # before signing; reuse it to convert the measured cost.
+                stored_price = _stored_sol_usd_price(
+                    execution.get("request_evidence"))
+                cash_costs = _attempt_cash_cost_lamports(attempt)
+                if cost_complete and cash_costs is not None and stored_price is not None:
+                    risk_release = await _release_live_risk_reservation(
+                        conn, account_id=str(execution["account_id"]),
+                        execution_id=UUID(str(execution_id)),
+                        realized_net_pnl_usd=_live_risk_pnl_usd(
+                            -cash_costs, stored_price),
+                        key_prefix="live-failed",
+                    )
+                else:
+                    risk_release = {"live_risk_reservation_released": False,
+                                    "live_risk_close_pending": True,
+                                    "live_risk_close_error": "live_risk_close_costs_incomplete"}
+            else:
+                risk_release = {"live_risk_position_still_open": True,
+                                "live_risk_close_pending": False}
             return {
                 "status": "failed_on_chain", "execution_id": str(execution_id),
                 "signature": signature, "recovered": True, "rebroadcasted": False,
                 "network_fee_lamports": attempt["network_fee_lamports"],
                 "all_in_cost_complete": cost_complete, "paper_fill_created": False,
-                "live_enabled": False,
+                "live_enabled": False, **risk_release,
             }
         cost_complete = await _persist_attempt_cost(
             conn, attempt, execution_id=execution_id,
@@ -1388,6 +1755,19 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
               "closed_trade_manifest_digest": None,
               "closed_trade_outcome_pending": False}
     )
+    if execution.get("leg") == "sell":
+        # Do not auto-close from the stored price: whether it was fresh
+        # at signing time cannot be re-proven in recovery, and a stale
+        # price could understate the loss. Pending keeps the risk
+        # position open (new BUYs blocked) until an operator records
+        # the close via collector/live_risk.py with a defensible price.
+        risk_close = {"live_risk_close_status": "pending",
+                      "live_risk_close_pending": True,
+                      "live_risk_position_id": execution.get("closes_execution_id"),
+                      "live_risk_close_error": "live_risk_close_requires_operator_price"}
+    else:
+        risk_close = {"live_risk_position_id": str(execution_id),
+                      "live_risk_close_pending": False}
     return {"status": "reconciled", "execution_id": str(execution_id), "signature": signature,
             "recovered": True, "rebroadcasted": False, **reconciled, **closeout,
-            "paper_fill_created": False, "live_enabled": False}
+            **risk_close, "paper_fill_created": False, "live_enabled": False}

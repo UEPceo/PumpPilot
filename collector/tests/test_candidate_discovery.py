@@ -7,6 +7,7 @@ from collector.candidate_discovery import (
     MATURITY_REACHABLE_SQL, MATURITY_REACHABLE_WITHIN_MINUTES,
     assess_candidate, is_candidate_mint, block_stale_quote_asset_candidates,
     expire_stale_candidates, emit_candidate_wakeup, emit_trade_event_wakeup,
+    wakeup_hosts,
     maturity_reachable_sql, route_hot_candidates,
 )
 
@@ -241,6 +242,68 @@ class CandidateDiscoveryTests(unittest.TestCase):
             "PAPER_RUNTIME_WAKEUP_PORT":"70000",
         }, socket_factory=lambda *args: calls.append(args)))
         self.assertEqual(calls, [])
+
+
+    def test_wakeup_hosts_multi_destination_and_fallback(self):
+        self.assertEqual(
+            wakeup_hosts({"PAPER_RUNTIME_WAKEUP_HOSTS":
+                          "paper-runtime, paper-runtime-research,paper-runtime"}),
+            ["paper-runtime", "paper-runtime-research"])
+        # Empty HOSTS falls back to the single HOST, then the default.
+        self.assertEqual(
+            wakeup_hosts({"PAPER_RUNTIME_WAKEUP_HOSTS": "  ",
+                          "PAPER_RUNTIME_WAKEUP_HOST": "custom-runtime"}),
+            ["custom-runtime"])
+        self.assertEqual(wakeup_hosts({}), ["paper-runtime"])
+        # Invalid lists send nothing rather than guessing a destination.
+        for raw in ("a,,b", "a b,c", ",".join(f"h{i}" for i in range(9))):
+            self.assertEqual(
+                wakeup_hosts({"PAPER_RUNTIME_WAKEUP_HOSTS": raw}), [])
+
+    def test_candidate_wakeup_sends_to_every_configured_host(self):
+        calls = []
+        class FakeSocket:
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def setblocking(self, value): pass
+            def sendto(self, payload, address): calls.append((payload, address))
+        env = {
+            "PAPER_RUNTIME_WAKEUP_ENABLED": "true",
+            "PAPER_RUNTIME_WAKEUP_HOSTS": "paper-runtime,paper-runtime-research",
+            "PAPER_RUNTIME_WAKEUP_HOST": "ignored-fallback",
+            "PAPER_RUNTIME_WAKEUP_PORT": "8091",
+        }
+        self.assertTrue(emit_candidate_wakeup(
+            2, environ=env, socket_factory=lambda *a: FakeSocket()))
+        self.assertEqual(
+            [address for _payload, address in calls],
+            [("paper-runtime", 8091), ("paper-runtime-research", 8091)])
+
+    def test_wakeup_one_host_down_still_wakes_the_spender(self):
+        calls = []
+        class FakeSocket:
+            def __enter__(self): return self
+            def __exit__(self, *exc): return False
+            def setblocking(self, value): pass
+            def sendto(self, payload, address):
+                if address[0] == "paper-runtime":
+                    raise OSError("unreachable")
+                calls.append((payload, address))
+        env = {
+            "PAPER_RUNTIME_WAKEUP_ENABLED": "true",
+            "PAPER_TRADE_EVENT_FEED_ENABLED": "true",
+            "PAPER_RUNTIME_WAKEUP_HOSTS": "paper-runtime,paper-runtime-research",
+        }
+        self.assertTrue(emit_trade_event_wakeup(
+            1, environ=env, socket_factory=lambda *a: FakeSocket()))
+        self.assertEqual(
+            calls,
+            [(b"confirmed_trade_events_committed",
+              ("paper-runtime-research", 8091))])
+        # Every destination down: honestly report no wakeup sent.
+        env["PAPER_RUNTIME_WAKEUP_HOSTS"] = "paper-runtime"
+        self.assertFalse(emit_trade_event_wakeup(
+            1, environ=env, socket_factory=lambda *a: FakeSocket()))
 
 
 class HotSetRouterTests(unittest.TestCase):

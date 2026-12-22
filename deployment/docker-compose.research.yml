@@ -26,6 +26,14 @@ services:
       PAPER_ACCOUNT_ID: ${PAPER_RESEARCH_ACCOUNT_ID:-}
       PAPER_LOCALNET_INTENT_CREATION_ENABLED: "true"
       PAPER_RECONCILE_INTERVAL_SECONDS: ${PAPER_RECONCILE_INTERVAL_SECONDS:-15}
+      # Wakeup parity with paper-runtime: this runtime is the sole
+      # decision-quote spender, so collector wakeups must reach it
+      # too (see the collector override below), not only the
+      # non-spending runtime. Disabled by default, like base.
+      PAPER_TRADE_EVENT_FEED_ENABLED: ${PAPER_TRADE_EVENT_FEED_ENABLED:-false}
+      PAPER_RUNTIME_WAKEUP_ENABLED: ${PAPER_RUNTIME_WAKEUP_ENABLED:-false}
+      PAPER_RUNTIME_WAKEUP_BIND: 0.0.0.0:8091
+      PAPER_RUNTIME_WAKEUP_THROTTLE_MS: ${PAPER_RUNTIME_WAKEUP_THROTTLE_MS:-1000}
       PAPER_CALIBRATION_REFRESH_SECONDS: ${PAPER_CALIBRATION_REFRESH_SECONDS:-60}
       PAPER_OBSERVATION_MINUTES: "0"
       PAPER_MARKET_CONTEXT_CONCURRENCY: ${PAPER_MARKET_CONTEXT_CONCURRENCY:-8}
@@ -79,3 +87,10 @@ services:
       - pumppilot-localnet:/data/localnet
     security_opt:
       - no-new-privileges:true
+  # Wake both runtimes: paper-runtime-research spends decision
+  # quotes and creates intents, so candidate/TradeEvent wakeups
+  # that only reach paper-runtime leave the spender on its poll
+  # cycle. An operator-set PAPER_RUNTIME_WAKEUP_HOSTS still wins.
+  collector:
+    environment:
+      PAPER_RUNTIME_WAKEUP_HOSTS: ${PAPER_RUNTIME_WAKEUP_HOSTS:-paper-runtime,paper-runtime-research}

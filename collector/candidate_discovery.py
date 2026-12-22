@@ -1116,68 +1116,96 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
 
 
 WAKEUP_PAYLOAD = b"candidate_queue_committed"
+TRADE_EVENT_WAKEUP_PAYLOAD = b"confirmed_trade_events_committed"
+# Bound the fan-out: wakeup is advisory, and a typo'd host list must
+# never turn one commit into a datagram storm.
+WAKEUP_MAX_HOSTS = 8
+
+
+def wakeup_hosts(env) -> list[str]:
+    """Wakeup destinations: HOSTS (comma-separated) wins, HOST is fallback.
+
+    The decision-quote spender is paper-runtime-research, not
+    paper-runtime, so a single hardcoded destination woke the wrong
+    runtime and the spender only synced on its poll cycle
+    (2026-12-22). ``PAPER_RUNTIME_WAKEUP_HOSTS`` lists every runtime
+    to wake; empty/unset falls back to the single
+    ``PAPER_RUNTIME_WAKEUP_HOST`` (default paper-runtime). Invalid
+    lists (empty entries, whitespace inside a host, too many hosts)
+    return [] so the caller sends nothing rather than guessing.
+    Duplicates are dropped, order preserved.
+    """
+    raw_hosts = str(env.get("PAPER_RUNTIME_WAKEUP_HOSTS", "") or "").strip()
+    if raw_hosts:
+        hosts = [part.strip() for part in raw_hosts.split(",")]
+    else:
+        hosts = [str(env.get("PAPER_RUNTIME_WAKEUP_HOST",
+                             "paper-runtime") or "").strip()]
+    if not hosts or len(hosts) > WAKEUP_MAX_HOSTS:
+        return []
+    deduped: list[str] = []
+    for host in hosts:
+        if not host or any(ch.isspace() for ch in host):
+            return []
+        if host not in deduped:
+            deduped.append(host)
+    return deduped
+
+
+def _emit_wakeup(payload: bytes, count: int, *, env, socket_factory,
+                 log_prefix: str) -> bool:
+    """Best-effort advisory datagram to every configured runtime.
+
+    Returns True when at least one destination accepted the
+    datagram: one runtime being down (e.g. research profile off)
+    must not stop the others from waking, and the durable
+    PostgreSQL queue remains authoritative either way.
+    """
+    enabled = str(env.get("PAPER_RUNTIME_WAKEUP_ENABLED", "false")).strip().lower()
+    if enabled not in {"true", "false", "1", "0"}:
+        LOG.warning("%s_wakeup_config_invalid reason=enabled", log_prefix)
+        return False
+    if enabled not in {"true", "1"} or count <= 0:
+        return False
+    try:
+        port = int(env.get("PAPER_RUNTIME_WAKEUP_PORT", "8091"))
+    except (TypeError, ValueError):
+        LOG.warning("%s_wakeup_config_invalid reason=port", log_prefix)
+        return False
+    hosts = wakeup_hosts(env)
+    if not hosts or not 1 <= port <= 65535:
+        LOG.warning("%s_wakeup_config_invalid reason=destination", log_prefix)
+        return False
+    factory = socket.socket if socket_factory is None else socket_factory
+    sent = False
+    for host in hosts:
+        try:
+            with factory(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.setblocking(False)
+                sock.sendto(payload, (host, port))
+            sent = True
+        except OSError as exc:
+            LOG.warning("%s_wakeup_send_failed host=%s error_type=%s",
+                        log_prefix, host, type(exc).__name__)
+    return sent
 
 
 def emit_trade_event_wakeup(count: int, *, environ=None, socket_factory=None) -> bool:
     """Wake PAPER after committed confirmed TradeEvents; Postgres/API remain authoritative."""
-    import os
     env = os.environ if environ is None else environ
     if str(env.get("PAPER_TRADE_EVENT_FEED_ENABLED", "false")).strip().lower() not in {"true", "1"}:
         return False
-    enabled = str(env.get("PAPER_RUNTIME_WAKEUP_ENABLED", "false")).strip().lower()
-    if enabled not in {"true", "false", "1", "0"}:
-        LOG.warning("trade_event_wakeup_config_invalid reason=enabled")
-        return False
-    if enabled not in {"true", "1"} or count <= 0:
-        return False
-    host = str(env.get("PAPER_RUNTIME_WAKEUP_HOST", "paper-runtime")).strip()
-    try:
-        port = int(env.get("PAPER_RUNTIME_WAKEUP_PORT", "8091"))
-    except (TypeError, ValueError):
-        LOG.warning("trade_event_wakeup_config_invalid reason=port")
-        return False
-    if not host or not 1 <= port <= 65535:
-        LOG.warning("trade_event_wakeup_config_invalid reason=destination")
-        return False
-    factory = socket.socket if socket_factory is None else socket_factory
-    try:
-        with factory(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.setblocking(False)
-            sock.sendto(b"confirmed_trade_events_committed", (host, port))
-        return True
-    except OSError as exc:
-        LOG.warning("trade_event_wakeup_send_failed error_type=%s", type(exc).__name__)
-        return False
+    return _emit_wakeup(
+        TRADE_EVENT_WAKEUP_PAYLOAD, count, env=env,
+        socket_factory=socket_factory, log_prefix="trade_event")
 
 
 def emit_candidate_wakeup(count: int, *, environ=None, socket_factory=None) -> bool:
     """Best-effort wakeup after commit; the durable PostgreSQL queue is authoritative."""
-    import os
     env = os.environ if environ is None else environ
-    enabled = str(env.get("PAPER_RUNTIME_WAKEUP_ENABLED", "false")).strip().lower()
-    if enabled not in {"true", "false", "1", "0"}:
-        LOG.warning("candidate_wakeup_config_invalid reason=enabled")
-        return False
-    if enabled not in {"true", "1"} or count <= 0:
-        return False
-    host = str(env.get("PAPER_RUNTIME_WAKEUP_HOST", "paper-runtime")).strip()
-    try:
-        port = int(env.get("PAPER_RUNTIME_WAKEUP_PORT", "8091"))
-    except (TypeError, ValueError):
-        LOG.warning("candidate_wakeup_config_invalid reason=port")
-        return False
-    if not host or not 1 <= port <= 65535:
-        LOG.warning("candidate_wakeup_config_invalid reason=destination")
-        return False
-    factory = socket.socket if socket_factory is None else socket_factory
-    try:
-        with factory(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            sock.setblocking(False)
-            sock.sendto(WAKEUP_PAYLOAD, (host, port))
-        return True
-    except OSError as exc:
-        LOG.warning("candidate_wakeup_send_failed error_type=%s", type(exc).__name__)
-        return False
+    return _emit_wakeup(
+        WAKEUP_PAYLOAD, count, env=env,
+        socket_factory=socket_factory, log_prefix="candidate")
 
 
 async def hot_router_maintenance(pool) -> None:
