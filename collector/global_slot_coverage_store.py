@@ -910,8 +910,10 @@ async def bootstrap_empty_runtime_checkpoint(
     async with pool.acquire() as conn:
         async with conn.transaction(isolation="repeatable_read"):
             anchor = await conn.fetchrow(
-                """SELECT blockhash,block_provider_ids,block_operator_ids,
-                          block_endpoint_hosts,provider_finalized_slots,status
+                """SELECT blockhash,signature_count,pump_transactions,
+                          block_provider_ids,block_operator_ids,block_endpoint_hosts,
+                          provider_finalized_slots,decode_provider_ids,terminal_outcomes,
+                          provider_event_sets,status
                    FROM collector_global_finalized_slot_evidence
                    WHERE slot=$1 AND blockhash=$2 AND status='complete'
                    ORDER BY updated_at DESC LIMIT 1""",
@@ -926,6 +928,60 @@ async def bootstrap_empty_runtime_checkpoint(
             )
             block_hosts = list(anchor["block_endpoint_hosts"] or [])
             finalized = _json_value(anchor["provider_finalized_slots"])
+            decode_providers = _decode_pair(anchor["decode_provider_ids"] or ())
+            configured_decode_providers = _decode_pair(configured_provider_ids())
+            anchor_transactions = _json_value(anchor["pump_transactions"])
+            anchor_outcomes = _json_value(anchor["terminal_outcomes"])
+            anchor_event_sets = _json_value(anchor["provider_event_sets"])
+            anchor_signature_count = int(anchor["signature_count"])
+            if (decode_providers is None or decode_providers != configured_decode_providers
+                    or not isinstance(anchor_transactions, list)
+                    or not isinstance(anchor_outcomes, dict)
+                    or not isinstance(anchor_event_sets, dict)):
+                return {"status": "finalized_anchor_terminal_decode_invalid", "promoted": False}
+            seen_signatures = set()
+            previous_tx_index = -1
+            for transaction in anchor_transactions:
+                if not isinstance(transaction, dict):
+                    return {"status": "finalized_anchor_transaction_set_invalid", "promoted": False}
+                signature = transaction.get("signature")
+                tx_index = transaction.get("transaction_index")
+                programs = transaction.get("program_ids")
+                if (not isinstance(signature, str) or not signature or signature in seen_signatures
+                        or not isinstance(tx_index, int) or isinstance(tx_index, bool)
+                        or tx_index <= previous_tx_index or tx_index >= anchor_signature_count
+                        or programs != [PUMP_PROGRAM_ID]):
+                    return {"status": "finalized_anchor_transaction_set_invalid", "promoted": False}
+                seen_signatures.add(signature)
+                previous_tx_index = tx_index
+                provider_statuses = anchor_outcomes.get(signature)
+                provider_events = anchor_event_sets.get(signature)
+                if (not isinstance(provider_statuses, dict)
+                        or set(provider_statuses) != set(decode_providers)
+                        or any(status not in TERMINAL_DECODE_STATUSES
+                               for status in provider_statuses.values())
+                        or len(set(provider_statuses.values())) != 1
+                        or not isinstance(provider_events, dict)
+                        or set(provider_events) != set(decode_providers)
+                        or any(not isinstance(provider_events[item], list)
+                               for item in decode_providers)):
+                    return {"status": "finalized_anchor_terminal_decode_gap", "promoted": False}
+                left_events, right_events = (
+                    provider_events[item] for item in sorted(decode_providers)
+                )
+                if _canonical(left_events) != _canonical(right_events):
+                    return {"status": "finalized_anchor_provider_event_disagreement", "promoted": False}
+                if provider_statuses[decode_providers[0]] == "decoded":
+                    previous_event_index = -1
+                    for event in left_events:
+                        if (not _valid_trade_event_payload(
+                                event, signature, anchor_slot, tx_index)
+                                or event["event_index"] <= previous_event_index):
+                            return {"status": "finalized_anchor_trade_event_invalid", "promoted": False}
+                        previous_event_index = event["event_index"]
+                elif left_events:
+                    return {"status": "unexpected_anchor_events_for_nontrade", "promoted": False}
+
             if (block_providers is None
                     or list(anchor["block_operator_ids"] or []) != block_operators
                     or len(block_hosts) != 2
