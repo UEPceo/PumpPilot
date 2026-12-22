@@ -481,6 +481,15 @@ def build_calibration_pair_observation(
         raise JitoLandingEvidenceError("jito_experiment_routes_identical")
     if treatment["sealed_trade_id"] == control["sealed_trade_id"]:
         raise JitoLandingEvidenceError("jito_experiment_trade_pair_duplicate")
+    expected_treatment_id = (treatment["randomization_candidate_a_id"]
+                              if treatment["randomization_draw"] == 0
+                              else treatment["randomization_candidate_b_id"])
+    expected_control_id = (treatment["randomization_candidate_b_id"]
+                           if treatment["randomization_draw"] == 0
+                           else treatment["randomization_candidate_a_id"])
+    if (treatment["opportunity_id"] != expected_treatment_id
+            or control["opportunity_id"] != expected_control_id):
+        raise JitoLandingEvidenceError("jito_experiment_randomization_assignment_mismatch")
     for field in ("region", "urgency", "regime"):
         if treatment[field] != control[field]:
             raise JitoLandingEvidenceError(f"jito_experiment_{field}_pair_mismatch")
@@ -622,7 +631,8 @@ async def persist_calibration_arm_observation(
         pair_assignments = await conn.fetch(
             """SELECT assignment_id,opportunity_id,mint,market_context_sha256,arm,
                       route,region,urgency,regime,randomization_algorithm,
-                      randomization_draw,observed_at_ms,created_at
+                      randomization_draw,randomization_candidate_a_id,
+                      randomization_candidate_b_id,observed_at_ms,created_at
                FROM jito_landing_experiment_assignments
                WHERE matched_pair_id=$1 FOR SHARE""",
             stored["matched_pair_id"],
@@ -640,6 +650,16 @@ async def persist_calibration_arm_observation(
                 or treatment_row["randomization_draw"] != control_row["randomization_draw"]
                 or treatment_row["randomization_algorithm"] != "python_secrets_randbelow_v1"
                 or treatment_row["randomization_draw"] not in (0, 1)
+                or treatment_row["randomization_candidate_a_id"] != control_row["randomization_candidate_a_id"]
+                or treatment_row["randomization_candidate_b_id"] != control_row["randomization_candidate_b_id"]
+                or treatment_row["opportunity_id"] != (
+                    treatment_row["randomization_candidate_a_id"]
+                    if treatment_row["randomization_draw"] == 0
+                    else treatment_row["randomization_candidate_b_id"])
+                or control_row["opportunity_id"] != (
+                    treatment_row["randomization_candidate_b_id"]
+                    if treatment_row["randomization_draw"] == 0
+                    else treatment_row["randomization_candidate_a_id"])
                 or any(treatment_row[field] != control_row[field]
                        for field in ("region", "urgency", "regime"))
                 or abs(treatment_row["observed_at_ms"] - control_row["observed_at_ms"]) > 1_000):
@@ -738,7 +758,12 @@ async def persist_preexecution_assignment_pair(
             raise JitoLandingEvidenceError("jito_experiment_randomization_not_proven")
         if (assignment.get("randomization_algorithm") != "python_secrets_randbelow_v1"
                 or type(assignment.get("randomization_draw")) is not int
-                or assignment["randomization_draw"] not in (0, 1)):
+                or assignment["randomization_draw"] not in (0, 1)
+                or not isinstance(assignment.get("randomization_candidate_a_id"), str)
+                or not assignment["randomization_candidate_a_id"]
+                or not isinstance(assignment.get("randomization_candidate_b_id"), str)
+                or not assignment["randomization_candidate_b_id"]
+                or assignment["randomization_candidate_a_id"] == assignment["randomization_candidate_b_id"]):
             raise JitoLandingEvidenceError("jito_experiment_randomization_record_invalid")
         _positive_int(assignment.get("observed_at_ms"), "jito_experiment_observed_at_invalid")
         digest = assignment.get("market_context_sha256")
@@ -763,7 +788,10 @@ async def persist_preexecution_assignment_pair(
     if treatment["route"] == control["route"]:
         raise JitoLandingEvidenceError("jito_experiment_routes_identical")
     if (treatment["randomization_algorithm"] != control["randomization_algorithm"]
-            or treatment["randomization_draw"] != control["randomization_draw"]):
+            or treatment["randomization_draw"] != control["randomization_draw"]
+            or treatment["randomization_candidate_a_id"] != control["randomization_candidate_a_id"]
+            or treatment["randomization_candidate_b_id"] != control["randomization_candidate_b_id"]):
+
         raise JitoLandingEvidenceError("jito_experiment_randomization_pair_mismatch")
     for field in ("region", "urgency", "regime"):
         if treatment[field] != control[field]:
@@ -778,8 +806,9 @@ async def persist_preexecution_assignment_pair(
                      (assignment_id,matched_pair_id,opportunity_id,mint,
                       market_context_sha256,arm,route,region,urgency,regime,
                       assignment_method,randomization_algorithm,randomization_draw,
+                      randomization_candidate_a_id,randomization_candidate_b_id,
                       observed_at_ms,assignment_sha256)
-                   VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+                   VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
                    ON CONFLICT DO NOTHING""",
                 uuid.UUID(assignment["assignment_id"]), assignment["matched_pair_id"],
                 assignment["opportunity_id"], assignment["mint"],
@@ -787,12 +816,14 @@ async def persist_preexecution_assignment_pair(
                 assignment["route"], assignment["region"], assignment["urgency"],
                 assignment["regime"], assignment["assignment_method"],
                 assignment["randomization_algorithm"], assignment["randomization_draw"],
+                assignment["randomization_candidate_a_id"], assignment["randomization_candidate_b_id"],
                 assignment["observed_at_ms"], assignment["assignment_sha256"],
             )
             stored = await conn.fetchrow(
                 """SELECT assignment_id,matched_pair_id,opportunity_id,mint,
                           market_context_sha256,arm,route,region,urgency,regime,
                           assignment_method,randomization_algorithm,randomization_draw,
+                          randomization_candidate_a_id,randomization_candidate_b_id,
                           observed_at_ms,assignment_sha256
                    FROM jito_landing_experiment_assignments WHERE assignment_id=$1::uuid""",
                 uuid.UUID(assignment["assignment_id"]),
@@ -803,7 +834,8 @@ async def persist_preexecution_assignment_pair(
             for key in ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
                         "market_context_sha256", "arm", "route", "region", "urgency",
                         "regime", "assignment_method", "randomization_algorithm",
-                        "randomization_draw", "observed_at_ms", "assignment_sha256"):
+                        "randomization_draw", "randomization_candidate_a_id",
+                        "randomization_candidate_b_id", "observed_at_ms", "assignment_sha256"):
                 actual = str(stored[key]) if key == "assignment_id" else stored[key]
                 if actual != assignment[key]:
                     raise JitoLandingEvidenceError("jito_experiment_assignment_idempotency_conflict")
