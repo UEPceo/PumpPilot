@@ -4147,6 +4147,48 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn curve_mirror_page_latency_log_is_observability_only_and_reports_rollback() {
+        let committed = curve_mirror_page_latency_log_line(
+            50, 1_000, 123, 11, 22, 33, 44, 110, false, "committed", false,
+        );
+        assert!(committed.contains("\\"event\\":\\"curve_mirror_page_latency\\""));
+        assert!(committed.contains("\\"observability_only\\":true"));
+        assert!(committed.contains("\\"execution_ready\\":false"));
+        assert!(committed.contains("\\"journal_persist_request_us\\":44"));
+        assert!(committed.contains("\\"persist_status\\":\\"committed\\""));
+        assert!(committed.contains("\\"rollback\\":false"));
+
+        let failed = curve_mirror_page_latency_log_line(
+            50, 1_000, 123, 11, 22, 33, 44, 110, false, "failed", true,
+        );
+        assert!(failed.contains("\\"persist_status\\":\\"failed\\""));
+        assert!(failed.contains("\\"rollback\\":true"));
+    }
+
+    #[test]
+    fn mirror_feed_stage_histograms_record_microsecond_durations() {
+        let latency = PipelineLatency::new();
+        record_latency_us(&latency, LatencyStage::MirrorFeedFetch, 11);
+        record_latency_us(&latency, LatencyStage::MirrorEventDecode, 22);
+        record_latency_us(&latency, LatencyStage::MirrorUpdate, 33);
+        record_latency_us(&latency, LatencyStage::MirrorJournalPersist, 44);
+        record_latency_us(&latency, LatencyStage::MirrorFeedPage, 110);
+        for (stage, expected_ns) in [
+            (LatencyStage::MirrorFeedFetch, 11_000),
+            (LatencyStage::MirrorEventDecode, 22_000),
+            (LatencyStage::MirrorUpdate, 33_000),
+            (LatencyStage::MirrorJournalPersist, 44_000),
+            (LatencyStage::MirrorFeedPage, 110_000),
+        ] {
+            assert_eq!(latency.histogram(stage).count(), 1);
+            assert_eq!(latency.histogram(stage).max_ns(), expected_ns);
+        }
+        // These measurements do not populate decision/quote stages.
+        assert_eq!(latency.histogram(LatencyStage::Decision).count(), 0);
+        assert_eq!(latency.histogram(LatencyStage::Quote).count(), 0);
+    }
+
+    #[test]
     fn cycle_latency_recording_is_observability_only_and_cumulative() {
         let latency = PipelineLatency::new();
         record_cycle_latency(&latency, 3, 40, 25, 12, 90);
