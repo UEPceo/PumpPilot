@@ -580,6 +580,11 @@ async def persist_calibration_arm_observation(
     This function never creates assignments, mutates trade outcomes, or writes
     PAPER fills. Retries are idempotent only for byte-equivalent evidence.
     """
+    import uuid
+    try:
+        assignment_uuid = uuid.UUID(assignment["assignment_id"])
+    except Exception:
+        raise JitoLandingEvidenceError("jito_experiment_assignment_identity_invalid") from None
     async with conn.transaction():
         stored_assignment = await conn.fetchrow(
             """SELECT assignment_id,matched_pair_id,opportunity_id,mint,market_context_sha256,
@@ -587,7 +592,7 @@ async def persist_calibration_arm_observation(
                       observed_at_ms,assignment_sha256,created_at
                FROM jito_landing_experiment_assignments
                WHERE assignment_id=$1 FOR SHARE""",
-            assignment.get("assignment_id") if isinstance(assignment, dict) else None,
+            assignment_uuid,
         )
         if stored_assignment is None:
             raise JitoLandingEvidenceError("jito_experiment_assignment_not_persisted")
@@ -673,7 +678,7 @@ async def persist_calibration_arm_observation(
                   evidence_sha256,reconciled_at_ms)
                VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
                ON CONFLICT(assignment_id) DO NOTHING""",
-            row["assignment_id"], row["sealed_trade_id"], landing_status, row["landed"],
+            assignment_uuid, row["sealed_trade_id"], landing_status, row["landed"],
             landing_evidence.get("bundle_id"), row["landed_slot"], row["tip_lamports"],
             row["realized_net_pnl_lamports"], row["pnl_basis"], row["manifest_digest"],
             encoded_evidence, landing_digest, evidence_digest, reconciled_at_ms,
@@ -681,7 +686,7 @@ async def persist_calibration_arm_observation(
         persisted = await conn.fetchrow(
             """SELECT trade_id,evidence_sha256,manifest_digest,realized_net_pnl_lamports
                FROM jito_landing_experiment_observations WHERE assignment_id=$1""",
-            row["assignment_id"],
+            assignment_uuid,
         )
         if (persisted is None
                 or str(persisted["trade_id"]) != row["sealed_trade_id"]
@@ -762,7 +767,7 @@ async def persist_preexecution_assignment_pair(
                       assignment_method,observed_at_ms,assignment_sha256)
                    VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
                    ON CONFLICT DO NOTHING""",
-                assignment["assignment_id"], assignment["matched_pair_id"],
+                uuid.UUID(assignment["assignment_id"]), assignment["matched_pair_id"],
                 assignment["opportunity_id"], assignment["mint"],
                 assignment["market_context_sha256"], assignment["arm"],
                 assignment["route"], assignment["region"], assignment["urgency"],
@@ -774,7 +779,7 @@ async def persist_preexecution_assignment_pair(
                           market_context_sha256,arm,route,region,urgency,regime,
                           assignment_method,observed_at_ms,assignment_sha256
                    FROM jito_landing_experiment_assignments WHERE assignment_id=$1::uuid""",
-                assignment["assignment_id"],
+                uuid.UUID(assignment["assignment_id"]),
             )
             if stored is None:
                 raise JitoLandingEvidenceError("jito_experiment_assignment_conflict")
