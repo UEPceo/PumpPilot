@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from math import log, sqrt
+from math import sqrt
 from statistics import NormalDist, mean
 
 MIN_PAIRED_OBSERVATIONS = 100
@@ -49,17 +49,6 @@ def _familywise_z(strata_count: int) -> float:
     return NormalDist().inv_cdf(1.0 - FAMILYWISE_ALPHA / strata_count)
 
 
-def bounded_mean_hoeffding_lcb(values: list[float], *, lower: float, upper: float,
-                               alpha: float = FAMILYWISE_ALPHA) -> float | None:
-    """Distribution-free one-sided LCB for independent bounded observations."""
-    if not values or lower >= upper or not 0.0 < alpha < 1.0:
-        return None
-    if any(value < lower or value > upper for value in values):
-        raise ValueError("bounded_observation_out_of_range")
-    radius = (upper - lower) * sqrt(log(1.0 / alpha) / (2.0 * len(values)))
-    return mean(values) - radius
-
-
 def wilson_lower_bound(successes: int, trials: int, z: float | None = None) -> float | None:
     if trials <= 0 or successes < 0 or successes > trials:
         return None
@@ -87,7 +76,12 @@ def hac_mean_lcb95(values: list[float], z: float | None = None) -> float | None:
         covariance = sum(residuals[i] * residuals[i - offset] for i in range(offset, n)) / n
         weight = 1.0 - offset / (lag + 1.0)
         long_run += 2.0 * weight * covariance
-    variance = max(0.0, long_run) / n
+    # A zero HAC variance is not evidence of certainty. Constant sequences
+    # (including all-success/all-failure landing deltas) are uninformative
+    # for a confidence gate and must fail closed rather than yield LCB=mean.
+    if not long_run > 0.0:
+        return None
+    variance = long_run / n
     return avg - z * sqrt(variance)
 
 
@@ -162,10 +156,7 @@ def calibrate_paired_observations(rows):
         net_deltas = [x[4] for x in observations]
         t_lower = wilson_lower_bound(t_landed, n, z) if n else None
         c_lower = wilson_lower_bound(c_landed, n, z) if n else None
-        landing_delta_lcb = bounded_mean_hoeffding_lcb(
-            landing_deltas, lower=-1.0, upper=1.0,
-            alpha=FAMILYWISE_ALPHA / strata_count,
-        ) if n and strata_count else None
+        landing_delta_lcb = hac_mean_lcb95(landing_deltas, z)
         net_lcb = hac_mean_lcb95(net_deltas, z)
         eligible = (
             n >= MIN_PAIRED_OBSERVATIONS
@@ -179,7 +170,7 @@ def calibrate_paired_observations(rows):
             "treatment_landing_rate": t_landed / n if n else None,
             "control_landing_rate": c_landed / n if n else None,
             "paired_landing_rate_delta": mean(landing_deltas) if landing_deltas else None,
-            "paired_landing_delta_hoeffding_lcb": landing_delta_lcb,
+            "paired_landing_delta_hac_lcb": landing_delta_lcb,
             "treatment_landing_wilson_lcb": t_lower, "control_landing_wilson_lcb": c_lower,
             "mean_incremental_net_lamports": mean(net_deltas) if net_deltas else None,
             "incremental_net_hac_lcb_lamports": net_lcb,
