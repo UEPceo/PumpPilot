@@ -99,7 +99,11 @@ def _validate_pair(pair):
     if abs(treatment_at - control_at) > MAX_PAIR_SKEW_MS:
         raise ValueError("paired_timestamp_skew_exceeded")
     event_at = (treatment_at + control_at) // 2
-    dimensions = ("route", "region", "urgency", "regime")
+    treatment_route = str(treatment.get("route") or "").strip()
+    control_route = str(control.get("route") or "").strip()
+    if not treatment_route or not control_route:
+        raise ValueError("paired_route_missing")
+    dimensions = ("region", "urgency", "regime")
     for field in dimensions:
         left, right = str(treatment.get(field) or "").strip(), str(control.get(field) or "").strip()
         if not left or left != right:
@@ -113,7 +117,7 @@ def _validate_pair(pair):
     treatment_pnl = _signed_integer(treatment.get("realized_net_pnl_lamports"), "treatment_pnl")
     control_pnl = _signed_integer(control.get("realized_net_pnl_lamports"), "control_pnl")
     return (
-        opportunity_id, tuple(str(treatment[field]).strip() for field in dimensions),
+        opportunity_id, (treatment_route, control_route, *(str(treatment[field]).strip() for field in dimensions)),
         event_at, bool(treatment["landed"]), bool(control["landed"]),
         treatment_pnl - control_pnl, tip, control_tip,
     )
@@ -166,7 +170,7 @@ def calibrate_paired_observations(rows):
             and net_lcb is not None and net_lcb > 0
         )
         results.append({
-            "route": bucket[0], "region": bucket[1], "urgency": bucket[2], "regime": bucket[3],
+            "route": bucket[0], "control_route": bucket[1], "region": bucket[2], "urgency": bucket[3], "regime": bucket[4],
             "paired_observations": n, "treatment_landed": t_landed, "control_landed": c_landed,
             "treatment_landing_rate": t_landed / n if n else None,
             "control_landing_rate": c_landed / n if n else None,
@@ -183,7 +187,7 @@ def calibrate_paired_observations(rows):
         })
     return {
         "status": "reported" if results else "insufficient_data",
-        "method": "paired_opportunity_route_region_urgency_regime_event_time_ordered",
+        "method": "paired_opportunity_treatment_control_route_region_urgency_regime_event_time_ordered",
         "pnl_basis": "all_in_sealed_net_lamports",
         "minimum_paired_observations": MIN_PAIRED_OBSERVATIONS,
         "minimum_treatment_landing_wilson_lcb": MIN_LANDING_WILSON_LCB,
