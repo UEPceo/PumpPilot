@@ -1,9 +1,8 @@
-"""Research-only paired Jito landing calibration.
+"""Research-only paired Jito landing calibration with strict temporal integrity.
 
 This module never submits transactions or recommends a tip from global tip-floor
-percentiles. It requires matched treatment/control observations for the same
-opportunity and reports a route/region/urgency/regime stratum only when sample
-size, landing confidence, and paired incremental net expectancy all pass.
+percentiles. Treatment/control arms must be timestamped, closely matched, and
+unique per opportunity. HAC estimation always follows validated event time.
 """
 from __future__ import annotations
 
@@ -13,6 +12,7 @@ from statistics import mean
 
 MIN_PAIRED_OBSERVATIONS = 100
 MIN_LANDING_WILSON_LCB = 0.80
+MAX_PAIR_SKEW_MS = 1_000
 Z_95 = 1.959963984540054
 
 
@@ -61,7 +61,7 @@ def wilson_lower_bound(successes: int, trials: int, z: float = Z_95) -> float | 
 
 
 def hac_mean_lcb95(values: list[float]) -> float | None:
-    """One-sided 95% Newey-West/Bartlett lower bound in observation order."""
+    """One-sided 95% Newey-West/Bartlett LCB; values must be in event-time order."""
     n = len(values)
     if n < 2:
         return None
@@ -87,6 +87,14 @@ def _validate_pair(pair):
     control = pair.get("control")
     if not isinstance(treatment, dict) or not isinstance(control, dict):
         raise ValueError("paired_arms_required")
+
+    treatment_at = _integer(treatment.get("observed_at_ms"), "treatment_observed_at_ms")
+    control_at = _integer(control.get("observed_at_ms"), "control_observed_at_ms")
+    pair_skew = abs(treatment_at - control_at)
+    if pair_skew > MAX_PAIR_SKEW_MS:
+        raise ValueError("paired_timestamp_skew_exceeded")
+    event_at = (treatment_at + control_at) // 2
+
     dimensions = ("route", "region", "urgency", "regime")
     for field in dimensions:
         left = str(treatment.get(field) or "").strip()
@@ -101,32 +109,56 @@ def _validate_pair(pair):
         raise ValueError("control_arm_must_have_zero_tip")
     treatment_pnl = _signed_integer(treatment.get("realized_net_pnl_lamports"), "treatment_pnl")
     control_pnl = _signed_integer(control.get("realized_net_pnl_lamports"), "control_pnl")
-    # PnL fields exclude Jito tip; subtract the full treatment tip conservatively.
+    # PnL fields exclude Jito tips; subtract the full treatment tip conservatively.
     incremental_net = treatment_pnl - tip - control_pnl
-    return opportunity_id, tuple(str(treatment[field]).strip() for field in dimensions), bool(treatment["landed"]), incremental_net, tip
+    return (
+        opportunity_id,
+        tuple(str(treatment[field]).strip() for field in dimensions),
+        event_at,
+        bool(treatment["landed"]),
+        incremental_net,
+        tip,
+    )
 
 
 def calibrate_paired_observations(rows):
-    """Summarize matched randomized/controlled opportunities; diagnostics only."""
+    """Summarize timestamped matched opportunities; diagnostics only.
+
+    The two arms need observed_at_ms epoch timestamps no more than one second
+    apart. Input order is irrelevant: HAC samples are sorted by pair event time.
+    Duplicate event timestamps inside a stratum are excluded because their
+    within-timestamp ordering is unknowable and would make HAC lag structure
+    dependent on arbitrary input order.
+    """
     groups = defaultdict(list)
     seen = set()
     excluded = defaultdict(int)
     for raw in rows:
         try:
-            opportunity, bucket, landed, incremental_net, tip = _validate_pair(raw)
+            opportunity, bucket, event_at, landed, incremental_net, tip = _validate_pair(raw)
             if opportunity in seen:
                 excluded["duplicate_opportunity"] += 1
                 continue
             seen.add(opportunity)
-            groups[bucket].append((landed, incremental_net, tip))
+            groups[bucket].append((event_at, opportunity, landed, incremental_net, tip))
         except (ValueError, TypeError, KeyError) as exc:
             excluded[str(exc)] += 1
 
     results = []
-    for bucket, observations in sorted(groups.items()):
+    for bucket, raw_observations in sorted(groups.items()):
+        ordered = sorted(raw_observations, key=lambda item: (item[0], item[1]))
+        observations = []
+        previous_at = None
+        for item in ordered:
+            if item[0] == previous_at:
+                excluded["temporal_timestamp_collision"] += 1
+                continue
+            observations.append(item)
+            previous_at = item[0]
+
         n = len(observations)
-        landed = sum(item[0] for item in observations)
-        deltas = [item[1] for item in observations]
+        landed = sum(item[2] for item in observations)
+        deltas = [item[3] for item in observations]
         lower = wilson_lower_bound(landed, n)
         expectancy_lcb = hac_mean_lcb95(deltas)
         eligible = (
@@ -141,20 +173,25 @@ def calibrate_paired_observations(rows):
             "landing_wilson_lcb95": lower,
             "mean_incremental_net_lamports": mean(deltas) if deltas else None,
             "incremental_net_hac_lcb95_lamports": expectancy_lcb,
-            "mean_tip_lamports": mean(item[2] for item in observations),
+            "mean_tip_lamports": mean(item[4] for item in observations) if observations else None,
+            "event_time_start_ms": observations[0][0] if observations else None,
+            "event_time_end_ms": observations[-1][0] if observations else None,
             "calibration_eligible": eligible,
         })
     return {
         "status": "reported" if results else "insufficient_data",
-        "method": "paired_opportunity_route_region_urgency_regime",
+        "method": "paired_opportunity_route_region_urgency_regime_event_time_ordered",
         "minimum_paired_observations": MIN_PAIRED_OBSERVATIONS,
         "minimum_landing_wilson_lcb95": MIN_LANDING_WILSON_LCB,
+        "maximum_pair_timestamp_skew_ms": MAX_PAIR_SKEW_MS,
         "eligible_strata": sum(item["calibration_eligible"] for item in results),
         "strata": results,
         "excluded": dict(sorted(excluded.items())),
         "policy_action": "none_research_diagnostics_only",
         "limitations": [
             "Requires randomized or otherwise defensible matched control observations for the same opportunity.",
+            "Both arms require epoch-millisecond observation timestamps within the configured pair skew.",
+            "Duplicate timestamps within a stratum are excluded because their event order is ambiguous.",
             "PnL inputs must exclude Jito tips; the full treatment tip is subtracted conservatively.",
             "This analyzer does not estimate transaction inclusion from global tip-floor percentiles.",
             "No tip selection, transaction signing, submission, or LIVE authorization is implemented.",
