@@ -731,6 +731,10 @@ async def persist_preexecution_assignment_pair(
             raise JitoLandingEvidenceError("jito_experiment_arm_pair_invalid")
         if assignment.get("assignment_method") != "randomized_pre_execution":
             raise JitoLandingEvidenceError("jito_experiment_randomization_not_proven")
+        if (assignment.get("randomization_algorithm") != "python_secrets_randbelow_v1"
+                or type(assignment.get("randomization_draw")) is not int
+                or assignment["randomization_draw"] not in (0, 1)):
+            raise JitoLandingEvidenceError("jito_experiment_randomization_record_invalid")
         _positive_int(assignment.get("observed_at_ms"), "jito_experiment_observed_at_invalid")
         digest = assignment.get("market_context_sha256")
         if not isinstance(digest, str) or len(digest) != 64 or any(ch not in "0123456789abcdef" for ch in digest):
@@ -753,6 +757,9 @@ async def persist_preexecution_assignment_pair(
         raise JitoLandingEvidenceError("jito_experiment_market_context_mismatch")
     if treatment["route"] == control["route"]:
         raise JitoLandingEvidenceError("jito_experiment_routes_identical")
+    if (treatment["randomization_algorithm"] != control["randomization_algorithm"]
+            or treatment["randomization_draw"] != control["randomization_draw"]):
+        raise JitoLandingEvidenceError("jito_experiment_randomization_pair_mismatch")
     for field in ("region", "urgency", "regime"):
         if treatment[field] != control[field]:
             raise JitoLandingEvidenceError(f"jito_experiment_{field}_pair_mismatch")
@@ -765,20 +772,23 @@ async def persist_preexecution_assignment_pair(
                 """INSERT INTO jito_landing_experiment_assignments
                      (assignment_id,matched_pair_id,opportunity_id,mint,
                       market_context_sha256,arm,route,region,urgency,regime,
-                      assignment_method,observed_at_ms,assignment_sha256)
-                   VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                      assignment_method,randomization_algorithm,randomization_draw,
+                      observed_at_ms,assignment_sha256)
+                   VALUES($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
                    ON CONFLICT DO NOTHING""",
                 uuid.UUID(assignment["assignment_id"]), assignment["matched_pair_id"],
                 assignment["opportunity_id"], assignment["mint"],
                 assignment["market_context_sha256"], assignment["arm"],
                 assignment["route"], assignment["region"], assignment["urgency"],
                 assignment["regime"], assignment["assignment_method"],
+                assignment["randomization_algorithm"], assignment["randomization_draw"],
                 assignment["observed_at_ms"], assignment["assignment_sha256"],
             )
             stored = await conn.fetchrow(
                 """SELECT assignment_id,matched_pair_id,opportunity_id,mint,
                           market_context_sha256,arm,route,region,urgency,regime,
-                          assignment_method,observed_at_ms,assignment_sha256
+                          assignment_method,randomization_algorithm,randomization_draw,
+                          observed_at_ms,assignment_sha256
                    FROM jito_landing_experiment_assignments WHERE assignment_id=$1::uuid""",
                 uuid.UUID(assignment["assignment_id"]),
             )
@@ -787,7 +797,8 @@ async def persist_preexecution_assignment_pair(
             stored = dict(stored)
             for key in ("assignment_id", "matched_pair_id", "opportunity_id", "mint",
                         "market_context_sha256", "arm", "route", "region", "urgency",
-                        "regime", "assignment_method", "observed_at_ms", "assignment_sha256"):
+                        "regime", "assignment_method", "randomization_algorithm",
+                        "randomization_draw", "observed_at_ms", "assignment_sha256"):
                 actual = str(stored[key]) if key == "assignment_id" else stored[key]
                 if actual != assignment[key]:
                     raise JitoLandingEvidenceError("jito_experiment_assignment_idempotency_conflict")
