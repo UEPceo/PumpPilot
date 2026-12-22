@@ -189,6 +189,7 @@ async def prove_bundle_not_landed(
     expiry_bindings: Sequence[dict[str, Any]],
     rpc_a: RpcEndpoint,
     rpc_b: RpcEndpoint,
+    bundle_id: str | None = None,
 ) -> dict[str, Any]:
     """Prove non-inclusion only after expiry and dual history lookups are null.
 
@@ -197,6 +198,11 @@ async def prove_bundle_not_landed(
     beyond that expiry, and report every signature absent from history.
     """
     _validate_rpc_pair(rpc_a.url, rpc_b.url)
+    if bundle_id is not None and (
+        not isinstance(bundle_id, str) or len(bundle_id) != 64
+        or any(ch not in "0123456789abcdefABCDEF" for ch in bundle_id)
+    ):
+        raise JitoLandingEvidenceError("jito_bundle_id_invalid")
     signatures = _bundle_signatures(transactions_b64)
     if not isinstance(expiry_bindings, (list, tuple)) or len(expiry_bindings) != len(signatures):
         raise JitoLandingEvidenceError("jito_bundle_expiry_binding_invalid")
@@ -244,6 +250,7 @@ async def prove_bundle_not_landed(
         raise JitoLandingEvidenceError("jito_bundle_signature_observed_not_not_landed")
     checked_at_ms = time.time_ns() // 1_000_000
     proof = {
+        "bundle_id": bundle_id,
         "signatures": list(signatures),
         "last_valid_block_heights": expiries,
         "recent_blockhashes": recent_blockhashes,
@@ -264,6 +271,7 @@ async def prove_bundle_not_landed(
     return {
         "landed": False,
         "status": "confirmed_not_landed",
+        "bundle_id": bundle_id,
         "signatures": list(signatures),
         "last_valid_block_heights": expiries,
         "recent_blockhashes": recent_blockhashes,
@@ -315,6 +323,11 @@ def build_calibration_arm_observation(
         raise JitoLandingEvidenceError("jito_experiment_arm_invalid")
     if not isinstance(landing_evidence, dict) or landing_evidence.get("dual_rpc_reconciled") is not True:
         raise JitoLandingEvidenceError("jito_landing_dual_rpc_proof_missing")
+    is_jito_route = assignment["route"].startswith("jito_bundle")
+    if is_jito_route and not landing_evidence.get("bundle_id"):
+        raise JitoLandingEvidenceError("jito_bundle_id_binding_missing")
+    if not is_jito_route and landing_evidence.get("bundle_id") is not None:
+        raise JitoLandingEvidenceError("jito_non_bundle_route_has_bundle_id")
     if landing_evidence.get("landed") is True:
         attempts = landing_evidence.get("attempts")
         if (landing_evidence.get("confirmation_status") != "finalized"
@@ -355,6 +368,7 @@ def build_calibration_arm_observation(
                 or proof.get("genesis_hash") != MAINNET_GENESIS_HASH
                 or proof.get("commitment") != "finalized"
                 or proof.get("search_transaction_history") is not True
+                or proof.get("bundle_id") != landing_evidence.get("bundle_id")
                 or proof.get("status_a") != [None] * len(signatures)
                 or proof.get("status_b") != [None] * len(signatures)):
             raise JitoLandingEvidenceError("jito_landing_not_landed_proof_invalid")
