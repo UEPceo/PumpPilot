@@ -169,9 +169,9 @@ class LiveKillSwitchIntegrationTests(unittest.IsolatedAsyncioTestCase):
         again = await engage_kill_switch(
             self.pool, operator="operator-2", reason="second halt attempt",
         )
-        self.assertEqual(again["status"], "already_engaged")
+        self.assertEqual(again["status"], "engaged")
         self.assertTrue(again["engaged"])
-        self.assertEqual(await self._event_count("engaged"), events_before)
+        self.assertEqual(await self._event_count("engaged"), events_before + 1)
 
         # The gate denies an account armed while the switch is engaged:
         # the kill-switch check fires once mode, cluster and limits pass,

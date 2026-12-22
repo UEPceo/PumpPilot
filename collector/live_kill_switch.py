@@ -134,8 +134,10 @@ async def engage_kill_switch(
         async with conn.transaction():
             row = await _lock_switch_row(conn)
             decision = decide_kill_switch("engage", engaged=bool(row["engaged"]))
-            if decision == "already_engaged":
-                return _row_payload(decision, row)
+            # Always sweep armed accounts even if already engaged
+            # (2026-12-22): arming does not read the switch, so an
+            # account armed after the first engage must still be
+            # disarmed by a repeated engage.
             armed_rows = await conn.fetch(
                 "SELECT account_id FROM live_execution_controls "
                 "WHERE mode='armed' FOR UPDATE"

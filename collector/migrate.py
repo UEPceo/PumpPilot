@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import random
 import os
 from pathlib import Path
 
@@ -296,7 +297,23 @@ async def apply_transactional_migration(
     30-minute budget dies with the transaction and the ordinary 30-second
     budget is back in force for the next migration either way.
     """
+    for attempt in range(6):
+        try:
+            await _apply_transactional_once(conn, migration_name, sql)
+            return
+        except Exception as exc:
+            # Deadlock/lock-timeout vs live writers (migration 142,
+            # 2026-12-22): migration yields and retries; writers win.
+            if getattr(exc, "sqlstate", None) not in ("40P01", "55P03") or attempt == 5:
+                raise
+            delay = min(30.0, 2.0 ** attempt) + random.uniform(0, 1)
+            print(f"migration {migration_name} lock retry {attempt+1} in {delay:.1f}s", flush=True)
+            await asyncio.sleep(delay)
+
+
+async def _apply_transactional_once(conn, migration_name, sql):
     async with conn.transaction():
+        await conn.execute("SET LOCAL lock_timeout = '5s'")
         if is_long_running_migration(migration_name):
             print(
                 f"applying {migration_name} with {LONG_STATEMENT_TIMEOUT} "

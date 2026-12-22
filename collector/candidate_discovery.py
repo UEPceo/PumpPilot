@@ -532,6 +532,10 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       last_seen_at DESC,mint ASC
            ) AS rn
     FROM tiered
+    -- Tier 4 must not consume rn slots (2026-12-22 improvement plan):
+    -- two live tier-4 rows ranked rn=1,2 left hot empty while a
+    -- tier<4 re-probe sat at rn=3 and was discarded.
+    WHERE reachability_tier < 4
 ), hot AS (
     -- Tier 4 (known-nonquotable / known-irrecoverable, including
     -- single-provider first-3-slots launches) never fills the hot
