@@ -249,6 +249,8 @@ async def persist_finalized_anchor(pool, evidence: dict) -> dict:
             or not isinstance(signature_digest, str) or len(signature_digest) != 64
             or any(ch not in "0123456789abcdef" for ch in signature_digest.lower())
             or not isinstance(pump_transactions, list)
+            or isinstance(evidence.get("pump_transaction_count"), bool)
+            or not isinstance(evidence.get("pump_transaction_count"), int)
             or evidence.get("pump_transaction_count") != len(pump_transactions)
             or providers is None
             or operators != sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
