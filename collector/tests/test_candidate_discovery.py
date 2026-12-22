@@ -385,7 +385,7 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertIn("SET candidate_state='awaiting_evidence',", sql)
         self.assertIn("q.mint NOT IN (SELECT mint FROM hot)", sql)
 
-    def test_router_proven_dead_excluded_and_readmitted_on_organic(self):
+    def test_router_proven_dead_ranks_last_and_reprobes_empty_slot(self):
         sql = HOT_ROUTER_SQL
         # Definition: organic<=2 after 2 min grace, or after 90 s
         # when snapshot activity is known below buys_m5<120
@@ -402,14 +402,23 @@ class HotSetRouterTests(unittest.TestCase):
                         sql.index("organic_buyers_30s >= 5"))
         self.assertLess(sql.index("organic_buyers_30s >= 5"),
                         sql.index("reachability_tier ASC"))
-        # Excluded from ranking (no wasted rn slot) and from the
-        # hot CTE like tier 4.
-        self.assertIn("WHERE NOT proven_dead", sql)
+        # Ranked behind every live row but not ranked out
+        # (2026-12-22): organic can only rise inside the hot set,
+        # so permanent exclusion left the hot set empty while
+        # eligible mints waited. A proven-dead mint only fills a
+        # slot no live mint takes (re-probe, oldest stamp first);
+        # tier 4 still never fills.
+        self.assertNotIn("WHERE NOT proven_dead", sql)
         self.assertIn(
-            "WHERE rn <= $1::int AND reachability_tier < 4 "
-            "AND NOT proven_dead", sql)
+            "(CASE WHEN proven_dead THEN 1 ELSE 0 END) ASC", sql)
+        self.assertLess(
+            sql.index("(CASE WHEN proven_dead THEN 1 ELSE 0 END) ASC"),
+            sql.index("organic_buyers_30s >= 8"))
+        self.assertIn(
+            "WHERE rn <= $1::int AND reachability_tier < 4\n", sql)
         # Demotion keeps the stamp only for proven-dead rows, so
-        # exclusion persists across cycles; re-entry is automatic
+        # the re-probe rotation persists across cycles; re-entry
+        # is automatic
         # once organic>=3 because proven_dead then evaluates false
         # (no other state to clear). Fresh mints (NULL stamp) are
         # never proven-dead by construction of the predicate.

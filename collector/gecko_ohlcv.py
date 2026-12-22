@@ -27,13 +27,17 @@ AGGREGATE = 1
 TIMEFRAME_SECONDS = 60
 CANDLE_LIMIT = 150
 POLL_INTERVAL_SECONDS = max(60, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "60")))
-# Cold-tier pairs (history pre-warming only, not gate-critical) are refreshed
-# at most once per OHLCV_COLD_PAIR_REFRESH_SECONDS; hot-tier pairs use
+# Cold-tier pairs are refreshed at most once per
+# OHLCV_COLD_PAIR_REFRESH_SECONDS; hot-tier pairs use
 # POLL_INTERVAL_SECONDS. Closed candles are immutable; the Rust gate allows
-# 300 s provenance age for OHLCV (other components stay at 120 s).
+# 300 s provenance age for OHLCV and the newest candle must have opened
+# <=240 s ago, so a 600 s cold refresh made a non-hot candidate pass
+# OHLCV at most ~40% of the time by construction (2026-12-22). 240 s
+# keeps cold evidence inside the gate window; total request rate is
+# unchanged (13 s pacing binds, priority order decides who waits).
 COLD_POLL_INTERVAL_SECONDS = max(
     POLL_INTERVAL_SECONDS,
-    int(os.getenv("OHLCV_COLD_PAIR_REFRESH_SECONDS", "600")),
+    int(os.getenv("OHLCV_COLD_PAIR_REFRESH_SECONDS", "240")),
 )
 # Measured on the VPS 2026-12-18: GeckoTerminal free tier from this IP
 # sustains ~5 requests/minute, not 10 (26 ok / 18x429 at 6 s pacing).

@@ -39,7 +39,14 @@ MIN_SUCCESSFUL_SIZES = 2
 # inside the single-quote 3s budget, so the batch is void once it is older
 # than the time those spaced calls actually need.
 DEPTH_BATCH_MAX_MS = 15_000
-CACHE_TTL_MS = 10_000
+# Cache TTL aligned with the 45 s refire throttle (2026-12-22):
+# at 10 s the cached ratio was usable only ~10/56 s of each refire
+# cycle, so a hot Jupiter mint usually presented depth=None at
+# envelope time although a ladder had just been paid for. 40 s is
+# still well inside the 120 s component freshness the gate
+# enforces, and the fresh size-specific exit quote remains a
+# separate requirement; no threshold changes.
+CACHE_TTL_MS = 40_000
 # A ladder is five paced Jupiter requests: at the keyless 2.1 s interval it
 # needs ~10.5 s of pacing alone, and JUPITER_PAIR_LOCK serializes ladders
 # globally, so provider throughput is roughly one mint per ladder duration
