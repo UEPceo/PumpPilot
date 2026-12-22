@@ -156,7 +156,7 @@ async def reconcile_finalized_jito_bundle(
     if genesis_a != MAINNET_GENESIS_HASH or genesis_b != MAINNET_GENESIS_HASH:
         raise JitoLandingEvidenceError("jito_bundle_rpc_genesis_mismatch")
     transaction_pairs = await asyncio.gather(*(
-        fetch_finalized_transaction_pair(session, rpc_a.url, rpc_b.url, signature)
+        fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
         for signature in signatures
     ))
     attempts = []
@@ -511,7 +511,7 @@ async def reconcile_finalized_direct_transaction(
     if genesis_a != MAINNET_GENESIS_HASH or genesis_b != MAINNET_GENESIS_HASH:
         raise JitoLandingEvidenceError("jito_control_rpc_genesis_mismatch")
     tx_a, tx_b = await fetch_finalized_transaction_pair(
-        session, rpc_a.url, rpc_b.url, signature,
+        session, rpc_a, rpc_b, signature,
     )
     attempt = reconcile_dual_finalized_attempts(
         tx_a, tx_b, expected_signature=signature, expected_wallet=expected_wallet,
