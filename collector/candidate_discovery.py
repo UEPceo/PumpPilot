@@ -1015,6 +1015,14 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         r.last_seen DESC,r.mint ASC LIMIT $3""",
             CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS), limit,
             list(provider_ids),
+            # Explicit budget above the pool's 10 s command timeout
+            # (2026-12-22): after a deploy/backup the cold-cache
+            # aggregate exceeded 10 s every cycle, discovery never
+            # refreshed, the queue expired wholesale (awaiting=0)
+            # and the hot set stayed empty. The loop's exponential
+            # backoff still bounds how often a slow fetch can run;
+            # hot-router maintenance is a separate cheap loop.
+            timeout=60,
         )
         count = 0
         async with conn.transaction():
