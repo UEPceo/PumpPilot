@@ -5251,7 +5251,7 @@ fn curve_mirror_page_latency_log_line(
     rollback: bool,
 ) -> String {
     format!(
-        "{{\\"service\\":\\"pumppilot-paper-runtime\\",\\"event\\":\\"curve_mirror_page_latency\\",\\"observability_only\\":true,\\"execution_ready\\":false,\\"events\\":{},\\"curves\\":{},\\"cursor_slot\\":{},\\"feed_fetch_us\\":{},\\"event_decode_us\\":{},\\"mirror_apply_us\\":{},\\"journal_persist_request_us\\":{},\\"page_total_us\\":{},\\"blocking_gap\\":{},\\"persist_status\\":\\"{}\\",\\"rollback\\":{}}}",
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"curve_mirror_page_latency\",\"observability_only\":true,\"execution_ready\":false,\"events\":{},\"curves\":{},\"cursor_slot\":{},\"feed_fetch_us\":{},\"event_decode_us\":{},\"mirror_apply_us\":{},\"journal_persist_request_us\":{},\"page_total_us\":{},\"blocking_gap\":{},\"persist_status\":\"{}\",\"rollback\":{}}}"
         events, curves, cursor_slot, feed_fetch_us, event_decode_us,
         mirror_apply_us, journal_persist_us, page_total_us,
         blocking_gap, persist_status, rollback
