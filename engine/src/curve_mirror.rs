@@ -103,25 +103,42 @@ impl CurveMirror {
         affected.len()
     }
 
-    /// Deterministically rebuild from a verified, bounded journal prefix.
-    /// Any invalid event leaves the mirror empty rather than partially rebuilt.
+    /// Rebuild in one linear pass from an already verified, globally ordered journal prefix.
+    ///
+    /// The caller must supply journal order (slot, transaction_index, event_index).
+    /// We deliberately do not sort or silently deduplicate: either operation could
+    /// conceal a broken journal/coverage contract and manufacture a plausible state.
+    /// Any duplicate position, out-of-order event or invalid event leaves the mirror
+    /// empty rather than partially rebuilt.
     pub fn rebuild_from_verified_prefix(
         &mut self, events: &[CurveEvent],
     ) -> Result<usize, MirrorError> {
+        self.clear();
         if events.len() > MAX_REBUILD_EVENTS {
-            self.clear();
             return Err(MirrorError::Capacity);
         }
-        let mut ordered = events.to_vec();
-        ordered.sort_by_key(|event| (
-            event.slot, event.transaction_index.unwrap_or(u64::MAX), event.event_index,
-        ));
-        self.clear();
-        for event in ordered {
-            if let Err(error) = self.apply(event) {
+        let mut previous_key: Option<(u64, u64, u32)> = None;
+        for event in events {
+            let tx_index = match event.transaction_index {
+                Some(index) => index,
+                None => return Err(MirrorError::TransactionIndexMissing),
+            };
+            let key = (event.slot, tx_index, event.event_index);
+            if let Some(previous) = previous_key {
+                if key == previous {
+                    self.clear();
+                    return Err(MirrorError::ReplayConflict);
+                }
+                if key < previous {
+                    self.clear();
+                    return Err(MirrorError::OutOfOrder);
+                }
+            }
+            if let Err(error) = self.apply(event.clone()) {
                 self.clear();
                 return Err(error);
             }
+            previous_key = Some(key);
         }
         Ok(self.len())
     }
@@ -369,21 +386,43 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_is_deterministic_idempotent_and_clears_on_invalid_prefix() {
+    fn rebuild_is_linear_ordered_and_clears_on_invalid_prefix() {
         let mut first = input();
         first.event.mint = [2; 32];
-        first.slot = 12;
-        first.signature = "later".into();
-        let mut second = input();
-        second.event.mint = [2; 32];
-        second.slot = 10;
-        second.signature = "earlier".into();
+        first.slot = 10;
+        first.signature = "earlier".into();
+        let mut second = first.clone();
+        second.slot = 12;
+        second.signature = "later".into();
         let mut mirror = CurveMirror::new();
-        assert_eq!(mirror.rebuild_from_verified_prefix(&[first.clone(), second.clone(), second]), Ok(1));
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[first.clone(), second.clone()]), Ok(1));
         assert_eq!(mirror.get(&[2; 32]).unwrap().slot, 12);
-        let mut invalid = first;
+
+        let mut invalid = second;
         invalid.provider_agreement_count = 1;
-        assert_eq!(mirror.rebuild_from_verified_prefix(&[invalid]), Err(MirrorError::ProviderQuorumMissing));
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[first.clone(), invalid]), Err(MirrorError::ProviderQuorumMissing));
+        assert!(mirror.is_empty());
+        assert!(mirror.eviction_order.is_empty());
+    }
+
+    #[test]
+    fn rebuild_rejects_out_of_order_and_duplicate_global_event_positions() {
+        let mut earlier = input();
+        earlier.slot = 10;
+        earlier.signature = "earlier".into();
+        let mut later = input();
+        later.slot = 12;
+        later.signature = "later".into();
+        let mut mirror = CurveMirror::new();
+
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[later.clone(), earlier.clone()]), Err(MirrorError::OutOfOrder));
+        assert!(mirror.is_empty());
+
+        // The journal primary key is global to (runtime, slot, tx, event), not mint.
+        // Repeating a position under a different mint must not be normalized away.
+        let mut conflicting_mint = earlier.clone();
+        conflicting_mint.event.mint = [9; 32];
+        assert_eq!(mirror.rebuild_from_verified_prefix(&[earlier, conflicting_mint]), Err(MirrorError::ReplayConflict));
         assert!(mirror.is_empty());
         assert!(mirror.eviction_order.is_empty());
     }
