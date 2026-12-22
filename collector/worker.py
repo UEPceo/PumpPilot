@@ -5494,6 +5494,7 @@ async def main() -> None:
                 lambda: jito_experiment_scheduler_loop(
                     pool, interval_seconds=jito_experiment_interval,
                     region=jito_experiment_region,
+                    provider_ids=[provider.provider_id for provider in providers],
                 ),
             ))
         if jito_probe_enabled:
