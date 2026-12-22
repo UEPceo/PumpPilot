@@ -378,6 +378,18 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
         # Young evidence still share-bounded behind decode/background.
         self.assertIsNot(_choose_waiter(state, now), young)
 
+    async def test_deadline_expires_without_grant_and_invalid_rejected(self):
+        with patch.dict("os.environ", {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.2"}, clear=True):
+            await wait_for_provider_slot("helius", caller="first")
+            with self.assertRaises(TimeoutError):
+                await wait_for_provider_slot("helius", caller="stale", deadline_seconds=0.05)
+            snap = provider_rate_metrics_snapshot()[0]
+            self.assertEqual(snap["slot_grants"], 1)
+            self.assertEqual(snap["deadline_expired"], 1)
+            self.assertEqual(snap["caller_deadline_expired"], {"stale": 1})
+            for bad in (0, -1, float("inf"), float("nan"), True):
+                with self.assertRaises(ValueError):
+                    await wait_for_provider_slot("helius", deadline_seconds=bad)
 
 if __name__ == "__main__":
     unittest.main()

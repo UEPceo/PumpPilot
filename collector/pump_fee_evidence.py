@@ -73,7 +73,7 @@ async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_pre
     for attempt in range(3):
         try:
             await wait_for_rpc_url(url, priority=priority, caller=caller,
-                                   aged=aged and attempt == 0)
+                                   aged=aged and attempt == 0, deadline_seconds=20.0 if priority == "evidence" else 45.0)
             async with session.post(url, headers=headers, json=body) as response:
                 if response.status == 200:
                     return await response.json(content_type=None)
@@ -89,6 +89,10 @@ async def _post_rpc_json(session, url: str, headers: dict, body: dict, error_pre
                 except (TypeError, ValueError):
                     delay = 0.25 * (attempt + 1)
         except PumpFeeEvidenceError:
+            raise
+        except TimeoutError as exc:
+            if str(exc) == "rpc_slot_deadline_expired":
+                raise PumpFeeEvidenceError(f"{error_prefix}_slot_deadline_expired") from None
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError):
             if attempt == 2:

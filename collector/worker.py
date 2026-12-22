@@ -4866,7 +4866,33 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                 rows = await conn.fetch(
                     f"""SELECT q.mint,
                               {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
-                              q.unique_buyers_5m,
+                              (SELECT count(DISTINCT e.actor_wallet)
+                               FROM collector_decoded_events e
+                               JOIN collector_event_balance_deltas d
+                                 ON d.signature=e.signature
+                                AND d.event_index=e.event_index
+                                AND d.program_id=e.program_id
+                                AND d.mint=e.mint
+                                AND d.actor_wallet=e.actor_wallet
+                                AND d.relation=e.relation
+                                AND d.direction_consistent=TRUE
+                                AND d.token_delta_raw>0
+                               WHERE e.mint=q.mint AND e.relation='bought'
+                                 AND COALESCE(e.observed_at,e.received_at)
+                                       >= now()-interval '5 minutes'
+                                 AND COALESCE(e.observed_at,e.received_at)
+                                       <= now()
+                                 AND (SELECT count(DISTINCT s.provider_id)
+                                      FROM collector_decoded_event_sources s
+                                      WHERE s.signature=e.signature
+                                        AND s.event_index=e.event_index
+                                        AND s.program_id=e.program_id
+                                        AND s.slot=e.slot
+                                        AND s.mint=e.mint
+                                        AND s.actor_wallet=e.actor_wallet
+                                        AND s.relation=e.relation
+                                        AND s.provider_id=ANY($1::text[])) >= 2
+                              ) AS unique_buyers_5m,
                               (SELECT count(DISTINCT e.actor_wallet)
                                FROM collector_decoded_events e
                                JOIN collector_event_balance_deltas d
@@ -4897,7 +4923,7 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                        FROM paper_candidate_queue q
                        WHERE q.candidate_state='awaiting_engine_input'
                        ORDER BY buys_m5 DESC NULLS LAST,
-                                q.unique_buyers_5m DESC,
+                                unique_buyers_5m DESC,
                                 q.hot_since_at NULLS LAST, q.mint LIMIT 2""",
                     list(provider_map))
             if rows:

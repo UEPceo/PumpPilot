@@ -39,6 +39,7 @@ access to that slot:
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 from collections import deque
@@ -166,6 +167,8 @@ class ProviderRateState:
     decode_slot_grants: int = 0
     evidence_slot_grants: int = 0
     background_slot_grants: int = 0
+    deadline_expired: int = 0
+    caller_deadline_expired: dict = None
     slot_wait_seconds_total: float = 0.0
     # Observational count of HTTP 429 responses recorded for this provider;
     # the evidence required before anyone lowers pacing. Reset with the
@@ -185,6 +188,8 @@ class ProviderRateState:
             self.evidence_grant_history = deque()
         if self.hot_decode_grant_history is None:
             self.hot_decode_grant_history = deque()
+        if self.caller_deadline_expired is None:
+            self.caller_deadline_expired = {}
         if self.caller_slot_grants is None:
             self.caller_slot_grants = {}
         if self.caller_wait_seconds_total is None:
@@ -305,6 +310,8 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             "decode_slot_grants": state.decode_slot_grants,
             "evidence_slot_grants": state.evidence_slot_grants,
             "background_slot_grants": state.background_slot_grants,
+            "deadline_expired": state.deadline_expired,
+            "caller_deadline_expired": dict(sorted(state.caller_deadline_expired.items())),
             "slot_wait_seconds_total": round(state.slot_wait_seconds_total, 3),
             "decode_waiters": state.decode_waiters,
             "evidence_waiters": state.evidence_waiters,
@@ -329,6 +336,8 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             state.decode_slot_grants = 0
             state.evidence_slot_grants = 0
             state.background_slot_grants = 0
+            state.deadline_expired = 0
+            state.caller_deadline_expired.clear()
             state.slot_wait_seconds_total = 0.0
             state.rate_limit_429_events = 0
             state.caller_slot_grants.clear()
@@ -480,6 +489,9 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
                 if (waiter.deadline_at is not None
                         and loop.time() >= waiter.deadline_at
                         and not waiter.future.done()):
+                    state.deadline_expired += 1
+                    state.caller_deadline_expired[waiter.caller] = (
+                        state.caller_deadline_expired.get(waiter.caller, 0) + 1)
                     waiter.future.set_exception(
                         TimeoutError("rpc_slot_deadline_expired"))
             state.waiters = deque(
@@ -587,6 +599,12 @@ async def wait_for_provider_slot(
         raise ValueError("rpc_priority_unknown")
     if not _CALLER_RE.fullmatch(caller):
         raise ValueError("rpc_caller_invalid")
+    if deadline_seconds is not None and (
+            isinstance(deadline_seconds, bool)
+            or not isinstance(deadline_seconds, (int, float))
+            or not math.isfinite(deadline_seconds)
+            or deadline_seconds <= 0):
+        raise ValueError("rpc_deadline_invalid")
     # Validate deterministic config before queueing so invalid values fail
     # closed at the caller instead of inside the scheduler task.
     _minimum_interval_seconds(provider_id)
