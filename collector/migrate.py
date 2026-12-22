@@ -159,6 +159,26 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_global_finalized_slot_evidence", "terminal_outcomes"),
     ("collector_global_finalized_slot_evidence", "provider_event_sets"),
     ("collector_global_finalized_slot_skips", "after_blockhash"),
+    # Isolated post-anchor CurveMirror research epoch (migration 142).
+    ("collector_runtime_trade_event_cursors", "active_epoch_id"),
+    ("collector_runtime_trade_event_cursors", "epoch_anchor_slot"),
+    ("collector_runtime_trade_event_cursors", "epoch_anchor_blockhash"),
+    ("collector_runtime_trade_event_cursors", "epoch_mint_scope_policy"),
+    ("collector_runtime_trade_event_cursors", "epoch_consumer_authorized"),
+    ("collector_runtime_trade_event_cursors", "epoch_status"),
+    ("collector_runtime_trade_event_epochs", "epoch_id"),
+    ("collector_runtime_trade_event_epochs", "runtime_id"),
+    ("collector_runtime_trade_event_epochs", "anchor_slot"),
+    ("collector_runtime_trade_event_epochs", "anchor_blockhash"),
+    ("collector_runtime_trade_event_epochs", "anchor_evidence_digest"),
+    ("collector_runtime_trade_event_epochs", "block_provider_ids"),
+    ("collector_runtime_trade_event_epochs", "block_operator_ids"),
+    ("collector_runtime_trade_event_epochs", "block_endpoint_hosts"),
+    ("collector_runtime_trade_event_epochs", "provider_finalized_slots"),
+    ("collector_runtime_trade_event_epochs", "mint_scope_policy"),
+    ("collector_runtime_trade_event_epochs", "consumer_authorized"),
+    ("collector_runtime_trade_event_epochs", "status"),
+    ("collector_runtime_trade_event_epochs", "snapshot_generation_at_bootstrap"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"
