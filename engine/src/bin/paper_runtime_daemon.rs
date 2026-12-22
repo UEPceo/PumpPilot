@@ -4151,18 +4151,18 @@ mod tests {
         let committed = curve_mirror_page_latency_log_line(
             50, 1_000, 123, 11, 22, 33, 44, 110, false, "committed", false,
         );
-        assert!(committed.contains("\\"event\\":\\"curve_mirror_page_latency\\""));
-        assert!(committed.contains("\\"observability_only\\":true"));
-        assert!(committed.contains("\\"execution_ready\\":false"));
-        assert!(committed.contains("\\"journal_persist_request_us\\":44"));
-        assert!(committed.contains("\\"persist_status\\":\\"committed\\""));
-        assert!(committed.contains("\\"rollback\\":false"));
+        assert!(committed.contains(r#""event":"curve_mirror_page_latency""#));
+        assert!(committed.contains(r#""observability_only":true"#));
+        assert!(committed.contains(r#""execution_ready":false"#));
+        assert!(committed.contains(r#""journal_persist_request_us":44"#));
+        assert!(committed.contains(r#""persist_status":"committed""#));
+        assert!(committed.contains(r#""rollback":false"#));
 
         let failed = curve_mirror_page_latency_log_line(
             50, 1_000, 123, 11, 22, 33, 44, 110, false, "failed", true,
         );
-        assert!(failed.contains("\\"persist_status\\":\\"failed\\""));
-        assert!(failed.contains("\\"rollback\\":true"));
+        assert!(failed.contains(r#""persist_status":"failed""#));
+        assert!(failed.contains(r#""rollback":true"#));
     }
 
     #[test]
