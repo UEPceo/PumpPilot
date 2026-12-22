@@ -219,6 +219,159 @@ def _validate_range(scan: dict) -> tuple[list[dict], list[dict]] | None:
     return blocks, expected_skips
 
 
+async def persist_finalized_anchor(pool, evidence: dict) -> dict:
+    """Persist one dual-provider finalized block as a candidate empty-epoch anchor.
+
+    This records block identity only. The caller must separately obtain terminal
+    A/B decode outcomes before bootstrap_empty_runtime_checkpoint can trust it.
+    """
+    if not isinstance(evidence, dict) or evidence.get("status") != "enumerated":
+        return {"status": "invalid_finalized_anchor_evidence", "persisted": False}
+    slot = evidence.get("slot")
+    blockhash = evidence.get("blockhash")
+    previous_blockhash = evidence.get("previous_blockhash")
+    parent_slot = evidence.get("parent_slot")
+    signature_count = evidence.get("signature_count")
+    signature_digest = evidence.get("signature_digest")
+    pump_transactions = evidence.get("pump_transactions")
+    providers = _decode_pair(evidence.get("provider_ids") or ())
+    operators = evidence.get("operator_ids")
+    hosts = evidence.get("endpoint_hosts")
+    finalized = evidence.get("provider_finalized_slots")
+    if (not isinstance(slot, int) or isinstance(slot, bool) or slot <= 0
+            or not isinstance(blockhash, str) or not blockhash or len(blockhash) > 128
+            or not isinstance(previous_blockhash, str) or not previous_blockhash
+            or len(previous_blockhash) > 128
+            or not isinstance(parent_slot, int) or isinstance(parent_slot, bool)
+            or parent_slot < 0 or parent_slot >= slot
+            or not isinstance(signature_count, int) or isinstance(signature_count, bool)
+            or signature_count < 0
+            or not isinstance(signature_digest, str) or len(signature_digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in signature_digest.lower())
+            or not isinstance(pump_transactions, list)
+            or evidence.get("pump_transaction_count") != len(pump_transactions)
+            or providers is None
+            or operators != sorted(PROVIDER_OPERATOR_BY_ID[item] for item in providers)
+            or not isinstance(hosts, list) or len(hosts) != 2
+            or any(not isinstance(host, str) or not host for host in hosts)
+            or hosts != sorted(set(hosts))
+            or not isinstance(finalized, dict) or set(finalized) != set(providers)
+            or any(not isinstance(value, int) or isinstance(value, bool) or value < slot
+                   for value in finalized.values())):
+        return {"status": "invalid_finalized_anchor_evidence", "persisted": False}
+
+    previous_index = -1
+    signatures = set()
+    for item in pump_transactions:
+        if not isinstance(item, dict):
+            return {"status": "invalid_finalized_anchor_transactions", "persisted": False}
+        signature = item.get("signature")
+        index = item.get("transaction_index")
+        programs = item.get("program_ids")
+        if (not isinstance(signature, str) or not signature or signature in signatures
+                or not isinstance(index, int) or isinstance(index, bool)
+                or index <= previous_index or index >= signature_count
+                or programs != [PUMP_PROGRAM_ID]):
+            return {"status": "invalid_finalized_anchor_transactions", "persisted": False}
+        signatures.add(signature)
+        previous_index = index
+
+    stable = {
+        "slot": slot,
+        "blockhash": blockhash,
+        "previous_blockhash": previous_blockhash,
+        "parent_slot": parent_slot,
+        "signature_count": signature_count,
+        "signature_digest": signature_digest,
+        "pump_transactions": pump_transactions,
+        "block_provider_ids": list(providers),
+        "block_operator_ids": operators,
+        "block_endpoint_hosts": hosts,
+    }
+    evidence_digest = _digest(stable)
+    conflict_invalidated = 0
+
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.fetchval(
+                "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+                f"global-finalized-anchor:{slot}",
+            )
+            prior_rows = await conn.fetch(
+                """SELECT blockhash,evidence_digest,status
+                   FROM collector_global_finalized_slot_evidence
+                   WHERE slot=$1 FOR UPDATE""",
+                slot,
+            )
+            conflicting = any(
+                row["blockhash"] != blockhash
+                or row["evidence_digest"] != evidence_digest
+                or row["status"] in {"provider_disagreement", "evidence_conflict", "invalidated"}
+                for row in prior_rows
+            )
+            if conflicting:
+                await conn.execute(
+                    """UPDATE collector_global_finalized_slot_evidence
+                       SET status='evidence_conflict',
+                           gap_reason='finalized_anchor_identity_or_payload_conflict',
+                           updated_at=now()
+                       WHERE slot=$1""",
+                    slot,
+                )
+                result = await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET safe_prefix_valid=FALSE,checkpoint_invalidated=TRUE,
+                           invalidation_reason='global_finalized_anchor_conflict',
+                           checkpoint_updated_at=now()
+                       WHERE safe_prefix_slot >= $1
+                         AND (safe_prefix_valid OR NOT checkpoint_invalidated)""",
+                    slot,
+                )
+                try:
+                    conflict_invalidated = int(result.rsplit(" ", 1)[-1])
+                except (TypeError, ValueError):
+                    conflict_invalidated = 0
+                await conn.execute(
+                    """INSERT INTO collector_global_finalized_slot_evidence
+                       (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                        signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                        block_endpoint_hosts,provider_finalized_slots,evidence_digest,status,gap_reason)
+                       VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::text[],$9::text[],$10::text[],
+                              $11::jsonb,$12,'evidence_conflict',
+                              'finalized_anchor_identity_or_payload_conflict')
+                       ON CONFLICT(slot,blockhash) DO NOTHING""",
+                    slot, blockhash, previous_blockhash, parent_slot, signature_count,
+                    signature_digest, _canonical(pump_transactions), list(providers),
+                    operators, hosts, _canonical(finalized), evidence_digest,
+                )
+                return {
+                    "status": "finalized_anchor_conflict",
+                    "persisted": False,
+                    "checkpoint_invalidated_count": conflict_invalidated,
+                }
+
+            await conn.execute(
+                """INSERT INTO collector_global_finalized_slot_evidence
+                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
+                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
+                    block_endpoint_hosts,provider_finalized_slots,evidence_digest,status)
+                   VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8::text[],$9::text[],$10::text[],
+                          $11::jsonb,$12,'enumerated')
+                   ON CONFLICT(slot,blockhash) DO NOTHING""",
+                slot, blockhash, previous_blockhash, parent_slot, signature_count,
+                signature_digest, _canonical(pump_transactions), list(providers),
+                operators, hosts, _canonical(finalized), evidence_digest,
+            )
+    return {
+        "status": "finalized_anchor_persisted",
+        "persisted": True,
+        "slot": slot,
+        "blockhash": blockhash,
+        "provider_ids": list(providers),
+        "terminal_decode_required": True,
+    }
+
+
 async def persist_unresolved_range(
     pool,
     *,
