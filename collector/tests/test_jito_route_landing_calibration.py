@@ -1,5 +1,5 @@
 from collector.jito_route_landing_calibration import (
-    calibrate_paired_observations, bounded_mean_hoeffding_lcb, hac_mean_lcb95, wilson_lower_bound,
+    calibrate_paired_observations, hac_mean_lcb95, wilson_lower_bound,
 )
 
 
@@ -34,7 +34,8 @@ def test_route_calibration_requires_minimum_pairs_and_positive_net_lcb():
     assert result["calibration_eligible"] is True
     assert result["treatment_landed"] == 100 and result["control_landed"] == 0
     assert result["paired_landing_rate_delta"] == 1.0
-    assert result["paired_landing_delta_hoeffding_lcb"] > 0
+    assert result["paired_landing_delta_hac_lcb"] is None
+    assert result["calibration_eligible"] is False
     assert report["policy_action"] == "none_research_diagnostics_only"
     assert result["event_time_start_ms"] < result["event_time_end_ms"]
 
@@ -43,7 +44,7 @@ def test_no_landing_improvement_means_ineligible_even_with_high_landing_rates():
     result = calibrate_paired_observations([pair(i) for i in range(120)])["strata"][0]
     assert result["treatment_landing_rate"] == result["control_landing_rate"] == 1.0
     assert result["paired_landing_rate_delta"] == 0.0
-    assert result["paired_landing_delta_hoeffding_lcb"] < 0
+    assert result["paired_landing_delta_hac_lcb"] is None
     assert result["calibration_eligible"] is False
 
 
@@ -106,15 +107,20 @@ def test_invalid_boolean_and_missing_control_landing_are_rejected():
     assert report["excluded"]["landing_outcome_missing"] == 2
 
 
-def test_hoeffding_landing_bound_does_not_collapse_to_zero_variance():
-    bound = bounded_mean_hoeffding_lcb([1.0] * 100, lower=-1.0, upper=1.0, alpha=0.05)
-    assert 0.0 < bound < 1.0
+def test_hac_zero_variance_sequences_are_not_treated_as_certain():
+    assert hac_mean_lcb95([1.0] * 100) is None
+    assert hac_mean_lcb95([0.0] * 100) is None
 
 
-def test_hoeffding_bound_rejects_out_of_range_observations():
-    try:
-        bounded_mean_hoeffding_lcb([1.1], lower=-1.0, upper=1.0)
-    except ValueError as exc:
-        assert str(exc) == "bounded_observation_out_of_range"
-    else:
-        raise AssertionError("out-of-range observation accepted")
+def test_paired_landing_hac_uses_variation_and_can_detect_incremental_gain():
+    rows = []
+    for i in range(200):
+        # Both arms have a mixture of landed/not-landed outcomes; treatment
+        # has a 20 percentage-point uplift with event-time variation.
+        rows.append(pair(i, treatment_landed=(i % 10 != 0),
+                         control_landed=(i % 10 >= 2),
+                         treatment_pnl=2_000_000 + (i % 7) * 10_000))
+    result = calibrate_paired_observations(rows)["strata"][0]
+    assert result["paired_landing_rate_delta"] > 0
+    assert result["paired_landing_delta_hac_lcb"] > 0
+    assert result["calibration_eligible"] is True
