@@ -49,6 +49,47 @@ async def _run(args: argparse.Namespace) -> dict:
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=20)
     try:
         if args.bootstrap_empty_epoch:
+            # Avoid RPC and evidence writes for a runtime that cannot be bootstrapped.
+            # The store repeats these checks under a row lock before promotion.
+            async with pool.acquire() as conn:
+                existing = await conn.fetchrow(
+                    """SELECT last_slot,last_transaction_index,last_event_index,
+                              checkpoint_version,snapshot_generation,mirror_state_count,
+                              safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated
+                       FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                    args.runtime_id,
+                )
+                if existing is not None:
+                    journal_count = await conn.fetchval(
+                        "SELECT COUNT(*) FROM collector_runtime_trade_event_journal WHERE runtime_id=$1",
+                        args.runtime_id,
+                    )
+                    snapshot_count = await conn.fetchval(
+                        "SELECT COUNT(*) FROM collector_runtime_trade_event_mirror_state WHERE runtime_id=$1",
+                        args.runtime_id,
+                    )
+                    pristine = (
+                        int(existing["last_slot"]) == 0
+                        and int(existing["last_transaction_index"]) == 0
+                        and int(existing["last_event_index"]) == 0
+                        and int(existing["checkpoint_version"]) == 1
+                        and int(existing["snapshot_generation"]) == 0
+                        and int(existing["mirror_state_count"]) == 0
+                        and int(existing["safe_prefix_slot"]) == 0
+                        and not existing["safe_prefix_valid"]
+                        and existing["checkpoint_invalidated"]
+                        and int(journal_count or 0) == 0
+                        and int(snapshot_count or 0) == 0
+                    )
+                    if not pristine:
+                        return {
+                            "status": "runtime_not_pristine_new_epoch_required",
+                            "runtime_id": args.runtime_id,
+                            "safe_prefix_bootstrapped": False,
+                            "journal_event_count": int(journal_count or 0),
+                            "snapshot_mint_count": int(snapshot_count or 0),
+                            "rpc_scan_performed": False,
+                        }
             providers = _providers_from_environment()
             anchor_scan = await scan_finalized_slot(
                 args.anchor_slot, providers, {PUMP_PROGRAM_ID},
