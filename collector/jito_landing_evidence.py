@@ -1,0 +1,321 @@
+"""Read-only Jito bundle landing evidence; never submits or signs transactions.
+
+A sendBundle acknowledgement is not landing evidence. A successful landing
+requires finalized Jito bundle status plus matching finalized transaction
+metadata from two independent Mainnet RPCs. A not-landed result requires
+expiry beyond lastValidBlockHeight and two history-enabled RPCs that both
+report every bundle signature absent. Unknown is never converted to false.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+from datetime import datetime, timezone
+from typing import Any, Sequence
+from urllib.parse import urlparse
+
+import aiohttp
+
+from .jito_bundle_sender import MAX_RESPONSE_BYTES, parse_bundle_endpoints
+from .live_rpc import (
+    MAINNET_GENESIS_HASH,
+    LiveExecutionError,
+    RpcEndpoint,
+    _rpc,
+    _validate_rpc_pair,
+    fetch_finalized_transaction_pair,
+    reconcile_dual_finalized_attempts,
+)
+
+MAX_BUNDLE_TRANSACTIONS = 5
+
+
+class JitoLandingEvidenceError(ValueError):
+    """Stable fail-closed error for read-only Jito landing evidence."""
+
+
+def _positive_int(value: Any, code: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise JitoLandingEvidenceError(code)
+    return value
+
+
+def _bundle_signatures(transactions_b64: Sequence[str]) -> tuple[str, ...]:
+    from solders.signature import Signature
+    from solders.transaction import VersionedTransaction
+
+    if not isinstance(transactions_b64, (list, tuple)) or not 1 <= len(transactions_b64) <= MAX_BUNDLE_TRANSACTIONS:
+        raise JitoLandingEvidenceError("jito_bundle_transactions_invalid")
+    signatures = []
+    for encoded in transactions_b64:
+        if not isinstance(encoded, str) or not encoded:
+            raise JitoLandingEvidenceError("jito_bundle_transaction_invalid")
+        try:
+            import base64
+            raw = base64.b64decode(encoded, validate=True)
+            tx = VersionedTransaction.from_bytes(raw)
+        except Exception:
+            raise JitoLandingEvidenceError("jito_bundle_transaction_decode_failed") from None
+        if not tx.signatures or any(sig == Signature.default() for sig in tx.signatures):
+            raise JitoLandingEvidenceError("jito_bundle_transaction_unsigned")
+        signatures.append(str(tx.signatures[0]))
+    if len(set(signatures)) != len(signatures):
+        raise JitoLandingEvidenceError("jito_bundle_duplicate_signature")
+    return tuple(signatures)
+
+
+async def _jito_status(session: aiohttp.ClientSession, endpoint: str, bundle_id: str) -> dict[str, Any]:
+    try:
+        urls = parse_bundle_endpoints(endpoint)
+        if len(urls) != 1:
+            raise JitoLandingEvidenceError("jito_bundle_status_endpoint_invalid")
+        async with session.post(
+            urls[0],
+            json={"jsonrpc": "2.0", "id": 1, "method": "getBundleStatuses", "params": [[bundle_id]]},
+            timeout=aiohttp.ClientTimeout(total=3.0),
+            allow_redirects=False,
+        ) as response:
+            if response.status != 200:
+                raise JitoLandingEvidenceError("jito_bundle_status_http_error")
+            raw = await response.content.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise JitoLandingEvidenceError("jito_bundle_status_response_too_large")
+            payload = json.loads(raw)
+    except JitoLandingEvidenceError:
+        raise
+    except Exception:
+        raise JitoLandingEvidenceError("jito_bundle_status_transport_or_decode_error") from None
+    if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or payload.get("id") != 1 or payload.get("error"):
+        raise JitoLandingEvidenceError("jito_bundle_status_rpc_error")
+    return payload
+
+
+def validate_finalized_bundle_status(
+    payload: dict[str, Any], *, bundle_id: str, expected_signatures: Sequence[str],
+) -> dict[str, Any]:
+    """Accept only a finalized, error-free status matching every signed transaction."""
+    result = payload.get("result") if isinstance(payload, dict) else None
+    values = result.get("value") if isinstance(result, dict) else None
+    if not isinstance(values, list) or len(values) != 1 or not isinstance(values[0], dict):
+        raise JitoLandingEvidenceError("jito_bundle_status_not_found_unknown")
+    status = values[0]
+    if status.get("bundle_id") != bundle_id:
+        raise JitoLandingEvidenceError("jito_bundle_status_id_mismatch")
+    tx_signatures = status.get("transactions")
+    if (not isinstance(tx_signatures, list)
+            or tuple(tx_signatures) != tuple(expected_signatures)
+            or len(set(tx_signatures)) != len(tx_signatures)):
+        raise JitoLandingEvidenceError("jito_bundle_status_signature_set_mismatch")
+    slot = _positive_int(status.get("slot"), "jito_bundle_status_slot_invalid")
+    if status.get("confirmation_status") != "finalized":
+        raise JitoLandingEvidenceError("jito_bundle_not_finalized_unknown")
+    if status.get("err") is not None:
+        raise JitoLandingEvidenceError("jito_bundle_finalized_execution_error")
+    return {
+        "bundle_id": bundle_id,
+        "signatures": list(expected_signatures),
+        "landed": True,
+        "confirmation_status": "finalized",
+        "landed_slot": slot,
+        "status_source": "jito_getBundleStatuses",
+    }
+
+
+async def reconcile_finalized_jito_bundle(
+    session: aiohttp.ClientSession,
+    *,
+    jito_endpoint: str,
+    bundle_id: str,
+    transactions_b64: Sequence[str],
+    rpc_a: RpcEndpoint,
+    rpc_b: RpcEndpoint,
+    expected_wallet: str,
+) -> dict[str, Any]:
+    """Read-only reconciliation of a finalized bundle and every transaction."""
+    if not isinstance(bundle_id, str) or len(bundle_id) != 64 or any(c not in "0123456789abcdefABCDEF" for c in bundle_id):
+        raise JitoLandingEvidenceError("jito_bundle_id_invalid")
+    _validate_rpc_pair(rpc_a.url, rpc_b.url)
+    signatures = _bundle_signatures(transactions_b64)
+    status_payload = await _jito_status(session, jito_endpoint, bundle_id)
+    status = validate_finalized_bundle_status(
+        status_payload, bundle_id=bundle_id, expected_signatures=signatures,
+    )
+    genesis_a, genesis_b = await __import__("asyncio").gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+    )
+    if genesis_a != MAINNET_GENESIS_HASH or genesis_b != MAINNET_GENESIS_HASH:
+        raise JitoLandingEvidenceError("jito_bundle_rpc_genesis_mismatch")
+    attempts = []
+    for signature in signatures:
+        tx_a, tx_b = await fetch_finalized_transaction_pair(
+            session, rpc_a.url, rpc_b.url, signature,
+        )
+        if tx_a.get("slot") != status["landed_slot"] or tx_b.get("slot") != status["landed_slot"]:
+            raise JitoLandingEvidenceError("jito_bundle_transaction_slot_mismatch")
+        attempt = reconcile_dual_finalized_attempts(
+            tx_a, tx_b, expected_signature=signature, expected_wallet=expected_wallet,
+        )
+        if attempt.get("attempt_status") != "confirmed_success":
+            raise JitoLandingEvidenceError("jito_bundle_transaction_not_successful")
+        if attempt.get("attempt_cost_evidence_complete") is not True:
+            raise JitoLandingEvidenceError("jito_bundle_attempt_cost_evidence_incomplete")
+        attempts.append(attempt)
+    reconciled_at_ms = time.time_ns() // 1_000_000
+    return {
+        **status,
+        "attempts": attempts,
+        "transaction_count": len(attempts),
+        "dual_rpc_reconciled": True,
+        "all_attempt_cost_evidence_complete": True,
+        "observed_jito_tip_lamports": sum(item["jito_tip_paid_lamports"] for item in attempts),
+        "network_fee_lamports": sum(item["meta_fee_lamports"] for item in attempts),
+        "rent_deposit_lamports": sum(item["rent_deposit_lamports"] for item in attempts),
+        "rent_refund_lamports": sum(item["rent_refund_lamports"] for item in attempts),
+        "reconciled_at_ms": reconciled_at_ms,
+        "reconciled_at_clock": "utc_epoch_ms",
+        "evidence_sha256": hashlib.sha256(json.dumps(
+            {"bundle_id": bundle_id, "signatures": list(signatures),
+             "landed_slot": status["landed_slot"], "attempts": attempts},
+            sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest(),
+        "policy_action": "none_research_diagnostics_only",
+    }
+
+
+async def prove_bundle_not_landed(
+    session: aiohttp.ClientSession,
+    *,
+    transactions_b64: Sequence[str],
+    last_valid_block_heights: Sequence[int],
+    rpc_a: RpcEndpoint,
+    rpc_b: RpcEndpoint,
+) -> dict[str, Any]:
+    """Prove non-inclusion only after expiry and dual history lookups are null.
+
+    A missing Jito status alone is not proof. Every signed transaction must
+    share the supplied expiry contract; both RPCs must be Mainnet, finalized
+    beyond that expiry, and report every signature absent from history.
+    """
+    _validate_rpc_pair(rpc_a.url, rpc_b.url)
+    signatures = _bundle_signatures(transactions_b64)
+    if (not isinstance(last_valid_block_heights, (list, tuple))
+            or len(last_valid_block_heights) != len(signatures)):
+        raise JitoLandingEvidenceError("jito_bundle_expiry_binding_invalid")
+    expiries = [_positive_int(x, "jito_bundle_expiry_invalid") for x in last_valid_block_heights]
+    if len(set(expiries)) != 1:
+        raise JitoLandingEvidenceError("jito_bundle_expiry_disagreement")
+    expiry = expiries[0]
+    import asyncio
+    genesis_a, genesis_b, height_a, height_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getGenesisHash", []),
+        _rpc(session, rpc_b, "getGenesisHash", []),
+        _rpc(session, rpc_a, "getBlockHeight", [{"commitment": "finalized"}]),
+        _rpc(session, rpc_b, "getBlockHeight", [{"commitment": "finalized"}]),
+    )
+    if genesis_a != MAINNET_GENESIS_HASH or genesis_b != MAINNET_GENESIS_HASH:
+        raise JitoLandingEvidenceError("jito_bundle_rpc_genesis_mismatch")
+    height_a = _positive_int(height_a, "jito_bundle_finalized_height_invalid")
+    height_b = _positive_int(height_b, "jito_bundle_finalized_height_invalid")
+    if height_a <= expiry or height_b <= expiry:
+        raise JitoLandingEvidenceError("jito_bundle_expiry_not_proven")
+    params = [list(signatures), {"searchTransactionHistory": True}]
+    status_a, status_b = await asyncio.gather(
+        _rpc(session, rpc_a, "getSignatureStatuses", params),
+        _rpc(session, rpc_b, "getSignatureStatuses", params),
+    )
+    values_a = status_a.get("value") if isinstance(status_a, dict) else None
+    values_b = status_b.get("value") if isinstance(status_b, dict) else None
+    if (not isinstance(values_a, list) or not isinstance(values_b, list)
+            or len(values_a) != len(signatures) or len(values_b) != len(signatures)):
+        raise JitoLandingEvidenceError("jito_bundle_history_status_incomplete")
+    if any(value is not None for value in values_a + values_b):
+        raise JitoLandingEvidenceError("jito_bundle_signature_observed_not_not_landed")
+    checked_at_ms = time.time_ns() // 1_000_000
+    proof = {
+        "signatures": list(signatures),
+        "last_valid_block_height": expiry,
+        "finalized_block_height_a": height_a,
+        "finalized_block_height_b": height_b,
+        "provider_a": urlparse(rpc_a.url).hostname,
+        "provider_b": urlparse(rpc_b.url).hostname,
+        "genesis_hash": MAINNET_GENESIS_HASH,
+        "commitment": "finalized",
+        "search_transaction_history": True,
+        "status_a": values_a,
+        "status_b": values_b,
+        "checked_at_ms": checked_at_ms,
+    }
+    return {
+        "landed": False,
+        "status": "confirmed_not_landed",
+        "signatures": list(signatures),
+        "last_valid_block_height": expiry,
+        "finalized_block_height_a": height_a,
+        "finalized_block_height_b": height_b,
+        "dual_rpc_reconciled": True,
+        "not_landed_proof": proof,
+        "reconciled_at_ms": checked_at_ms,
+        "policy_action": "none_research_diagnostics_only",
+    }
+
+
+def build_calibration_arm_observation(
+    assignment: dict[str, Any],
+    *,
+    landing_evidence: dict[str, Any],
+    sealed_outcome: dict[str, Any],
+) -> dict[str, Any]:
+    """Join immutable experiment assignment, landing proof and sealed net outcome."""
+    if not isinstance(assignment, dict) or assignment.get("schema_version") != 1:
+        raise JitoLandingEvidenceError("jito_experiment_assignment_missing")
+    required = ("opportunity_id", "arm", "route", "region", "urgency", "regime", "observed_at_ms")
+    if any(not isinstance(assignment.get(key), str) or not assignment[key].strip()
+           for key in required[:-1]):
+        raise JitoLandingEvidenceError("jito_experiment_assignment_invalid")
+    _positive_int(assignment.get("observed_at_ms"), "jito_experiment_observed_at_invalid")
+    if assignment.get("arm") not in {"treatment", "control"}:
+        raise JitoLandingEvidenceError("jito_experiment_arm_invalid")
+    if not isinstance(landing_evidence, dict) or landing_evidence.get("dual_rpc_reconciled") is not True:
+        raise JitoLandingEvidenceError("jito_landing_dual_rpc_proof_missing")
+    if landing_evidence.get("landed") is True:
+        if (landing_evidence.get("confirmation_status") != "finalized"
+                or landing_evidence.get("all_attempt_cost_evidence_complete") is not True
+                or not isinstance(landing_evidence.get("evidence_sha256"), str)):
+            raise JitoLandingEvidenceError("jito_landing_finalized_evidence_incomplete")
+    elif landing_evidence.get("status") != "confirmed_not_landed" or not isinstance(landing_evidence.get("not_landed_proof"), dict):
+        raise JitoLandingEvidenceError("jito_landing_outcome_unknown")
+    if not isinstance(sealed_outcome, dict):
+        raise JitoLandingEvidenceError("jito_sealed_outcome_missing")
+    trade_id = sealed_outcome.get("trade_id")
+    manifest_digest = sealed_outcome.get("manifest_digest")
+    net = sealed_outcome.get("net_lamports")
+    if (not isinstance(trade_id, str) or not trade_id.strip()
+            or not isinstance(manifest_digest, str) or len(manifest_digest) != 64
+            or any(c not in "0123456789abcdef" for c in manifest_digest)
+            or isinstance(net, bool) or not isinstance(net, int)
+            or sealed_outcome.get("sealed") is not True
+            or sealed_outcome.get("all_attempts_cost_complete") is not True):
+        raise JitoLandingEvidenceError("jito_sealed_outcome_not_complete")
+    tip = landing_evidence.get("observed_jito_tip_lamports", 0)
+    if isinstance(tip, bool) or not isinstance(tip, int) or tip < 0:
+        raise JitoLandingEvidenceError("jito_observed_tip_invalid")
+    return {
+        "opportunity_id": assignment["opportunity_id"],
+        "arm": assignment["arm"],
+        "route": assignment["route"],
+        "region": assignment["region"],
+        "urgency": assignment["urgency"],
+        "regime": assignment["regime"],
+        "observed_at_ms": assignment["observed_at_ms"],
+        "landed": landing_evidence["landed"],
+        "tip_lamports": tip,
+        "realized_net_pnl_lamports": net,
+        "pnl_basis": "all_in_sealed_net_lamports",
+        "sealed_trade_id": trade_id,
+        "manifest_digest": manifest_digest,
+        "landing_evidence_sha256": landing_evidence.get("evidence_sha256"),
+        "landed_slot": landing_evidence.get("landed_slot"),
+        "reconciled_at_ms": landing_evidence.get("reconciled_at_ms"),
+    }
