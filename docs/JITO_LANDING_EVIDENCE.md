@@ -136,3 +136,25 @@ Until an independently reviewed assignment producer exists and a real closed
 treatment/control sample has been persisted, the calibration report must remain
 `insufficient_data` / research-only. No Jito route or tip policy
 may be promoted from these diagnostics.
+
+
+## Isolated randomized assignment scheduler
+
+`collector/jito_experiment_scheduler.py` accepts two already-observed,
+distinct opportunity records and rejects them unless mint, market-context
+digest, region, urgency and regime match and their UTC epoch-ms observation
+times are within one second. It uses the OS-backed `secrets.randbelow(2)`
+draw to randomize which opportunity receives the Jito treatment route; the
+other receives the direct-RPC control route.
+
+Both assignment rows carry the same algorithm identifier and random draw.
+Those fields are included in each assignment SHA-256 digest and persisted in
+migration 143. The closeout verifier rechecks the pair's algorithm and draw
+against both immutable rows. The scheduler only persists assignments and
+returns `dispatch_performed=false`; it does not call an executor, sender,
+signer, RPC submission method or PAPER runtime.
+
+This is an assignment primitive, not a production scheduler loop: candidate
+pair discovery, safety eligibility, execution dispatch and finalized outcome
+collection remain separate integrations. No actual experiment or route
+performance claim exists until those components supply real closed outcomes.
