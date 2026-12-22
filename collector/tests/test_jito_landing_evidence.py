@@ -288,3 +288,13 @@ def test_persisted_loader_only_emits_complete_two_arm_pairs():
     assert pairs[0]["treatment"]["pnl_basis"] == "all_in_sealed_net_lamports"
     pairs, incomplete = build_persisted_calibration_pairs([treatment, {**control, "observation_present": False}])
     assert incomplete == 1 and pairs == []
+
+
+def test_landing_outcome_rejects_integer_boolean_aliases():
+    assignment = make_assignment()
+    evidence = make_not_landed_evidence("ab" * 32)
+    evidence["landed"] = 0
+    sealed = {"sealed": True, "all_attempts_cost_complete": True, "trade_id": "trade-1",
+              "manifest_digest": "b" * 64, "net_lamports": 1}
+    with pytest.raises(JitoLandingEvidenceError, match="boolean_outcome_invalid"):
+        build_calibration_arm_observation(assignment, landing_evidence=evidence, sealed_outcome=sealed)
