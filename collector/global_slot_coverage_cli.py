@@ -17,11 +17,13 @@ import asyncpg
 from .database_url_guard import validated_database_url
 from .global_slot_coverage_store import (
     persist_finalized_range,
+    persist_finalized_anchor,
     persist_terminal_decode_outcomes,
     persist_unresolved_range,
     verify_and_advance_runtime_checkpoint,
+    bootstrap_empty_runtime_checkpoint,
 )
-from .finalized_slot_scanner import FinalizedRpcProvider, scan_finalized_range
+from .finalized_slot_scanner import FinalizedRpcProvider, scan_finalized_range, scan_finalized_slot
 from .provider_pair import configured_provider_ids
 from .pump_trade_events import PUMP_PROGRAM_ID
 
@@ -46,6 +48,52 @@ async def _run(args: argparse.Namespace) -> dict:
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=2, command_timeout=20)
     try:
+        if args.bootstrap_empty_epoch:
+            providers = _providers_from_environment()
+            anchor_scan = await scan_finalized_slot(
+                args.anchor_slot, providers, {PUMP_PROGRAM_ID},
+            )
+            result = {
+                "runtime_id": args.runtime_id,
+                "bootstrap_anchor_slot": args.anchor_slot,
+                "scan_status": anchor_scan.get("status"),
+                "persist_requested": True,
+                "bootstrap_requested": True,
+                "safe_prefix_bootstrapped": False,
+            }
+            if anchor_scan.get("status") != "enumerated":
+                result["status"] = "anchor_scan_incomplete"
+                result["reason"] = "dual_provider_finalized_anchor_not_proven"
+                return result
+            persisted_anchor = await persist_finalized_anchor(pool, anchor_scan)
+            result["anchor_persistence"] = persisted_anchor
+            if not persisted_anchor.get("persisted"):
+                result["status"] = "anchor_persistence_failed_closed"
+                return result
+            terminal = await persist_terminal_decode_outcomes(
+                pool, args.anchor_slot, anchor_scan["blockhash"],
+                configured_provider_ids(),
+            )
+            result["anchor_terminal_decode"] = {
+                "complete": bool(terminal.get("complete")),
+                "status": terminal.get("status"),
+                "terminal_transaction_count": terminal.get("terminal_transaction_count", 0),
+            }
+            if not terminal.get("complete"):
+                result["status"] = "anchor_terminal_decode_incomplete"
+                result["reason"] = "anchor_trade_events_not_fully_classified_by_ab"
+                return result
+            bootstrapped = await bootstrap_empty_runtime_checkpoint(
+                pool, args.runtime_id, args.anchor_slot, anchor_scan["blockhash"],
+            )
+            result["checkpoint"] = bootstrapped
+            result["safe_prefix_bootstrapped"] = bool(bootstrapped.get("promoted"))
+            result["status"] = (
+                "empty_epoch_bootstrapped"
+                if bootstrapped.get("promoted") else "empty_epoch_bootstrap_rejected"
+            )
+            return result
+
         async with pool.acquire() as conn:
             checkpoint = await conn.fetchrow(
                 """SELECT safe_prefix_slot,safe_prefix_valid,checkpoint_invalidated
@@ -150,7 +198,10 @@ async def _run(args: argparse.Namespace) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Bounded finalized Pump slot evidence scan")
     parser.add_argument("--runtime-id", required=True)
-    parser.add_argument("--end-slot", required=True, type=int)
+    parser.add_argument("--end-slot", type=int)
+    parser.add_argument("--anchor-slot", type=int)
+    parser.add_argument("--bootstrap-empty-epoch", action="store_true",
+                        help="explicitly bootstrap a pristine research runtime after a dual-provider finalized anchor; requires --persist")
     parser.add_argument("--max-slot-span", type=int, default=256)
     parser.add_argument("--max-produced-blocks", type=int, default=16)
     parser.add_argument("--persist", action="store_true",
@@ -159,10 +210,16 @@ def main() -> int:
                         help="advance only after full journal/snapshot reconciliation")
     args = parser.parse_args()
     if (not args.runtime_id or len(args.runtime_id) > 96
-            or args.end_slot <= 0
             or not 1 <= args.max_slot_span <= 256
             or not 1 <= args.max_produced_blocks <= 16):
         parser.error("invalid bounded scan arguments")
+    if args.bootstrap_empty_epoch:
+        if (not args.persist or args.advance_checkpoint
+                or not isinstance(args.anchor_slot, int) or args.anchor_slot <= 0
+                or args.end_slot is not None):
+            parser.error("--bootstrap-empty-epoch requires --persist and --anchor-slot; omit --end-slot and --advance-checkpoint")
+    elif (args.end_slot is None or args.end_slot <= 0 or args.anchor_slot is not None):
+        parser.error("normal range scan requires --end-slot and does not accept --anchor-slot")
     try:
         result = asyncio.run(_run(args))
     except Exception as exc:
@@ -173,6 +230,7 @@ def main() -> int:
         "read_only_scan_complete",
         "evidence_persisted_checkpoint_not_advanced",
         "checkpoint_advanced",
+        "empty_epoch_bootstrapped",
     } else 2
 
 
