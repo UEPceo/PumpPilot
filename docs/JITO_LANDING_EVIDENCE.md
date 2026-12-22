@@ -147,10 +147,12 @@ times are within one second. It uses the OS-backed `secrets.randbelow(2)`
 draw to randomize which opportunity receives the Jito treatment route; the
 other receives the direct-RPC control route.
 
-Both assignment rows carry the same algorithm identifier and random draw.
-Those fields are included in each assignment SHA-256 digest and persisted in
-migration 143. The closeout verifier rechecks the pair's algorithm and draw
-against both immutable rows. The scheduler only persists assignments and
+Both assignment rows carry the same algorithm identifier, random draw and
+ordered candidate A/B opportunity IDs. Those fields are included in each
+assignment SHA-256 digest and persisted in migration 143. The persistence and
+closeout verifiers recheck that draw 0 maps candidate A to treatment (draw 1
+maps candidate B to treatment), and that the control arm maps to the other
+candidate. This makes the randomization mapping independently auditable. The scheduler only persists assignments and
 returns `dispatch_performed=false`; it does not call an executor, sender,
 signer, RPC submission method or PAPER runtime.
 
