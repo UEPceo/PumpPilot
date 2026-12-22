@@ -21,7 +21,7 @@ from collector.pumpswap_quotes import persist_pumpswap_quote, quote_pumpswap_rou
 from collector.global_slot_coverage_store import (
     persist_finalized_range, persist_terminal_decode_outcomes,
     persist_unresolved_range, verify_and_advance_runtime_checkpoint,
-    bootstrap_empty_runtime_checkpoint,
+    bootstrap_empty_runtime_checkpoint, persist_finalized_anchor,
 )
 from collector.pumpfun_net_quote import PumpFeeRates
 
@@ -652,25 +652,35 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     provider_id, signature, end_slot, PROGRAM,
                     json.dumps(raw_transaction),
                 )
-            await conn.execute(
-                """INSERT INTO collector_global_finalized_slot_evidence
-                   (slot,blockhash,previous_blockhash,parent_slot,signature_count,
-                    signature_digest,pump_transactions,block_provider_ids,block_operator_ids,
-                    block_endpoint_hosts,provider_finalized_slots,evidence_digest,status)
-                   VALUES($1,$2,$3,$4,0,$5,'[]'::jsonb,$6::text[],$7::text[],$8::text[],
-                          $9::jsonb,$10,'complete')
-                   ON CONFLICT(slot,blockhash) DO UPDATE SET
-                     evidence_digest=EXCLUDED.evidence_digest,status='complete'""",
-                anchor_slot, "global-slot-hash-" + str(anchor_slot),
-                "global-slot-hash-anchor-prev", anchor_slot - 1,
-                "b" * 64, list(providers),
-                ["publicnode", "solana-foundation"],
-                ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
-                json.dumps({"publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10}),
-                "c" * 64,
+        anchor_evidence = {
+            "status": "enumerated", "complete": False,
+            "slot": anchor_slot,
+            "blockhash": "global-slot-hash-" + str(anchor_slot),
+            "previous_blockhash": "global-slot-hash-anchor-prev",
+            "parent_slot": anchor_slot - 1,
+            "provider_ids": list(providers),
+            "operator_ids": ["publicnode", "solana-foundation"],
+            "endpoint_hosts": ["api.mainnet-beta.solana.com", "rpc.publicnode.example"],
+            "provider_finalized_slots": {
+                "publicnode": anchor_slot + 10, "solana-public": anchor_slot + 10,
+            },
+            "signature_count": 0,
+            "signature_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "pump_transactions": [],
+            "pump_transaction_count": 0,
+        }
+        anchor_persisted = await persist_finalized_anchor(self.pool, anchor_evidence)
+        self.assertTrue(anchor_persisted["persisted"])
+        with patch.dict(os.environ, {
+            "SOLANA_PROVIDER_A_ID": providers[0],
+            "SOLANA_PROVIDER_B_ID": providers[1],
+        }):
+            anchor_terminal = await persist_terminal_decode_outcomes(
+                self.pool, anchor_slot, anchor_evidence["blockhash"], providers,
             )
+        self.assertTrue(anchor_terminal["complete"])
         bootstrapped = await bootstrap_empty_runtime_checkpoint(
-            self.pool, runtime_id, anchor_slot, "global-slot-hash-" + str(anchor_slot),
+            self.pool, runtime_id, anchor_slot, anchor_evidence["blockhash"],
         )
         self.assertEqual(bootstrapped["status"], "empty_epoch_bootstrapped")
         self.assertTrue(bootstrapped["promoted"])
