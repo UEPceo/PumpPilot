@@ -1844,7 +1844,7 @@ async def fetch_strategy_evidence_rows(
             # the dominant evidence cost (5-8 s/mint in production).
             links = [dict(row) for row in await _q("funding_links", "fetch",
                 creator_funding_links_sql(
-                    "$1",
+                    "$1::text",
                     columns=("source_wallet, destination_wallet, "
                              "provider_agreement_count"),
                     owners_expr="$2::text[]")

@@ -963,7 +963,7 @@ async def _load_related_set(pool, mint: str):
         # Shared index-driven UNION spelling (batch 7); the OR
         # spelling seq-scanned the whole funding table per census.
         links = await conn.fetch(
-            creator_funding_links_sql("$1") + "\n               LIMIT 2001",
+            creator_funding_links_sql("$1::text") + "\n               LIMIT 2001",
             creator)
         if len(links) > 2000:
             return None, None, None
