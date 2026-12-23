@@ -14,7 +14,7 @@ import time
 from decimal import Decimal, InvalidOperation
 
 from collector.balance_deltas import QUOTE_MINTS
-from collector.funding_links_sql import creator_funding_links_sql
+from collector.funding_links_sql import related_membership_sql
 from collector.gecko_ohlcv import (
     contiguous_candle_suffix_sql, sticky_best_pair_sql,
 )
@@ -315,43 +315,17 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
     user input. Returns one row: organic_buyers_30s,
     unique_buyers_5m.
     """
-    # Funding links via the shared index-driven UNION spelling
-    # (batch 7): the OR spelling seq-scanned 1.68 M funding rows
-    # per probed mint and the router timed out every cycle.
-    funding_sql = creator_funding_links_sql(creator_expr)
-    return f"""(WITH funding AS (
-                 {funding_sql}
-                 LIMIT 2001
-               ), graph AS (
-                 SELECT from_entity_id, to_entity_id
-                 FROM wallet_graph_edges e
-                 WHERE relation IN ('funded_by','cluster_candidate')
-                   AND {creator_expr} IS NOT NULL
-                   AND {creator_expr} <> ''
-                   AND (from_entity_id={creator_expr}
-                        OR to_entity_id={creator_expr})
-                   AND (SELECT COUNT(DISTINCT provider_id)
-                        FROM wallet_graph_evidence ev
-                        WHERE ev.edge_id=e.id) >= 2
-                 LIMIT 501
-               ), related_known AS (
+    # Related membership, not enumeration (2026-12-23 batch 8):
+    # the enumerated related set truncated permanently once a
+    # hyperactive creator passed 2000 funding pairs / 500 graph
+    # edges (the funding table only grows), so every future mint
+    # of theirs read demand NULL forever. Membership probes
+    # classify each observed buyer exactly at any degree; unknown
+    # now means only an unknown creator.
+    membership_sql = related_membership_sql(creator_expr, "b.actor_wallet")
+    return f"""(WITH related_known AS (
                  SELECT ({creator_expr} IS NOT NULL
-                         AND {creator_expr} <> ''
-                         AND (SELECT COUNT(*) FROM funding) <= 2000
-                         AND (SELECT COUNT(*) FROM graph) <= 500)
-                        AS known
-               ), related AS (
-                 SELECT destination_wallet AS wallet FROM funding
-                  WHERE source_wallet={creator_expr}
-                 UNION
-                 SELECT destination_wallet FROM funding
-                  WHERE source_wallet IN (
-                    SELECT source_wallet FROM funding
-                     WHERE destination_wallet={creator_expr})
-                 UNION
-                 SELECT CASE WHEN from_entity_id={creator_expr}
-                             THEN to_entity_id ELSE from_entity_id END
-                   FROM graph
+                         AND {creator_expr} <> '') AS known
                ), events AS (
                  SELECT e.signature, e.event_index, e.program_id,
                         e.actor_wallet, e.relation,
@@ -413,6 +387,14 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                ), wash AS (
                  SELECT actor_wallet FROM per_actor
                  WHERE bought > 0 AND matched_sold * 100 >= bought * 80
+               ), related_actors AS (
+                 -- Classify each distinct observed buyer once, not
+                 -- per event row and never by enumerating the
+                 -- creator's whole related set (batch 8).
+                 SELECT b.actor_wallet FROM (
+                   SELECT DISTINCT actor_wallet FROM events
+                   WHERE relation='bought') b
+                 WHERE {membership_sql}
                )
                SELECT
                  CASE WHEN (SELECT known FROM related_known) THEN
@@ -421,7 +403,7 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                        AND e.observed_at >= now()-interval '30 seconds'
                        AND e.actor_wallet <> {creator_expr}
                        AND e.actor_wallet NOT IN
-                             (SELECT wallet FROM related)
+                             (SELECT actor_wallet FROM related_actors)
                        AND e.actor_wallet NOT IN
                              (SELECT actor_wallet FROM wash)
                    ) END AS organic_buyers_30s,
@@ -430,7 +412,7 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                      WHERE e.relation='bought'
                        AND e.actor_wallet <> {creator_expr}
                        AND e.actor_wallet NOT IN
-                             (SELECT wallet FROM related)
+                             (SELECT actor_wallet FROM related_actors)
                        AND e.actor_wallet NOT IN
                              (SELECT actor_wallet FROM wash)
                    ) END AS unique_buyers_5m
@@ -632,7 +614,7 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
     -- placeholder only retains its latch, the conservative side).
     -- Ranking only: no gate, threshold or quota changes.
     SELECT q.mint,q.candidate_state,q.preselection_score,q.last_seen_at,
-           q.hot_since_at,l.created_at,l.creator,
+           q.hot_since_at,q.candles_1m_count,l.created_at,l.creator,
            q.dual_provider_flow_events,
            q.unique_buyers_5m AS raw_unique_buyers_5m,
            q.unique_buyers_as_of,
@@ -674,7 +656,13 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
            OR hot_since_at IS NOT NULL
            OR COALESCE(raw_unique_buyers_5m,0) >= 3
            OR unique_buyers_as_of IS NULL
-           OR buys_m5 >= 120)
+           OR buys_m5 >= 120
+           -- Surge trigger (batch 8): a mature mint surging from
+           -- raw_unique=2 to the demand bars with buys_m5 40-119
+           -- was invisible until the next refresh rotation, longer
+           -- than the 30 s organic window. Mature subset only, so
+           -- the lateral cost stays bounded.
+           OR (is_mature AND buys_m5 >= 40))
 ), flow AS MATERIALIZED (
     -- Gate-identical counts (creator/related/wash excluded, NULL
     -- when the related set is unknown; 2026-12-23 batch 3) for
@@ -739,6 +727,12 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
            -- keeps the full 2 min grace (decode may still catch
            -- up). Ranking/rotation only, no gate changes.
            (hot_since_at IS NOT NULL
+            -- Latch expiry (batch 8): a latch older than 60 min no
+            -- longer proves current weak demand (production hot
+            -- sat on 12 h latches). The mint re-enters as live,
+            -- gets a fresh lease if promoted, and re-latches only
+            -- on fresh <=2 evidence.
+            AND hot_since_at >= now()-interval '60 minutes'
             AND organic_buyers_30s <= 2
             AND (hot_since_at <= now()-interval '2 minutes'
                  OR (buys_m5 IS NOT NULL AND buys_m5 < 120
@@ -773,8 +767,16 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                       -- Tier 4 (known-nonquotable/irrecoverable)
                       -- never jumps: organic demand cannot make an
                       -- unquotable mint quotable (audit 2026-12-19).
+                      -- Batch 8: the jump requires maturity (or
+                      -- near-maturity inside the lease). A young
+                      -- mint's 30 s demand window cannot coincide
+                      -- with 35 candles 25 min later; jumping it
+                      -- displaced a tier-0 mint whose window could
+                      -- close now.
                       (CASE WHEN organic_buyers_30s >= 8
                                  AND reachability_tier < 4
+                                 AND (is_mature
+                                      OR candles_1m_count >= 29)
                             THEN 0 ELSE 1 END) ASC,
                       -- Near-miss jump (2026-12-20 aggressive
                       -- coincidence): proven demand close to the
@@ -783,20 +785,38 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                       -- ahead of lease stickiness so focused decode
                       -- can close the remaining gap inside the
                       -- window. Tier 4 never jumps; ranking only.
+                      -- Batch 8: no unique_buyers_as_of freshness
+                      -- gate -- probed counts are exact and current
+                      -- by construction; the proxy stamp only
+                      -- blocked the mints the jump exists to rescue.
+                      -- Maturity required, as above.
                       (CASE WHEN organic_buyers_30s >= 5
                                  AND unique_buyers_5m >= 14
-                                 AND unique_buyers_as_of >= now()-interval '60 seconds'
                                  AND reachability_tier < 4
+                                 AND (is_mature
+                                      OR candles_1m_count >= 29)
                             THEN 0 ELSE 1 END) ASC,
                       reachability_tier ASC,
-                      -- Activity-reachable ahead of lease stickiness:
-                      -- organic>=8/30s with sells/repeats needs
-                      -- buys_m5>=120 realistically, not 80
-                      -- (2026-12-19). Ranking only.
+                      -- Lease stickiness before raw activity
+                      -- (batch 8): buys>=120 / organic>=3 ranked
+                      -- ahead of lease_tier, so a newcomer evicted
+                      -- the sticky mint whose evidence producers
+                      -- had almost completed; demotion cleared the
+                      -- lease and the fresh evidence aged out
+                      -- outside the hot set. A sticky lease now
+                      -- yields only to the mature demand jumps
+                      -- above or proven-dead. Activity still orders
+                      -- non-sticky candidates.
+                      lease_tier ASC,
+                      -- Candle-proven maturity before age-only
+                      -- maturity (batch 8): tier 0/1 by age alone
+                      -- (35 min, 0 candles) cannot validate; 35
+                      -- contiguous candles can.
+                      (CASE WHEN candles_1m_count >= 35
+                            THEN 0 ELSE 1 END) ASC,
                       (CASE WHEN buys_m5 >= 120 THEN 0 ELSE 1 END) ASC,
                       (CASE WHEN organic_buyers_30s >= 3
                             THEN 0 ELSE 1 END) ASC,
-                      lease_tier ASC,
                       -- Coverage state before non-lease activity
                       -- (2026-12-19): a coverage-complete mint can
                       -- validate now, while an attempted-incomplete
@@ -1082,15 +1102,32 @@ async def expire_stale_candidates(conn, *, now: float | None = None) -> int:
              f"{(time.monotonic() if now is None else now) - _LAST_DISCOVERY_SUCCESS_AT:.1f}"),
         )
         return 0
+    # Batch 8: the 15-minute expiry fought the 35-minute maturity
+    # horizon. last_seen_at froze while awaiting (refresh rewrote
+    # it identically), expire ran before route, and a mature
+    # launch-complete mint -- or a hot member whose lease had just
+    # lapsed but who still ranked top-2 -- expired before it could
+    # coincide or renew. A launch-complete maturity-reachable mint
+    # now gets a 6-hour horizon (still bounded; presence in the
+    # queue authorizes nothing and every freshness gate judges its
+    # evidence), and discovery advances last_seen_at on fresh
+    # market snapshots.
     status = await conn.execute(
-        """UPDATE paper_candidate_queue SET candidate_state='expired',updated_at=now()
+        f"""UPDATE paper_candidate_queue
+           SET candidate_state='expired',updated_at=now()
            WHERE last_seen_at < now()-interval '15 minutes'
              AND candidate_state<>'expired'
              AND mint<>ALL($1::text[])
              AND NOT (candidate_state='awaiting_engine_input'
                       AND hot_since_at IS NOT NULL
                       AND hot_since_at
-                            >= now()-($2::int*interval '1 minute'))""",
+                            >= now()-($2::int*interval '1 minute'))
+             AND (last_seen_at < now()-interval '6 hours'
+                  OR NOT EXISTS (
+                    SELECT 1 FROM token_launches l
+                    WHERE l.mint=paper_candidate_queue.mint
+                      AND l.completeness='complete'
+                      AND {maturity_reachable_sql('paper_candidate_queue', 'l')}))""",
         list(EXCLUDED_QUOTE_MINTS), HOT_LEASE_MINUTES,
     )
     try:
@@ -1401,7 +1438,12 @@ async def discover_candidates(pool, *, limit: int = 100,
                  ) g ON g.mint=r.mint
                  GROUP BY r.mint
                )
-               SELECT r.mint,r.last_seen,r.last_slot,
+               -- last_seen advances on a fresh market snapshot
+               -- (batch 8): it froze while awaiting, so the
+               -- 15-minute expiry killed mints discovery had just
+               -- refreshed on the way to 35-candle maturity.
+               SELECT r.mint,GREATEST(r.last_seen,m.observed_at)
+                        AS last_seen,r.last_slot,
                       m.snapshot_id,m.price_usd::text,m.liquidity_usd::text,
                       CASE WHEN m.observed_at IS NULL THEN NULL
                            ELSE (EXTRACT(EPOCH FROM (now()-m.observed_at))*1000)::BIGINT END AS market_data_age_ms,

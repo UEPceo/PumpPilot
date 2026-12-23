@@ -38,17 +38,17 @@ def test_launch_flow_excludes_creator_related_and_wash():
     # Related definition mirrors strategy_evidence._related_set:
     # dual funding creator->dest and funder-of-creator->dest, plus
     # provider-confirmed funded_by/cluster_candidate graph edges.
-    # Batch 7: funding links come from the shared index-driven
-    # UNION helper (the inline OR spelling seq-scanned 1.68 M rows).
-    assert "creator_funding_links_sql" in sql
-    from collector.funding_links_sql import creator_funding_links_sql
-    funding_sql = creator_funding_links_sql("$2::text")
+    # Batch 8: related classification is exact membership via the
+    # shared helper, never enumerated-set truncation.
+    assert "related_membership_sql" in sql
+    from collector.funding_links_sql import related_membership_sql
+    funding_sql = related_membership_sql("$2::text", "b.actor_wallet")
     assert "collector_wallet_funding_links" in funding_sql
     assert "provider_agreement_count >= 2" in funding_sql
     assert "OR destination_wallet" not in funding_sql
-    assert "wallet_graph_edges" in sql
-    assert "'funded_by','cluster_candidate'" in sql
-    assert "COUNT(DISTINCT provider_id)" in sql
+    assert "wallet_graph_edges" in funding_sql
+    assert "'funded_by','cluster_candidate'" in funding_sql
+    assert "COUNT(DISTINCT provider_id)" in funding_sql
     # Wash round-trippers in the current window: >=80% sold back,
     # inventory-matched (prefix minimum), like _wash_trade.
     assert "matched_sold * 100 >= bought * 80" in sql
@@ -56,7 +56,7 @@ def test_launch_flow_excludes_creator_related_and_wash():
     # Both demand counts exclude creator, related and wash.
     assert sql.count("e.actor_wallet <> $2") == 2
     assert sql.count(
-        "e.actor_wallet NOT IN (SELECT wallet FROM related)") == 2
+        "e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)") == 2
     assert sql.count(
         "e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)") == 2
     # Windows unchanged: organic 30s inside the 5m event window.
@@ -66,11 +66,11 @@ def test_launch_flow_excludes_creator_related_and_wash():
 
 def test_launch_flow_unknown_related_is_null_not_zero():
     sql = _launch_flow_sql()
-    # Truncation probes: one row past each related-source cap.
-    assert "LIMIT 2001" in sql
-    assert "LIMIT 501" in sql
-    assert "(SELECT COUNT(*) FROM funding) <= 2000" in sql
-    assert "(SELECT COUNT(*) FROM graph) <= 500" in sql
+    # Batch 8: no enumeration caps -- hyperactive creators are
+    # classified exactly; unknown means only an unknown creator.
+    assert "LIMIT 2001" not in sql
+    assert "LIMIT 501" not in sql
+    assert "related_actors AS" in sql
     # Counts are CASE-gated on related_known: unknown -> NULL.
     assert sql.count("CASE WHEN (SELECT known FROM related_known) THEN") == 2
     assert "demand_related_known" in sql

@@ -53,14 +53,14 @@ class FundingLinksUnionTests(unittest.TestCase):
             sql.count("provider_agreement_count >= 2"), 4)
 
     def test_owners_variant_unions_holder_wallets(self):
+        # Batch 8 removed the owners branches: they never fed the
+        # related set and a hyperactive holder poisoned truncation.
         sql = creator_funding_links_sql(
             "$1",
             columns=("source_wallet, destination_wallet, "
-                     "provider_agreement_count"),
-            owners_expr="$2::text[]")
-        self.assertEqual(sql.count("UNION"), 4)
-        self.assertIn("source_wallet = ANY($2::text[])", sql)
-        self.assertIn("destination_wallet = ANY($2::text[])", sql)
+                     "provider_agreement_count"))
+        self.assertEqual(sql.count("UNION"), 2)
+        self.assertNotIn("ANY(", sql)
         self.assertIn("provider_agreement_count", sql)
         self.assertNotIn(OR_SPELLING, sql)
 
@@ -69,14 +69,21 @@ class FundingLinksUnionTests(unittest.TestCase):
                      "holder_samples.py", "strategy_evidence.py"):
             source = (ROOT / "collector" / name).read_text(
                 encoding="utf-8")
-            self.assertIn("creator_funding_links_sql", source, name)
+            # Demand sites use membership (batch 8); enumeration
+            # sites keep the UNION helper.
+            self.assertTrue(
+                "creator_funding_links_sql" in source
+                or "related_membership_sql" in source, name)
             self.assertNotIn(OR_SPELLING, source, name)
             self.assertNotIn(OR_SPELLING_SOURCE, source, name)
 
     def test_demand_lateral_keeps_truncation_and_null_semantics(self):
+        # Batch 8: membership, no enumeration caps; NULL only for
+        # an unknown creator.
         sql = cd.demand_flow_lateral_sql("q.mint", "l.creator", "$3", "$4")
-        self.assertIn("LIMIT 2001", sql)
-        self.assertIn("LIMIT 501", sql)
+        self.assertNotIn("LIMIT 2001", sql)
+        self.assertNotIn("LIMIT 501", sql)
+        self.assertIn("related_actors AS", sql)
         self.assertIn("CASE WHEN (SELECT known FROM related_known)", sql)
         self.assertIn("matched_sold * 100 >= bought * 80", sql)
         self.assertNotIn(OR_SPELLING, sql)

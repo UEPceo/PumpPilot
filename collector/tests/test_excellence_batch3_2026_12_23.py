@@ -115,10 +115,12 @@ class RouterDemandTests(unittest.TestCase):
         self.assertIn("matched_sold * 100 >= bought * 80", sql)
         self.assertIn("e.actor_wallet <> l.creator", sql)
         self.assertIn("NOT IN", sql)
-        # Unknown related set -> NULL, never a partial count.
+        # Unknown creator -> NULL, never a partial count; exact
+        # membership (batch 8), no enumeration caps.
         self.assertIn("CASE WHEN (SELECT known FROM related_known)", sql)
-        self.assertIn("LIMIT 2001", sql)
-        self.assertIn("LIMIT 501", sql)
+        self.assertNotIn("LIMIT 2001", sql)
+        self.assertNotIn("LIMIT 501", sql)
+        self.assertIn("related_actors AS", sql)
 
     def test_router_and_hot_activity_use_gate_identical_demand(self):
         self.assertIn("flow.organic_buyers_30s", discovery.HOT_ROUTER_SQL)

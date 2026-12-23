@@ -4674,6 +4674,18 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                                   WHEN q.candles_1m_count>={MATURITY_NEAR_CANDLES_1M}
                                        AND {QUOTABLE_EXISTS_SQL} THEN 2
                                   ELSE 3 END ASC,
+                                -- Finish started paging first
+                                -- (batch 8): buys_m5 fluctuation
+                                -- rotated the 2 repair slots among
+                                -- half-paged mints and none reached
+                                -- the origin. Then proven raw demand
+                                -- (unique buyers) before raw buys:
+                                -- demand is the scarce coincidence
+                                -- input, buys can be wash/repeats.
+                                (CASE WHEN COALESCE(p.pages_scanned,0)>0
+                                      THEN 0 ELSE 1 END) ASC,
+                                COALESCE(p.pages_scanned,0) DESC,
+                                q.unique_buyers_5m DESC NULLS LAST,
                                 {ACTIVITY_BUYS_M5_SQL} DESC NULLS LAST,
                                 q.preselection_score DESC NULLS LAST,
                                 q.last_seen_at DESC, q.mint ASC
