@@ -100,6 +100,23 @@ class DerivedRetentionPolicyTests(unittest.TestCase):
             policy.windows_hours["paper_strategy_shadow_outcomes"], 72
         )
         self.assertEqual(policy.batch_size, 1000)
+        # Batch 5 fixed floors: terminal intents and quotes 30 d,
+        # acceptance at its existing 7 d.
+        self.assertEqual(
+            policy.windows_hours["paper_localnet_candidate_intents"], 720)
+        for quote_table in ("pumpfun_curve_quotes",
+                            "collector_jupiter_route_quotes",
+                            "pumpfun_pumpswap_quotes"):
+            self.assertEqual(policy.windows_hours[quote_table], 720)
+        self.assertEqual(
+            policy.windows_hours["collector_acceptance_events"], 168)
+
+    def test_batch5_windows_cannot_be_shortened_by_env(self):
+        for env_var in ("COLLECTOR_LOCALNET_INTENT_RETENTION_HOURS",
+                        "COLLECTOR_QUOTE_RETENTION_HOURS",
+                        "COLLECTOR_ACCEPTANCE_RETENTION_HOURS"):
+            with self.assertRaises(RuntimeError, msg=env_var):
+                derived_retention_policy_from_env({env_var: "24"})
 
     def test_observation_window_below_shadow_labeling_fails_closed(self):
         with self.assertRaises(RuntimeError):
@@ -166,6 +183,35 @@ class DerivedRetentionSqlTests(unittest.TestCase):
             names.index("paper_strategy_observations"),
         )
 
+    def test_terminal_intents_prune_before_observations(self):
+        # Intents reference observations (non-nullable FK): pruning
+        # them first in the round releases the observation guard.
+        names = [t.name for t in DERIVED_TABLES]
+        self.assertLess(
+            names.index("paper_localnet_candidate_intents"),
+            names.index("paper_strategy_observations"),
+        )
+        table = next(
+            t for t in DERIVED_TABLES
+            if t.name == "paper_localnet_candidate_intents")
+        sql = delete_batch_sql(table)
+        # Terminal only, aged by completion; queued/claimed and
+        # timestamp-less rows are never deleted.
+        self.assertIn(
+            "candidate.status IN ('completed','failed','expired')", sql)
+        self.assertIn("candidate.completed_at IS NOT NULL", sql)
+        self.assertEqual(table.age_column, "completed_at")
+
+    def test_quotes_and_acceptance_are_bounded_batches(self):
+        for name in ("pumpfun_curve_quotes",
+                     "collector_jupiter_route_quotes",
+                     "pumpfun_pumpswap_quotes",
+                     "collector_acceptance_events"):
+            table = next(t for t in DERIVED_TABLES if t.name == name)
+            sql = delete_batch_sql(table)
+            self.assertIn("LIMIT $2", sql)
+            self.assertIn("FOR UPDATE SKIP LOCKED", sql)
+
     def test_transfer_ages_by_received_not_event_time(self):
         table = next(
             t for t in DERIVED_TABLES
@@ -179,8 +225,15 @@ class DerivedRetentionCycleTests(unittest.TestCase):
         policy = derived_retention_policy_from_env(
             {"COLLECTOR_DERIVED_RETENTION_BATCH": "2"}
         )
-        # Round 1 saturates on the first table; round 2 drains.
-        conn = FakeConnection([2, 0, 0, 0, 0, 1, 0, 0, 0, 0])
+        # Round 1 saturates on shadow outcomes; round 2 drains.
+        n = len(DERIVED_TABLES)
+        shadow = [t.name for t in DERIVED_TABLES].index(
+            "paper_strategy_shadow_outcomes")
+        round1 = [0] * n
+        round1[shadow] = 2
+        round2 = [0] * n
+        round2[shadow] = 1
+        conn = FakeConnection(round1 + round2)
         ticks = iter([0.0, 0.0, 1.0, 2.0, 2.0, 3.0])
         sleeps = []
 
@@ -210,7 +263,7 @@ class DerivedRetentionCycleTests(unittest.TestCase):
                 "COLLECTOR_DERIVED_RETENTION_CYCLE_BUDGET_SECONDS": "5",
             }
         )
-        conn = FakeConnection([2, 2, 2, 2, 2])
+        conn = FakeConnection([2] * len(DERIVED_TABLES))
         ticks = iter([0.0, 0.0, 10.0])
         result = asyncio.run(
             derived_retention_cycle(
@@ -233,7 +286,7 @@ class DerivedRetentionCycleTests(unittest.TestCase):
             }
         )
         conn = FakeConnection(
-            [TimeoutError(), 1, 1, 1, 1]
+            [TimeoutError()] + [1] * (len(DERIVED_TABLES) - 1)
         )
         ticks = iter([0.0, 0.0, 10.0])
         result = asyncio.run(
@@ -246,10 +299,10 @@ class DerivedRetentionCycleTests(unittest.TestCase):
         )
         self.assertEqual(
             result["errors"],
-            {"paper_strategy_shadow_outcomes": "TimeoutError"},
+            {DERIVED_TABLES[0].name: "TimeoutError"},
         )
         self.assertEqual(
-            result["deleted"]["collector_market_snapshots"], 1
+            result["deleted"]["paper_strategy_shadow_outcomes"], 1
         )
         self.assertTrue(result["behind"])
 

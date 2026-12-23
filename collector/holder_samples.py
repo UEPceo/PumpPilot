@@ -87,6 +87,16 @@ HOLDER_CAP_ENV = {
 HOLDER_SLOT_SPREAD_MAX = 32
 HOLDER_TOP10_TOLERANCE_PCT = Decimal("0.50")
 HOLDER_ACCOUNT_OVERLAP_MIN = 18
+# Holder/census reads are hot-set evidence by construction (the
+# external sample is reserved for awaiting_engine_input mints and the
+# census is queued only from a hot sample, revalidated hot at
+# dequeue), so they take the bounded evidence pacing class with the
+# same 20 s slot deadline as authority/quote/coverage evidence
+# (2026-12-23 batch 5). As background they queued behind decode on
+# the substituted solana-public census witness and aged past the
+# 120 s adapter bound. The evidence class is share-bounded inside
+# the unchanged per-provider ceiling; no rate or quota rises.
+HOLDER_EVIDENCE_DEADLINE_SECONDS = 20.0
 _holder_budget_warning_month: dict[str, str] = {}
 
 
@@ -304,9 +314,16 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
         HOLDER_METHOD_COSTS.get(kind, {}).get(method)
         or HOLDER_CENSUS_COSTS.get(kind, {}).get(method)
         or 0)
-    await wait_for_provider_slot(
-        provider.provider_id, priority="background", caller="holder_samples",
-        cu_cost=cu_cost, method=method)
+    try:
+        await wait_for_provider_slot(
+            provider.provider_id, priority="evidence",
+            caller="holder_samples", cu_cost=cu_cost, method=method,
+            deadline_seconds=HOLDER_EVIDENCE_DEADLINE_SECONDS)
+    except TimeoutError as exc:
+        # A grant that cannot land inside the evidence deadline is a
+        # named fail-closed gap, never a late unpaced call.
+        raise HolderSampleError(
+            f"holder_rpc_slot_deadline_expired:{method}") from exc
     if method == "getTokenLargestAccounts":
         # Re-check after the pacing wait: a sibling mint may have hit
         # the method limit while this call queued, and firing anyway
@@ -626,30 +643,18 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
     }
 
 
-async def _charge_holder_budget(pool, provider: HolderProvider,
-                                methods: dict | None = None) -> bool:
-    """Charge one sample (both methods) against the monthly cap.
+def _validated_holder_charge(provider: HolderProvider,
+                             methods: dict | None):
+    """(methods, cost) or None when kind/cost/cap is unknown.
 
-    The charge is recorded before the calls, so attempted usage is what
-    the cap enforces, and it survives restarts in
-    ``collector_holder_provider_usage`` (migration 109). Alchemy samples
-    additionally charge the shared tiebreaker CU budget and its
-    persistent recorder, so holder spend can never hide from the
-    provider-C meter. Returns False (named gap) when a cap would break.
-
-    Atomic (2026-12-18): check-and-charge runs in one transaction
-    under a per-provider/month advisory lock, so concurrent charges
-    (holder sample + census + slot-coverage fallback on the same
-    provider) cannot both pass the cap check on the same stale
-    total. An unknown kind has no known cost or cap and never
-    charges -- callers must not fall back uncharged.
+    An unknown kind has no known cost or cap and never charges --
+    callers must not fall back uncharged.
     """
     if provider.kind not in HOLDER_CAP_ENV:
         LOG.warning(
             "holders_budget_unknown_kind provider=%s kind=%s",
             provider.provider_id, provider.kind)
-        return False
-    cap = holder_monthly_cap(provider.kind)
+        return None
     methods = methods or HOLDER_METHOD_COSTS.get(provider.kind)
     if (not methods or any(
             not isinstance(method, str) or not method
@@ -659,68 +664,132 @@ async def _charge_holder_budget(pool, provider: HolderProvider,
         LOG.warning(
             "holders_budget_unknown_kind provider=%s kind=%s",
             provider.provider_id, provider.kind)
-        return False
-    cost = sum(methods.values())
+        return None
+    return methods, sum(methods.values())
+
+
+async def _charge_holder_budget_pair(pool, charges) -> HolderProvider | None:
+    """Charge a dual-provider read atomically: both witnesses or none.
+
+    ``charges`` is a sequence of ``(provider, methods)`` (methods
+    None = the provider kind's sample costs). Returns None when
+    every charge landed, else the provider whose cap/unknown kind
+    refused -- in which case NOTHING was charged (2026-12-23
+    batch 5: sequential charging burned the first provider's
+    monthly cap whenever the second was exhausted, with no
+    possible dual agreement to show for it).
+
+    One transaction under per-provider/month advisory locks taken
+    in provider_id order (pair-vs-pair cannot deadlock; a single
+    charge holds one lock and never waits for a second). Every
+    cap is checked before any insert, and the shared Alchemy CU
+    budget is accounted only after all DB caps pass, so a refused
+    pair spends neither DB cap nor shared CU. If an insert fails
+    after the in-memory Alchemy accounting, that meter only
+    over-counts (conservative, as before). Charges are recorded
+    before the calls, so attempted usage is what caps enforce,
+    and they survive restarts in
+    ``collector_holder_provider_usage`` (migration 109).
+    """
+    charges = list(charges)
+    if not charges:
+        raise ValueError("holder_budget_pair_requires_charges")
+    if len({provider.provider_id for provider, _ in charges}) != len(charges):
+        raise ValueError("holder_budget_pair_requires_distinct_providers")
+    prepared = []
+    for provider, methods in charges:
+        validated = _validated_holder_charge(provider, methods)
+        if validated is None:
+            return provider
+        methods, cost = validated
+        prepared.append((provider, methods, cost,
+                         holder_monthly_cap(provider.kind)))
     month = datetime.now(timezone.utc).strftime("%Y-%m")
-    used = 0
+    totals: dict[str, int] = {}
     async with pool.acquire() as conn:
         async with conn.transaction():
-            await conn.execute(
-                "SELECT pg_advisory_xact_lock("
-                "hashtextextended($1, 731984213))",
-                f"holder_budget:{provider.provider_id}:{month}")
-            used = await conn.fetchval(
-                """SELECT COALESCE(SUM(units_spent), 0)
-                   FROM collector_holder_provider_usage
-                   WHERE provider_id=$1 AND to_char(usage_day, 'YYYY-MM')=$2""",
-                provider.provider_id, month,
-            )
-            used = int(used or 0)
-            if used + cost > cap:
-                LOG.warning(
-                    "holders_budget_exhausted provider=%s kind=%s used=%s cap=%s",
-                    provider.provider_id, provider.kind, used, cap,
+            for provider, _methods, _cost, _cap in sorted(
+                    prepared, key=lambda item: item[0].provider_id):
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtextextended($1, 731984213))",
+                    f"holder_budget:{provider.provider_id}:{month}")
+            for provider, _methods, cost, cap in prepared:
+                used = await conn.fetchval(
+                    """SELECT COALESCE(SUM(units_spent), 0)
+                       FROM collector_holder_provider_usage
+                       WHERE provider_id=$1 AND to_char(usage_day, 'YYYY-MM')=$2""",
+                    provider.provider_id, month,
                 )
-                return False
-            if provider.kind == "alchemy":
+                used = int(used or 0)
+                totals[provider.provider_id] = used + cost
+                if used + cost > cap:
+                    LOG.warning(
+                        "holders_budget_exhausted provider=%s kind=%s used=%s cap=%s",
+                        provider.provider_id, provider.kind, used, cap,
+                    )
+                    return provider
+            alchemy_cost = sum(
+                cost for provider, _m, cost, _c in prepared
+                if provider.kind == "alchemy")
+            if alchemy_cost:
                 from .alchemy_tiebreak import try_account_cus
-                if not try_account_cus(cost):
+                if not try_account_cus(alchemy_cost):
+                    provider = next(
+                        provider for provider, _m, _cost, _c in prepared
+                        if provider.kind == "alchemy")
                     LOG.warning(
                         "holders_budget_exhausted provider=%s kind=alchemy_shared_cu used=%s cap=%s",
-                        provider.provider_id, used, cap,
+                        provider.provider_id,
+                        totals[provider.provider_id] - alchemy_cost,
+                        holder_monthly_cap("alchemy"),
                     )
-                    return False
+                    return provider
+            for provider, methods, _cost, _cap in prepared:
+                for method, method_cost in methods.items():
+                    await conn.execute(
+                        """INSERT INTO collector_holder_provider_usage
+                             (usage_day, provider_id, method, units_spent, call_count, updated_at)
+                           VALUES (CURRENT_DATE, $1, $2, $3, 1, now())
+                           ON CONFLICT (usage_day, provider_id, method) DO UPDATE SET
+                             units_spent = collector_holder_provider_usage.units_spent + EXCLUDED.units_spent,
+                             call_count = collector_holder_provider_usage.call_count + 1,
+                             updated_at = now()""",
+                        provider.provider_id, method, method_cost,
+                    )
+    for provider, methods, cost, cap in prepared:
+        if provider.kind == "alchemy":
+            # Persistent shared-CU record after the atomic charge
+            # commits; a recorder failure only over-counts in
+            # memory (conservative).
+            from .alchemy_tiebreak import record_tiebreaker_cu
             for method, method_cost in methods.items():
-                await conn.execute(
-                    """INSERT INTO collector_holder_provider_usage
-                         (usage_day, provider_id, method, units_spent, call_count, updated_at)
-                       VALUES (CURRENT_DATE, $1, $2, $3, 1, now())
-                       ON CONFLICT (usage_day, provider_id, method) DO UPDATE SET
-                         units_spent = collector_holder_provider_usage.units_spent + EXCLUDED.units_spent,
-                         call_count = collector_holder_provider_usage.call_count + 1,
-                         updated_at = now()""",
-                    provider.provider_id, method, method_cost,
-                )
-    if provider.kind == "alchemy":
-        # Persistent shared-CU record after the atomic charge commits;
-        # a recorder failure only over-counts in memory (conservative).
-        from .alchemy_tiebreak import record_tiebreaker_cu
-        for method, method_cost in methods.items():
-            await record_tiebreaker_cu(method, method_cost)
-    total = used + cost
-    if cap > 0 and total >= cap * 0.5 and _holder_budget_warning_month.get(provider.kind) != month:
-        _holder_budget_warning_month[provider.kind] = month
-        LOG.warning(
-            "holders_budget_warning provider=%s kind=%s used=%s cap=%s percent=%s",
-            provider.provider_id, provider.kind, total, cap,
-            round(100 * total / cap, 1),
+                await record_tiebreaker_cu(method, method_cost)
+        total = totals[provider.provider_id]
+        if cap > 0 and total >= cap * 0.5 and _holder_budget_warning_month.get(provider.kind) != month:
+            _holder_budget_warning_month[provider.kind] = month
+            LOG.warning(
+                "holders_budget_warning provider=%s kind=%s used=%s cap=%s percent=%s",
+                provider.provider_id, provider.kind, total, cap,
+                round(100 * total / cap, 1),
+            )
+        LOG.info(
+            "holders_usage provider=%s kind=%s sample_cost=%s month_used=%s cap=%s",
+            provider.provider_id, provider.kind, cost, total, cap,
         )
-    LOG.info(
-        "holders_usage provider=%s kind=%s sample_cost=%s month_used=%s cap=%s",
-        provider.provider_id, provider.kind, cost, total, cap,
-    )
-    return True
+    return None
 
+
+async def _charge_holder_budget(pool, provider: HolderProvider,
+                                methods: dict | None = None) -> bool:
+    """Charge one provider read against its monthly cap.
+
+    Single-witness charges (census fallback/retry, slot-coverage
+    fallback) keep the same atomic check-and-charge; dual reads
+    use :func:`_charge_holder_budget_pair` so a refused second
+    witness never burns the first.
+    """
+    return await _charge_holder_budget_pair(pool, [(provider, methods)]) is None
 
 async def fetch_holder_census(session, provider, mint: str, owner_program: str,
                               supply_raw: str) -> dict:
@@ -995,10 +1064,28 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     if related is None:
         return {"status": "failed", "reason": "census_related_set_unknown"}
     for provider in actual_providers:
-        if not await _charge_holder_budget(
-                pool, provider, HOLDER_CENSUS_COSTS[provider.kind]):
+        if provider.kind not in HOLDER_CENSUS_COSTS:
+            # No known census cost/cap: never charge sample costs
+            # for a census, never call uncharged.
             return {"status": "failed",
-                    "reason": f"census_monthly_cap_exhausted:{provider.kind}"}
+                    "reason": f"census_provider_kind_unknown:{provider.kind}"}
+    # A witness on its getProgramAccounts 429 circuit cannot agree,
+    # so charging either provider would burn monthly cap with no
+    # possible progress (the census-due retry cadence makes this
+    # the common failure loop). Fail named, charge neither.
+    for provider in actual_providers:
+        if provider_method_cooldown_remaining(
+                provider.provider_id, "getProgramAccounts") > 0:
+            return {"status": "failed",
+                    "reason": "census_provider_method_circuit_open:"
+                              f"{provider.provider_id}"}
+    # Both witnesses charged atomically or neither (batch 5).
+    refused = await _charge_holder_budget_pair(pool, [
+        (provider, HOLDER_CENSUS_COSTS.get(provider.kind))
+        for provider in actual_providers])
+    if refused is not None:
+        return {"status": "failed",
+                "reason": f"census_monthly_cap_exhausted:{refused.kind}"}
     censuses, failures = [], []
     census_providers, census_actual = [], []
     attempted_ids = {provider.provider_id for provider in actual_providers}
@@ -1126,8 +1213,21 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
     return {"status": status, "reason": reason, **verdict,
             "account_counts": [c["account_count"] for c in censuses]}
 
+# Census queue (batch 5 rework): the queue carries mint ids and
+# _CENSUS_PENDING maps mint -> freshest payload, so a duplicate
+# enqueue REPLACES the queued payload (supply/accounts from the
+# newest sample) instead of being dropped behind the stale one.
+# The worker revalidates the mint is still hot at dequeue (a mint
+# that left the hot set while queued must not spend census quota)
+# and the whole queued+running census is bounded by a total
+# deadline from the freshest enqueue: past it the payload's
+# sample is too old to anchor a census inside the 120 s evidence
+# bound, so it is dropped named and the token-risk census-due
+# SQL re-triggers from persisted state. 60 s matches the census
+# refresh age the due SQL uses.
+CENSUS_TOTAL_DEADLINE_SECONDS = 60.0
 _CENSUS_QUEUE: asyncio.Queue | None = None
-_CENSUS_PENDING: set = set()
+_CENSUS_PENDING: dict[str, tuple] = {}
 _CENSUS_WORKER: asyncio.Task | None = None
 
 
@@ -1138,43 +1238,94 @@ def _enqueue_holder_census(pool, session, providers, mint, owner_program,
     top20 = sum(int(a["amount_raw"]) for a in sample_accounts)
     if supply <= 0 or top20 * 4 > supply * 3:
         return {"status": "not_needed_top20_accounted_above_75"}
+    payload = (pool, session, providers, mint, owner_program,
+               supply_raw, sample_accounts, time.monotonic())
     if mint in _CENSUS_PENDING:
-        return {"status": "queued_duplicate"}
+        _CENSUS_PENDING[mint] = payload
+        return {"status": "queued_duplicate_replaced"}
     if _CENSUS_QUEUE is None:
         _CENSUS_QUEUE = asyncio.Queue(maxsize=8)
     try:
-        _CENSUS_QUEUE.put_nowait(
-            (pool, session, providers, mint, owner_program,
-             supply_raw, sample_accounts))
+        _CENSUS_QUEUE.put_nowait(mint)
     except asyncio.QueueFull:
         return {"status": "failed", "reason": "census_queue_full"}
-    _CENSUS_PENDING.add(mint)
+    _CENSUS_PENDING[mint] = payload
     if _CENSUS_WORKER is None or _CENSUS_WORKER.done():
         _CENSUS_WORKER = asyncio.create_task(_holder_census_worker())
     return {"status": "queued"}
 
 
+async def _census_mint_still_hot(pool, mint: str) -> bool:
+    """Hot revalidation at dequeue; any doubt fails closed."""
+    try:
+        async with pool.acquire() as conn:
+            state = await conn.fetchval(
+                "SELECT candidate_state FROM paper_candidate_queue "
+                "WHERE mint=$1", mint)
+    except Exception:
+        return False
+    return state == "awaiting_engine_input"
+
+
 async def _holder_census_worker() -> None:
     while True:
-        item = await _CENSUS_QUEUE.get()
-        pool, session, providers, mint, owner, supply, accounts = item
+        mint = await _CENSUS_QUEUE.get()
+        payload = _CENSUS_PENDING.pop(mint, None)
         try:
-            census = await _observe_holder_census(
-                pool, session, providers, mint, owner, supply, accounts)
+            if payload is None:
+                continue
+            (pool, session, providers, _mint, owner, supply,
+             accounts, enqueued_at) = payload
+            remaining = CENSUS_TOTAL_DEADLINE_SECONDS - (
+                time.monotonic() - enqueued_at)
+            if remaining <= 0:
+                LOG.warning(
+                    "holders_census mint=%s status=failed "
+                    "reason=census_queue_deadline_expired", mint[:10])
+                continue
+            if not await _census_mint_still_hot(pool, mint):
+                LOG.info(
+                    "holders_census mint=%s status=skipped_not_hot "
+                    "reason=census_mint_left_hot_set", mint[:10])
+                continue
+            remaining = CENSUS_TOTAL_DEADLINE_SECONDS - (
+                time.monotonic() - enqueued_at)
+            if remaining <= 0:
+                LOG.warning(
+                    "holders_census mint=%s status=failed "
+                    "reason=census_queue_deadline_expired", mint[:10])
+                continue
+            census = await asyncio.wait_for(
+                _observe_holder_census(
+                    pool, session, providers, mint, owner, supply,
+                    accounts),
+                timeout=remaining)
             LOG.info("holders_census mint=%s status=%s reason=%s",
                      mint[:10], census.get("status"),
                      census.get("reason"))
+        except asyncio.TimeoutError:
+            # Total deadline spent (charges already taken stay
+            # charged; attempted usage is what caps enforce). The
+            # census-due SQL re-triggers while the mint stays hot.
+            LOG.warning(
+                "holders_census mint=%s status=failed "
+                "reason=census_total_deadline_expired", mint[:10])
         except asyncio.CancelledError:
-            _CENSUS_PENDING.discard(mint)
-            _CENSUS_QUEUE.task_done()
             raise
         except Exception as exc:  # census must never kill token-risk
             LOG.warning("holders_census_failed mint=%s error_type=%s",
                         mint[:10], type(exc).__name__)
         finally:
-            _CENSUS_PENDING.discard(mint)
             _CENSUS_QUEUE.task_done()
 
+
+def _reset_census_queue_for_tests() -> None:
+    global _CENSUS_QUEUE, _CENSUS_WORKER
+    if _CENSUS_WORKER is not None and not _CENSUS_WORKER.done():
+        _CENSUS_WORKER.cancel()
+    _CENSUS_QUEUE = None
+    _CENSUS_PENDING.clear()
+    _CENSUS_WORKER = None
 
 async def observe_holder_sample_external(pool, session, mint: str,
                                          owner_program: str, supply_raw: str) -> dict:
@@ -1217,15 +1368,16 @@ async def observe_holder_sample_external(pool, session, mint: str,
     if cooldown_failures:
         return {"status": "partial", "provider_count": 0,
                 "failure_reasons": cooldown_failures}
-    failures = []
-    for provider in providers:
-        if not await _charge_holder_budget(pool, provider):
-            failures.append({
-                "provider_id": provider.provider_id,
-                "reason": f"holders_monthly_cap_exhausted:{provider.kind}",
-            })
-    if failures:
-        return {"status": "partial", "provider_count": 0, "failure_reasons": failures}
+    # Both witnesses charged atomically or neither (batch 5): a
+    # refused second provider must not burn the first one's cap.
+    refused = await _charge_holder_budget_pair(
+        pool, [(provider, None) for provider in providers])
+    if refused is not None:
+        return {"status": "partial", "provider_count": 0,
+                "failure_reasons": [{
+                    "provider_id": refused.provider_id,
+                    "reason": f"holders_monthly_cap_exhausted:{refused.kind}",
+                }]}
     result = await observe_holder_sample_with_quorum(
         pool, session, providers, mint, owner_program, supply_raw,
         charge_retry=lambda provider: _charge_holder_budget(pool, provider),

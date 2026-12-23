@@ -551,6 +551,10 @@ class HotSetRouterTests(unittest.TestCase):
 
         connection = FakeConnection()
         import asyncio
+
+        from collector import candidate_discovery as cd
+        cd._HOT_ELIGIBILITY_COUNTS_CACHE.clear()
+        cd._LAST_HOT_ROUTE_AT = None
         with self.assertLogs(
             "pumppilot.candidate_discovery", level="INFO",
         ) as logs:
@@ -595,6 +599,143 @@ class HotSetRouterTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("ALTER TABLE paper_candidate_queue", migration)
         self.assertIn("ADD COLUMN IF NOT EXISTS hot_since_at TIMESTAMPTZ", migration)
+
+
+class RouterCountsCacheAndMaintenanceSkipTests(unittest.TestCase):
+    """Batch 5 wiring of the batch 4 router-cost constants.
+
+    Counts are logging-only and cached 60 s; the router still runs
+    every discovery cycle. Maintenance skips expire+route when a
+    route completed <8 s ago. Selection/thresholds unchanged.
+    """
+
+    def setUp(self):
+        from collector import candidate_discovery as cd
+        self.cd = cd
+        cd._HOT_ELIGIBILITY_COUNTS_CACHE.clear()
+        cd._LAST_HOT_ROUTE_AT = None
+
+    def tearDown(self):
+        self.cd._HOT_ELIGIBILITY_COUNTS_CACHE.clear()
+        self.cd._LAST_HOT_ROUTE_AT = None
+
+    def _connection(self, fail_execute=False):
+        counts = {
+            "awaiting": 3, "eligible_complete": 1, "quotable": 1,
+            "mature_complete": 1, "quotable_mature": 1,
+            "quotable_young": 0, "unknown_quotable": 0,
+            "known_nonquotable": 0, "coverage_complete": 1,
+            "known_irrecoverable": 0, "partial": 2,
+            "partial_creator_slot_no_created_at": 0,
+            "partial_missing_creator": 2, "partial_missing_slot": 2,
+            "no_launch_row": 0, "candles_ge_35": 1,
+            "candles_ge_35_complete": 1,
+        }
+
+        class FakeConnection:
+            def __init__(self):
+                self.fetchrow_calls = 0
+                self.execute_sql = []
+
+            async def fetchrow(self, sql, *args):
+                self.fetchrow_calls += 1
+                return dict(counts)
+
+            async def execute(self, sql, *args):
+                self.execute_sql.append(sql)
+                if fail_execute:
+                    raise RuntimeError("router_failed")
+
+            async def fetchval(self, sql, *args):
+                return 1
+
+        return FakeConnection()
+
+    def test_counts_cached_60s_but_router_runs_every_cycle(self):
+        import asyncio
+        conn = self._connection()
+        with self.assertLogs(
+                "pumppilot.candidate_discovery", level="INFO") as logs:
+            self.assertTrue(asyncio.run(
+                route_hot_candidates(conn, now=1000.0)))
+            self.assertTrue(asyncio.run(
+                route_hot_candidates(conn, now=1030.0)))
+        self.assertEqual(conn.fetchrow_calls, 1)
+        self.assertEqual(conn.execute_sql, [HOT_ROUTER_SQL, HOT_ROUTER_SQL])
+        self.assertTrue(any("counts_age_seconds=0.0" in line
+                            for line in logs.output))
+        self.assertTrue(any("counts_age_seconds=30.0" in line
+                            for line in logs.output))
+        # Cache expires at the 60 s boundary: counts recomputed.
+        asyncio.run(route_hot_candidates(conn, now=1060.0))
+        self.assertEqual(conn.fetchrow_calls, 2)
+
+    def test_maintenance_skips_route_under_8s_discovery_never(self):
+        import asyncio
+        conn = self._connection()
+        asyncio.run(route_hot_candidates(conn, now=1000.0))
+        self.assertFalse(asyncio.run(route_hot_candidates(
+            conn, maintenance=True, now=1007.9)))
+        self.assertEqual(len(conn.execute_sql), 1)
+        # Discovery carries fresh upserts: it never skips.
+        self.assertTrue(asyncio.run(
+            route_hot_candidates(conn, now=1001.0)))
+        # Exactly 8 s after the last route, maintenance resumes.
+        self.assertTrue(asyncio.run(route_hot_candidates(
+            conn, maintenance=True, now=1009.0)))
+
+    def test_failed_route_does_not_stamp_skip_window(self):
+        import asyncio
+        failing = self._connection(fail_execute=True)
+        with self.assertRaises(RuntimeError):
+            asyncio.run(route_hot_candidates(failing, now=1000.0))
+        self.assertIsNone(self.cd._LAST_HOT_ROUTE_AT)
+        conn = self._connection()
+        self.assertTrue(asyncio.run(route_hot_candidates(
+            conn, maintenance=True, now=1001.0)))
+
+    def test_maintenance_skips_without_acquiring_pool(self):
+        import asyncio
+        conn = self._connection()
+        asyncio.run(route_hot_candidates(conn, now=1000.0))
+
+        class ExplodingPool:
+            def acquire(self):
+                raise AssertionError("pool must not be acquired on skip")
+
+        self.assertFalse(asyncio.run(
+            self.cd.hot_router_maintenance(ExplodingPool(), now=1005.0)))
+
+    def test_maintenance_expires_and_routes_when_stale(self):
+        import asyncio
+        conn = self._connection()
+
+        class FakeTransaction:
+            async def __aenter__(self):
+                return None
+
+            async def __aexit__(self, *exc):
+                return False
+
+        conn.transaction = lambda: FakeTransaction()
+
+        class FakeAcquire:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *exc):
+                return False
+
+        class FakePool:
+            def acquire(self):
+                return FakeAcquire()
+
+        self.assertTrue(asyncio.run(
+            self.cd.hot_router_maintenance(FakePool(), now=1000.0)))
+        # Expire first, then the router, in one transaction.
+        self.assertEqual(len(conn.execute_sql), 2)
+        self.assertIn("candidate_state='expired'", conn.execute_sql[0])
+        self.assertEqual(conn.execute_sql[1], HOT_ROUTER_SQL)
 
 
 if __name__ == "__main__":

@@ -64,14 +64,14 @@ PRODUCTION_ID="$("${COMPOSE[@]}" config --format json | python3 -c 'import json,
 "${COMPOSE[@]}" --profile research --profile localnet config --quiet
 
 echo 'Starting only the parallel research runtime and persistent localnet worker.'
-# Build-once + --no-build --no-deps (2026-12-23): an up --build here
+# Build-once + --no-build (2026-12-23): an up --build here
 # rebuilt shared tags through dependencies (migrate/api) and could
 # recreate api from a newer pumppilot-collector:latest than the
 # running collector, the deploy #706 mismatch. Build only the two
 # research representatives, then start exactly those two services;
 # api/migrate/collector/paper-runtime are not touched.
-"${COMPOSE[@]}" --profile research --profile localnet build --no-deps paper-runtime-research localnet-paper-worker-research
-"${COMPOSE[@]}" --profile research --profile localnet up -d --no-build --no-deps paper-runtime-research localnet-paper-worker-research
+"${COMPOSE[@]}" --profile research --profile localnet build paper-runtime-research localnet-paper-worker-research
+"${COMPOSE[@]}" --profile research --profile localnet up -d --no-build paper-runtime-research localnet-paper-worker-research
 
 echo '=== Research services ==='
 "${COMPOSE[@]}" --profile research --profile localnet ps paper-runtime-research localnet-paper-worker-research

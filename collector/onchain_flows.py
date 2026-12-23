@@ -3,7 +3,11 @@
 This module never equates wallet transfers with beneficial ownership. It only
 aggregates quote notional when a transaction contains exactly one decoded swap
 for the same actor/token and the owner-level quote delta has a single, consistent
-quote asset. Ambiguous events remain visible as exclusions.
+quote asset. Ambiguous events remain visible as exclusions. A native-SOL
+legacy curve sell has no quote-token delta by construction; it is tagged in
+``details`` (see MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL) so coverage
+denominators can exclude it without hiding it, while every other missing,
+ambiguous or single-source event keeps blocking.
 """
 from __future__ import annotations
 
@@ -23,6 +27,22 @@ SUPPORTED_QUOTE_DECIMALS = {
     "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": 6,
 }
 
+# A legacy Pump bonding-curve ``sell`` settles in native SOL: its IDL account
+# list has a ``mint`` but no ``quote_mint``/quote token account, so the decoder
+# leaves the event quote mint unset and no owner-level quote-token delta can
+# exist by construction. The wallet lamport delta is not swap notional (it
+# mixes fees/rent/other transfers), so such an event can never be
+# quote-attributed no matter how healthy the providers are. It stays
+# ``attribution_status='missing_quote'`` (the persisted status vocabulary is
+# fixed by the DB CHECK constraint) and is distinguished only in ``details``
+# via this kind, so coverage consumers can exclude it from their denominator
+# while still counting/exposing it. Every other ``missing_quote`` is
+# unattributed and must keep blocking (fail-closed).
+MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL = (
+    "native_sol_curve_sell_unattributable_by_construction"
+)
+MISSING_QUOTE_KIND_UNATTRIBUTED = "unattributed_missing_quote"
+
 
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, bool):
@@ -32,6 +52,61 @@ def _positive_int(value: Any) -> int | None:
     except (TypeError, ValueError, OverflowError):
         return None
     return number if number > 0 else None
+
+
+def _is_native_sol_curve_sell_missing_quote(
+    relation: str,
+    balance_delta: dict[str, Any] | None,
+    same_actor_token_swap_count: int,
+    instruction_quote: dict[str, Any] | None,
+) -> bool:
+    """True only for a sell whose quote is unattributable by construction.
+
+    All of the following must hold; anything else is a real attribution
+    failure and stays in the coverage denominator:
+
+    - single same-actor/token swap (multi-swap stays ambiguous/blocking);
+    - the decoder resolved no quote mint for the instruction
+      (``instruction_quote`` present with ``quote_mint``/amount/source all
+      unset). PumpSwap and ``*_v2`` instructions always resolve a quote
+      mint, so their missing quote is indistinguishable from a real failure
+      at this layer and is never excluded;
+    - balance extraction ran on present meta and reconciled the token leg
+      (``quote_delta_missing`` with a direction-consistent negative token
+      delta), found zero nonzero quote candidates among the considered
+      quote mints, and did not treat native SOL as quote. ``meta_missing``,
+      ``invalid_balances``, ``token_delta_missing``, direction mismatches
+      and ``quote_delta_ambiguous`` therefore never qualify.
+    """
+    if relation != "sold" or same_actor_token_swap_count != 1:
+        return False
+    if not isinstance(instruction_quote, dict):
+        return False
+    if (
+        "quote_mint" not in instruction_quote
+        or instruction_quote.get("quote_mint") is not None
+        or instruction_quote.get("quote_amount_raw") is not None
+        or instruction_quote.get("source")
+    ):
+        return False
+    if not isinstance(balance_delta, dict):
+        return False
+    token_delta = balance_delta.get("token_delta_raw")
+    details = balance_delta.get("details")
+    return (
+        balance_delta.get("balance_status") == "quote_delta_missing"
+        and balance_delta.get("direction_consistent") is True
+        and balance_delta.get("quote_direction_consistent") is None
+        and balance_delta.get("quote_mint") is None
+        and balance_delta.get("quote_delta_raw") is None
+        and isinstance(token_delta, int)
+        and not isinstance(token_delta, bool)
+        and token_delta < 0
+        and isinstance(details, dict)
+        and details.get("quote_candidates_with_nonzero_delta") == 0
+        and not isinstance(details.get("quote_candidates_with_nonzero_delta"), bool)
+        and details.get("native_sol_is_not_quote") is True
+    )
 
 
 def classify_capital_flow_event(
@@ -115,6 +190,32 @@ def classify_capital_flow_event(
             decimals = None
         else:
             status = "single_swap_quote_reconciled"
+    if status == "missing_quote":
+        # Distinguish the by-construction native-SOL curve sell from a real
+        # attribution failure in details only: the status vocabulary is fixed
+        # by the DB CHECK constraint. Consumers may drop the former from a
+        # coverage denominator (still counting/exposing it); the latter, and
+        # ambiguous/single-source events, keep blocking.
+        by_construction = _is_native_sol_curve_sell_missing_quote(
+            relation, balance_delta, same_actor_token_swap_count, instruction_quote,
+        )
+        details = {
+            **details,
+            "missing_quote_kind": (
+                MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
+                if by_construction else MISSING_QUOTE_KIND_UNATTRIBUTED
+            ),
+            "coverage_denominator_excluded": by_construction,
+            "balance_status": (
+                balance_delta.get("balance_status")
+                if isinstance(balance_delta, dict) else None
+            ),
+        }
+        if by_construction:
+            details["coverage_exclusion_reason"] = (
+                "legacy_curve_sell_settles_in_native_sol_without_quote_token_"
+                "account_delta;wallet_lamport_delta_is_not_swap_notional"
+            )
     return {
         "attribution_status": status,
         "quote_mint": quote_mint,

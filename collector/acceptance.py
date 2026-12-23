@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import json
 import math
-import random
 from collections import Counter, defaultdict
 
 KINDS = frozenset({"quote_attempt", "hot_activity_cycle"})
+# Pruning lives in collector.derived_retention (bounded SKIP LOCKED
+# batches at this same 7 d window, batch 5). The former 1/64
+# probabilistic DELETE here was unbounded: one unlucky insert on a
+# quote-serving path could delete an arbitrary backlog in-request.
 RETENTION_DAYS = 7
-_PRUNE_PROBABILITY = 1 / 64
 
 AGE_BUCKETS_MS = (500, 1_000, 1_500, 3_000, 10_000, 60_000)
 
@@ -58,11 +60,6 @@ async def record_acceptance_event(pool, *, kind, mint=None, venue=None,
                 duplicate if isinstance(duplicate, bool) else None,
                 json.dumps(detail or {}, default=str)[:4096],
             )
-            if random.random() < _PRUNE_PROBABILITY:
-                await conn.execute(
-                    "DELETE FROM collector_acceptance_events "
-                    "WHERE recorded_at < now() - make_interval(days => $1)",
-                    RETENTION_DAYS)
         return True
     except Exception:
         return False

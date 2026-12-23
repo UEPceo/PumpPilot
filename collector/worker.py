@@ -210,6 +210,20 @@ TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS",
 # polling period.
 TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS = max(20.0, float(os.getenv("TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS", "40")))
 TOKEN_RISK_DUE_AGE_SECONDS = 55
+# Census refresh age (2026-12-23 batch 5): a hot mint whose top-20
+# accounts for <=75% of supply needs the dual census for the
+# related bound, and the census is only enqueued after a fresh
+# holder sample. With due judged on authority/holders alone, a
+# failed/absent census waited for the next 55 s holder due (and a
+# sample disagreement skipped the enqueue entirely), so the bound
+# stayed arithmetic while every other evidence was fresh. Census
+# absent/failed/supply- or digest-mismatched, or oldest witness
+# >=60 s (half the 120 s adapter bound, matching the producer's
+# fresh-existing window), makes the hot mint due again. No
+# threshold changes: top20<=75 is the producer's own census
+# trigger, judged on BOTH witnesses so a straddling disagreement
+# cannot loop sample spend every cycle.
+TOKEN_RISK_CENSUS_DUE_AGE_SECONDS = 60
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "2"))))
 # Per-mint bound inside the token-risk gather (2026-12-23 batch 3):
 # the gather had no timeout, so one mint queued on paced grants
@@ -3941,11 +3955,47 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
            MIN(maturity_tier) AS maturity_tier
     FROM recent_sources
     GROUP BY mint
+), census AS (
+    -- Hot mints only (the jsonb top-20 sum runs on the hot set,
+    -- not every sampled mint): census state per configured holder
+    -- provider row. Absent census = NULL census fields on the
+    -- sample rows; failed/mismatched = anything the API
+    -- revalidation would reject (status, supply, digest, witness
+    -- identity). top20<=75 must hold on BOTH witnesses (BOOL_AND)
+    -- so a straddling sample disagreement cannot make the mint
+    -- due every cycle; the producer re-checks the fresh sample
+    -- before enqueueing either way.
+    SELECT hs.mint,COUNT(*) AS provider_count,
+           MIN(hs.census_observed_at) AS census_oldest_at,
+           MAX(hs.census_observed_at) AS census_newest_at,
+           COUNT(*) FILTER (WHERE hs.census_status IS DISTINCT FROM 'available'
+                              OR hs.census_observed_at IS NULL
+                              OR hs.census_supply_raw IS DISTINCT FROM hs.supply_raw
+                              OR hs.census_related_digest IS NULL
+                              OR hs.census_provider_id IS NULL)
+               AS census_invalid_count,
+           COUNT(DISTINCT hs.census_provider_id) AS census_witness_count,
+           BOOL_AND(hs.supply_raw > 0
+                    AND jsonb_typeof(hs.accounts)='array'
+                    AND top20.top20_raw * 4 <= hs.supply_raw * 3)
+               AS census_top20_le_75
+    FROM collector_holder_sample_observations hs
+    JOIN recent r ON r.mint=hs.mint AND r.priority=0
+    CROSS JOIN LATERAL (
+        SELECT COALESCE(SUM((acct->>'amount_raw')::numeric),0) AS top20_raw
+        FROM jsonb_array_elements(
+            CASE WHEN jsonb_typeof(hs.accounts)='array'
+                 THEN hs.accounts ELSE '[]'::jsonb END) acct
+        WHERE acct->>'amount_raw' ~ '^[0-9]+$'
+    ) top20
+    WHERE hs.provider_id = ANY($4::text[])
+    GROUP BY hs.mint
 )
 SELECT r.mint, r.priority
 FROM recent r
 LEFT JOIN authority a ON a.mint=r.mint
 LEFT JOIN holders h ON h.mint=r.mint
+LEFT JOIN census c ON c.mint=r.mint
 WHERE (
     COALESCE(a.provider_count,0)<2
     OR a.authority_oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
@@ -3955,6 +4005,19 @@ WHERE (
         COALESCE(h.provider_count,0)<2
         OR h.oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
     ))
+    -- Census due (batch 5): hot, dual sample present, top20<=75 on
+    -- both witnesses, and census absent/failed/invalid or oldest
+    -- witness >=60 s (or future-dated). The fresh holder sample
+    -- this re-selection buys is the vehicle that enqueues the
+    -- census; without it a failed census waited out the holder
+    -- due age while the related bound stayed arithmetic.
+    OR (r.priority=0
+        AND COALESCE(c.provider_count,0)>=2
+        AND c.census_top20_le_75
+        AND (c.census_invalid_count>0
+             OR c.census_witness_count<2
+             OR c.census_oldest_at <= now()-interval '{TOKEN_RISK_CENSUS_DUE_AGE_SECONDS} seconds'
+             OR c.census_newest_at > now()))
 )
 -- Oldest-due-first within each state priority, judged on whichever of
 -- authority/holders is staler: ordering by authority alone starved a
@@ -3966,7 +4029,13 @@ WHERE (
 ORDER BY r.priority ASC,
          r.maturity_tier ASC,
          LEAST(COALESCE(a.authority_oldest_at,'-infinity'::timestamptz),
-               COALESCE(h.oldest_at,'-infinity'::timestamptz)) ASC,
+               COALESCE(h.oldest_at,'-infinity'::timestamptz),
+               -- Census age only orders mints that need a census;
+               -- a top20>75 mint must not sort as most-overdue on
+               -- a census it will never buy.
+               CASE WHEN c.census_top20_le_75
+                    THEN COALESCE(c.census_oldest_at,'-infinity'::timestamptz)
+                    ELSE 'infinity'::timestamptz END) ASC,
          r.score DESC,r.last_seen DESC
 LIMIT $1"""
 

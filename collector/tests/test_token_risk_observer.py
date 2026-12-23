@@ -26,7 +26,8 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("MIN(latest_at) AS authority_oldest_at", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("MIN(latest_at) AS oldest_at", TOKEN_RISK_CANDIDATE_SQL)
         self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($3::text[])"), 1)
-        self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($4::text[])"), 1)
+        # Holders CTE + census CTE, both scoped to configured ids.
+        self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($4::text[])"), 2)
         self.assertIn("r.priority=0 AND", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_mint_authority_observations", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_holder_sample_observations", TOKEN_RISK_CANDIDATE_SQL)
@@ -35,6 +36,28 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         # reach 35 candles inside the hot lease (2026-12-18).
         self.assertIn("q.candles_1m_count>=35", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("MIN(maturity_tier) AS maturity_tier",
+                      TOKEN_RISK_CANDIDATE_SQL)
+        # Census due (batch 5): hot + dual sample + top20<=75 on
+        # both witnesses + census absent/failed/invalid or oldest
+        # witness >=60 s makes the mint due even when authority and
+        # holders are fresh.
+        self.assertIn("census_top20_le_75", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("BOOL_AND(hs.supply_raw > 0", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("top20.top20_raw * 4 <= hs.supply_raw * 3",
+                      TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("census_invalid_count>0", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("census_witness_count<2", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn(
+            "c.census_oldest_at <= now()-interval '60 seconds'",
+            TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn(
+            "hs.census_status IS DISTINCT FROM 'available'",
+            TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn(
+            "hs.census_supply_raw IS DISTINCT FROM hs.supply_raw",
+            TOKEN_RISK_CANDIDATE_SQL)
+        # Census CTE is restricted to the hot set.
+        self.assertIn("JOIN recent r ON r.mint=hs.mint AND r.priority=0",
                       TOKEN_RISK_CANDIDATE_SQL)
         order = TOKEN_RISK_CANDIDATE_SQL[
             TOKEN_RISK_CANDIDATE_SQL.index("ORDER BY r.priority ASC,"):]

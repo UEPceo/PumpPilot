@@ -525,23 +525,41 @@ impl PaperLedgerClient {
     /// decision before any quote/close attempt (audit 2.2). The
     /// intent idempotency key is the close request key, so record_exit
     /// advances exactly this intent in its transaction.
+    ///
+    /// `decision_observed_at_ms` is the wall-clock moment the exit
+    /// decision was made (batch 4 migration 146, wired from Rust in
+    /// batch 5): the API derives and persists decision->intent
+    /// latency from it. Telemetry never blocks an exit: `None`/`0`
+    /// omits the field (stored as missing, not zero), and if the
+    /// timestamped create fails for any reason it is retried once
+    /// without the field -- notably a replay of an intent first
+    /// created under an earlier decision timestamp, which the server
+    /// rejects as an idempotency conflict, must resume the exit
+    /// instead of trapping the position. A failure of the bare retry
+    /// is the real error and is returned.
     pub fn create_exit_intent(
         &self, account_id: &str, position_id: &str, mint: &str,
         reason: &str, requested_fraction: f64, idempotency_key: &str,
+        decision_observed_at_ms: Option<u64>,
     ) -> Result<(), PaperLedgerClientError> {
-        if account_id.is_empty() || position_id.is_empty() || mint.is_empty()
-            || reason.is_empty() || idempotency_key.is_empty()
-            || idempotency_key.len() > 160
-            || !requested_fraction.is_finite()
-            || requested_fraction <= 0.0 || requested_fraction > 1.0 {
-            return Err(PaperLedgerClientError("invalid exit intent".into()));
+        let decision_observed_at_ms =
+            decision_observed_at_ms.filter(|value| *value > 0);
+        let body = exit_intent_body(
+            account_id, position_id, mint, reason, requested_fraction,
+            idempotency_key, decision_observed_at_ms)?;
+        match self.send("POST", "/internal/v1/paper/exit-intents", body.as_bytes()) {
+            Ok(_) => Ok(()),
+            Err(error) if decision_observed_at_ms.is_some() => {
+                let bare = exit_intent_body(
+                    account_id, position_id, mint, reason,
+                    requested_fraction, idempotency_key, None)?;
+                let _ = error;
+                self.send(
+                    "POST", "/internal/v1/paper/exit-intents", bare.as_bytes(),
+                ).map(|_| ())
+            }
+            Err(error) => Err(error),
         }
-        let body = format!(
-            "{{\"exit_intent_id\":\"{}\",\"account_id\":\"{}\",\"position_id\":\"{}\",\"mint\":\"{}\",\"reason\":\"{}\",\"requested_fraction\":{},\"idempotency_key\":\"{}\"}}",
-            escape_json(idempotency_key), escape_json(account_id),
-            escape_json(position_id), escape_json(mint), escape_json(reason),
-            number(requested_fraction)?, escape_json(idempotency_key));
-        self.send("POST", "/internal/v1/paper/exit-intents", body.as_bytes()).map(|_| ())
     }
 
     /// Open exit intents for restart recovery: filled intents are
@@ -1014,6 +1032,33 @@ fn position_json(position: &PaperPosition) -> Result<String, PaperLedgerClientEr
     ))
 }
 
+/// Exit-intent request body. `decision_observed_at_ms` is included
+/// only when present and positive: an absent/implausible decision
+/// timestamp is missing telemetry (NULL server-side), never a reason
+/// to reject or delay the exit.
+fn exit_intent_body(
+    account_id: &str, position_id: &str, mint: &str, reason: &str,
+    requested_fraction: f64, idempotency_key: &str,
+    decision_observed_at_ms: Option<u64>,
+) -> Result<String, PaperLedgerClientError> {
+    if account_id.is_empty() || position_id.is_empty() || mint.is_empty()
+        || reason.is_empty() || idempotency_key.is_empty()
+        || idempotency_key.len() > 160
+        || !requested_fraction.is_finite()
+        || requested_fraction <= 0.0 || requested_fraction > 1.0 {
+        return Err(PaperLedgerClientError("invalid exit intent".into()));
+    }
+    let decision = match decision_observed_at_ms.filter(|value| *value > 0) {
+        Some(value) => format!(",\"decision_observed_at_ms\":{value}"),
+        None => String::new(),
+    };
+    Ok(format!(
+        "{{\"exit_intent_id\":\"{}\",\"account_id\":\"{}\",\"position_id\":\"{}\",\"mint\":\"{}\",\"reason\":\"{}\",\"requested_fraction\":{},\"idempotency_key\":\"{}\"{}}}",
+        escape_json(idempotency_key), escape_json(account_id),
+        escape_json(position_id), escape_json(mint), escape_json(reason),
+        number(requested_fraction)?, escape_json(idempotency_key), decision))
+}
+
 fn number(value: f64) -> Result<String, PaperLedgerClientError> {
     if !value.is_finite() {
         return Err(PaperLedgerClientError("non-finite paper execution value".into()));
@@ -1365,6 +1410,84 @@ mod tests {
             socket.write_all(response.as_bytes()).unwrap();
         });
         (port, server)
+    }
+
+    #[test]
+    fn exit_intent_body_carries_decision_timestamp_only_when_present() {
+        let stamped = exit_intent_body(
+            "account-1", "position-1", "mint-1", "stop_loss", 1.0,
+            "exit-key-1", Some(1_766_000_000_123),
+        ).unwrap();
+        assert!(stamped.contains(
+            r#""decision_observed_at_ms":1766000000123"#), "{stamped}");
+        // Missing/zero decision time is omitted (missing telemetry),
+        // never serialized as 0 and never an error.
+        for missing in [None, Some(0)] {
+            let bare = exit_intent_body(
+                "account-1", "position-1", "mint-1", "stop_loss", 1.0,
+                "exit-key-1", missing,
+            ).unwrap();
+            assert!(!bare.contains("decision_observed_at_ms"), "{bare}");
+        }
+        assert!(exit_intent_body(
+            "account-1", "position-1", "mint-1", "stop_loss", 0.0,
+            "exit-key-1", Some(1),
+        ).is_err());
+    }
+
+    #[test]
+    fn exit_intent_retries_without_telemetry_when_stamped_create_fails() {
+        // First (stamped) create is rejected -- e.g. replay of an
+        // intent first created under an earlier decision timestamp.
+        // The exit must resume via one bare retry, not trap.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for status in [500u16, 200] {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut received = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    let count = socket.read(&mut chunk).unwrap();
+                    if count == 0 { break; }
+                    received.extend_from_slice(&chunk[..count]);
+                    if let Some(split) =
+                        received.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&received[..split]);
+                        let length = header.lines()
+                            .find(|line| line.to_ascii_lowercase()
+                                .starts_with("content-length:"))
+                            .and_then(|line| line.split_once(':'))
+                            .and_then(|(_, value)|
+                                value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if received.len() >= split + 4 + length { break; }
+                    }
+                }
+                requests.push(String::from_utf8_lossy(&received).into_owned());
+                socket.write_all(format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: 2\r\n\
+                     Connection: close\r\n\r\n{{}}"
+                ).as_bytes()).unwrap();
+            }
+            requests
+        });
+        let client = PaperLedgerClient::new(
+            &format!("http://127.0.0.1:{port}"),
+            "test-runtime-secret-which-is-longer-than-32-bytes",
+            Duration::from_secs(2),
+        ).unwrap();
+        client.create_exit_intent(
+            "account-1", "position-1", "mint-1", "stop_loss", 1.0,
+            "exit-key-1", Some(1_766_000_000_123),
+        ).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].contains(
+            r#""decision_observed_at_ms":1766000000123"#));
+        assert!(!requests[1].contains("decision_observed_at_ms"));
+        assert!(requests[1].contains(r#""idempotency_key":"exit-key-1""#));
     }
 
     fn valid_open_request() -> PaperOpenRequest {

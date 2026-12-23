@@ -29,12 +29,22 @@ ingestion is never blocked behind retention.
 
 Deliberately not touched: the PAPER ledger (accounts, positions, fills,
 decisions), live controls, decoded events/sources (dual-provider
-evidence), quotes, wallet-graph evidence/links and token launches.
-Those are either bounded by trades, are the evidence the strategy
-authorizes on, or need their own reviewed policy. Their growth is an
-order of magnitude below the tables above; if that changes, extend
-``DERIVED_TABLES`` with a window justified by a live consumer, not by
-disk pressure alone.
+evidence), wallet-graph evidence/links and token launches. Those are
+either bounded by trades, are the evidence the strategy authorizes
+on, or need their own reviewed policy.
+
+Batch 5 (2026-12-23) bounds three more growers in the same bounded
+batches, each at a fixed floor window no env value can shorten:
+terminal localnet intents at 30 d (pruned before observations, whose
+reference guard they otherwise block for the whole 30 d), the three
+quote tables at 30 d (live consumers read <=120 s; the calibration
+counter reads newest-first capped at its requirement), and
+acceptance events at the
+existing 7 d -- replacing acceptance.py's probabilistic unbounded
+DELETE on the insert path, which could delete an arbitrary backlog
+inside a quote-serving request. PumpSwap quotes are append-only by
+trigger; migration 147 lets that trigger pass DELETEs of rows older
+than 30 d and nothing else.
 
 Age indexes: snapshots (087) and observations (120) already had them;
 migrations 125-127 add the missing ones for shadow outcomes, OHLCV
@@ -104,12 +114,37 @@ class DerivedTable:
     # pruned. Nullable provenance FKs use ON DELETE SET NULL instead
     # (migrations 133-134) and need no guard.
     reference_guards: tuple[str, ...] = ()
+    # Static extra predicate on the candidate row (e.g. terminal
+    # status only); rows outside it are never retention candidates.
+    extra_predicate: str = ""
 
 
 # Order matters: shadow outcomes reference observations, snapshots and
 # candles, so they are pruned first each round to release the
 # observation guard below as early as possible.
 DERIVED_TABLES = (
+    DerivedTable(
+        # Terminal localnet intents first (batch 5): they reference
+        # observations through a non-nullable FK, so an unpruned
+        # intent blocks its observation's pruning for the full
+        # window; deleting the intent in the same round releases
+        # the observation guard below. Only terminal rows
+        # (completed/failed/expired) with a completion timestamp
+        # age out at 30 d; queued/claimed and timestamp-less rows
+        # are never deleted (fail-closed). The window is a floor:
+        # env cannot shorten it below 30 d.
+        name="paper_localnet_candidate_intents",
+        env_var="COLLECTOR_LOCALNET_INTENT_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 30,
+        age_column="completed_at",
+        age_is_epoch_ms=False,
+        key_columns=("intent_id",),
+        extra_predicate=(
+            "candidate.status IN ('completed','failed','expired') "
+            "AND candidate.completed_at IS NOT NULL"
+        ),
+    ),
     DerivedTable(
         name="paper_strategy_shadow_outcomes",
         env_var="COLLECTOR_SHADOW_RETENTION_HOURS",
@@ -198,6 +233,50 @@ DERIVED_TABLES = (
         age_is_epoch_ms=False,
         key_columns=("signature", "event_index", "program_id", "provider_id"),
     ),
+    # Quotes at a fixed 30 d floor (batch 5), bounded batches like
+    # every table here. One shared env knob; it cannot shorten the
+    # window. PumpSwap deletes pass its append-only trigger only
+    # past 30 d (migration 147).
+    DerivedTable(
+        name="pumpfun_curve_quotes",
+        env_var="COLLECTOR_QUOTE_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 30,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("quote_id",),
+    ),
+    DerivedTable(
+        name="collector_jupiter_route_quotes",
+        env_var="COLLECTOR_QUOTE_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 30,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("quote_id",),
+    ),
+    DerivedTable(
+        name="pumpfun_pumpswap_quotes",
+        env_var="COLLECTOR_QUOTE_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 30,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("quote_id",),
+    ),
+    DerivedTable(
+        # Acceptance instrumentation at its existing 7 d window,
+        # pruned here in bounded batches instead of the former
+        # probabilistic unbounded DELETE inside record_acceptance_
+        # event (batch 5).
+        name="collector_acceptance_events",
+        env_var="COLLECTOR_ACCEPTANCE_RETENTION_HOURS",
+        default_hours=24 * 7,
+        min_hours=24 * 7,
+        age_column="recorded_at",
+        age_is_epoch_ms=False,
+        key_columns=("id",),
+    ),
 )
 
 
@@ -282,6 +361,8 @@ def delete_batch_sql(table: DerivedTable) -> str:
     guards = "".join(
         f"\n               AND {guard}" for guard in table.reference_guards
     )
+    if table.extra_predicate:
+        guards += f"\n               AND {table.extra_predicate}"
     keys = ", ".join(
         f"candidate.{column}" for column in table.key_columns
     )
