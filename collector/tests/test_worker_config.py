@@ -857,7 +857,8 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("s.decode_status IN ('decoded','no_matching_instruction')", query)
         self.assertLess(
             query.index("ORDER BY CASE WHEN"),
-            query.index("r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST"),
+            # Batch 10: recency before provider (no provider bias).
+            query.index("r.last_decode_attempt_at ASC NULLS FIRST"),
         )
         self.assertIn("make_interval", pool.connection.query)
         self.assertIn("r.received_at >= now() - ($4::int * interval '1 second')", pool.connection.query)
