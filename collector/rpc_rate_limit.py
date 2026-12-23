@@ -186,6 +186,7 @@ class ProviderRateState:
     background_grant_history: deque = None
     evidence_grant_history: deque = None
     hot_decode_grant_history: deque = None
+    hot_signature_grant_history: deque = None
     # Starts saturated so the first hot evidence grant is immediate;
     # afterwards two other grants must land before the next one while
     # anyone else is waiting.
@@ -225,6 +226,8 @@ class ProviderRateState:
             self.evidence_grant_history = deque()
         if self.hot_decode_grant_history is None:
             self.hot_decode_grant_history = deque()
+        if self.hot_signature_grant_history is None:
+            self.hot_signature_grant_history = deque()
         if self.caller_deadline_expired is None:
             self.caller_deadline_expired = {}
         if self.caller_slot_grants is None:
@@ -647,9 +650,15 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
         hot_decode is not None
         and len(state.hot_decode_grant_history)
         < HOT_ACTIVITY_CAP_PER_MINUTE)
+    while state.hot_signature_grant_history and \
+            state.hot_signature_grant_history[0] < now - 60:
+        state.hot_signature_grant_history.popleft()
+    signature_capped = len(state.hot_signature_grant_history) >= 4
     nonhot_decode = next(
         (w for w in decode_waiters
-         if w.caller not in HOT_DECODE_CALLERS), None)
+         if w.caller not in HOT_DECODE_CALLERS
+         and not (signature_capped
+                  and w.caller == "hot_activity_signatures")), None)
     # Hard bounds (audit 2026-12-19): when hot is cap-blocked or
     # 6:1-blocked and anyone else waits, hot must not re-enter via
     # the generic decode fallback. Uncontended hot still proceeds.
@@ -689,7 +698,15 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
     signature_waiter = next(
         (w for w in decode_waiters
          if w.caller == "hot_activity_signatures"), None)
-    if signature_waiter is not None:
+    while state.hot_signature_grant_history and \
+            state.hot_signature_grant_history[0] < now - 60:
+        state.hot_signature_grant_history.popleft()
+    # Batch 11 envelope: hard cap 4 signature pages/min/provider
+    # (hot decode cap 30 + pages 4 <= 34 of the 40/min ceiling,
+    # whatever the poll env says). Cap-blocked pages drop at
+    # their 6 s deadline without consuming a grant.
+    if signature_waiter is not None and \
+            len(state.hot_signature_grant_history) < 4:
         return signature_waiter
     # Time-critical hot activity before non-aged evidence/background,
     # bounded 6:1 under contention so other classes keep their floor.
@@ -797,6 +814,8 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
             if waiter.priority == DECODE_PRIORITY:
                 if waiter.caller in HOT_DECODE_CALLERS:
                     state.hot_decode_grant_history.append(granted_at)
+                if waiter.caller == "hot_activity_signatures":
+                    state.hot_signature_grant_history.append(granted_at)
                 state.decode_slot_grants += 1
                 state.decode_grants_since_background += 1
                 state.other_grants_since_evidence += 1

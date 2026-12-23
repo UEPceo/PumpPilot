@@ -334,7 +334,7 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                         e.actor_wallet, e.relation, e.slot,
                         COALESCE(e.observed_at,e.received_at)
                           AS observed_at,
-                        d.token_delta_raw
+                        d.token_delta_raw, d.fee_payer_wallet
                  FROM collector_decoded_events e
                  JOIN collector_event_balance_deltas d
                    ON d.signature=e.signature
@@ -389,6 +389,20 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                  GROUP BY signature, actor_wallet
                  HAVING COUNT(*) > 1
                      OR COUNT(DISTINCT relation) > 1
+                 UNION
+                 -- Batch 11: a known sell that is single-source or
+                 -- delta-incomplete never reaches events, so the
+                 -- actor counted organic while the sell was known.
+                 -- Quarantine until dual proof completes it (then
+                 -- it enters matched_sold and judges wash itself).
+                 SELECT actor_wallet FROM collector_decoded_events e2
+                 WHERE e2.mint={mint_expr} AND e2.relation='sold'
+                   AND COALESCE(e2.observed_at,e2.received_at)
+                         >= now()-interval '5 minutes'
+                   AND NOT EXISTS (SELECT 1 FROM events ev
+                     WHERE ev.signature=e2.signature
+                       AND ev.actor_wallet=e2.actor_wallet
+                       AND ev.relation='sold')
                ), deduped AS (
                  -- One net delta per (signature, actor): the same
                  -- owner-net delta attached to N instructions used
@@ -396,7 +410,7 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                  SELECT DISTINCT ON (signature, actor_wallet, relation)
                         signature, event_index, program_id,
                         actor_wallet, relation, slot, observed_at,
-                        token_delta_raw
+                        token_delta_raw, fee_payer_wallet
                  FROM events
                  ORDER BY signature, actor_wallet, relation,
                           event_index, program_id
@@ -420,9 +434,54 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                             WHERE relation='sold'),0)
                             + LEAST(MIN(prefix),0)) AS matched_sold
                  FROM ordered GROUP BY actor_wallet
+               ), transfer_out AS (
+                 -- Batch 11 cross-wallet: buy -> transfer -> sell
+                 -- elsewhere. Dual-agreement SPL transfers out of
+                 -- an observed buyer count as exit (excluding the
+                 -- SPL leg of a deduped sell signature itself).
+                 SELECT fl.source_wallet AS actor_wallet,
+                        SUM(fl.amount_raw) AS amount
+                 FROM collector_wallet_funding_links fl
+                 WHERE fl.transfer_kind='spl_token'
+                   AND fl.asset_mint={mint_expr}
+                   AND fl.provider_agreement_count>=2
+                   AND fl.observed_at >= now()-interval '5 minutes'
+                   AND fl.source_wallet IN (SELECT actor_wallet FROM per_actor)
+                   AND NOT EXISTS (SELECT 1 FROM deduped dd
+                     WHERE dd.signature=fl.signature
+                       AND dd.actor_wallet=fl.source_wallet
+                       AND dd.relation='sold')
+                 GROUP BY fl.source_wallet
                ), wash AS (
                  SELECT actor_wallet FROM per_actor
                  WHERE bought > 0 AND matched_sold * 100 >= bought * 80
+                 UNION
+                 SELECT pa.actor_wallet FROM per_actor pa
+                 JOIN transfer_out t ON t.actor_wallet=pa.actor_wallet
+                 WHERE pa.bought > 0
+                   AND LEAST(pa.bought, pa.matched_sold + t.amount)
+                         * 100 >= pa.bought * 80
+               ), cross_wash AS (
+                 -- Fee-payer cluster: >=2 buyers sharing a payer
+                 -- whose aggregate exit is >=80% of aggregate
+                 -- bought (A buys, B sells, one payer), plus any
+                 -- buyer whose payer is the creator.
+                 SELECT DISTINCT dd.actor_wallet
+                 FROM deduped dd
+                 WHERE dd.relation='bought'
+                   AND dd.fee_payer_wallet IS NOT NULL
+                   AND (dd.fee_payer_wallet = {creator_expr}
+                        OR dd.fee_payer_wallet IN (
+                          SELECT d2.fee_payer_wallet FROM deduped d2
+                          JOIN per_actor pa2
+                            ON pa2.actor_wallet=d2.actor_wallet
+                          WHERE d2.relation='bought'
+                            AND d2.fee_payer_wallet IS NOT NULL
+                          GROUP BY d2.fee_payer_wallet
+                          HAVING COUNT(DISTINCT d2.actor_wallet) >= 2
+                             AND SUM(pa2.bought) > 0
+                             AND SUM(pa2.matched_sold) * 100
+                                   >= SUM(pa2.bought) * 80))
                ), related_actors AS (
                  -- Classify each distinct observed buyer once, not
                  -- per event row and never by enumerating the
@@ -444,6 +503,8 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                              (SELECT actor_wallet FROM wash)
                        AND e.actor_wallet NOT IN
                              (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN
+                             (SELECT actor_wallet FROM cross_wash)
                    ) END AS organic_buyers_30s,
                  CASE WHEN (SELECT known FROM related_known) THEN
                    COUNT(DISTINCT e.actor_wallet) FILTER (
@@ -455,6 +516,8 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                              (SELECT actor_wallet FROM wash)
                        AND e.actor_wallet NOT IN
                              (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN
+                             (SELECT actor_wallet FROM cross_wash)
                    ) END AS unique_buyers_5m
                FROM events e)"""
 

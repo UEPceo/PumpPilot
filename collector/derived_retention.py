@@ -452,6 +452,28 @@ DERIVED_TABLES = (
         ),
     ),
     DerivedTable(
+        # Batch 11: launch-repair progress had no retention (one
+        # row per candidate mint forever). 30 d floor, queue
+        # guard, and failed/exhausted tombstones preserved --
+        # deleting them resurrects deterministic repair and
+        # re-spends free-tier grants.
+        name="launch_repair_progress",
+        env_var="COLLECTOR_LAUNCH_REPAIR_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 30,
+        age_column="updated_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint",),
+        extra_predicate=(
+            "candidate.status NOT IN ('failed','exhausted')"
+        ),
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_candidate_queue ref "
+            "WHERE ref.mint = candidate.mint "
+            "AND ref.candidate_state <> 'expired')",
+        ),
+    ),
+    DerivedTable(
         name="collector_pump_trade_events",
         env_var="COLLECTOR_PUMP_TRADE_RETENTION_HOURS",
         default_hours=24 * 14,

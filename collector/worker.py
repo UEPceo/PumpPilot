@@ -633,6 +633,10 @@ class FeedPersistenceHub:
         self._last_flush: dict[str, float] = {}
         self._log_queue: asyncio.Queue = asyncio.Queue(maxsize=queue_size)
         self._log_pending: set = set()
+        # Batch 11 fairness: per-provider occupancy so one
+        # provider's firehose cannot fill the whole queue and
+        # disconnect the innocent peer.
+        self._provider_queued: dict[str, int] = {}
         self._workers = workers
         self._tasks: list[asyncio.Task] = []
         self.saturation_count = 0
@@ -826,8 +830,26 @@ class FeedPersistenceHub:
                 and self.queue_fraction()
                 >= LOG_PERSIST_SHED_HIGH_WATERMARK):
             return self._shed_prefiltered(item)
+        provider_id = str(item.get("provider_id") or "unknown")
+        capacity = self._log_queue.maxsize
+        if (capacity >= 512 and not sheddable
+                and self._provider_queued.get(provider_id, 0)
+                >= max(1, int(capacity * 0.75))
+                and self._log_queue.qsize() >= int(capacity * 0.75)):
+            # This provider already holds 3/4 of the queue: it
+            # saturates alone, the peer keeps its quarter.
+            self.saturation_count += 1
+            backoff = self.note_saturation()
+            LOG.warning(
+                "feed_log_persist_provider_quota provider_id=%s "
+                "queue=%s provider_queued=%s reconnect_backoff_seconds=%.0f",
+                provider_id, self._log_queue.qsize(),
+                self._provider_queued.get(provider_id, 0), backoff)
+            return False
         try:
             self._log_queue.put_nowait(item)
+            self._provider_queued[provider_id] = (
+                self._provider_queued.get(provider_id, 0) + 1)
         except asyncio.QueueFull:
             if sheddable:
                 return self._shed_prefiltered(item)
@@ -883,6 +905,9 @@ class FeedPersistenceHub:
                     key = item.get("dedup_key")
                     if key is not None:
                         self._log_pending.discard(key)
+                    pid = str(item.get("provider_id") or "unknown")
+                    if self._provider_queued.get(pid, 0) > 0:
+                        self._provider_queued[pid] -= 1
                     self._log_queue.task_done()
 
     async def _persist_log_batch(self, batch: list[dict]) -> None:
@@ -2217,6 +2242,17 @@ def decoded_view_fingerprint(events: list[dict], transaction: dict) -> str:
                 delta.get("quote_decimals"),
                 delta.get("direction_consistent"),
                 delta.get("balance_status"),
+                # Batch 11: fee payer / lamport / quote direction
+                # disagreement is a decode conflict too, never
+                # first-writer truth (cross-wallet wash reads
+                # fee_payer_wallet from the canonical delta).
+                delta.get("fee_payer_wallet"),
+                delta.get("wallet_lamport_delta_raw"),
+                delta.get("transaction_fee_lamports"),
+                delta.get("actor_paid_fee_lamports"),
+                delta.get("quote_direction_consistent"),
+                delta.get("quote_delta_attribution"),
+                delta.get("token_delta_attribution"),
             ])
     return json.dumps(
         {"events": events, "deltas": deltas},
@@ -2768,6 +2804,7 @@ def validate_startup_config() -> None:
 # attempt backoff, the shared semaphore and the dual-provider decode
 # gates still bound the work. Bounded batch per cycle.
 COVERAGE_PAIR_CLAIM_BATCH = 12
+HOT_SIBLING_CLAIM_BATCH = 4
 # Ordered hot, then maturity-reachable, then mint/slot (2026-12-18):
 # provider/received ordering interleaved pair rows from several
 # mints, so the bounded batch finished no mint's three launch slots
@@ -2856,9 +2893,37 @@ PENDING_RETRY_CLAIM_SQL = f"""WITH eligible AS MATERIALIZED (
      )
      ORDER BY r.received_at DESC, r.id DESC
      LIMIT 400
+   ), hot_siblings AS MATERIALIZED (
+     -- Batch 11 tier-first: the newest-400 prefilter could exclude
+     -- exactly the hot-sibling rows tier 0 exists for, under the
+     -- saturation where it matters. Drive from the few awaiting
+     -- mints instead; same gates, unioned into eligible.
+     SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at,
+            r.program_id,r.decode_status,r.last_decode_attempt_at
+     FROM paper_candidate_queue q
+     JOIN collector_decoded_event_sources src
+       ON src.mint=q.mint AND src.relation IN ('bought','sold')
+      AND src.received_at >= now()-interval '10 minutes'
+     JOIN collector_raw_notifications r
+       ON r.signature=src.signature AND r.program_id=src.program_id
+      AND r.provider_id<>src.provider_id
+     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+       AND r.provider_id=ANY($2::text[])
+       AND r.decode_status IN ('pending','transaction_unavailable')
+       AND r.received_at >= now() - ($4::int * interval '1 second')
+       AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+       AND NOT (r.id = ANY($5::bigint[]))
+       AND NOT (r.signature = ANY($6::text[]))
+       AND (r.last_decode_attempt_at IS NULL
+            OR r.last_decode_attempt_at < now() - make_interval(
+                 secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))))
+     ORDER BY src.received_at DESC
+     LIMIT 100
+   ), eligible_all AS (
+     SELECT * FROM eligible UNION SELECT * FROM hot_siblings
    )
    SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-   FROM eligible r
+   FROM eligible_all r
    -- Hot-targeted activity producer inside the existing decode
    -- share (2026-12-18): a pending row whose sibling provider
    -- already decoded a bought/sold event for a hot mint needs one
@@ -2906,6 +2971,32 @@ PENDING_RETRY_CLAIM_SQL = f"""WITH eligible AS MATERIALIZED (
             r.received_at DESC,
             r.last_decode_attempt_at ASC NULLS FIRST,
             r.provider_id, r.id
+   LIMIT $1"""
+
+
+# Tier-only claim (batch 11): pending siblings of dual-decoded
+# bought/sold events for awaiting mints, driven from the queue so
+# the newest-400 prefilter cannot hide them. Same gates as the
+# general claim; bounded and yield-exempt like coverage pairs.
+HOT_SIBLING_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+   FROM paper_candidate_queue q
+   JOIN collector_decoded_event_sources src
+     ON src.mint=q.mint AND src.relation IN ('bought','sold')
+    AND src.received_at >= now()-interval '10 minutes'
+   JOIN collector_raw_notifications r
+     ON r.signature=src.signature AND r.program_id=src.program_id
+    AND r.provider_id<>src.provider_id
+   WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+     AND r.provider_id=ANY($2::text[])
+     AND r.decode_status IN ('pending','transaction_unavailable')
+     AND r.received_at >= now() - ($3::int * interval '1 second')
+     AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+     AND NOT (r.id = ANY($4::bigint[]))
+     AND NOT (r.signature = ANY($5::text[]))
+     AND (r.last_decode_attempt_at IS NULL
+          OR r.last_decode_attempt_at < now() - make_interval(
+               secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))))
+   ORDER BY src.received_at DESC, r.id DESC
    LIMIT $1"""
 
 
@@ -2997,6 +3088,21 @@ async def reprocess_pending(
                     )
                     await _claim_pending_rows(conn, coverage_rows, claimed)
                     coverage_claimed = len(claimed)
+                    if retry_batch_limit == 0:
+                        # Batch 11: hot-sibling rows exempt from the
+                        # live-queue yield like coverage pairs
+                        # (bounded 4/cycle, tier rows only): three
+                        # yielded cycles killed the 30 s organic
+                        # window before the claim ever ran.
+                        hot_rows = await conn.fetch(
+                            HOT_SIBLING_CLAIM_SQL,
+                            HOT_SIBLING_CLAIM_BATCH,
+                            list(providers.keys()),
+                            PENDING_MAX_AGE_SECONDS,
+                            list(_DECODE_QUEUE_ACTIVE_IDS),
+                            list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+                        )
+                        await _claim_pending_rows(conn, hot_rows, claimed)
                     if retry_batch_limit > 0:
                         rows = await conn.fetch(
                             PENDING_RETRY_CLAIM_SQL,
@@ -4545,12 +4651,10 @@ async def _page_mint_signatures(
             "params": [mint, params],
         }
         try:
-            await asyncio.wait_for(
-                _wait_for_provider_slot(
-                    provider.provider_id, priority="background",
-                    caller="launch_repair_signatures",
-                ),
-                timeout=LAUNCH_REPAIR_SLOT_WAIT_SECONDS,
+            await _wait_for_provider_slot(
+                provider.provider_id, priority="background",
+                caller="launch_repair_signatures",
+                deadline_seconds=float(LAUNCH_REPAIR_SLOT_WAIT_SECONDS),
             )
         except (asyncio.TimeoutError, TimeoutError):
             return {
@@ -5460,11 +5564,13 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
 
 async def _hot_signature_page(session, provider, mint):
     """One provider's signature page; None on any failure (named log)."""
-    await asyncio.wait_for(
-        _wait_for_provider_slot(
-            provider.provider_id, priority="decode",
-            caller="hot_activity_signatures"),
-        timeout=LAUNCH_REPAIR_SLOT_WAIT_SECONDS)
+    # Batch 11: 6 s deadline inside the limiter (was a 45 s
+    # external wait_for): a page granted after the 30 s organic
+    # window is dead evidence that still burns the cycle and a
+    # grant. Expired waiters drop without consuming.
+    await _wait_for_provider_slot(
+        provider.provider_id, priority="decode",
+        caller="hot_activity_signatures", deadline_seconds=6.0)
     headers = (
         {"Authorization": f"Bearer {provider.bearer_token}"}
         if provider.bearer_token else None)
