@@ -10,6 +10,7 @@ import json
 import logging
 import os
 import socket
+import time
 from decimal import Decimal, InvalidOperation
 
 from collector.balance_deltas import QUOTE_MINTS
@@ -52,6 +53,20 @@ EXCLUDED_QUOTE_MINTS = tuple(QUOTE_MINTS)
 # full freshness window.
 HOT_SET_MAX = 2
 HOT_LEASE_MINUTES = 8
+# Router DB cost (2026-12-23 batch 4, production load 12-17 with
+# Postgres at ~325% CPU after #706): the eligibility funnel counts
+# are pure logging, yet recomputing them (quotable x3 EXISTS,
+# known-irrecoverable, coverage per awaiting mint) on every 10 s
+# maintenance + discovery route rivalled the router itself. Counts
+# are cached for a minute and labelled with their age in the log;
+# the router still runs every cycle. Maintenance also skips a
+# route discovery just performed (<8 s ago): expire+route there is
+# a duplicate, and if discovery hangs/fails the stamp ages out and
+# maintenance resumes on its next tick.
+HOT_ELIGIBILITY_COUNTS_CACHE_SECONDS = 60.0
+HOT_ROUTER_MAINTENANCE_MIN_INTERVAL_SECONDS = 8.0
+_HOT_ELIGIBILITY_COUNTS_CACHE: dict = {}
+_LAST_HOT_ROUTE_AT: float | None = None
 
 # Maturity: evidence validation needs 35 one-minute candles, i.e. a
 # mint at least ~35 minutes old, but the hot lease is only 8 minutes.
@@ -519,22 +534,32 @@ KNOWN_IRRECOVERABLE_SQL = """(
 # expired, so a sticky member's lease is not renewed by merely
 # surviving a cycle. This queue cannot authorize an entry; Rust gates
 # still judge the real evidence.
-HOT_ROUTER_SQL = f"""WITH eligible AS (
-    SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
+HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
+    -- Demand lateral bounded to mints whose demand can change the
+    -- outcome (2026-12-23 batch 4): the gate-identical lateral
+    -- (funding + graph + dual-source events + wash window) ran for
+    -- every awaiting mint every 10 s, twice (maintenance +
+    -- discovery), while production demand was weak (max organic
+    -- 6/30 s, unique 7/5 min) and Postgres saturated. It now runs
+    -- only for the probed subset below; every other mint ranks
+    -- with organic=0 / unique=raw, which preserves every ranking
+    -- threshold it could cross at its last discovery refresh
+    -- (raw unique<3 cannot reach organic>=3/5/8 or unique>=14, and
+    -- the discovery raw count is a superset of the gate count).
+    -- A demand surge after that refresh is picked up at the next
+    -- discovery refresh (awaiting mints rotate oldest-stamp-first)
+    -- or immediately when snapshot activity is already >=120.
+    -- Hot/latched mints are always probed, so lease stickiness
+    -- and the proven-dead latch judge exact demand; tier 4 is
+    -- never probed (it never fills or jumps, and the organic=0
+    -- placeholder only retains its latch, the conservative side).
+    -- Ranking only: no gate, threshold or quota changes.
+    SELECT q.mint,q.candidate_state,q.preselection_score,q.last_seen_at,
+           q.hot_since_at,l.created_at,l.creator,
            q.dual_provider_flow_events,
-           -- Gate-identical unique count (creator/related/wash
-           -- excluded), not the discovery raw count: the near-miss
-           -- jump must judge the same demand the gate will see.
-           flow.unique_buyers_5m AS unique_buyers_5m,
+           q.unique_buyers_5m AS raw_unique_buyers_5m,
            q.unique_buyers_as_of,
            {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
-           -- Organic buyers in the last 30 s with the envelope's
-           -- exact definition (collector/api.py _sec_launch_flow,
-           -- via demand_flow_lateral_sql): dual A/B sources AND
-           -- creator/related/wash exclusions, NULL when the
-           -- related set is unknown (2026-12-23 batch 3; the raw
-           -- count let creator/wash demand jump the hot queue).
-           flow.organic_buyers_30s AS organic_buyers_30s,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
            {KNOWN_IRRECOVERABLE_SQL} AS is_known_irrecoverable,
@@ -564,9 +589,37 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     JOIN token_launches l ON l.mint=q.mint
       AND l.completeness='complete'
       AND l.created_slot IS NOT NULL AND l.created_at IS NOT NULL
-    JOIN LATERAL {demand_flow_lateral_sql('q.mint', 'l.creator', '$3', '$4')}
-      flow ON TRUE
     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+), probed AS MATERIALIZED (
+    SELECT mint,creator FROM base
+    WHERE NOT is_known_nonquotable AND NOT is_known_irrecoverable
+      AND (candidate_state='awaiting_engine_input'
+           OR hot_since_at IS NOT NULL
+           OR COALESCE(raw_unique_buyers_5m,0) >= 3
+           OR unique_buyers_as_of IS NULL
+           OR buys_m5 >= 120)
+), flow AS (
+    -- Gate-identical counts (creator/related/wash excluded, NULL
+    -- when the related set is unknown; 2026-12-23 batch 3) for
+    -- the probed subset only. The lateral is driven by probed,
+    -- so unprobed mints never pay it.
+    SELECT p.mint,
+           f.unique_buyers_5m AS unique_buyers_5m,
+           f.organic_buyers_30s AS organic_buyers_30s
+    FROM probed p
+    JOIN LATERAL {demand_flow_lateral_sql('p.mint', 'p.creator', '$3', '$4')}
+      f ON TRUE
+), eligible AS (
+    SELECT base.*,
+           CASE WHEN flow.mint IS NOT NULL
+                THEN flow.unique_buyers_5m
+                ELSE COALESCE(base.raw_unique_buyers_5m,0)
+           END AS unique_buyers_5m,
+           CASE WHEN flow.mint IS NOT NULL
+                THEN flow.organic_buyers_30s ELSE 0
+           END AS organic_buyers_30s
+    FROM base
+    LEFT JOIN flow ON flow.mint=base.mint
 ), tiered AS (
     SELECT *,
            CASE WHEN is_known_nonquotable OR is_known_irrecoverable THEN 4

@@ -40,8 +40,9 @@ from .live_execution_journal import (
     live_daily_realized_pnl_lamports,
     load_execution,
     load_open_buy_for_sell,
-    reserve_execution,
-    transition_execution,
+    reserve_execution_with_event,
+    transition_execution_with_event,
+    transition_execution_with_events,
 )
 from .live_gates import (
     MAINNET_GENESIS_HASH,
@@ -1230,7 +1231,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     risk_reservation = None
     try:
         async with _conn_transaction(conn):
-            reservation = await reserve_execution(conn, request)
+            reservation = await reserve_execution_with_event(conn, request)
             phase = reservation["status"]
             if request["leg"] == "buy" and phase in {"planned", "signed", "simulated"}:
                 risk_reservation = await record_live_open_conn(
@@ -1332,31 +1333,44 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         )
         unsigned_hash = _sha(unsigned_plan["unsigned_transaction_base64"])
         signed_hash = _sha(signed_b64)
+        turnkey_event = {
+            "cluster": "mainnet-beta", "signed_hash": signed_hash,
+            "unsigned_transaction_sha256": unsigned_hash,
+            "recent_blockhash": unsigned_plan["recent_blockhash"],
+            "broadcasted": False,
+            "last_valid_block_height": unsigned_plan["last_valid_block_height"],
+        }
         if phase == "planned":
-            await transition_execution(conn, eid, "planned", "signed", signature=signature,
-                                       unsigned_hash=unsigned_hash, signed_hash=signed_hash)
+            # Status and its evidencing event commit together.
+            await transition_execution_with_event(
+                conn, eid, "planned", "signed", signature=signature,
+                unsigned_hash=unsigned_hash, signed_hash=signed_hash,
+                event_type="turnkey_signed", provider="turnkey",
+                payload=turnkey_event, event_signature=signature)
             phase = "signed"
         elif stored.get("signature") != signature or stored.get("unsigned_transaction_sha256") != unsigned_hash or stored.get("signed_transaction_sha256") != signed_hash:
             raise RuntimeError("live_resumed_signature_conflict")
-        await append_execution_event(
-            conn, eid, "turnkey_signed", "turnkey",
-            {"cluster": "mainnet-beta", "signed_hash": signed_hash,
-             "unsigned_transaction_sha256": unsigned_hash,
-             "recent_blockhash": unsigned_plan["recent_blockhash"],
-             "broadcasted": False,
-             "last_valid_block_height": unsigned_plan["last_valid_block_height"]},
-            signature=signature,
-        )
+        else:
+            await append_execution_event(
+                conn, eid, "turnkey_signed", "turnkey", turnkey_event,
+                signature=signature,
+            )
         simulation = await simulate_signed_on_two_rpcs(session, rpc_a, rpc_b, signed_b64)
+        simulation_event = {
+            "rpc_a": simulation["rpc_a"], "rpc_b": simulation["rpc_b"],
+            "signature_verified": True, "account_quorum": account_quorum,
+        }
         if phase == "signed":
-            await transition_execution(conn, eid, "signed", "simulated")
+            await transition_execution_with_event(
+                conn, eid, "signed", "simulated",
+                event_type="dual_simulation_passed", provider="dual_rpc",
+                payload=simulation_event, event_signature=signature)
             phase = "simulated"
-        await append_execution_event(
-            conn, eid, "dual_simulation_passed", "dual_rpc",
-            {"rpc_a": simulation["rpc_a"], "rpc_b": simulation["rpc_b"],
-             "signature_verified": True, "account_quorum": account_quorum},
-            signature=signature,
-        )
+        else:
+            await append_execution_event(
+                conn, eid, "dual_simulation_passed", "dual_rpc",
+                simulation_event, signature=signature,
+            )
         # Gate 2 (broadcast), re-read immediately before broadcast.
         await _gate_or_deny(
             conn, eid, str(request["account_id"]), phase=phase,
@@ -1391,21 +1405,22 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 return {"status": "awaiting_manual_live_approval", "execution_id": str(eid),
                         "signature": signature, "broadcasted": False, "required_gate": code}
             if code == "live_broadcast_unknown_do_not_retry":
-                await transition_execution(conn, eid, "simulated", "unknown", failure_code=code)
-                await append_execution_event(
-                    conn, eid, "recovery_observed", "dual_rpc",
-                    {"status": "submission_unknown", "retry_forbidden": True}, signature=signature,
-                )
+                await transition_execution_with_event(
+                    conn, eid, "simulated", "unknown", failure_code=code,
+                    event_type="recovery_observed", provider="dual_rpc",
+                    payload={"status": "submission_unknown",
+                             "retry_forbidden": True},
+                    event_signature=signature)
                 return {"status": "unknown", "execution_id": str(eid), "signature": signature,
                         "broadcasted": "unknown"}
             raise
         phase = "broadcast"
-        await append_execution_event(
-            conn, eid, "broadcast_accepted", "rpc_a",
-            {"status": result["status"], "broadcasted_now": result["broadcasted_now"]},
-            signature=signature,
-        )
-        await transition_execution(conn, eid, "simulated", "broadcast")
+        await transition_execution_with_event(
+            conn, eid, "simulated", "broadcast",
+            event_type="broadcast_accepted", provider="rpc_a",
+            payload={"status": result["status"],
+                     "broadcasted_now": result["broadcasted_now"]},
+            event_signature=signature)
         await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature)
         tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
         attempt = reconcile_dual_finalized_attempts(
@@ -1422,25 +1437,26 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                 **attempt, "venue": unsigned_plan["venue"], "leg": unsigned_plan["leg"],
                 "all_in_cost_complete": cost_complete,
             }
-            await append_execution_event(
-                conn, eid, "provider_finalized", "rpc_a",
-                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
-                 "network_fee_lamports": attempt["network_fee_lamports"]},
-                signature=signature, slot=attempt["finalized_slot"],
-            )
-            await append_execution_event(
-                conn, eid, "provider_finalized", "rpc_b",
-                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
-                 "network_fee_lamports": attempt["network_fee_lamports"]},
-                signature=signature, slot=attempt["finalized_slot"],
-            )
-            await transition_execution(
-                conn, eid, "broadcast", "failed", final_evidence=failure_evidence,
+            finalized_event = {
+                "slot": attempt["finalized_slot"],
+                "attempt_status": attempt["attempt_status"],
+                "network_fee_lamports": attempt["network_fee_lamports"],
+            }
+            await transition_execution_with_events(
+                conn, eid, "broadcast", "failed",
+                [
+                    {"event_type": "provider_finalized", "provider": "rpc_a",
+                     "payload": finalized_event, "signature": signature,
+                     "slot": attempt["finalized_slot"]},
+                    {"event_type": "provider_finalized", "provider": "rpc_b",
+                     "payload": finalized_event, "signature": signature,
+                     "slot": attempt["finalized_slot"]},
+                    {"event_type": "execution_failed", "provider": "dual_rpc",
+                     "payload": failure_evidence, "signature": signature,
+                     "slot": attempt["finalized_slot"]},
+                ],
+                final_evidence=failure_evidence,
                 failure_code="live_onchain_transaction_failed",
-            )
-            await append_execution_event(
-                conn, eid, "execution_failed", "dual_rpc", failure_evidence,
-                signature=signature, slot=attempt["finalized_slot"],
             )
             if request["leg"] == "buy":
                 cash_costs = _attempt_cash_cost_lamports(attempt)
@@ -1491,22 +1507,22 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             "dual_rpc_reconciled": True, "venue": unsigned_plan["venue"],
             "leg": unsigned_plan["leg"], "all_in_cost_complete": cost_complete,
         }
-        await append_execution_event(
-            conn, eid, "provider_finalized", "rpc_a",
-            {"slot": reconciled["finalized_slot"]}, signature=signature,
-            slot=reconciled["finalized_slot"],
-        )
-        await append_execution_event(
-            conn, eid, "provider_finalized", "rpc_b",
-            {"slot": reconciled["finalized_slot"]}, signature=signature,
-            slot=reconciled["finalized_slot"],
-        )
-        await transition_execution(conn, eid, "broadcast", "finalized", final_evidence=evidence)
-        await append_execution_event(
-            conn, eid, "balances_reconciled", "dual_rpc", evidence,
-            signature=signature, slot=reconciled["finalized_slot"],
-        )
-        await transition_execution(conn, eid, "finalized", "reconciled", final_evidence=evidence)
+        await transition_execution_with_events(
+            conn, eid, "broadcast", "finalized",
+            [
+                {"event_type": "provider_finalized", "provider": "rpc_a",
+                 "payload": {"slot": reconciled["finalized_slot"]},
+                 "signature": signature, "slot": reconciled["finalized_slot"]},
+                {"event_type": "provider_finalized", "provider": "rpc_b",
+                 "payload": {"slot": reconciled["finalized_slot"]},
+                 "signature": signature, "slot": reconciled["finalized_slot"]},
+            ],
+            final_evidence=evidence)
+        await transition_execution_with_event(
+            conn, eid, "finalized", "reconciled", final_evidence=evidence,
+            event_type="balances_reconciled", provider="dual_rpc",
+            payload=evidence, event_signature=signature,
+            event_slot=reconciled["finalized_slot"])
         closeout = (
             await _try_seal_live_trade(
                 conn, buy_execution_id=str(request["closes_execution_id"]),
@@ -1544,8 +1560,13 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             # submitted (for example, a process may have crashed at a boundary).
             next_status = "unknown" if signature is not None else "failed"
             try:
-                await transition_execution(
+                await transition_execution_with_event(
                     conn, eid, phase, next_status,
+                    event_type="execution_failed", provider="runner",
+                    payload={"failure_code": code, "broadcasted": False,
+                             "signature_persisted": signature is not None,
+                             "recovery_required": signature is not None},
+                    event_signature=signature,
                     signature=signature,
                     unsigned_hash=(
                         _sha(unsigned_plan["unsigned_transaction_base64"])
@@ -1574,13 +1595,6 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                         "broadcast_receipt_observed": False,
                     } if signature is not None else None),
                 )
-                await append_execution_event(
-                    conn, eid, "execution_failed", "runner",
-                    {"failure_code": code, "broadcasted": False,
-                     "signature_persisted": signature is not None,
-                     "recovery_required": signature is not None},
-                    signature=signature,
-                )
             except Exception:
                 pass
             risk_release = {}
@@ -1605,10 +1619,8 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
             try:
                 stored = await load_execution(conn, eid)
                 current = stored["status"] if stored else phase
-                await append_execution_event(
-                    conn, eid, "recovery_observed", "runner",
-                    {"failure_code": code, "manual_recovery_required": True}, signature=signature,
-                )
+                recovery_event = {"failure_code": code,
+                                  "manual_recovery_required": True}
                 if current in {"simulated", "broadcast", "finalized"}:
                     attempt_evidence = (
                         {**attempt, "venue": unsigned_plan["venue"],
@@ -1616,9 +1628,15 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
                         if isinstance(attempt, dict) and attempt.get("dual_rpc_reconciled") is True
                         else {}
                     )
-                    await transition_execution(
-                        conn, eid, current, "unknown", final_evidence=attempt_evidence,
-                        failure_code=code,
+                    await transition_execution_with_event(
+                        conn, eid, current, "unknown",
+                        final_evidence=attempt_evidence, failure_code=code,
+                        event_type="recovery_observed", provider="runner",
+                        payload=recovery_event, event_signature=signature)
+                else:
+                    await append_execution_event(
+                        conn, eid, "recovery_observed", "runner",
+                        recovery_event, signature=signature,
                     )
             except Exception:
                 pass
@@ -1663,7 +1681,7 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
         # A planned row without a persisted signature cannot have been
         # broadcast by this runner. Retire it so it cannot reserve the
         # one-active-SELL slot forever after a process crash.
-        await transition_execution(
+        await transition_execution_with_event(
             conn, execution_id, "planned", "failed",
             failure_code="live_attempt_abandoned_before_signing",
             final_evidence={
@@ -1671,12 +1689,9 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                 "broadcast_receipt_observed": False,
                 "network_submission_possible": False,
             },
-        )
-        await append_execution_event(
-            conn, execution_id, "execution_failed", "recovery",
-            {"failure_code": "live_attempt_abandoned_before_signing",
-             "broadcasted": False, "signature_persisted": False},
-        )
+            event_type="execution_failed", provider="recovery",
+            payload={"failure_code": "live_attempt_abandoned_before_signing",
+                     "broadcasted": False, "signature_persisted": False})
         risk_release = {}
         if execution.get("leg") == "buy":
             risk_release = await _release_live_risk_reservation(
@@ -1731,15 +1746,13 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                     "rent_refund_lamports": 0, "all_in_cost_complete": True,
                     "rebroadcasted": False,
                 }
-                await append_execution_event(
-                    conn, execution_id, "recovery_observed", "dual_rpc",
-                    {"status": "confirmed_not_landed", **evidence},
-                    signature=signature, slot=manifest["slot"],
-                )
-                await transition_execution(
-                    conn, execution_id, status, "failed", final_evidence=evidence,
+                await transition_execution_with_event(
+                    conn, execution_id, status, "failed",
+                    final_evidence=evidence,
                     failure_code="live_confirmed_not_landed",
-                )
+                    event_type="recovery_observed", provider="dual_rpc",
+                    payload={"status": "confirmed_not_landed", **evidence},
+                    event_signature=signature, event_slot=manifest["slot"])
                 risk_release = {}
                 if execution.get("leg") == "buy":
                     risk_release = await _release_live_risk_reservation(
@@ -1766,10 +1779,12 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                         if expiry is not None else "expiry_evidence_missing"
                     )}
         if status in {"signed", "simulated"}:
-            await transition_execution(
+            await transition_execution_with_event(
                 conn, execution_id, status, "unknown",
                 failure_code="live_recovery_observed_without_broadcast_receipt",
-            )
+                event_type="recovery_observed", provider="dual_rpc",
+                payload={"status": "observed_without_broadcast_receipt"},
+                event_signature=signature)
             status = "unknown"
         await wait_finalized_on_two_rpcs(session, rpc_a, rpc_b, signature, timeout_seconds=timeout_seconds)
         tx_a, tx_b = await fetch_finalized_transaction_pair(session, rpc_a, rpc_b, signature)
@@ -1785,29 +1800,32 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
                 recent_blockhash=execution.get("recent_blockhash"))
             failure_evidence = {**attempt, "recovered_after_restart": True,
                                 "all_in_cost_complete": cost_complete}
-            await append_execution_event(
-                conn, execution_id, "provider_finalized", "rpc_a",
-                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
-                 "network_fee_lamports": attempt["network_fee_lamports"]},
-                signature=signature, slot=attempt["finalized_slot"],
-            )
-            await append_execution_event(
-                conn, execution_id, "provider_finalized", "rpc_b",
-                {"slot": attempt["finalized_slot"], "attempt_status": attempt["attempt_status"],
-                 "network_fee_lamports": attempt["network_fee_lamports"]},
-                signature=signature, slot=attempt["finalized_slot"],
-            )
+            finalized_event = {
+                "slot": attempt["finalized_slot"],
+                "attempt_status": attempt["attempt_status"],
+                "network_fee_lamports": attempt["network_fee_lamports"],
+            }
+            provider_events = [
+                {"event_type": "provider_finalized", "provider": provider,
+                 "payload": finalized_event, "signature": signature,
+                 "slot": attempt["finalized_slot"]}
+                for provider in ("rpc_a", "rpc_b")
+            ]
             if status == "finalized":
-                await transition_execution(conn, execution_id, "finalized", "unknown",
-                                            failure_code="live_onchain_transaction_failed")
+                await transition_execution_with_events(
+                    conn, execution_id, "finalized", "unknown", provider_events,
+                    failure_code="live_onchain_transaction_failed")
                 status = "unknown"
-            await transition_execution(
-                conn, execution_id, status, "failed", final_evidence=failure_evidence,
+                provider_events = []
+            await transition_execution_with_events(
+                conn, execution_id, status, "failed",
+                provider_events + [
+                    {"event_type": "execution_failed", "provider": "dual_rpc",
+                     "payload": failure_evidence, "signature": signature,
+                     "slot": attempt["finalized_slot"]},
+                ],
+                final_evidence=failure_evidence,
                 failure_code="live_onchain_transaction_failed",
-            )
-            await append_execution_event(
-                conn, execution_id, "execution_failed", "dual_rpc", failure_evidence,
-                signature=signature, slot=attempt["finalized_slot"],
             )
             if execution.get("leg") == "buy":
                 # The BUY price in stored evidence was freshness-checked
@@ -1866,28 +1884,34 @@ async def recover_live_execution(conn, execution_id: UUID, *, rpc_a: RpcEndpoint
     if status not in {"broadcast", "unknown", "finalized"}:
         return {"status": "recovery_state_not_supported", "stored_status": status,
                 "rebroadcasted": False}
-    await append_execution_event(
-        conn, execution_id, "recovery_observed", "dual_rpc",
-        {"status": "finalized_and_reconciled", "slot": reconciled["finalized_slot"]},
-        signature=signature, slot=reconciled["finalized_slot"],
-    )
-    await append_execution_event(
-        conn, execution_id, "provider_finalized", "rpc_a",
-        {"slot": reconciled["finalized_slot"]}, signature=signature,
-        slot=reconciled["finalized_slot"],
-    )
-    await append_execution_event(
-        conn, execution_id, "provider_finalized", "rpc_b",
-        {"slot": reconciled["finalized_slot"]}, signature=signature,
-        slot=reconciled["finalized_slot"],
-    )
+    recovery_events = [
+        {"event_type": "recovery_observed", "provider": "dual_rpc",
+         "payload": {"status": "finalized_and_reconciled",
+                     "slot": reconciled["finalized_slot"]},
+         "signature": signature, "slot": reconciled["finalized_slot"]},
+        {"event_type": "provider_finalized", "provider": "rpc_a",
+         "payload": {"slot": reconciled["finalized_slot"]},
+         "signature": signature, "slot": reconciled["finalized_slot"]},
+        {"event_type": "provider_finalized", "provider": "rpc_b",
+         "payload": {"slot": reconciled["finalized_slot"]},
+         "signature": signature, "slot": reconciled["finalized_slot"]},
+    ]
     if status in {"broadcast", "unknown"}:
-        await transition_execution(conn, execution_id, status, "finalized", final_evidence=evidence)
-    await append_execution_event(
-        conn, execution_id, "balances_reconciled", "dual_rpc", evidence,
-        signature=signature, slot=reconciled["finalized_slot"],
-    )
-    await transition_execution(conn, execution_id, "finalized", "reconciled", final_evidence=evidence)
+        await transition_execution_with_events(
+            conn, execution_id, status, "finalized", recovery_events,
+            final_evidence=evidence)
+    else:
+        for event in recovery_events:
+            await append_execution_event(
+                conn, execution_id, event["event_type"], event["provider"],
+                event["payload"], signature=event["signature"],
+                slot=event["slot"])
+    await transition_execution_with_event(
+        conn, execution_id, "finalized", "reconciled",
+        final_evidence=evidence,
+        event_type="balances_reconciled", provider="dual_rpc",
+        payload=evidence, event_signature=signature,
+        event_slot=reconciled["finalized_slot"])
     closeout = (
         await _try_seal_live_trade(
             conn, buy_execution_id=execution["closes_execution_id"],

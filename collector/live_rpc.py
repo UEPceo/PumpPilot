@@ -11,6 +11,20 @@ Broadcasting requires both an explicit caller confirmation and the
 deploy-time ``PUMPPILOT_LIVE_BROADCAST_APPROVED=true`` flag, on top of the
 gate checks in ``live_gates``. Ambiguous transport results become
 ``unknown`` and are never retried.
+
+Pacing (2026-12-23, batch 4): every call through ``_rpc`` claims a
+slot from the shared per-provider limiter (``collector/rpc_rate_limit``,
+including the cross-process PostgreSQL claim of migration 144) BEFORE
+anything is sent, so LIVE traffic can no longer multiply the
+free-tier ceiling that decode/evidence/background already share.
+Priority only orders access inside that unchanged ceiling:
+blockhash-window-critical methods (send/simulate/isBlockhashValid)
+are born aged in the evidence class and jump the queue, execution
+reads are share-bounded evidence, and finalized-transaction fetches
+are background. A pacing failure fails closed with
+``LiveRpcPacingUnavailable`` and the request is provably never sent,
+which broadcast treats distinctly from an ambiguous transport error.
+HTTP 429 records the shared cooldown like every other caller.
 """
 from __future__ import annotations
 
@@ -26,6 +40,13 @@ from urllib.parse import urlparse
 
 import aiohttp
 
+from .rpc_rate_limit import (
+    BACKGROUND_PRIORITY,
+    EVIDENCE_PRIORITY,
+    record_rpc_rate_limit,
+    wait_for_rpc_url,
+)
+
 MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 MAX_TRANSACTION_BYTES = 1232
@@ -33,6 +54,39 @@ MAX_TRANSACTION_BYTES = 1232
 
 class LiveExecutionError(RuntimeError):
     pass
+
+
+class LiveRpcPacingUnavailable(LiveExecutionError):
+    """Pacing slot could not be claimed; the RPC was never sent."""
+
+
+# Blockhash-window-critical: a queued slot wait can expire the exact
+# transaction being simulated/broadcast, so these are born aged in
+# the evidence class (jump the queue, same per-provider ceiling).
+_LIVE_CRITICAL_METHODS = frozenset({
+    "sendTransaction", "simulateTransaction", "isBlockhashValid",
+})
+# Execution-path reads: dual pairs must sample together, share-bounded
+# evidence ordering inside the same ceiling.
+_LIVE_EVIDENCE_METHODS = frozenset({
+    "getGenesisHash", "getMultipleAccounts", "getSignatureStatuses",
+    "getBlockHeight", "getSlot",
+})
+
+
+def live_rpc_pacing(method: str) -> tuple[str, str, bool]:
+    """(priority, caller, aged) for one LIVE RPC method.
+
+    Everything else (finalized getTransaction reconciliation and any
+    future read) is background: it takes its fair share and can never
+    starve decode/evidence, while the aged-evidence bound still
+    guarantees critical LIVE calls the next slot under contention.
+    """
+    if method in _LIVE_CRITICAL_METHODS:
+        return EVIDENCE_PRIORITY, "live_critical", True
+    if method in _LIVE_EVIDENCE_METHODS:
+        return EVIDENCE_PRIORITY, "live_evidence", False
+    return BACKGROUND_PRIORITY, "live_background", False
 
 
 @dataclass(frozen=True)
@@ -103,12 +157,29 @@ async def _rpc(
     headers: dict[str, str] = {}
     if endpoint.bearer:
         headers["Authorization"] = f"Bearer {endpoint.bearer}"
+    priority, caller, aged = live_rpc_pacing(method)
+    try:
+        await wait_for_rpc_url(
+            endpoint.url, priority=priority, caller=caller,
+            method=method, aged=aged)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        # Fail closed: no slot, no send. Distinct type so broadcast
+        # never misclassifies a provably-unsent transaction as
+        # unknown/do-not-retry.
+        raise LiveRpcPacingUnavailable("live_rpc_pacing_unavailable") from None
     try:
         async with session.post(
             endpoint.url,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
             headers=headers,
         ) as response:
+            if response.status == 429:
+                record_rpc_rate_limit(
+                    endpoint.url,
+                    (getattr(response, "headers", None) or {}).get("Retry-After"),
+                    method=method)
             if response.status != 200:
                 raise LiveExecutionError(f"live_rpc_http_{response.status}")
             payload = await response.json(content_type=None)
@@ -672,6 +743,11 @@ async def broadcast_idempotently(
                 "preflightCommitment": "confirmed", "maxRetries": 0,
             }],
         )
+    except LiveRpcPacingUnavailable:
+        # No pacing slot was claimed, so sendTransaction provably
+        # never left this process: stay in simulated state and let
+        # the caller retry later instead of marking unknown.
+        raise
     except LiveExecutionError:
         # The request may have reached the cluster despite a transport failure.
         observed = await asyncio.gather(

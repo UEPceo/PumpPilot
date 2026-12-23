@@ -267,3 +267,92 @@ def aggregate_latency_traces(
         "clock_policy": "cross_process_monotonic_only_same_boot_and_time_namespace",
         "percentile_method": "nearest_rank_no_interpolation",
     }
+
+
+# Decision->intent latency (2026-12-23, batch 4): persisted at intent
+# creation (migration 146) for entry intents (strategy observation ->
+# localnet candidate intent) and exit intents (caller decision ->
+# exit intent). Stratified by intent kind and by the dimension that
+# explains the wait: route venue / strategy action for entries,
+# exit reason for exits. Legacy rows without a persisted value are
+# counted as missing, never as zero.
+DECISION_TO_INTENT_MAX_MS = 7 * 24 * 60 * 60 * 1000
+_STRATUM_VALUE_MAX_LEN = 64
+
+
+def _stratum_value(value: Any) -> str | None:
+    if not isinstance(value, str) or not value or len(value) > _STRATUM_VALUE_MAX_LEN:
+        return None
+    return value
+
+
+def aggregate_decision_to_intent(
+    rows: Iterable[dict[str, Any]],
+    *,
+    max_rows: int = MAX_TRACE_ROWS,
+) -> dict[str, Any]:
+    """Aggregate persisted decision->intent rows, overall and stratified.
+
+    Each row: ``decision_to_intent_ms`` plus optional ``intent_kind``
+    (``entry``/``exit``), ``route_venue``, ``strategy_action`` and
+    ``reason``. Bounded and deterministic like the trace aggregation.
+    """
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) \
+            or not 1 <= max_rows <= MAX_TRACE_ROWS:
+        raise ValueError("max_rows_out_of_range")
+    overall: list[float] = []
+    strata: dict[str, dict[str, list[float]]] = {
+        "intent_kind": {}, "route_venue": {},
+        "strategy_action": {}, "reason": {},
+    }
+    exclusions: Counter = Counter()
+    row_count = 0
+    truncated = False
+    for row in rows:
+        if row_count >= max_rows:
+            truncated = True
+            break
+        row_count += 1
+        if not isinstance(row, dict):
+            exclusions["row_malformed"] += 1
+            continue
+        raw = row.get("decision_to_intent_ms")
+        if raw is None:
+            exclusions["decision_to_intent_missing"] += 1
+            continue
+        value = _number(raw)
+        if value is None or value > DECISION_TO_INTENT_MAX_MS:
+            exclusions["decision_to_intent_invalid"] += 1
+            continue
+        overall.append(value)
+        for dimension in strata:
+            key = _stratum_value(row.get(dimension))
+            if key is None:
+                continue
+            bucket = strata[dimension].setdefault(key, [])
+            if len(bucket) < MAX_SAMPLES_PER_STAGE:
+                bucket.append(value)
+            else:
+                exclusions[f"{dimension}_sample_cap_reached"] += 1
+
+    def report(samples: list[float]) -> dict[str, Any]:
+        result = nearest_rank(samples)
+        result["unit"] = "ms"
+        return result
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "row_count": row_count,
+        "sample_count": len(overall),
+        "truncated": truncated,
+        "overall": report(overall),
+        "strata": {
+            dimension: {
+                key: report(samples)
+                for key, samples in sorted(buckets.items())
+            }
+            for dimension, buckets in strata.items()
+        },
+        "exclusions": dict(sorted(exclusions.items())),
+        "percentile_method": "nearest_rank_no_interpolation",
+    }

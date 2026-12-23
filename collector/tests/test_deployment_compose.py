@@ -414,3 +414,87 @@ class Batch3GeckoAndDeployTests(unittest.TestCase):
         self.assertIn("VPS_RESEARCH_SPENDER_NOT_TRUE", script)
         self.assertNotIn("PAPER_RUNTIME_WAKEUP_ENABLED=true", script)
         self.assertNotIn("docker volume prune", script)
+
+
+class Batch4BuildOnceAndHealthcheckTests(unittest.TestCase):
+    """Batch 4 (2026-12-23): deploy #706 image mismatch + heartbeats."""
+
+    def _script(self):
+        root = Path(__file__).resolve().parents[2]
+        return (root / "deployment" / "apply_vps_update.sh").read_text(
+            encoding="utf-8")
+
+    def test_deploy_builds_once_and_recreates_no_build(self):
+        script = self._script()
+        # One build invocation, one representative per shared tag,
+        # before any recreate; every later step is --no-build so no
+        # tag can move under a running container (#706).
+        self.assertEqual(script.count('build --no-deps "${BUILD_SERVICES[@]}"'), 1)
+        self.assertIn("BUILD_SERVICES=(collector paper-runtime)", script)
+        self.assertIn('run --no-build --rm migrate', script)
+        self.assertIn(
+            'up -d --no-build --force-recreate "${RECREATE_SERVICES[@]}"', script)
+        self.assertNotIn("up -d --build", script)
+        self.assertNotIn("run --build", script)
+        # Captured IDs are verified against running containers and
+        # the tags must not have moved during the deploy.
+        self.assertIn("collector_image_expected=", script)
+        self.assertIn("paper_image_expected=", script)
+        self.assertIn("shared image tag moved during deploy", script)
+        self.assertIn("running image differs from single-build ID", script)
+        # Collector is recreated through the research override so
+        # wakeup hosts reach the running container; wakeup itself
+        # is still never enabled by the deploy.
+        self.assertIn("docker-compose.research.yml", script)
+        self.assertNotIn("PAPER_RUNTIME_WAKEUP_ENABLED=true", script)
+
+    def test_migrate_has_no_pull_policy_build(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        start = compose.index("  migrate:\n")
+        block = compose[start:compose.index("\n  api:\n", start)]
+        self.assertNotIn("pull_policy: build", block)
+        self.assertIn("image: pumppilot-collector:latest", block)
+
+    def test_collector_and_runtime_heartbeat_healthchecks(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        collector_start = compose.index("\n  collector:\n")
+        collector = compose[
+            collector_start:compose.index("\n  paper-runtime:\n", collector_start)]
+        # Collector: both quorum providers connected, heartbeat fresh.
+        self.assertIn("healthcheck:", collector)
+        self.assertIn("collector_feeds", collector)
+        self.assertIn("last_heartbeat_at >= now() - interval '90 seconds'",
+                      collector)
+        self.assertIn("SOLANA_PROVIDER_A_ID", collector)
+        self.assertIn("SOLANA_PROVIDER_B_ID", collector)
+        runtime_start = compose.index("\n  paper-runtime:\n")
+        runtime = compose[
+            runtime_start:compose.index("\n  localnet-paper-worker:", runtime_start)]
+        self.assertIn("healthcheck:", runtime)
+        self.assertIn(
+            "PAPER_RUNTIME_HEARTBEAT_FILE: /tmp/paper-runtime-heartbeat", runtime)
+        self.assertIn("stat -c %Y /tmp/paper-runtime-heartbeat", runtime)
+        root = Path(__file__).resolve().parents[2]
+        research = (root / "deployment" / "docker-compose.research.yml").read_text(
+            encoding="utf-8")
+        self.assertIn("healthcheck:", research)
+        self.assertIn(
+            "PAPER_RUNTIME_HEARTBEAT_FILE: /tmp/paper-runtime-heartbeat", research)
+        self.assertIn("stat -c %Y /tmp/paper-runtime-heartbeat", research)
+        # Deploy waits for healthy, not merely running.
+        script = self._script()
+        self.assertIn("Heartbeat healthchecks verified healthy", script)
+        self.assertIn("service healthcheck unhealthy", script)
+
+    def test_research_start_script_builds_once_no_deps(self):
+        root = Path(__file__).resolve().parents[2]
+        script = (root / "deployment" / "start_paper_research.sh").read_text(
+            encoding="utf-8")
+        self.assertIn(
+            "build --no-deps paper-runtime-research localnet-paper-worker-research",
+            script)
+        self.assertIn(
+            "up -d --no-build --no-deps paper-runtime-research "
+            "localnet-paper-worker-research",
+            script)
+        self.assertNotIn("up -d --build", script)

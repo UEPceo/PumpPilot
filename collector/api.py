@@ -50,7 +50,7 @@ from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
 from .gecko_ohlcv import sticky_best_pair_sql
-from .latency_aggregation import aggregate_latency_traces
+from .latency_aggregation import aggregate_decision_to_intent, aggregate_latency_traces
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, build_launch_slot_coverage,
     compute_strategy_evidence, execution_quorum_and_costs, fetch_strategy_evidence_rows,
@@ -2667,7 +2667,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                           route_venue,pool_address,bonding_curve_address,route_slot,
                           route_observed_at_ms,quote_input_raw,buy_token_amount_raw,
                           minimum_buy_token_raw,minimum_sell_quote_raw,
-                          route_fingerprint_sha256,status
+                          route_fingerprint_sha256,status,decision_to_intent_ms
                    FROM paper_localnet_candidate_intents
                    WHERE account_id=$1 AND observation_id=$2""",
                 account_id, observation_id,
@@ -2693,6 +2693,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 return web.json_response({
                     "persisted": True, "idempotent_replay": True,
                     "intent_id": str(existing["intent_id"]), "status": existing["status"],
+                    "decision_to_intent_ms": existing["decision_to_intent_ms"],
                 })
             active = await conn.fetchrow(
                 """SELECT intent_id FROM paper_localnet_candidate_intents
@@ -2701,25 +2702,32 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
             )
             if active is not None:
                 raise web.HTTPConflict(text="localnet_candidate_intent_already_active")
+            # Decision->intent latency (batch 4): observation_age_ms
+            # was already computed for the staleness gate above and
+            # discarded; persist it with the intent so the wait is
+            # measurable stratified by venue/action instead of lost.
             intent = await conn.fetchrow(
                 """INSERT INTO paper_localnet_candidate_intents
                    (account_id,observation_id,mint,idempotency_key,strategy_action,
                     strategy_input_digest,strategy_input_envelope,route_venue,pool_address,
                     bonding_curve_address,route_slot,route_observed_at_ms,quote_input_raw,
                     buy_token_amount_raw,minimum_buy_token_raw,minimum_sell_quote_raw,
-                    quote_age_ms,route_fingerprint_sha256)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
-                   RETURNING intent_id,status""",
+                    quote_age_ms,route_fingerprint_sha256,
+                    decision_observed_at_ms,decision_to_intent_ms)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+                   RETURNING intent_id,status,decision_to_intent_ms""",
                 account_id, observation_id, mint, idempotency_key, observation["action"],
                 digest, envelope_text, venue, pool_address if venue == "pumpswap" else None,
                 curve_address if venue == "pump" else None, route_slot, route_observed_at_ms,
                 quote_input_raw, buy_amount, minimum_buy, minimum_sell, quote_age_ms,
                 route_fingerprint,
+                int(observation["observed_at_ms"]), observation_age_ms,
             )
     return web.json_response({
         "persisted": True, "idempotent_replay": False,
         "intent_id": str(intent["intent_id"]), "status": intent["status"],
         "route_fingerprint_sha256": route_fingerprint,
+        "decision_to_intent_ms": intent["decision_to_intent_ms"],
     }, status=201)
 
 MAX_LATENCY_DIAGNOSTIC_ROWS = 1000
@@ -2752,6 +2760,26 @@ async def internal_paper_latency_diagnostics(request: web.Request) -> web.Respon
                LIMIT $4""",
             account_id, start_ms, end_ms, limit + 1,
         )
+        # Persisted decision->intent latency (migration 146), same
+        # bounded account/window, stratified in the aggregation.
+        entry_intent_rows = await conn.fetch(
+            """SELECT decision_to_intent_ms,route_venue,strategy_action
+               FROM paper_localnet_candidate_intents
+               WHERE account_id=$1 AND decision_observed_at_ms >= $2
+                 AND decision_observed_at_ms <= $3
+               ORDER BY decision_observed_at_ms DESC
+               LIMIT $4""",
+            account_id, start_ms, end_ms, limit + 1,
+        )
+        exit_intent_rows = await conn.fetch(
+            """SELECT decision_to_intent_ms,reason
+               FROM paper_exit_intents
+               WHERE account_id=$1 AND decision_observed_at_ms >= $2
+                 AND decision_observed_at_ms <= $3
+               ORDER BY decision_observed_at_ms DESC
+               LIMIT $4""",
+            account_id, start_ms, end_ms, limit + 1,
+        )
     traces = []
     for row in rows[:limit + 1]:
         trace = row["latency_trace"]
@@ -2765,6 +2793,18 @@ async def internal_paper_latency_diagnostics(request: web.Request) -> web.Respon
         traces, generated_at_ms=int(datetime.now(timezone.utc).timestamp() * 1000),
         window_start_ms=start_ms, window_end_ms=end_ms, max_rows=limit,
     )
+    result["decision_to_intent"] = aggregate_decision_to_intent(
+        [
+            {**dict(row), "intent_kind": "entry"}
+            for row in entry_intent_rows[:limit]
+        ] + [
+            {**dict(row), "intent_kind": "exit"}
+            for row in exit_intent_rows[:limit]
+        ],
+        max_rows=limit,
+    )
+    result["decision_to_intent"]["has_more"] = bool(
+        len(entry_intent_rows) > limit or len(exit_intent_rows) > limit)
     result["account_id"] = str(account_id)
     result["rows_scanned"] = min(len(rows), limit + 1)
     result["partial"] = bool(result["truncated"])
@@ -4022,7 +4062,10 @@ async def internal_paper_exit_intent_create(request: web.Request) -> web.Respons
     body = await _internal_json_body(request)
     required = {"exit_intent_id", "account_id", "position_id", "mint",
                 "reason", "requested_fraction", "idempotency_key"}
-    if set(body) != required:
+    # decision_observed_at_ms is optional (batch 4): when supplied,
+    # decision->intent latency is persisted with the intent. Older
+    # callers without it keep working and store NULL latency.
+    if not required <= set(body) <= required | {"decision_observed_at_ms"}:
         raise web.HTTPBadRequest(text="invalid_exit_intent_fields")
     from .exit_intents import create_exit_intent
     try:
@@ -4035,12 +4078,29 @@ async def internal_paper_exit_intent_create(request: web.Request) -> web.Respons
                 raise ValueError()
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_exit_intent_identity")
+    decision_observed_at_ms = body.get("decision_observed_at_ms")
+    decision_to_intent_ms = None
+    if (isinstance(decision_observed_at_ms, int)
+            and not isinstance(decision_observed_at_ms, bool)
+            and decision_observed_at_ms > 0):
+        elapsed = int(datetime.now(timezone.utc).timestamp() * 1000) \
+            - decision_observed_at_ms
+        # Telemetry never blocks an exit: a future/stale decision
+        # timestamp stores NULL latency instead of rejecting.
+        if 0 <= elapsed <= 7 * 24 * 60 * 60 * 1000:
+            decision_to_intent_ms = elapsed
+        else:
+            decision_observed_at_ms = None
+    else:
+        decision_observed_at_ms = None
     async with request.app[POOL_KEY].acquire() as conn:
         row = await create_exit_intent(
             conn, exit_intent_id=body["exit_intent_id"], account_id=account_id,
             position_id=body["position_id"], mint=body["mint"],
             reason=body["reason"], requested_fraction=fraction,
-            idempotency_key=body["idempotency_key"])
+            idempotency_key=body["idempotency_key"],
+            decision_observed_at_ms=decision_observed_at_ms,
+            decision_to_intent_ms=decision_to_intent_ms)
     return web.json_response(_json_safe(row))
 
 

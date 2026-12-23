@@ -5,6 +5,10 @@ import os
 import unittest
 from unittest.mock import AsyncMock, patch
 
+# LIVE RPC calls claim shared pacing slots (batch 4); floor interval
+# keeps the fake-RPC suite fast without changing the ceiling logic.
+os.environ.setdefault("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "0.05")
+
 from solders.hash import Hash
 from solders.instruction import AccountMeta, CompiledInstruction, Instruction
 from solders.message import MessageAddressTableLookup, MessageHeader, MessageV0

@@ -23,7 +23,13 @@ no baja umbrales y no autoriza fondos, firmas ni broadcast.
 ### Velocidad y competitividad
 - Latencia feed→decisión→intent medida por percentiles (p50/p95) en
   cada ciclo; wakeup llega al runtime que gasta decision-quote y
-  crea intents, no a otro.
+  crea intents, no a otro. El tramo decisión→intent se mide por
+  intent (`stage=decision_to_intent` en trace, conteo/máx en el log
+  de intake del ciclo), el snapshot de cuenta se lee como máximo
+  una vez por ciclo (perezoso, compartido, fallo cacheado
+  fail-closed) y el persist/intent de un hot no bloquea la
+  evaluación del siguiente hot: corre en hilo y se une al cierre
+  del ciclo con la misma contabilidad de funnel/errores.
 - Presupuesto RPC global ≤40 slots/min/proveedor sumando procesos;
   grants/min por proveedor y `deadline_expired` por caller visibles.
 - Quote de salida fresca (≤1,5 s rugpull / ≤3 s strategy) coincidiendo
@@ -64,6 +70,16 @@ no baja umbrales y no autoriza fondos, firmas ni broadcast.
   proveedores tras recrear; poda de caché de build automática tras
   verificación; migraciones con lock_timeout y reintento ante
   deadlock frente a escritores vivos.
+- Despliegue build-once: cada tag compartido se construye una sola
+  vez (un servicio representante) antes de recrear nada, los IDs
+  resultantes se capturan y toda recreación es `--no-build`; la
+  verificación exige contenedores = ID capturado y tags sin mover
+  (el rebuild de research tras recrear collector partió
+  api/collector en el despliegue #706). Sin `pull_policy=build` en
+  migrate. Healthchecks por heartbeat: collector por frescura de
+  heartbeat de ambos proveedores en `collector_feeds` (≤90 s) y
+  runtimes por mtime del fichero heartbeat que toca el daemon
+  (≤300 s); el despliegue no pasa sin healthy, no solo running.
 - Despliegue single-flight (`flock`, el segundo run falla rápido),
   contenedores Dead limpiados en toda salida —también en fallo, con
   el error reportado, nunca tragado— y verificación de pacing

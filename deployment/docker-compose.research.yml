@@ -40,9 +40,18 @@ services:
       PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY: ${PAPER_STRATEGY_INPUT_FETCH_CONCURRENCY:-4}
       # Sole decision-quote spender (calibration is research-only).
       PAPER_DECISION_QUOTE_SPENDER: "true"
+      # Same heartbeat-file healthcheck as paper-runtime (base
+      # compose); this service does not inherit it.
+      PAPER_RUNTIME_HEARTBEAT_FILE: /tmp/paper-runtime-heartbeat
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/paper-runtime-heartbeat && test $$(( $$(date +%s) - $$(stat -c %Y /tmp/paper-runtime-heartbeat) )) -lt 300"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
     security_opt:
       - no-new-privileges:true
   localnet-paper-worker-research:

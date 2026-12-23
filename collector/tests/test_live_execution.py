@@ -42,6 +42,10 @@ WALLET = str(WALLET_KEYPAIR.pubkey())
 ACCOUNT_ID = str(uuid4())
 RPC_A = RpcEndpoint(url="https://a.example", bearer="")
 RPC_B = RpcEndpoint(url="https://b.example", bearer="")
+# LIVE RPC calls now claim shared pacing slots (batch 4); keep the
+# test interval at the floor so the fake-RPC suite stays fast. The
+# ceiling itself is covered in test_excellence_batch4_2026_12_23.
+os.environ.setdefault("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "0.05")
 
 
 def _unsigned_memo_b64():
@@ -214,6 +218,36 @@ class _MemoryJournal:
         })
         return True
 
+    async def reserve_with_event(self, conn, request, **kwargs):
+        reservation = await self.reserve(conn, request)
+        await self.append_event(
+            conn, request["execution_id"], "plan_reserved", "live_runner",
+            {"cluster": "mainnet-beta", "leg": request["leg"],
+             "venue": request["venue"],
+             "closes_execution_id": request.get("closes_execution_id")})
+        return reservation
+
+    async def transition_with_events(self, conn, execution_id, expected, nxt,
+                                     events, **kwargs):
+        result = await self.transition(
+            conn, execution_id, expected, nxt, **kwargs)
+        for event in events:
+            await self.append_event(
+                conn, execution_id, event["event_type"], event["provider"],
+                event["payload"], signature=event.get("signature"),
+                slot=event.get("slot"))
+        return result
+
+    async def transition_with_event(self, conn, execution_id, expected, nxt,
+                                    *, event_type, provider, payload,
+                                    event_signature=None, event_slot=None,
+                                    **kwargs):
+        return await self.transition_with_events(
+            conn, execution_id, expected, nxt,
+            [{"event_type": event_type, "provider": provider,
+              "payload": payload, "signature": event_signature,
+              "slot": event_slot}], **kwargs)
+
 
 class _FakeRpcResponse:
     def __init__(self, payload, status=200):
@@ -344,13 +378,17 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
     @contextmanager
     def _patched(self, journal, *, gate_error=None, open_positions=0, pnl=0):
         patches = [
-            patch("collector.live_execution.reserve_execution", journal.reserve),
             patch("collector.live_execution.load_execution", journal.load),
             patch("collector.live_execution.bind_execution_expiry", journal.bind_expiry),
             patch("collector.live_execution.check_dual_rpc_blockhash_expiry",
                   new=AsyncMock(return_value={"checked": True, "remaining_blocks": 100})),
-            patch("collector.live_execution.transition_execution", journal.transition),
             patch("collector.live_execution.append_execution_event", journal.append_event),
+            patch("collector.live_execution.reserve_execution_with_event",
+                  journal.reserve_with_event),
+            patch("collector.live_execution.transition_execution_with_event",
+                  journal.transition_with_event),
+            patch("collector.live_execution.transition_execution_with_events",
+                  journal.transition_with_events),
             patch("collector.live_execution.count_live_open_positions",
                   new=AsyncMock(return_value=open_positions)),
             patch("collector.live_execution.live_daily_realized_pnl_lamports",
@@ -426,8 +464,15 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
         await journal.reserve(None, request)
         row = journal.rows[request["execution_id"]]
         with patch("collector.live_execution.load_execution", journal.load), \
-             patch("collector.live_execution.transition_execution", journal.transition), \
-             patch("collector.live_execution.append_execution_event", journal.append_event):
+             patch("collector.live_execution.append_execution_event", journal.append_event), \
+             patch("collector.live_execution.transition_execution_with_event",
+                   journal.transition_with_event), \
+             patch("collector.live_execution.transition_execution_with_events",
+                   journal.transition_with_events), \
+             patch("collector.live_execution.transition_execution_with_event",
+                   journal.transition_with_event), \
+             patch("collector.live_execution.transition_execution_with_events",
+                   journal.transition_with_events):
             result = await recover_live_execution(
                 None, UUID(request["execution_id"]),
                 rpc_a=RPC_A, rpc_b=RPC_B,
@@ -455,8 +500,11 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
             },
         }
         with patch("collector.live_execution.load_execution", journal.load), \
-             patch("collector.live_execution.transition_execution", journal.transition), \
              patch("collector.live_execution.append_execution_event", journal.append_event), \
+             patch("collector.live_execution.transition_execution_with_event",
+                   journal.transition_with_event), \
+             patch("collector.live_execution.transition_execution_with_events",
+                   journal.transition_with_events), \
              patch("collector.live_execution.observe_signature_on_two_rpcs",
                    new=AsyncMock(return_value={
                        "rpc_a_observed": False, "rpc_b_observed": False,
