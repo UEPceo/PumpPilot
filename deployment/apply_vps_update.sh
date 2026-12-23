@@ -320,10 +320,14 @@ fi
 # the ~58 GB database, are deleted by retention within days anyway, and
 # made the 2026-12-19 pre-deploy dump run 1 h 45 min, hold a snapshot
 # that blocked vacuum and index drops, and push the shared disk to 90%.
-# This backup exists to roll back migrations and the PAPER ledger
-# (accounts, positions, fills, decisions, controls, decoded evidence,
-# quotes, graph evidence), all of which stay in the dump. Restoring it
-# recreates the excluded tables empty; ingestion refills them.
+# Batch 5/6 retention tables (quotes, acceptance events, per-mint
+# evidence observations, capital-flow, checkpoints, slot coverage,
+# Pump trade events, Jito tip floor, pump.fun read telemetry) are
+# excluded the same way: restoring recreates them empty and producers
+# refill them fail-closed. This backup exists to roll back migrations
+# and the PAPER ledger (accounts, positions, fills, decisions,
+# controls, decoded evidence, graph evidence, candidate queue,
+# trade-event journal + cursors), all of which stay in the dump.
 BACKUP_FILE="$(mktemp "$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
 echo "Creating a PostgreSQL custom-format backup before migrations (5 GiB reserve held, retention-bound telemetry data excluded)."
 if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
@@ -334,6 +338,20 @@ if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
      --exclude-table-data=collector_ohlcv_candles \
      --exclude-table-data=paper_strategy_shadow_outcomes \
      --exclude-table-data=collector_transfer_observations \
+     --exclude-table-data=pumpfun_curve_quotes \
+     --exclude-table-data=collector_jupiter_route_quotes \
+     --exclude-table-data=pumpfun_pumpswap_quotes \
+     --exclude-table-data=collector_acceptance_events \
+     --exclude-table-data=collector_holder_sample_observations \
+     --exclude-table-data=collector_mint_authority_observations \
+     --exclude-table-data=collector_venue_vault_observations \
+     --exclude-table-data=pumpfun_read_observations \
+     --exclude-table-data=collector_jito_tip_floor_observations \
+     --exclude-table-data=collector_capital_flow_events \
+     --exclude-table-data=collector_capital_flow_windows \
+     --exclude-table-data=launch_checkpoints \
+     --exclude-table-data=collector_mint_slot_coverage \
+     --exclude-table-data=collector_pump_trade_events \
      -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
   rm -f "$BACKUP_FILE"
   echo "ERROR: PostgreSQL backup failed; migrations were not started." >&2

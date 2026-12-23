@@ -98,6 +98,26 @@ CONCURRENT_DROP_INDEX_MIGRATIONS = {
         "idx_collector_raw_retry_fair",
     ),
 }
+# Migrations building several indexes concurrently (batch 6,
+# migration 148): one CREATE INDEX CONCURRENTLY per statement, run
+# one by one like the concurrent drops, because a multi-statement
+# string wraps them in an implicit transaction where CONCURRENTLY
+# is illegal. The .sql file carries the same statements for
+# operators applying them by hand.
+CONCURRENT_MULTI_INDEX_MIGRATIONS = {
+    "148_retention_second_wave_age_indexes.sql": (
+        "idx_holder_sample_observed",
+        "idx_mint_authority_observed",
+        "idx_venue_vault_observed",
+        "idx_pumpfun_read_fetched",
+        "idx_capital_flow_events_received",
+        "idx_capital_flow_windows_end",
+        "idx_mint_slot_coverage_last_seen",
+        "idx_candidate_queue_expired_updated",
+        "idx_trade_event_journal_persisted",
+        "idx_pump_trade_events_received",
+    ),
+}
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),
     ("collector_jupiter_route_quotes", "sell_transaction_sha256"),
@@ -250,6 +270,27 @@ def concurrent_drop_index_names(migration_name: str) -> tuple[str, ...] | None:
     return CONCURRENT_DROP_INDEX_MIGRATIONS.get(migration_name)
 
 
+def concurrent_multi_index_names(migration_name: str) -> tuple[str, ...] | None:
+    return CONCURRENT_MULTI_INDEX_MIGRATIONS.get(migration_name)
+
+
+def split_concurrent_index_statements(sql: str) -> list[str]:
+    """CREATE INDEX CONCURRENTLY statements from a multi-index file.
+
+    Comment lines are dropped; every remaining statement must be a
+    concurrent index build, anything else fails closed instead of
+    running DDL the registry did not review.
+    """
+    body = "\n".join(
+        line for line in sql.splitlines()
+        if not line.strip().startswith("--"))
+    statements = [part.strip() for part in body.split(";") if part.strip()]
+    for statement in statements:
+        if not statement.upper().startswith("CREATE INDEX CONCURRENTLY"):
+            raise RuntimeError("concurrent_multi_index_statement_rejected")
+    return statements
+
+
 async def apply_concurrent_drop_indexes(
     conn: asyncpg.Connection, index_names: tuple[str, ...],
 ) -> None:
@@ -385,6 +426,24 @@ async def apply_concurrent_index(
         raise RuntimeError(f"{index_name} was not created as a valid index")
 
 
+async def apply_concurrent_multi_indexes(
+    conn: asyncpg.Connection, sql: str, index_names: tuple[str, ...],
+) -> None:
+    """Build several large indexes concurrently, one statement at a time.
+
+    Same invalid-index recovery and validity verification as
+    apply_concurrent_index, per index; statements and registry must
+    name exactly the same indexes or nothing runs.
+    """
+    statements = split_concurrent_index_statements(sql)
+    if len(statements) != len(index_names):
+        raise RuntimeError("concurrent_multi_index_count_mismatch")
+    for index_name, statement in zip(index_names, statements):
+        if not index_name.isidentifier() or index_name not in statement:
+            raise RuntimeError("concurrent_multi_index_name_rejected")
+        await apply_concurrent_index(conn, statement, index_name)
+
+
 async def assert_required_schema(conn: asyncpg.Connection) -> None:
     """Fail closed when code-required columns are absent after migrations."""
     missing = []
@@ -447,9 +506,16 @@ async def main() -> None:
 
                     sql = path.read_text(encoding="utf-8")
                     drop_index_names = concurrent_drop_index_names(path.name)
+                    multi_index_names = concurrent_multi_index_names(path.name)
                     index_name = concurrent_index_name(path.name)
                     if drop_index_names is not None:
                         await apply_concurrent_drop_indexes(conn, drop_index_names)
+                        await conn.execute(
+                            "INSERT INTO schema_migrations(version) VALUES($1)", path.name
+                        )
+                    elif multi_index_names is not None:
+                        await apply_concurrent_multi_indexes(
+                            conn, sql, multi_index_names)
                         await conn.execute(
                             "INSERT INTO schema_migrations(version) VALUES($1)", path.name
                         )
@@ -482,6 +548,36 @@ async def main() -> None:
                         continue
                     sql = (root / migration_name).read_text(encoding="utf-8")
                     await apply_concurrent_index(conn, sql, index_name)
+                    if not recorded:
+                        await conn.execute(
+                            "INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING",
+                            migration_name,
+                        )
+                for migration_name, index_names in \
+                        CONCURRENT_MULTI_INDEX_MIGRATIONS.items():
+                    recorded = await conn.fetchval(
+                        "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)",
+                        migration_name,
+                    )
+                    valid_flags = []
+                    for index_name in index_names:
+                        valid_flags.append(await conn.fetchval(
+                            """
+                            SELECT index_row.indisvalid
+                            FROM pg_class AS index_class
+                            JOIN pg_namespace AS index_schema
+                              ON index_schema.oid = index_class.relnamespace
+                            JOIN pg_index AS index_row ON index_row.indexrelid = index_class.oid
+                            WHERE index_schema.nspname = current_schema()
+                              AND index_class.relname = $1
+                            """,
+                            index_name,
+                        ))
+                    if recorded and all(valid_flags):
+                        continue
+                    sql = (root / migration_name).read_text(encoding="utf-8")
+                    await apply_concurrent_multi_indexes(
+                        conn, sql, index_names)
                     if not recorded:
                         await conn.execute(
                             "INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING",

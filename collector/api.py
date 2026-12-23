@@ -51,6 +51,9 @@ from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
 from .gecko_ohlcv import sticky_best_pair_sql
+from .hot_coincidence import (
+    HotCoincidenceTracker, component_ledger, format_hot_coincidence,
+)
 from .latency_aggregation import aggregate_decision_to_intent, aggregate_latency_traces
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, build_launch_slot_coverage,
@@ -128,6 +131,9 @@ EVIDENCE_SECTIONS = (
 )
 
 LOG = logging.getLogger(__name__)
+
+# Batch 6 hot coincidence ledger state (observability only).
+_HOT_COINCIDENCE_TRACKER = HotCoincidenceTracker()
 
 
 def _json_time(value):
@@ -6331,6 +6337,23 @@ async def _internal_strategy_input_evidence_uncached(
             ",".join(name for name in EVIDENCE_SECTIONS if name not in timings) or "-",
         )
 
+    # Hot coincidence ledger (batch 6, observability only): per
+    # decision cycle, which component is stale/missing for this hot
+    # mint, which producer owns it, and the due->fresh latency when
+    # it recovers, reusing the funnel blockers below. Logged for
+    # every hot envelope, including a fully fresh one (recovery
+    # samples only exist if the fresh cycle is observed).
+    if is_hot_candidate:
+        _ledger = component_ledger(
+            canonical_components, generated_at_ms=generated_at_ms)
+        _recoveries = _HOT_COINCIDENCE_TRACKER.observe(
+            mint, _ledger, generated_at_ms=generated_at_ms)
+        LOG.info("%s", format_hot_coincidence(
+            mint, _ledger,
+            blockers=sorted(set(missing_components)
+                            | set(rust_completeness_gaps)),
+            recoveries=_recoveries))
+
     # Hot-set field-level attribution: the daemon funnel only counts
     # component blockers, so production could not name which typed
     # field or component age kept a hot mint from validating
@@ -7306,23 +7329,43 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         limit = max(1, min(int(request.query.get("limit", "50")), 200))
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
-    provider_ids = configured_provider_ids()
     async with request.app[POOL_KEY].acquire() as conn:
+        # Cheap queue read (batch 6): the graph counts come from the
+        # readiness_evidence snapshot discovery persisted (with its
+        # as_of_ms), labelled with explicit age/staleness, instead
+        # of a per-candidate lateral OR aggregate over
+        # wallet_graph_edges + evidence on every poll. This is the
+        # preselection snapshot only: the strategy-input envelope
+        # still computes graph evidence live and every freshness
+        # gate judges it there, so gate semantics are unchanged.
+        # Legacy rows without as_of_ms report age_ms=null and
+        # stale=true (unknown age never reads as fresh).
         rows = await conn.fetch(
             """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
                       c.unique_buyers_5m,c.unique_sellers_5m,c.candles_1m_count,
                       c.market_data_age_ms,c.missing_evidence,
                       jsonb_set(c.readiness_evidence,'{onchain_graph}',
-                        jsonb_build_object(
-                          'edge_count',g.edge_count,
-                          'connected_wallets',g.connected_wallets,
-                          'event_count',g.event_count,
-                          'evidence_count',g.evidence_count,
-                          'relation_types',g.relation_types,
-                          'latest_event_age_ms',CASE WHEN g.latest_event_at IS NULL THEN NULL
-                            ELSE GREATEST(0,(EXTRACT(EPOCH FROM (now()-g.latest_event_at))*1000)::BIGINT) END,
-                          'scope','direct_wallet_token_edges_only',
-                          'confidence_semantics','observed instruction evidence, not beneficial ownership'
+                        COALESCE(c.readiness_evidence->'onchain_graph','{}'::jsonb)
+                        || jsonb_build_object(
+                          'age_ms',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN GREATEST(0,
+                              (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                              - (c.readiness_evidence->'onchain_graph'->>'as_of_ms')::BIGINT)
+                            ELSE NULL END,
+                          'age_basis',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN 'discovery_as_of_ms' ELSE 'unknown_legacy_row' END,
+                          'stale',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                              - (c.readiness_evidence->'onchain_graph'->>'as_of_ms')::BIGINT
+                              > 120000
+                            ELSE TRUE END,
+                          'snapshot_source','persisted_discovery_snapshot'
                         ),TRUE) AS readiness_evidence,
                       c.strategy_input_ready,c.entry_authorized,
                       (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
@@ -7350,32 +7393,6 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                  WHERE mint=c.mint
                  ORDER BY observed_at DESC,quote_id DESC LIMIT 1
                ) ps ON TRUE
-               LEFT JOIN LATERAL (
-                 SELECT COUNT(*) AS edge_count,
-                        COUNT(DISTINCT CASE WHEN from_entity_id=c.mint THEN to_entity_id
-                                            ELSE from_entity_id END) AS connected_wallets,
-                        COALESCE(SUM(event_count),0) AS event_count,
-                        COUNT(DISTINCT relation) AS relation_types,
-                        MAX(last_seen_at) AS latest_event_at,
-                        (SELECT COUNT(DISTINCT (e.signature,e.event_index,e.program_id)) FROM wallet_graph_evidence e
-                         JOIN wallet_graph_edges ge ON ge.id=e.edge_id
-                         WHERE (ge.from_entity_id=c.mint OR ge.to_entity_id=c.mint)
-                           AND EXISTS (
-                                SELECT 1
-                                FROM collector_decoded_events de
-                                JOIN collector_decoded_event_sources s
-                                  ON s.signature=de.signature AND s.event_index=de.event_index
-                                 AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
-                                 AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
-                                 AND s.relation=de.relation AND s.instruction_name=de.instruction_name
-                                WHERE de.signature=e.signature AND de.event_index=e.event_index
-                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
-                                GROUP BY de.program_id
-                                HAVING COUNT(DISTINCT s.provider_id)=2
-                           )) AS evidence_count
-                 FROM wallet_graph_edges
-                 WHERE from_entity_id=c.mint OR to_entity_id=c.mint
-               ) g ON TRUE
                WHERE c.candidate_state<>'expired'
                  AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                  -- A mint with an active localnet intent must not be
@@ -7387,7 +7404,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                    WHERE i.mint=c.mint AND i.status IN ('queued','claimed')
                  )
                ORDER BY (c.candidate_state='awaiting_engine_input') DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
-            limit, list(provider_ids),
+            limit,
         )
         counts = await conn.fetchrow(
             """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,

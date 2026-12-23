@@ -46,6 +46,28 @@ inside a quote-serving request. PumpSwap quotes are append-only by
 trigger; migration 147 lets that trigger pass DELETEs of rows older
 than 30 d and nothing else.
 
+Batch 6 (2026-12-23) bounds the second wave of growers the same
+way, each with a floor no env value can shorten: per-mint evidence
+observations (holder samples, mint authority, venue vault) at 30 d
+with a queue guard so a mint still awaiting/blocked never loses
+its evidence rows; pump.fun read telemetry 14 d; Jito tip-floor
+observations 30 d; capital-flow events/windows 14 d (events age by
+``received_at``); launch checkpoints and mint slot coverage 30 d
+(queue-guarded); expired candidate-queue rows 7 d (never with an
+active localnet intent); the runtime trade-event journal 7 d and
+only rows the runtime cursor has already replayed
+(``slot <= last_slot``), so an offline runtime never loses its
+backlog; Pump trade events 14 d by ``received_at``. Decoded
+events/sources, wallet-graph evidence/links, token launches and
+the PAPER/LIVE ledgers remain deliberately untouched. Migration
+148 builds the missing age indexes concurrently (multi-index
+runner support in collector/migrate.py); checkpoints
+(``captured_at``) and Jito tip floor (``observed_at`` PK) already
+had theirs. Each cycle also logs an inventory line (total size +
+oldest-row age per retention table) so disk attribution does not
+need a manual query. No VACUUM FULL anywhere: bounded deletes +
+autovacuum only.
+
 Age indexes: snapshots (087) and observations (120) already had them;
 migrations 125-127 add the missing ones for shadow outcomes, OHLCV
 candles and transfer observations so every delete batch is an index
@@ -277,6 +299,167 @@ DERIVED_TABLES = (
         age_is_epoch_ms=False,
         key_columns=("id",),
     ),
+    # --- Batch 6 second wave (2026-12-23) ---
+    # Per-mint evidence observations share one env knob. The queue
+    # guard keeps evidence for any mint still awaiting/blocked: a
+    # hot mint's holder/authority/vault rows are never pruned from
+    # under its producers, however old the last refresh is. A mint
+    # that re-enters after the window re-observes fail-closed
+    # (freshness gates require <=120 s evidence anyway).
+    DerivedTable(
+        name="collector_holder_sample_observations",
+        env_var="COLLECTOR_MINT_EVIDENCE_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint", "provider_id"),
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_candidate_queue ref "
+            "WHERE ref.mint = candidate.mint "
+            "AND ref.candidate_state <> 'expired')",
+        ),
+    ),
+    DerivedTable(
+        name="collector_mint_authority_observations",
+        env_var="COLLECTOR_MINT_EVIDENCE_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint", "provider_id"),
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_candidate_queue ref "
+            "WHERE ref.mint = candidate.mint "
+            "AND ref.candidate_state <> 'expired')",
+        ),
+    ),
+    DerivedTable(
+        name="collector_venue_vault_observations",
+        env_var="COLLECTOR_MINT_EVIDENCE_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint", "venue"),
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_candidate_queue ref "
+            "WHERE ref.mint = candidate.mint "
+            "AND ref.candidate_state <> 'expired')",
+        ),
+    ),
+    DerivedTable(
+        name="pumpfun_read_observations",
+        env_var="COLLECTOR_PUMPFUN_READ_RETENTION_HOURS",
+        default_hours=24 * 14,
+        min_hours=24 * 7,
+        age_column="fetched_at",
+        age_is_epoch_ms=False,
+        key_columns=("observation_id",),
+    ),
+    DerivedTable(
+        name="collector_jito_tip_floor_observations",
+        env_var="COLLECTOR_JITO_TIP_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("observed_at",),
+    ),
+    DerivedTable(
+        # Events age by received_at (when we saw them), like
+        # transfer observations: observed_at is on-chain event
+        # time and can be years old for hydrated history.
+        name="collector_capital_flow_events",
+        env_var="COLLECTOR_CAPITAL_FLOW_RETENTION_HOURS",
+        default_hours=24 * 14,
+        min_hours=24 * 7,
+        age_column="received_at",
+        age_is_epoch_ms=False,
+        key_columns=("id",),
+    ),
+    DerivedTable(
+        name="collector_capital_flow_windows",
+        env_var="COLLECTOR_CAPITAL_FLOW_RETENTION_HOURS",
+        default_hours=24 * 14,
+        min_hours=24 * 7,
+        age_column="window_end",
+        age_is_epoch_ms=False,
+        key_columns=("token_mint", "quote_mint", "window_seconds",
+                     "window_end"),
+    ),
+    DerivedTable(
+        name="launch_checkpoints",
+        env_var="COLLECTOR_LAUNCH_CHECKPOINT_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="captured_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint", "checkpoint_name"),
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_candidate_queue ref "
+            "WHERE ref.mint = candidate.mint "
+            "AND ref.candidate_state <> 'expired')",
+        ),
+    ),
+    DerivedTable(
+        name="collector_mint_slot_coverage",
+        env_var="COLLECTOR_SLOT_COVERAGE_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="last_seen_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint", "slot"),
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_candidate_queue ref "
+            "WHERE ref.mint = candidate.mint "
+            "AND ref.candidate_state <> 'expired')",
+        ),
+    ),
+    DerivedTable(
+        # Expired queue rows only, and never while a localnet
+        # intent for the mint is still queued/claimed.
+        name="paper_candidate_queue",
+        env_var="COLLECTOR_EXPIRED_CANDIDATE_RETENTION_HOURS",
+        default_hours=24 * 7,
+        min_hours=24 * 3,
+        age_column="updated_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint",),
+        extra_predicate="candidate.candidate_state = 'expired'",
+        reference_guards=(
+            "NOT EXISTS (SELECT 1 FROM paper_localnet_candidate_intents ref "
+            "WHERE ref.mint = candidate.mint "
+            "AND ref.status IN ('queued','claimed'))",
+        ),
+    ),
+    DerivedTable(
+        # Only journal rows the owning runtime cursor has already
+        # replayed (slot <= last_slot): an offline runtime's
+        # backlog is never pruned from under it.
+        name="collector_runtime_trade_event_journal",
+        env_var="COLLECTOR_TRADE_JOURNAL_RETENTION_HOURS",
+        default_hours=24 * 7,
+        min_hours=24 * 3,
+        age_column="persisted_at",
+        age_is_epoch_ms=False,
+        key_columns=("runtime_id", "slot", "transaction_index",
+                     "event_index"),
+        reference_guards=(
+            "EXISTS (SELECT 1 FROM collector_runtime_trade_event_cursors ref "
+            "WHERE ref.runtime_id = candidate.runtime_id "
+            "AND candidate.slot <= ref.last_slot)",
+        ),
+    ),
+    DerivedTable(
+        name="collector_pump_trade_events",
+        env_var="COLLECTOR_PUMP_TRADE_RETENTION_HOURS",
+        default_hours=24 * 14,
+        min_hours=24 * 7,
+        age_column="received_at",
+        age_is_epoch_ms=False,
+        key_columns=("id",),
+    ),
 )
 
 
@@ -454,6 +637,56 @@ async def derived_retention_cycle(
     }
 
 
+def inventory_sql(table: DerivedTable) -> str:
+    """Total size + oldest-row age for one retention table.
+
+    ``min(age_column)`` rides the age indexes (migration 148 and
+    earlier), so this stays an index probe, not a scan, even on
+    the large tables. Static identifiers only.
+    """
+    if table.age_is_epoch_ms:
+        oldest = (
+            "CASE WHEN min_age IS NULL THEN NULL ELSE "
+            "((EXTRACT(EPOCH FROM now()) * 1000)::bigint - min_age) "
+            "/ 3600000.0 END"
+        )
+    else:
+        oldest = (
+            "CASE WHEN min_age IS NULL THEN NULL ELSE "
+            "EXTRACT(EPOCH FROM (now() - min_age)) / 3600.0 END"
+        )
+    return f"""SELECT pg_total_relation_size('{table.name}') AS size_bytes,
+                      {oldest} AS oldest_age_hours
+               FROM (SELECT MIN({table.age_column}) AS min_age
+                     FROM {table.name}) probe"""
+
+
+async def derived_retention_inventory(pool: asyncpg.Pool) -> dict:
+    """Per-table size/oldest-age snapshot; one failure never aborts.
+
+    Logged each cycle (batch 6) so disk attribution is visible
+    without a manual query when the monitor raises a disk band.
+    """
+    inventory: dict[str, dict] = {}
+    async with pool.acquire() as conn:
+        for table in DERIVED_TABLES:
+            try:
+                row = await conn.fetchrow(
+                    inventory_sql(table), timeout=QUERY_TIMEOUT_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                inventory[table.name] = {"error": type(exc).__name__}
+                continue
+            inventory[table.name] = {
+                "size_bytes": int(row["size_bytes"] or 0),
+                "oldest_age_hours": (
+                    round(float(row["oldest_age_hours"]), 1)
+                    if row["oldest_age_hours"] is not None else None),
+            }
+    return inventory
+
+
 async def derived_retention_loop(pool: asyncpg.Pool) -> None:
     policy = derived_retention_policy_from_env()
     LOG.info(
@@ -473,6 +706,16 @@ async def derived_retention_loop(pool: asyncpg.Pool) -> None:
                 result["rounds"],
                 result["behind"],
                 result["errors"],
+            )
+            inventory = await derived_retention_inventory(pool)
+            LOG.info(
+                "derived_retention_inventory %s",
+                " ".join(
+                    f"{name}:size_mb={entry['size_bytes'] / 1048576:.1f}"
+                    f":oldest_age_hours={entry['oldest_age_hours']}"
+                    if "size_bytes" in entry
+                    else f"{name}:error={entry['error']}"
+                    for name, entry in inventory.items()),
             )
             await asyncio.sleep(
                 BEHIND_CYCLE_SLEEP_SECONDS

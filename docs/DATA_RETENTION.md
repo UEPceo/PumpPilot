@@ -151,15 +151,30 @@ whose floor protects its live consumer: snapshots 48 h (live evidence
 observation window, see below), OHLCV 14 d (72 h labeling plus exit
 horizon), transfer observations 7 d by `received_at` (funding-graph
 evidence; `observed_at` is on-chain event time and can be years old).
+Batch 5 (2026-12-23) adds terminal localnet intents 30 d, the three
+quote tables 30 d and acceptance events 7 d. Batch 6 (2026-12-23)
+bounds the second wave: holder-sample / mint-authority / venue-vault
+observations 30 d (queue-guarded: evidence for a mint still
+awaiting/blocked is never pruned), pump.fun read telemetry 14 d,
+Jito tip-floor observations 30 d, capital-flow events/windows 14 d
+(events by `received_at`), launch checkpoints and mint slot
+coverage 30 d (queue-guarded), expired candidate-queue rows 7 d
+(never with a queued/claimed localnet intent), the runtime
+trade-event journal 7 d and only rows the runtime cursor already
+replayed (`slot <= last_slot`), and Pump trade events 14 d by
+`received_at`. Migration 148 builds the missing age indexes
+concurrently; each retention cycle logs a
+`derived_retention_inventory` line (size + oldest-row age per
+table). No `VACUUM FULL`: bounded deletes + autovacuum only.
 Batches are bounded `SKIP LOCKED` deletes, oldest first, repeated
 within a cycle budget with the same ~50% IO duty pacing as raw
 retention. Age indexes: 087/120 already existed; migrations 125-127 add
 shadow/OHLCV/transfer. Research replay beyond these windows is
 truncated -- that is the accepted cost, recorded here; raise a window
 via env (max 30 d) before it matters, knowing steady-state disk rises
-linearly. The PAPER ledger (including decisions), decoded
-events/sources, quotes and wallet-graph evidence are still never purged
-by retention.
+linearly. The PAPER/LIVE ledgers (including decisions), decoded
+events/sources, wallet-graph evidence/links and token launches are
+still never purged by retention.
 
 First night in production (2026-12-20) this loop pruned nothing: the
 windows had been chosen per live consumer without checking the FK
@@ -187,7 +202,11 @@ requires its absence and migration 135 drops it again.
 The pre-deploy backup changed with the same incident:
 `deployment/apply_vps_update.sh` now dumps with
 `--exclude-table-data` for the retention-bound tables above plus raw
-notifications (schema kept, ~53 GB of the ~58 GB database). The backup
+notifications (schema kept, ~53 GB of the ~58 GB database); batch
+5/6 added the quote, acceptance, per-mint evidence, capital-flow,
+checkpoint, slot-coverage, Pump trade-event, Jito tip-floor and
+pump.fun read tables to the same exclusion (candidate queue and
+trade-event journal/cursors stay in the dump). The backup
 exists to roll back migrations and the ledger, which stay in the dump;
 restoring recreates the excluded tables empty and ingestion refills
 them. A full dump remains possible by hand when an operator wants an
@@ -222,6 +241,18 @@ then.
 | `COLLECTOR_TRANSFER_RETENTION_HOURS` | 168 | 48–720 |
 | `COLLECTOR_DERIVED_RETENTION_BATCH` | 1000 | 1–5000 |
 | `COLLECTOR_DERIVED_RETENTION_CYCLE_BUDGET_SECONDS` | 60 | 5–300 |
+| `COLLECTOR_LOCALNET_INTENT_RETENTION_HOURS` | 720 | 720 (floor) |
+| `COLLECTOR_QUOTE_RETENTION_HOURS` | 720 | 720 (floor) |
+| `COLLECTOR_ACCEPTANCE_RETENTION_HOURS` | 168 | 168–720 |
+| `COLLECTOR_MINT_EVIDENCE_RETENTION_HOURS` | 720 | 336–720 |
+| `COLLECTOR_PUMPFUN_READ_RETENTION_HOURS` | 336 | 168–720 |
+| `COLLECTOR_JITO_TIP_RETENTION_HOURS` | 720 | 336–720 |
+| `COLLECTOR_CAPITAL_FLOW_RETENTION_HOURS` | 336 | 168–720 |
+| `COLLECTOR_LAUNCH_CHECKPOINT_RETENTION_HOURS` | 720 | 336–720 |
+| `COLLECTOR_SLOT_COVERAGE_RETENTION_HOURS` | 720 | 336–720 |
+| `COLLECTOR_EXPIRED_CANDIDATE_RETENTION_HOURS` | 168 | 72–720 |
+| `COLLECTOR_TRADE_JOURNAL_RETENTION_HOURS` | 168 | 72–720 |
+| `COLLECTOR_PUMP_TRADE_RETENTION_HOURS` | 336 | 168–720 |
 
 Batch sizes are per status per round. Raising windows raises steady-state
 disk linearly; check the table above before doing so.
