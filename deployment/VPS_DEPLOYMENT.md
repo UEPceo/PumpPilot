@@ -147,7 +147,15 @@ It reports the exact decoded-event quorum for `publicnode` + `solana-public` ove
 
 ```bash
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml config --quiet
-docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --build
+# Build each shared tag once (one representative service per tag),
+# then recreate with --no-build. Never `up --build` a subset: a
+# dependency rebuild can move pumppilot-collector:latest after
+# collector was recreated and split api/collector image IDs
+# (deploy #706). migrate has no pull_policy=build for this reason,
+# so skipping the explicit build can run stale migrations.
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml build --no-deps collector paper-runtime
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --no-build --rm migrate
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --no-build api collector paper-runtime
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml ps
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs -f collector paper-runtime
 ```
@@ -248,7 +256,9 @@ The execution journal is stored in PostgreSQL migration 039, separate from PAPER
 
 ```bash
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml stop paper-runtime collector api
-docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --build
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml build --no-deps collector paper-runtime
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --no-build --rm migrate
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --no-build api collector paper-runtime
 ```
 
 Do not delete the PostgreSQL volume during upgrades. Back it up first. A deployment or restart must never arm LIVE. Keep LIVE disabled until independently reviewed execution, wallet policy, quote/fill reconciliation and positive out-of-sample net expectancy are demonstrated.

@@ -148,6 +148,26 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+/// Container-local liveness file for the compose healthcheck
+/// (2026-12-23): the runtime image has no python/curl, so the daemon
+/// touches this file at startup, on every supervisor-loop turn and
+/// after each cycle/wakeup; the healthcheck only stats its mtime.
+/// Best-effort observability: a failed touch never blocks trading
+/// logic, and an empty env value disables it. The durable heartbeat
+/// in PostgreSQL remains the authoritative health record.
+const RUNTIME_HEARTBEAT_FILE_DEFAULT: &str = "/tmp/paper-runtime-heartbeat";
+
+fn touch_runtime_heartbeat_file() {
+    let path = env::var("PAPER_RUNTIME_HEARTBEAT_FILE")
+        .unwrap_or_else(|_| RUNTIME_HEARTBEAT_FILE_DEFAULT.to_string());
+    if path.is_empty() {
+        return;
+    }
+    if let Err(error) = std::fs::write(&path, now_ms().to_string()) {
+        eprintln!("paper_runtime_heartbeat_file_degraded={}", error.kind());
+    }
+}
+
 /// Record one supervisor cycle's stage timings into the cumulative latency
 /// histograms. Observability only: the recorded values are the same
 /// `*_ms` figures the cycle log already prints, and nothing here feeds a
@@ -817,6 +837,53 @@ fn assess_paper_risk_budget(
         max_position_sol: max_position,
         requested_quote_sol: requested,
     })
+}
+
+/// Account-ledger snapshot fetched at most once per candidate cycle
+/// (2026-12-23). Previously every entry candidate re-read the
+/// snapshot over HTTP, so the second hot mint paid a full account
+/// round-trip after the first. The snapshot is fetched lazily by
+/// the first entry candidate of the cycle (cycles with no entry
+/// candidate pay nothing) and reused by the rest; a fetch failure
+/// is cached too, so a down API fails closed for the whole cycle
+/// instead of being retried per candidate. Reuse is safe for the
+/// risk budget: localnet intents created inside the cycle do not
+/// debit the fill ledger the snapshot reads, and the server-side
+/// intent gate still revalidates the account on every intent.
+struct CycleAccountSnapshot {
+    cached: Option<Result<String, String>>,
+    fetched_at: Option<Instant>,
+    fetch_count: usize,
+    fetch_ms: u128,
+}
+
+impl CycleAccountSnapshot {
+    fn new() -> Self {
+        Self { cached: None, fetched_at: None, fetch_count: 0, fetch_ms: 0 }
+    }
+
+    /// Returns (snapshot result, served-from-cache, snapshot age µs).
+    fn get_or_fetch<F>(&mut self, fetch: F) -> (Result<&str, &str>, bool, u64)
+    where
+        F: FnOnce() -> Result<String, String>,
+    {
+        let from_cache = self.cached.is_some();
+        if !from_cache {
+            let started = Instant::now();
+            self.cached = Some(fetch());
+            self.fetch_ms = started.elapsed().as_millis();
+            self.fetch_count += 1;
+            self.fetched_at = Some(Instant::now());
+        }
+        let age_us = self.fetched_at
+            .map(|at| at.elapsed().as_micros().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        let result = match self.cached.as_ref().expect("snapshot just cached") {
+            Ok(snapshot) => Ok(snapshot.as_str()),
+            Err(error) => Err(error.as_str()),
+        };
+        (result, from_cache, age_us)
+    }
 }
 
 fn candidate_objects(body: &str) -> Result<Vec<&str>, String> {
@@ -1947,6 +2014,172 @@ fn prepersist_nonhot_watch(
     persisted_ids
 }
 
+/// One candidate's durable decision persist plus its optional
+/// localnet intent, as an owned job (2026-12-23). Hot candidates
+/// run this on a spawned thread so the first hot mint's HTTP
+/// persist/intent round-trips no longer block evaluation of the
+/// second hot mint (whose evidence ages meanwhile); the learner
+/// itself stays sequential on the main thread. Order inside the
+/// job is unchanged: the strategy observation is durable before
+/// any intent is created, PumpSwap is preferred, and the Pump
+/// curve fallback only runs when no PumpSwap intent queued.
+/// Non-hot entry candidates run the same job inline.
+struct HotPersistIntentJob {
+    account_id: String,
+    mint: String,
+    observation_id: String,
+    decision_json: String,
+    evidence_json: String,
+    source_envelope: String,
+    pumpswap_assessment_json: String,
+    pumpfun_pumpswap_quote: String,
+    pumpfun_curve_quote: String,
+    trace_id: String,
+    /// When the strategy decision was final; decision->intent
+    /// latency is measured from here to the intent being queued.
+    decision_ready_at: Instant,
+    entry_candidate: bool,
+    pump_fallback_eligible: bool,
+    quote_size_lamports: u64,
+}
+
+struct HotPersistIntentOutcome {
+    intent_queued: bool,
+    decision_to_intent_us: Option<u64>,
+}
+
+fn decision_to_intent_log_line(
+    trace_id: &str, venue: &str, duration_us: u64, observation_id: &str,
+) -> String {
+    format!(
+        "paper_runtime_trace_stage trace_id={} stage=decision_to_intent venue={} duration_us={} observation_id={}",
+        trace_id, venue, duration_us, observation_id
+    )
+}
+
+fn execute_hot_persist_intent_job(
+    client: &PaperLedgerClient, job: HotPersistIntentJob,
+) -> Result<HotPersistIntentOutcome, String> {
+    let persist_started = Instant::now();
+    let persist_result = client.record_candidate_strategy_decision(
+        &job.account_id, &job.mint, &job.observation_id,
+        &job.decision_json, &job.evidence_json, now_ms(),
+    );
+    let persist_duration_us = persist_started.elapsed().as_micros();
+    match persist_result {
+        Ok(()) => eprintln!(
+            "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={} observation_id={}",
+            job.trace_id, persist_duration_us, job.observation_id),
+        Err(error) => {
+            eprintln!(
+                "paper_runtime_trace_stage trace_id={} stage=observation_persist_failed duration_us={} observation_id={}",
+                job.trace_id, persist_duration_us, job.observation_id);
+            return Err(format!("candidate_decision_persist:{error}"));
+        }
+    }
+    let mut outcome = HotPersistIntentOutcome {
+        intent_queued: false,
+        decision_to_intent_us: None,
+    };
+    if job.entry_candidate {
+        // Route identity is re-verified at intent time, not at
+        // decision time: a quote that aged past its bound while
+        // the job waited fails closed here.
+        let route_binding = verify_pumpswap_route_binding(
+            &job.pumpfun_pumpswap_quote, now_ms(), true);
+        if !route_binding.source_verified || !route_binding.route_identity_verified
+            || route_binding.pool.is_empty() || route_binding.slot == 0
+            || route_binding.quote_input_raw != job.quote_size_lamports {
+            eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=pumpswap_route_identity_unverified",
+                &job.mint[..job.mint.len().min(10)]);
+        } else {
+            client.record_localnet_candidate_intent(
+                &job.account_id, &job.mint, &job.observation_id, &job.source_envelope,
+                "pumpswap", &route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
+                route_binding.quote_input_raw, &job.pumpswap_assessment_json,
+            ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
+            outcome.intent_queued = true;
+            outcome.decision_to_intent_us = Some(job.decision_ready_at.elapsed()
+                .as_micros().min(u64::MAX as u128) as u64);
+            eprintln!("{}", decision_to_intent_log_line(
+                &job.trace_id, "pumpswap",
+                outcome.decision_to_intent_us.unwrap_or(0), &job.observation_id));
+            eprintln!("paper_runtime_localnet_intent_queued venue=pumpswap mint={} pool={} observation_id={}",
+                &job.mint[..job.mint.len().min(10)], route_binding.pool, job.observation_id);
+        }
+    }
+    // Pump curve is evaluated independently and remains a safe fallback
+    // when PumpSwap economics or route identity do not pass. Prefer a
+    // valid PumpSwap intent when both venues are independently eligible.
+    if job.pump_fallback_eligible && !outcome.intent_queued
+        && pump_curve_localnet_intent_eligible(&job.decision_json) {
+        match pump_curve_localnet_assessment(&job.pumpfun_curve_quote, now_ms()) {
+            Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
+                client.record_localnet_candidate_intent(
+                    &job.account_id, &job.mint, &job.observation_id, &job.source_envelope,
+                    "pump", &curve, slot, observed_at_ms, quote_input, &assessment_json,
+                ).map_err(|error| format!("pump_curve_localnet_intent_persist:{error}"))?;
+                outcome.intent_queued = true;
+                outcome.decision_to_intent_us = Some(job.decision_ready_at.elapsed()
+                    .as_micros().min(u64::MAX as u128) as u64);
+                eprintln!("{}", decision_to_intent_log_line(
+                    &job.trace_id, "pump",
+                    outcome.decision_to_intent_us.unwrap_or(0), &job.observation_id));
+                eprintln!("paper_runtime_localnet_intent_queued venue=pump mint={} curve={} observation_id={}",
+                    &job.mint[..job.mint.len().min(10)], curve, job.observation_id);
+            }
+            None => eprintln!("paper_runtime_localnet_intent_deferred venue=pump mint={} reason=curve_quote_not_localnet_eligible",
+                &job.mint[..job.mint.len().min(10)]),
+        }
+    }
+    Ok(outcome)
+}
+
+/// Join spawned hot persist/intent jobs at cycle end. Their
+/// outcomes merge into the funnel exactly like the previous inline
+/// path (intent stage, persist-failure blocker, first error), so
+/// moving the work off the hot evaluation path changes timing,
+/// not accounting.
+fn join_hot_persist_intent_jobs(
+    handles: Vec<thread::JoinHandle<Result<HotPersistIntentOutcome, String>>>,
+    hot_funnel: &mut DecisionFunnel,
+    cycle_funnel: &mut DecisionFunnel,
+    first_error: &mut Option<String>,
+    decision_to_intent_samples_us: &mut Vec<u64>,
+) {
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(outcome)) => {
+                if outcome.intent_queued {
+                    hot_funnel.record_stage(FunnelStage::LocalnetIntentQueued);
+                    cycle_funnel.record_stage(FunnelStage::LocalnetIntentQueued);
+                }
+                if let Some(duration_us) = outcome.decision_to_intent_us {
+                    decision_to_intent_samples_us.push(duration_us);
+                }
+            }
+            Ok(Err(error)) => {
+                hot_funnel.record_blocker("candidate_persist_failed");
+                cycle_funnel.record_blocker("candidate_persist_failed");
+                eprintln!(
+                    "paper_runtime_candidate_persist_failed error={}",
+                    safe_heartbeat_error(&error));
+                if first_error.is_none() {
+                    *first_error = Some(error);
+                }
+            }
+            Err(_) => {
+                hot_funnel.record_blocker("candidate_persist_failed");
+                cycle_funnel.record_blocker("candidate_persist_failed");
+                if first_error.is_none() {
+                    *first_error = Some(
+                        "candidate_persist_intent_worker_panicked".into());
+                }
+            }
+        }
+    }
+}
+
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
@@ -2021,6 +2254,16 @@ fn process_candidate_preselection(
     let deferred_decision_persists: std::cell::RefCell<Vec<(
         String, String, String, String, u64, String)>> =
         std::cell::RefCell::new(Vec::new());
+    // Account snapshot: at most one fetch per cycle, shared by every
+    // entry candidate (see CycleAccountSnapshot).
+    let cycle_account_snapshot =
+        std::cell::RefCell::new(CycleAccountSnapshot::new());
+    // Hot persist/intent jobs spawned off the evaluation path;
+    // joined after the loop so no hot mint waits on another's HTTP.
+    let hot_persist_intent_jobs: std::cell::RefCell<Vec<
+        thread::JoinHandle<Result<HotPersistIntentOutcome, String>>>> =
+        std::cell::RefCell::new(Vec::new());
+    let mut decision_to_intent_samples_us: Vec<u64> = Vec::new();
     let mut hot_processing_ms = 0u128;
     let candidate_processing_started = Instant::now();
     let quote_size_lamports: u64 = env::var("PAPER_QUOTE_SIZE_LAMPORTS")
@@ -2981,16 +3224,37 @@ fn process_candidate_preselection(
         // Store the source envelope once at the evidence root below. Duplicating it
         // inside readiness_evidence can exceed the 48 KiB API evidence / 64 KiB
         // authenticated request limits for otherwise valid candidate observations.
-        // Re-read the durable account ledger for each candidate. The fixed-size
-        // route quote may only be used when it fits the latest conservative account
-        // risk budget; missing or stale ledger evidence never authorizes an intent.
+        // The durable account ledger is read at most once per cycle
+        // (CycleAccountSnapshot, lazily by the first entry candidate)
+        // and shared by the rest: the fixed-size route quote may only
+        // be used when it fits the conservative account risk budget;
+        // missing or stale ledger evidence never authorizes an intent.
         let strategy_entry_candidate = matches!(
             json_field(&decision_json, "action"),
             Some("EnterPaper") | Some("EnterPaperResearch")
         );
+        // Decision is final here; decision->intent latency (risk
+        // budget, evidence build, persist, intent) starts now.
+        let decision_ready_at = Instant::now();
         let risk_budget_started = Instant::now();
+        let mut account_snapshot_source = "not_applicable";
+        let mut account_snapshot_age_us: Option<u64> = None;
         let (paper_risk_budget_allowed, paper_risk_budget_json) = if strategy_entry_candidate {
-            match client.account_snapshot(account_id) {
+            let snapshot_result = {
+                let mut cycle_snapshot = cycle_account_snapshot.borrow_mut();
+                let (result, from_cache, age_us) = cycle_snapshot.get_or_fetch(|| {
+                    client.account_snapshot(account_id)
+                        .map_err(|error| error.to_string())
+                });
+                account_snapshot_source = if from_cache {
+                    "cycle_cache"
+                } else {
+                    "cycle_fetch"
+                };
+                account_snapshot_age_us = Some(age_us);
+                result.map(str::to_owned).map_err(str::to_owned)
+            };
+            match snapshot_result {
                 Ok(snapshot) => match assess_paper_risk_budget(&snapshot, quote_size_lamports) {
                     Ok(budget) => (
                         true,
@@ -3058,7 +3322,7 @@ fn process_candidate_preselection(
         let candidate_compute_us = candidate_compute_started.elapsed()
             .as_micros().min(u64::MAX as u128) as u64;
         let latency_trace_json = format!(
-            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_verified_shared_clock_only\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_event_trace\":{},\"launch_slot_coverage\":{},\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"collector_timestamp_clock_domains\":{},\"collector_host_boot_id\":{},\"collector_time_namespace_id\":{},\"collector_request_received_monotonic_ns\":{},\"rust_host_boot_id\":{},\"rust_time_namespace_id\":{},\"rust_decision_monotonic_ns\":{},\"monotonic_clock_alignment\":\"{}\",\"collector_request_to_decision_us\":{},\"event_receive_to_decision\":{},\"refresh_event_receive_to_decision\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"refresh_event_trace_digest\":\"{}\",\"refresh_event_trace\":{},\"refresh_server_duration_ms\":{},\"refresh_server_timings_ms\":{},\"candidate_compute_us\":{}}}",
+            "{{\"trace_id\":\"{}\",\"clock_model\":\"process_monotonic_durations_utc_wall_timestamps_verified_shared_clock_only\",\"collector_request_received_at_ms\":{},\"collector_generated_at_ms\":{},\"collector_event_trace_status\":\"{}\",\"collector_event_trace_digest\":\"{}\",\"collector_event_trace\":{},\"launch_slot_coverage\":{},\"collector_server_duration_ms\":{},\"collector_server_timings_ms\":{},\"collector_timestamp_clock_domains\":{},\"collector_host_boot_id\":{},\"collector_time_namespace_id\":{},\"collector_request_received_monotonic_ns\":{},\"rust_host_boot_id\":{},\"rust_time_namespace_id\":{},\"rust_decision_monotonic_ns\":{},\"monotonic_clock_alignment\":\"{}\",\"collector_request_to_decision_us\":{},\"event_receive_to_decision\":{},\"refresh_event_receive_to_decision\":{},\"rust_strategy_input_fetch_us\":{},\"rust_decode_us\":{},\"rust_adapter_initial_us\":{},\"rust_decision_quote_fetch_us\":{},\"rust_decision_eval_us\":{},\"rust_market_context_us\":{},\"rust_round_trip_quote_us\":{},\"rust_risk_budget_us\":{},\"account_snapshot_source\":\"{}\",\"account_snapshot_age_us\":{},\"rust_strategy_input_refresh_us\":{},\"refresh_trace_id\":\"{}\",\"refresh_event_trace_digest\":\"{}\",\"refresh_event_trace\":{},\"refresh_server_duration_ms\":{},\"refresh_server_timings_ms\":{},\"candidate_compute_us\":{}}}",
             trace_id,
             collector_request_received_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             collector_generated_at_ms.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
@@ -3084,6 +3348,8 @@ fn process_candidate_preselection(
             rust_market_context_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             rust_round_trip_quote_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             rust_risk_budget_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+            account_snapshot_source,
+            account_snapshot_age_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             rust_strategy_input_refresh_us.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             refresh_trace_id, refresh_event_trace_digest,
             refresh_event_trace_json,
@@ -3121,71 +3387,52 @@ fn process_candidate_preselection(
         // Strategy observations are not fills. Persist the final decision first,
         // then enqueue a separate localnet intent after exact PumpSwap economics
         // and route identity have passed. No prior paper_decisions row is needed.
-        if !candidate_is_hot && !strategy_entry_candidate {
-            // Non-hot decision rows flush in parallel after the
-            // loop; entry candidates persist inline because intent
-            // creation depends on the durable decision.
-            deferred_decision_persists.borrow_mut().push((
-                mint.to_owned(), observation_id.clone(),
-                decision_json.clone(), evidence_json.clone(), now_ms(), trace_id.clone()));
-        } else {
-            let persist_started = Instant::now();
-            let persist_result = client.record_candidate_strategy_decision(
-                account_id, mint, &observation_id, &decision_json, &evidence_json, now_ms(),
-            );
-            let persist_duration_us = persist_started.elapsed().as_micros();
-            match persist_result {
-                Ok(()) => eprintln!(
-                    "paper_runtime_trace_stage trace_id={} stage=observation_persist duration_us={} observation_id={}",
-                    trace_id, persist_duration_us, observation_id),
-                Err(error) => {
-                    eprintln!(
-                        "paper_runtime_trace_stage trace_id={} stage=observation_persist_failed duration_us={} observation_id={}",
-                        trace_id, persist_duration_us, observation_id);
-                    return Err(format!("candidate_decision_persist:{error}"));
-                }
-            }
-        }
-        let mut pumpswap_intent_queued = false;
         if strategy_entry_candidate && !paper_risk_budget_allowed {
             eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=paper_balance_risk_budget_blocked evidence={}",
                 &mint[..mint.len().min(10)], paper_risk_budget_json);
         }
-        if entry_candidate {
-            let route_binding = verify_pumpswap_route_binding(pumpfun_pumpswap_quote, now_ms(), true);
-            if !route_binding.source_verified || !route_binding.route_identity_verified
-                || route_binding.pool.is_empty() || route_binding.slot == 0
-                || route_binding.quote_input_raw != quote_size_lamports {
-                eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=pumpswap_route_identity_unverified",
-                    &mint[..mint.len().min(10)]);
+        if !candidate_is_hot && !strategy_entry_candidate {
+            // Non-hot decision rows flush in parallel after the loop.
+            deferred_decision_persists.borrow_mut().push((
+                mint.to_owned(), observation_id.clone(),
+                decision_json.clone(), evidence_json.clone(), now_ms(), trace_id.clone()));
+        } else {
+            let job = HotPersistIntentJob {
+                account_id: account_id.to_owned(),
+                mint: mint.to_owned(),
+                observation_id: observation_id.clone(),
+                decision_json: decision_json.clone(),
+                evidence_json: evidence_json.clone(),
+                source_envelope: source_envelope.clone(),
+                pumpswap_assessment_json: pumpswap_assessment_json.clone(),
+                pumpfun_pumpswap_quote: pumpfun_pumpswap_quote.to_owned(),
+                pumpfun_curve_quote: pumpfun_curve_quote.to_owned(),
+                trace_id: trace_id.clone(),
+                decision_ready_at,
+                entry_candidate,
+                pump_fallback_eligible: intent_creation_enabled
+                    && paper_risk_budget_allowed && sizing_policy_allowed,
+                quote_size_lamports,
+            };
+            if candidate_is_hot {
+                // Off the evaluation path: the next hot mint is
+                // evaluated while this persist/intent is in flight.
+                // Joined after the loop; outcomes merge into the
+                // funnel there (join_hot_persist_intent_jobs).
+                let job_client = client.clone();
+                hot_persist_intent_jobs.borrow_mut().push(thread::spawn(move || {
+                    execute_hot_persist_intent_job(&job_client, job)
+                }));
             } else {
-                client.record_localnet_candidate_intent(
-                    account_id, mint, &observation_id, &source_envelope,
-                    "pumpswap", &route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
-                    route_binding.quote_input_raw, &pumpswap_assessment_json,
-                ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
-                pumpswap_intent_queued = true;
-                decision_funnel.record_stage(FunnelStage::LocalnetIntentQueued);
-                eprintln!("paper_runtime_localnet_intent_queued venue=pumpswap mint={} pool={} observation_id={}",
-                    &mint[..mint.len().min(10)], route_binding.pool, observation_id);
-            }
-        }
-        // Pump curve is evaluated independently and remains a safe fallback
-        // when PumpSwap economics or route identity do not pass. Prefer a
-        // valid PumpSwap intent when both venues are independently eligible.
-        if intent_creation_enabled && paper_risk_budget_allowed && sizing_policy_allowed && !pumpswap_intent_queued && pump_curve_localnet_intent_eligible(&decision_json) {
-            match pump_curve_localnet_assessment(pumpfun_curve_quote, now_ms()) {
-                Some((curve, slot, observed_at_ms, quote_input, assessment_json)) => {
-                    client.record_localnet_candidate_intent(
-                        account_id, mint, &observation_id, &source_envelope,
-                        "pump", &curve, slot, observed_at_ms, quote_input, &assessment_json,
-                    ).map_err(|error| format!("pump_curve_localnet_intent_persist:{error}"))?;
+                // Non-hot entry candidate: hot set already done, run
+                // inline so its intent is queued before cycle end.
+                let outcome = execute_hot_persist_intent_job(client, job)?;
+                if outcome.intent_queued {
                     decision_funnel.record_stage(FunnelStage::LocalnetIntentQueued);
-                    eprintln!("paper_runtime_localnet_intent_queued venue=pump mint={} curve={} observation_id={}",
-                        &mint[..mint.len().min(10)], curve, observation_id);
                 }
-                None => eprintln!("paper_runtime_localnet_intent_deferred venue=pump mint={} reason=curve_quote_not_localnet_eligible",
-                    &mint[..mint.len().min(10)]),
+                if let Some(duration_us) = outcome.decision_to_intent_us {
+                    decision_to_intent_samples_us.push(duration_us);
+                }
             }
         }
         Ok(decision_funnel)
@@ -3214,6 +3461,15 @@ fn process_candidate_preselection(
             }
         }
     }
+    // Join hot persist/intent jobs spawned during evaluation: every
+    // hot decision is durable and every queued intent recorded
+    // before the cycle reports, exactly as with the inline path.
+    let hot_jobs = hot_persist_intent_jobs.into_inner();
+    let hot_persist_intent_job_count = hot_jobs.len();
+    join_hot_persist_intent_jobs(
+        hot_jobs, &mut hot_funnel, &mut cycle_funnel,
+        &mut first_error, &mut decision_to_intent_samples_us,
+    );
     // Flush deferred non-hot decision persists in parallel;
     // failures surface exactly like inline persist failures.
     let deferred_started = Instant::now();
@@ -3270,7 +3526,7 @@ fn process_candidate_preselection(
         cycle_funnel.snapshot_json(), hot_funnel.snapshot_json(),
     );
     eprintln!(
-        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"hot_prefetch_ms\":{},\"nonhot_prefetch_ms\":{},\"watch_prepersist_ms\":{},\"hot_processing_ms\":{},\"deferred_persist_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"localnet_intents_queued\":{},\"live_execution_authorized\":false}}",
+        "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"candidate_intake_timing\",\"candidate_count\":{},\"watch_persisted\":{},\"queue_fetch_ms\":{},\"strategy_input_prefetch_ms\":{},\"hot_prefetch_ms\":{},\"nonhot_prefetch_ms\":{},\"watch_prepersist_ms\":{},\"hot_processing_ms\":{},\"deferred_persist_ms\":{},\"candidate_processing_and_persist_ms\":{},\"total_ms\":{},\"strategy_input_concurrency\":{},\"localnet_intents_queued\":{},\"account_snapshot_fetches\":{},\"account_snapshot_fetch_ms\":{},\"hot_persist_intent_jobs\":{},\"decision_to_intent_count\":{},\"decision_to_intent_max_us\":{},\"live_execution_authorized\":false}}",
         candidate_mints.len(), persisted, queue_fetch_ms,
         hot_prefetch_ms + nonhot_prefetch_ms,
         hot_prefetch_ms, nonhot_prefetch_ms, watch_prepersist_ms,
@@ -3278,6 +3534,11 @@ fn process_candidate_preselection(
         candidate_processing_started.elapsed().as_millis(), intake_started.elapsed().as_millis(),
         strategy_input_concurrency,
         cycle_funnel.stage_count(FunnelStage::LocalnetIntentQueued),
+        cycle_account_snapshot.borrow().fetch_count,
+        cycle_account_snapshot.borrow().fetch_ms,
+        hot_persist_intent_job_count,
+        decision_to_intent_samples_us.len(),
+        decision_to_intent_samples_us.iter().max().copied().unwrap_or(0),
     );
     Ok((persisted, first_error))
 }
@@ -5569,6 +5830,9 @@ fn sync_confirmed_trade_events(
 }
 
 fn run() -> Result<(), String> {
+    // Liveness from process start: a long restore ages this file
+    // past the healthcheck bound only if it truly hangs.
+    touch_runtime_heartbeat_file();
     let base_url = required("PUMPPILOT_INTERNAL_API_URL")?;
     let secret = required("PUMPPILOT_INTERNAL_PAPER_SECRET")?;
     let account_id = required("PAPER_ACCOUNT_ID")?;
@@ -5724,6 +5988,7 @@ fn run() -> Result<(), String> {
         restored as u64, runtime.learner.recorded_count() as u64,
         0, 0, 0, 0, startup_error,
     ).map_err(|error| format!("paper_runtime_startup_heartbeat_failed:{error}"))?;
+    touch_runtime_heartbeat_file();
     println!(
         "{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"{}\",\"mode\":\"paper_only\",\"restored_positions\":{},\"restored_closed_outcomes\":{},\"new_entries_frozen\":{},\"strategy_paused\":{},\"market_adapter\":\"dexscreener_context_no_execution_quote\"}}",
         startup_status, book.positions().len(), restored, book.risk_state().new_entries_frozen,
@@ -5755,6 +6020,7 @@ fn run() -> Result<(), String> {
         trade_event: trade_event_feed_enabled,
     };
     loop {
+        touch_runtime_heartbeat_file();
         let maintenance_wait = next_maintenance.saturating_duration_since(Instant::now());
         let throttle_wait = if wakeup_pending.any() {
             wakeup_throttle.saturating_sub(last_candidate_wakeup.elapsed())
@@ -5834,6 +6100,7 @@ fn run() -> Result<(), String> {
                 Err(error) => eprintln!("paper_runtime_wakeup_degraded={}", safe_heartbeat_error(&error)),
             }
             last_candidate_wakeup = Instant::now();
+            touch_runtime_heartbeat_file();
             continue;
         }
         if !maintenance_due { continue; }
@@ -6079,6 +6346,7 @@ fn run() -> Result<(), String> {
             }
         }
         transient_cycle_failures = 0;
+        touch_runtime_heartbeat_file();
         if max_cycles > 0 && cycles >= max_cycles {
             println!("{{\"service\":\"pumppilot-paper-runtime\",\"status\":\"bounded_observation_complete\",\"cycles\":{}}}", cycles);
             break Ok(());
@@ -7156,6 +7424,88 @@ mod candidate_queue_json_tests {
         assert!(coverage.starts_with('{') && coverage.ends_with('}'));
         assert!(coverage.contains("\"provider_block_disagreement\""));
         assert!(coverage.contains("\"slot\":102"));
+    }
+
+    #[test]
+    fn cycle_account_snapshot_fetches_once_and_caches_failure() {
+        // Batch 4: one account snapshot per candidate cycle, shared
+        // by every entry candidate; failure is cached fail-closed
+        // instead of retried per candidate.
+        let mut cache = super::CycleAccountSnapshot::new();
+        let mut fetches = 0;
+        for expected_from_cache in [false, true, true] {
+            let (result, from_cache, _age_us) = cache.get_or_fetch(|| {
+                fetches += 1;
+                Ok("{\"reconciliation\":\"passed\"}".to_string())
+            });
+            assert_eq!(result, Ok("{\"reconciliation\":\"passed\"}"));
+            assert_eq!(from_cache, expected_from_cache);
+        }
+        assert_eq!(fetches, 1);
+        assert_eq!(cache.fetch_count, 1);
+
+        let mut failing = super::CycleAccountSnapshot::new();
+        let mut attempts = 0;
+        for _ in 0..3 {
+            let (result, _, _) = failing.get_or_fetch(|| {
+                attempts += 1;
+                Err("api_down".to_string())
+            });
+            assert_eq!(result, Err("api_down"));
+        }
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn decision_to_intent_log_line_names_stage_venue_and_duration() {
+        let line = super::decision_to_intent_log_line(
+            "trace-1", "pumpswap", 12_345, "obs-1");
+        assert!(line.contains("stage=decision_to_intent"));
+        assert!(line.contains("venue=pumpswap"));
+        assert!(line.contains("duration_us=12345"));
+        assert!(line.contains("observation_id=obs-1"));
+    }
+
+    #[test]
+    fn hot_persist_intent_join_merges_intent_and_failure_accounting() {
+        // Spawned hot jobs keep the inline path's funnel/error
+        // accounting when joined at cycle end.
+        let ok = std::thread::spawn(|| Ok(super::HotPersistIntentOutcome {
+            intent_queued: true,
+            decision_to_intent_us: Some(999),
+        }));
+        let failed = std::thread::spawn(|| {
+            Err::<super::HotPersistIntentOutcome, String>(
+                "candidate_decision_persist:api_down".to_string())
+        });
+        let mut hot_funnel = super::DecisionFunnel::default();
+        let mut cycle_funnel = super::DecisionFunnel::default();
+        let mut first_error = None;
+        let mut samples = Vec::new();
+        super::join_hot_persist_intent_jobs(
+            vec![ok, failed], &mut hot_funnel, &mut cycle_funnel,
+            &mut first_error, &mut samples);
+        assert_eq!(samples, vec![999]);
+        assert_eq!(
+            hot_funnel.stage_count(super::FunnelStage::LocalnetIntentQueued), 1);
+        assert_eq!(
+            cycle_funnel.stage_count(super::FunnelStage::LocalnetIntentQueued), 1);
+        assert_eq!(
+            first_error.as_deref(),
+            Some("candidate_decision_persist:api_down"));
+    }
+
+    #[test]
+    fn runtime_heartbeat_file_touch_writes_mtime_marker() {
+        let path = std::env::temp_dir().join(format!(
+            "pumppilot-heartbeat-test-{}", std::process::id()));
+        std::env::set_var("PAPER_RUNTIME_HEARTBEAT_FILE", &path);
+        super::touch_runtime_heartbeat_file();
+        std::env::remove_var("PAPER_RUNTIME_HEARTBEAT_FILE");
+        let written = std::fs::read_to_string(&path)
+            .expect("heartbeat file written");
+        assert!(written.parse::<u64>().is_ok());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

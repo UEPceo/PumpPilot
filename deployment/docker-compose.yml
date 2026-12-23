@@ -90,11 +90,17 @@ services:
       - no-new-privileges:true
 
   migrate:
-    # Always rebuild: a stale migrate image silently skips new
-    # migrations on manual deploys that build only app services
-    # (2026-12-19, migration 119). pull_policy=build forces a build
-    # on every compose run/up of this service.
-    pull_policy: build
+    # No pull_policy=build (removed 2026-12-23): it rebuilt the
+    # shared pumppilot-collector:latest tag on every compose run/up
+    # that touched migrate as a dependency -- including the research
+    # recreate AFTER api/collector were already recreated -- moving
+    # the tag under running containers and failing the deploy's
+    # api/collector image verification (deploy #706, rc=1). The
+    # deploy script now builds each shared tag exactly once, before
+    # any recreate, and recreates with --no-build; manual deploys
+    # must do the same (deployment/VPS_DEPLOYMENT.md) or a stale
+    # migrate image can silently skip new migrations (2026-12-19,
+    # migration 119).
     # Shared tag with api/collector: any build updates all three.
     image: pumppilot-collector:latest
     mem_limit: 512m
@@ -393,6 +399,41 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+    # Heartbeat healthcheck (2026-12-23): the worker has no HTTP
+    # server, but it persists per-provider slot heartbeats to
+    # collector_feeds every ~400 ms. Healthy = both quorum providers
+    # connected with a heartbeat no older than 90 s (the feed gate
+    # itself uses 30 s; 90 s here avoids flapping on a DB stall
+    # while still catching a hung collector whose container stays
+    # "running"). Integrity-blocked is provider state, not process
+    # liveness, so it does not fail this check. The healthcheck CMD
+    # bypasses the image entrypoint, so no migrations run here.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import asyncio, os, sys
+          import asyncpg
+          async def main():
+              conn = await asyncpg.connect(os.environ["DATABASE_URL"], timeout=4)
+              try:
+                  fresh = await conn.fetchval(
+                      "SELECT count(*) FROM collector_feeds "
+                      "WHERE provider_id = ANY($1::text[]) AND connected "
+                      "AND last_heartbeat_at >= now() - interval '90 seconds' "
+                      "AND last_heartbeat_at <= now() + interval '30 seconds'",
+                      [os.environ["SOLANA_PROVIDER_A_ID"],
+                       os.environ["SOLANA_PROVIDER_B_ID"]])
+              finally:
+                  await conn.close()
+              sys.exit(0 if fresh == 2 else 1)
+          asyncio.run(main())
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 120s
     security_opt:
       - no-new-privileges:true
 
@@ -431,9 +472,21 @@ services:
       # runtime (docker-compose.research.yml). This runtime never
       # calls the decision-quote endpoints.
       PAPER_DECISION_QUOTE_SPENDER: "false"
+      # Fixed path: the daemon touches this file every supervisor
+      # loop turn and the healthcheck stats its mtime (the runtime
+      # image has no python/curl for an HTTP/DB probe).
+      PAPER_RUNTIME_HEARTBEAT_FILE: /tmp/paper-runtime-heartbeat
     depends_on:
       api:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/paper-runtime-heartbeat && test $$(( $$(date +%s) - $$(stat -c %Y /tmp/paper-runtime-heartbeat) )) -lt 300"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      # Startup restores positions/learner and evaluates calibration
+      # before the first touch; a cycle hung over 300 s is unhealthy.
+      start_period: 180s
     security_opt:
       - no-new-privileges:true
 

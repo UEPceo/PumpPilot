@@ -6,6 +6,13 @@ submitted/filled_partial after bounded attempts). A directive never
 completes TP/SL; only a persisted fill advances filled_fraction.
 Creation and advancement are idempotent so a lost response replays
 instead of duplicating a sale, and open intents resume after restart.
+
+Decision->intent latency (2026-12-23, batch 4, migration 146): when
+the caller supplies the decision timestamp, the elapsed time to
+intent creation is persisted with the intent and aggregated
+stratified by exit reason. Telemetry never blocks an exit: an
+absent/implausible decision timestamp stores NULLs, counted as
+missing in aggregation rather than as zero.
 """
 from __future__ import annotations
 
@@ -44,21 +51,54 @@ def next_state_after_fill(requested: Decimal, filled: Decimal) -> str:
     return "filled"
 
 
+MAX_DECISION_TO_INTENT_MS = 7 * 24 * 60 * 60 * 1000
+
+
+def _validated_decision_latency(decision_observed_at_ms,
+                                decision_to_intent_ms):
+    """(observed, elapsed) pair or (None, None); never raises.
+
+    Both values must be present, integral and in range; anything
+    else is telemetry loss, not a reason to trap a position.
+    """
+    if (isinstance(decision_observed_at_ms, bool)
+            or not isinstance(decision_observed_at_ms, int)
+            or decision_observed_at_ms <= 0
+            or isinstance(decision_to_intent_ms, bool)
+            or not isinstance(decision_to_intent_ms, int)
+            or not 0 <= decision_to_intent_ms <= MAX_DECISION_TO_INTENT_MS):
+        return None, None
+    return decision_observed_at_ms, decision_to_intent_ms
+
+
 async def create_exit_intent(conn, *, exit_intent_id, account_id, position_id,
                              mint, reason, requested_fraction,
-                             idempotency_key) -> dict:
+                             idempotency_key, decision_observed_at_ms=None,
+                             decision_to_intent_ms=None) -> dict:
+    decision_observed_at_ms, decision_to_intent_ms = _validated_decision_latency(
+        decision_observed_at_ms, decision_to_intent_ms)
     row = await conn.fetchrow(
         """INSERT INTO paper_exit_intents
              (exit_intent_id,account_id,position_id,mint,reason,state,
-              requested_fraction,idempotency_key)
-           VALUES($1,$2,$3,$4,$5,'exit_pending',$6,$7)
+              requested_fraction,idempotency_key,
+              decision_observed_at_ms,decision_to_intent_ms)
+           VALUES($1,$2,$3,$4,$5,'exit_pending',$6,$7,$8,$9)
            ON CONFLICT(idempotency_key) DO UPDATE SET updated_at=now()
            RETURNING *""",
         exit_intent_id, account_id, position_id, mint, reason,
-        requested_fraction, idempotency_key)
+        requested_fraction, idempotency_key,
+        decision_observed_at_ms, decision_to_intent_ms)
     if (str(row["account_id"]) != str(account_id)
             or row["position_id"] != position_id
             or Decimal(str(row["requested_fraction"])) != Decimal(str(requested_fraction))):
+        raise ExitIntentError("exit_intent_idempotency_conflict")
+    # First writer wins for latency: a replay carrying a different
+    # decision timestamp for the same intent is a conflict, while a
+    # legacy row without latency simply stays missing.
+    stored_observed = row.get("decision_observed_at_ms") \
+        if isinstance(row, dict) else row["decision_observed_at_ms"]
+    if (stored_observed is not None and decision_observed_at_ms is not None
+            and int(stored_observed) != decision_observed_at_ms):
         raise ExitIntentError("exit_intent_idempotency_conflict")
     return dict(row)
 

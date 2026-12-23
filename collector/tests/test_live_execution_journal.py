@@ -108,6 +108,7 @@ class LiveJournalTransitionTests(unittest.TestCase):
 class LiveJournalEventTests(unittest.TestCase):
     def test_allows_live_event_types_and_rejects_devnet_ones(self):
         for event_type in ("plan_reserved", "gate_passed", "gate_denied", "turnkey_signed",
+                           "unsigned_dual_simulation_passed",
                            "dual_simulation_passed", "broadcast_accepted", "provider_finalized",
                            "balances_reconciled", "execution_failed", "recovery_observed"):
             validate_event(event_type, "dual_rpc", {"slot": 1})

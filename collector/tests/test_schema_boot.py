@@ -104,7 +104,11 @@ class DeploymentEntrypointTests(unittest.TestCase):
         self.assertIn("COLLECTOR_DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS", compose)
         self.assertIn('command: ["python", "-m", "collector.api"]', compose)
         self.assertIn("start_period: 60s", compose)
-        self.assertIn("pull_policy: build", compose)
+        # pull_policy=build was removed 2026-12-23 (deploy #706): it
+        # rebuilt the shared pumppilot-collector:latest tag during
+        # recreates and moved it under running containers. The deploy
+        # script builds each shared tag once, then recreates --no-build.
+        self.assertNotIn("pull_policy: build", compose)
         self.assertIn("mem_limit: 4g", compose)
         self.assertEqual(compose.count("image: pumppilot-collector:latest"), 3)
         script = (root / "deployment" / "apply_vps_update.sh").read_text(encoding="utf-8")

@@ -36,6 +36,9 @@ WSOL = "So11111111111111111111111111111111111111112"
 TOKEN = "Token1111111111111111111111111111111111111"
 RPC_A = RpcEndpoint(url="https://a.example", bearer="")
 RPC_B = RpcEndpoint(url="https://b.example", bearer="")
+# LIVE RPC calls claim shared pacing slots (batch 4); floor interval
+# keeps the fake-RPC suite fast without changing the ceiling logic.
+os.environ.setdefault("COLLECTOR_RPC_MIN_INTERVAL_SECONDS", "0.05")
 
 
 def _tx(meta, signature="signature-1", slot=123):

@@ -10,12 +10,20 @@ from collector import api
 
 
 class _Connection:
-    def __init__(self, rows):
+    def __init__(self, rows, entry_intent_rows=(), exit_intent_rows=()):
         self.rows = rows
+        self.entry_intent_rows = list(entry_intent_rows)
+        self.exit_intent_rows = list(exit_intent_rows)
         self.query = None
         self.args = None
+        self.queries = []
 
     async def fetch(self, query, *args):
+        self.queries.append((query, args))
+        if "paper_localnet_candidate_intents" in query:
+            return self.entry_intent_rows
+        if "paper_exit_intents" in query:
+            return self.exit_intent_rows
         self.query, self.args = query, args
         return self.rows
 
@@ -60,7 +68,16 @@ class LatencyDiagnosticsApiTests(unittest.IsolatedAsyncioTestCase):
                 "refresh_server_timings_ms": {"auth": 2},
                 "launch_slot_coverage": {"status": "unavailable_no_created_slot"},
             },
-        }])
+        }], entry_intent_rows=[
+            {"decision_to_intent_ms": 40, "route_venue": "pumpswap",
+             "strategy_action": "EnterPaper"},
+            {"decision_to_intent_ms": 80, "route_venue": "pump",
+             "strategy_action": "EnterPaperResearch"},
+            {"decision_to_intent_ms": None, "route_venue": "pump",
+             "strategy_action": "EnterPaper"},
+        ], exit_intent_rows=[
+            {"decision_to_intent_ms": 120, "reason": "take_profit"},
+        ])
         request = SimpleNamespace(
             read=AsyncMock(return_value=b""),
             query={"account_id": account_id, "start_ms": str(now_ms - 1000),
@@ -85,6 +102,24 @@ class LatencyDiagnosticsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conn.args[0], __import__("uuid").UUID(account_id))
         self.assertEqual(conn.args[-1], 11)
         self.assertFalse(body["partial"])
+        # Persisted decision->intent latency, stratified (batch 4).
+        decision = body["decision_to_intent"]
+        self.assertEqual(decision["sample_count"], 3)
+        self.assertEqual(decision["overall"]["p50"], 80)
+        self.assertEqual(
+            decision["strata"]["intent_kind"]["entry"]["sample_count"], 2)
+        self.assertEqual(
+            decision["strata"]["intent_kind"]["exit"]["p50"], 120)
+        self.assertEqual(
+            decision["strata"]["route_venue"]["pumpswap"]["p50"], 40)
+        self.assertEqual(
+            decision["strata"]["reason"]["take_profit"]["p50"], 120)
+        self.assertEqual(
+            decision["exclusions"]["decision_to_intent_missing"], 1)
+        self.assertFalse(decision["has_more"])
+        intent_queries = [q for q, _ in conn.queries
+                          if "decision_to_intent_ms" in q]
+        self.assertEqual(len(intent_queries), 2)
 
     async def test_rejects_unbounded_or_missing_window_before_database_read(self):
         request = SimpleNamespace(

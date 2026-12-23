@@ -361,27 +361,75 @@ if ! check_disk_headroom; then
   exit 1
 fi
 
-echo "Applying ordered migrations. Migration 052 builds its large index concurrently and may take several minutes."
-"${COMPOSE[@]}" run --build --rm migrate
-
-echo "Rebuilding API, collector and PAPER runtime from main."
-"${COMPOSE[@]}" up -d --build --force-recreate api collector paper-runtime
-
-# The research daemon/worker pair lives in the research override and was
-# orphaned with a stale image by every deploy; recreate it from the same
-# main when its account is configured so intent execution/import code
-# matches the daemon that creates intents.
+# Build-once, then recreate with --no-build (2026-12-23, deploy
+# #706 rc=1): the old sequence rebuilt on every step -- migrate,
+# then api/collector/paper-runtime, then the research pair -- and
+# the research step's dependency build (migrate had
+# pull_policy=build) moved pumppilot-collector:latest AFTER
+# collector was recreated, recreating api from the new image and
+# failing the api/collector image verification. Now each shared
+# tag is built exactly once, through one representative service,
+# before anything is recreated; the resulting image IDs are
+# captured and every later step is --no-build, so no tag can move
+# under a running container. Verification below compares running
+# containers against these captured IDs and re-checks the tags.
+research_enabled=false
 if grep -q '^PAPER_RESEARCH_ACCOUNT_ID=..*' deployment/.env 2>/dev/null; then
-  echo "Recreating PAPER research daemon and localnet worker from main."
-  docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f deployment/docker-compose.research.yml --profile research --profile localnet up -d --build --force-recreate paper-runtime-research localnet-paper-worker-research
+  research_enabled=true
 fi
-
 # Explicit opt-in only. This worker broadcasts exclusively to its loopback
 # validator and still requires an unfrozen account plus a fresh signed intent.
 localnet_worker_enabled="$("${COMPOSE[@]}" --profile localnet config --format json | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["services"]["localnet-paper-worker"]["environment"].get("PAPER_LOCALNET_WORKER_ENABLED","false")).lower())')"
+DEPLOY_COMPOSE=("${COMPOSE[@]}" --profile localnet)
+if [[ "$research_enabled" == true ]]; then
+  # Recreate collector through the research override too, so its
+  # PAPER_RUNTIME_WAKEUP_HOSTS (both runtimes, spender included)
+  # actually reach the running collector container instead of only
+  # the resolved-config verification.
+  DEPLOY_COMPOSE=(docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f deployment/docker-compose.research.yml --profile research --profile localnet)
+fi
+# One representative per shared tag: collector ->
+# pumppilot-collector:latest (api/collector/migrate), paper-runtime
+# -> pumppilot-paper-runtime:latest (both runtimes), localnet
+# worker -> pumppilot-localnet-runner:latest (both workers).
+BUILD_SERVICES=(collector paper-runtime)
+RECREATE_SERVICES=(api collector paper-runtime)
+if [[ "$research_enabled" == true ]]; then
+  BUILD_SERVICES+=(localnet-paper-worker-research)
+  RECREATE_SERVICES+=(paper-runtime-research localnet-paper-worker-research)
+fi
 if [[ "$localnet_worker_enabled" == "true" ]]; then
-  echo "Starting explicitly enabled loopback-only PAPER localnet worker."
-  "${COMPOSE[@]}" --profile localnet up -d --build --force-recreate localnet-paper-worker
+  if [[ "$research_enabled" != true ]]; then
+    BUILD_SERVICES+=(localnet-paper-worker)
+  fi
+  RECREATE_SERVICES+=(localnet-paper-worker)
+fi
+echo "Building each shared image tag once from main: ${BUILD_SERVICES[*]}"
+"${DEPLOY_COMPOSE[@]}" build --no-deps "${BUILD_SERVICES[@]}"
+collector_image_expected="$(docker image inspect --format '{{.Id}}' pumppilot-collector:latest 2>/dev/null || true)"
+paper_image_expected="$(docker image inspect --format '{{.Id}}' pumppilot-paper-runtime:latest 2>/dev/null || true)"
+localnet_image_expected=""
+if [[ "$research_enabled" == true || "$localnet_worker_enabled" == "true" ]]; then
+  localnet_image_expected="$(docker image inspect --format '{{.Id}}' pumppilot-localnet-runner:latest 2>/dev/null || true)"
+  if [[ -z "$localnet_image_expected" ]]; then
+    echo "ERROR: pumppilot-localnet-runner:latest missing after build." >&2
+    exit 1
+  fi
+fi
+if [[ -z "$collector_image_expected" || -z "$paper_image_expected" ]]; then
+  echo "ERROR: shared image tag missing after build collector=$collector_image_expected paper=$paper_image_expected" >&2
+  exit 1
+fi
+echo "Built image IDs: collector=$collector_image_expected paper-runtime=$paper_image_expected localnet=${localnet_image_expected:-not-built}"
+
+echo "Applying ordered migrations. Migration 052 builds its large index concurrently and may take several minutes."
+"${COMPOSE[@]}" run --no-build --rm migrate
+
+echo "Recreating from the single build (no rebuild): ${RECREATE_SERVICES[*]}"
+"${DEPLOY_COMPOSE[@]}" up -d --no-build --force-recreate "${RECREATE_SERVICES[@]}"
+
+if [[ "$localnet_worker_enabled" == "true" ]]; then
+  echo "PAPER localnet worker explicitly enabled and recreated from the single build."
 else
   if "${COMPOSE[@]}" --profile localnet ps --status running --services | grep -Fxq "localnet-paper-worker"; then
     echo "Stopping localnet worker because PAPER_LOCALNET_WORKER_ENABLED is false."
@@ -415,11 +463,15 @@ for service in postgres api collector paper-runtime; do
   fi
 done
 
-# Shared-image verification (2026-12-19): api/collector/migrate share
-# pumppilot-collector:latest and both paper runtimes share
-# pumppilot-paper-runtime:latest. A service recreated from a stale
-# project-scoped image (the research decision-quote spender lagged a
-# whole deploy) must fail the deploy loudly, not run old code.
+# Shared-image verification (2026-12-19, build-once 2026-12-23):
+# api/collector/migrate share pumppilot-collector:latest and both
+# paper runtimes share pumppilot-paper-runtime:latest. A service
+# recreated from a stale project-scoped image (the research
+# decision-quote spender lagged a whole deploy) must fail the
+# deploy loudly, not run old code. Running containers must match
+# the IDs captured from the single build, and the tags must not
+# have moved since (a moved tag means something rebuilt mid-deploy,
+# the #706 failure).
 service_image_id() {
   local container_id
   container_id="$("$@" ps -q "$SERVICE_NAME" 2>/dev/null | head -n1)"
@@ -436,16 +488,42 @@ if [[ -z "$api_image" || "$api_image" != "$collector_image" ]]; then
   echo "ERROR: api/collector image mismatch api=$api_image collector=$collector_image" >&2
   exit 1
 fi
-echo "Shared collector image verified: api=collector=$api_image"
-if grep -q '^PAPER_RESEARCH_ACCOUNT_ID=..*' deployment/.env 2>/dev/null; then
+if [[ "$api_image" != "$collector_image_expected" || "$paper_image" != "$paper_image_expected" ]]; then
+  echo "ERROR: running image differs from single-build ID api/collector=$api_image expected=$collector_image_expected paper=$paper_image expected=$paper_image_expected" >&2
+  exit 1
+fi
+collector_tag_now="$(docker image inspect --format '{{.Id}}' pumppilot-collector:latest 2>/dev/null || true)"
+paper_tag_now="$(docker image inspect --format '{{.Id}}' pumppilot-paper-runtime:latest 2>/dev/null || true)"
+if [[ "$collector_tag_now" != "$collector_image_expected" || "$paper_tag_now" != "$paper_image_expected" ]]; then
+  echo "ERROR: shared image tag moved during deploy collector=$collector_tag_now expected=$collector_image_expected paper=$paper_tag_now expected=$paper_image_expected" >&2
+  exit 1
+fi
+echo "Shared collector image verified: api=collector=$api_image (single-build ID, tag unmoved)"
+if [[ "$localnet_worker_enabled" == "true" ]]; then
+  SERVICE_NAME=localnet-paper-worker
+  localnet_image="$(service_image_id "${DEPLOY_COMPOSE[@]}")"
+  if [[ "$localnet_image" != "$localnet_image_expected" ]]; then
+    echo "ERROR: localnet-paper-worker image mismatch worker=$localnet_image expected=$localnet_image_expected" >&2
+    exit 1
+  fi
+  echo "Shared localnet image verified: localnet-paper-worker=$localnet_image"
+fi
+if [[ "$research_enabled" == true ]]; then
   RESEARCH_COMPOSE=(docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f deployment/docker-compose.research.yml --profile research --profile localnet)
   SERVICE_NAME=paper-runtime-research
   research_image="$(service_image_id "${RESEARCH_COMPOSE[@]}")"
-  if [[ -z "$paper_image" || "$research_image" != "$paper_image" ]]; then
-    echo "ERROR: paper-runtime/research image mismatch paper=$paper_image research=$research_image (spender must run this deploy)" >&2
+  if [[ -z "$paper_image" || "$research_image" != "$paper_image" || "$research_image" != "$paper_image_expected" ]]; then
+    echo "ERROR: paper-runtime/research image mismatch paper=$paper_image research=$research_image expected=$paper_image_expected (spender must run this deploy)" >&2
     exit 1
   fi
-  echo "Shared paper-runtime image verified: paper-runtime=paper-runtime-research=$paper_image"
+  SERVICE_NAME=localnet-paper-worker-research
+  research_worker_image="$(service_image_id "${RESEARCH_COMPOSE[@]}")"
+  if [[ "$research_worker_image" != "$localnet_image_expected" ]]; then
+    echo "ERROR: localnet-paper-worker-research image mismatch worker=$research_worker_image expected=$localnet_image_expected" >&2
+    exit 1
+  fi
+  echo "Shared paper-runtime image verified: paper-runtime=paper-runtime-research=$paper_image (single-build ID)"
+  echo "Shared localnet image verified: localnet-paper-worker-research=$research_worker_image"
   # Research pair must actually be running this deploy, not merely
   # share its image: the research runtime is the sole decision-quote
   # spender and intent creator, so a stopped/failed research service
@@ -477,6 +555,51 @@ print("Research verification: spender=true, wakeup hosts include spender, "
 '
   echo "Research services verified running: paper-runtime-research localnet-paper-worker-research"
 fi
+
+# Heartbeat healthchecks (2026-12-23): collector (per-provider
+# heartbeat freshness in collector_feeds) and both runtimes
+# (daemon-touched heartbeat file mtime) must report healthy, not
+# merely running. Poll bounded: start_periods are 120-180 s, so
+# allow 240 s; an explicit unhealthy fails fast.
+service_health_status() {
+  local container_id
+  container_id="$("$@" ps -q "$SERVICE_NAME" 2>/dev/null | head -n1)"
+  if [[ -z "$container_id" ]]; then
+    echo "missing"
+    return
+  fi
+  docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$container_id" 2>/dev/null || echo "unknown"
+}
+HEALTH_SERVICES=(collector paper-runtime)
+if [[ "$research_enabled" == true ]]; then
+  HEALTH_SERVICES+=(paper-runtime-research)
+fi
+health_deadline=$((SECONDS + 240))
+while true; do
+  pending_health=""
+  for service in "${HEALTH_SERVICES[@]}"; do
+    SERVICE_NAME="$service"
+    status="$(service_health_status "${DEPLOY_COMPOSE[@]}")"
+    if [[ "$status" == "unhealthy" ]]; then
+      echo "ERROR: service healthcheck unhealthy: $service" >&2
+      "${DEPLOY_COMPOSE[@]}" ps
+      exit 1
+    fi
+    if [[ "$status" != "healthy" ]]; then
+      pending_health="$pending_health $service=$status"
+    fi
+  done
+  if [[ -z "$pending_health" ]]; then
+    break
+  fi
+  if (( SECONDS >= health_deadline )); then
+    echo "ERROR: heartbeat healthchecks not healthy within 240s:$pending_health" >&2
+    "${DEPLOY_COMPOSE[@]}" ps
+    exit 1
+  fi
+  sleep 5
+done
+echo "Heartbeat healthchecks verified healthy: ${HEALTH_SERVICES[*]}"
 
 # Global pacing table (migration 144) must exist after migrations:
 # without it api/collector cannot claim shared slots and fail closed.

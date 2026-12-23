@@ -18,7 +18,10 @@ from collector.live_execution_journal import (
     live_daily_realized_pnl_lamports,
     load_execution,
     reserve_execution,
+    reserve_execution_with_event,
     transition_execution,
+    transition_execution_with_event,
+    verify_execution_event_chain,
 )
 from collector.live_gates import evaluate_live_gate, load_live_gate_state
 from collector.live_risk import initialize_live_calibration_risk
@@ -267,6 +270,63 @@ class LiveExecutionIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     conn, str(self.account_id), day_start=day_start,
                 )
 
+
+    async def test_journal_chain_and_atomic_transition_event(self):
+        # Batch 4: reserve+plan_reserved and transition+event commit
+        # together, chained by prev_hash (migration 146).
+        request = _request(self.account_id, self.wallet)
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                reservation = await reserve_execution_with_event(conn, request)
+            eid = reservation["execution_id"]
+            await transition_execution_with_event(
+                conn, eid, "planned", "signed", signature="2" * 64,
+                event_type="turnkey_signed", provider="turnkey",
+                payload={"cluster": "mainnet-beta"},
+                event_signature="2" * 64)
+            chain = await verify_execution_event_chain(conn, eid)
+            self.assertTrue(chain["valid"], chain)
+            self.assertEqual(chain["chained_count"], 2)
+            self.assertEqual(chain["legacy_count"], 0)
+            rows = await conn.fetch(
+                """SELECT event_type,prev_hash,chain_hash
+                   FROM live_execution_events WHERE execution_id=$1
+                   ORDER BY event_id""", eid)
+            self.assertEqual([r["event_type"] for r in rows],
+                             ["plan_reserved", "turnkey_signed"])
+            self.assertEqual(rows[1]["prev_hash"], rows[0]["chain_hash"])
+            # Unsigned-simulation event type is accepted end to end.
+            await append_execution_event(
+                conn, eid, "unsigned_dual_simulation_passed", "dual_rpc",
+                {"signature_verified": False})
+            chain = await verify_execution_event_chain(conn, eid)
+            self.assertTrue(chain["valid"], chain)
+            self.assertEqual(chain["chained_count"], 3)
+
+    async def test_daily_pnl_open_buy_costs_deferred_until_close(self):
+        # Batch 4 single attribution: a reconciled BUY still open
+        # contributes no attempt costs today; they are realized once
+        # with the round trip on the close day (see round-trip test).
+        buy = _request(self.account_id, self.wallet)
+        async with self.pool.acquire() as conn:
+            await reserve_execution(conn, buy)
+            await conn.execute(
+                """UPDATE live_executions SET status='reconciled', reconciled_at=now(),
+                     signature=$2, final_evidence=$3::jsonb WHERE execution_id=$1""",
+                buy["execution_id"], "open-buy-signature",
+                json.dumps({
+                    "input_amount_raw": "1000000",
+                    "actual_output_amount_raw": "950000",
+                    "network_fee_lamports": 5000, "priority_fee_lamports": 1000,
+                    "jito_tip_paid_lamports": 0, "rent_deposit_lamports": 0,
+                    "rent_refund_lamports": 0, "all_in_cost_complete": True,
+                }),
+            )
+            day_start = datetime.now(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            pnl = await live_daily_realized_pnl_lamports(
+                conn, str(self.account_id), day_start=day_start)
+            self.assertEqual(pnl, 0)
 
 if __name__ == "__main__":
     unittest.main()
