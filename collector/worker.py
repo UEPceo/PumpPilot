@@ -1759,6 +1759,35 @@ async def persist_token_launch_record(
     )
 
 
+# Batch 13: canonical balance delta materializes ONLY on exact
+# A=B equality of per-provider views. First-writer canonical rows
+# let a single provider (or a stale view after a re-decode) decide
+# demand/wash/fee-payer while the peer merely avaled the
+# instruction. Single view = pending proof, never canonical;
+# >=2 views in dispute revoke canonical + capital-flow rows.
+DELTA_VIEW_EQUALITY_FIELDS = (
+    "slot", "actor_wallet", "mint", "relation", "token_delta_raw",
+    "token_decimals", "quote_mint", "quote_delta_raw",
+    "quote_decimals", "quote_delta_attribution",
+    "wallet_lamport_delta_raw", "transaction_fee_lamports",
+    "actor_paid_fee_lamports", "fee_payer_wallet",
+    "direction_consistent", "quote_direction_consistent",
+    "balance_status",
+)
+
+
+def delta_views_agree(views) -> bool:
+    """True iff >=2 distinct providers report identical deltas."""
+    providers = {view["provider_id"] for view in views}
+    if len(providers) < 2:
+        return False
+    projections = {
+        tuple(view[field] for field in DELTA_VIEW_EQUALITY_FIELDS)
+        for view in views
+    }
+    return len(projections) == 1
+
+
 async def persist_decoded_event(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     observed_at: datetime | None, received_at: datetime, event: dict,
@@ -1921,50 +1950,9 @@ async def persist_decoded_event(
                     mine["id"], slot, evidence_time, confidence, note,
                 )
             if balance_delta is not None:
-                await conn.execute(
-                    """INSERT INTO collector_event_balance_deltas
-                       (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
-                        token_delta_raw,token_decimals,quote_mint,quote_delta_raw,quote_decimals,
-                        quote_delta_attribution,wallet_lamport_delta_raw,transaction_fee_lamports,
-                        actor_paid_fee_lamports,fee_payer_wallet,direction_consistent,
-                        quote_direction_consistent,balance_status,details,observed_at,received_at)
-                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
-                              $18,$19,$20,$21,$22::jsonb,$23,$24)
-                       ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
-                         provider_id=EXCLUDED.provider_id,actor_wallet=EXCLUDED.actor_wallet,
-                         mint=EXCLUDED.mint,relation=EXCLUDED.relation,
-                         token_delta_raw=EXCLUDED.token_delta_raw,token_decimals=EXCLUDED.token_decimals,
-                         quote_mint=EXCLUDED.quote_mint,quote_delta_raw=EXCLUDED.quote_delta_raw,
-                         quote_decimals=EXCLUDED.quote_decimals,
-                         quote_delta_attribution=EXCLUDED.quote_delta_attribution,
-                         wallet_lamport_delta_raw=EXCLUDED.wallet_lamport_delta_raw,
-                         transaction_fee_lamports=EXCLUDED.transaction_fee_lamports,
-                         actor_paid_fee_lamports=EXCLUDED.actor_paid_fee_lamports,
-                         fee_payer_wallet=EXCLUDED.fee_payer_wallet,
-                         direction_consistent=EXCLUDED.direction_consistent,
-                         quote_direction_consistent=EXCLUDED.quote_direction_consistent,
-                         balance_status=EXCLUDED.balance_status,details=EXCLUDED.details,
-                         observed_at=COALESCE(EXCLUDED.observed_at,collector_event_balance_deltas.observed_at),
-                         received_at=GREATEST(collector_event_balance_deltas.received_at,EXCLUDED.received_at)
-                       WHERE collector_event_balance_deltas.provider_id=EXCLUDED.provider_id""",
-                    signature, slot, event_index, event["program_id"], provider_id,
-                    actor, mint, relation, balance_delta["token_delta_raw"],
-                    balance_delta["token_decimals"], balance_delta["quote_mint"],
-                    balance_delta["quote_delta_raw"], balance_delta["quote_decimals"],
-                    balance_delta["quote_delta_attribution"],
-                    balance_delta["wallet_lamport_delta_raw"],
-                    balance_delta["transaction_fee_lamports"],
-                    balance_delta["actor_paid_fee_lamports"], balance_delta["fee_payer_wallet"],
-                    balance_delta["direction_consistent"], balance_delta["quote_direction_consistent"],
-                    balance_delta["balance_status"], json.dumps(balance_delta["details"]),
-                    observed_at, received_at,
-                )
-
-            if balance_delta is not None:
-                # Batch 12: per-provider delta view. Canonical row
-                # is first-writer-wins, so A=B equality was
-                # unprovable; every provider view persists here and
-                # exact equality is a join, never assumed.
+                # Per-provider delta view (batch 12); batch 13
+                # materializes the canonical row below only on
+                # exact A=B equality of these views.
                 await conn.execute(
                     """INSERT INTO collector_event_balance_delta_views
                        (signature,event_index,program_id,provider_id,slot,
@@ -2014,7 +2002,84 @@ async def persist_decoded_event(
                     balance_delta["quote_direction_consistent"],
                     balance_delta["balance_status"], observed_at, received_at,
                 )
-            if relation in {"bought", "sold"}:
+            delta_agree = False
+            if balance_delta is not None:
+                views = await conn.fetch(
+                    """SELECT provider_id,slot,actor_wallet,mint,relation,
+                              token_delta_raw,token_decimals,quote_mint,
+                              quote_delta_raw,quote_decimals,
+                              quote_delta_attribution,
+                              wallet_lamport_delta_raw,
+                              transaction_fee_lamports,
+                              actor_paid_fee_lamports,fee_payer_wallet,
+                              direction_consistent,
+                              quote_direction_consistent,balance_status
+                       FROM collector_event_balance_delta_views
+                       WHERE signature=$1 AND event_index=$2
+                         AND program_id=$3""",
+                    signature, event_index, event["program_id"])
+                delta_agree = delta_views_agree(views)
+                if delta_agree:
+                    if balance_delta is not None:
+                        await conn.execute(
+                            """INSERT INTO collector_event_balance_deltas
+                               (signature,slot,event_index,program_id,provider_id,actor_wallet,mint,relation,
+                                token_delta_raw,token_decimals,quote_mint,quote_delta_raw,quote_decimals,
+                                quote_delta_attribution,wallet_lamport_delta_raw,transaction_fee_lamports,
+                                actor_paid_fee_lamports,fee_payer_wallet,direction_consistent,
+                                quote_direction_consistent,balance_status,details,observed_at,received_at)
+                               VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,
+                                      $18,$19,$20,$21,$22::jsonb,$23,$24)
+                               ON CONFLICT(signature,event_index,program_id) DO UPDATE SET
+                                 provider_id=EXCLUDED.provider_id,actor_wallet=EXCLUDED.actor_wallet,
+                                 mint=EXCLUDED.mint,relation=EXCLUDED.relation,
+                                 token_delta_raw=EXCLUDED.token_delta_raw,token_decimals=EXCLUDED.token_decimals,
+                                 quote_mint=EXCLUDED.quote_mint,quote_delta_raw=EXCLUDED.quote_delta_raw,
+                                 quote_decimals=EXCLUDED.quote_decimals,
+                                 quote_delta_attribution=EXCLUDED.quote_delta_attribution,
+                                 wallet_lamport_delta_raw=EXCLUDED.wallet_lamport_delta_raw,
+                                 transaction_fee_lamports=EXCLUDED.transaction_fee_lamports,
+                                 actor_paid_fee_lamports=EXCLUDED.actor_paid_fee_lamports,
+                                 fee_payer_wallet=EXCLUDED.fee_payer_wallet,
+                                 direction_consistent=EXCLUDED.direction_consistent,
+                                 quote_direction_consistent=EXCLUDED.quote_direction_consistent,
+                                 balance_status=EXCLUDED.balance_status,details=EXCLUDED.details,
+                                 observed_at=COALESCE(EXCLUDED.observed_at,collector_event_balance_deltas.observed_at),
+                                 received_at=GREATEST(collector_event_balance_deltas.received_at,EXCLUDED.received_at)""",
+                            signature, slot, event_index, event["program_id"], provider_id,
+                            actor, mint, relation, balance_delta["token_delta_raw"],
+                            balance_delta["token_decimals"], balance_delta["quote_mint"],
+                            balance_delta["quote_delta_raw"], balance_delta["quote_decimals"],
+                            balance_delta["quote_delta_attribution"],
+                            balance_delta["wallet_lamport_delta_raw"],
+                            balance_delta["transaction_fee_lamports"],
+                            balance_delta["actor_paid_fee_lamports"], balance_delta["fee_payer_wallet"],
+                            balance_delta["direction_consistent"], balance_delta["quote_direction_consistent"],
+                            balance_delta["balance_status"], json.dumps(balance_delta["details"]),
+                            observed_at, received_at,
+                        )
+
+                else:
+                    # Single view (unproven) or dispute: canonical
+                    # and derived flow must not exist. Revoke any
+                    # legacy/first-writer row in the same tx.
+                    await conn.execute(
+                        """DELETE FROM collector_event_balance_deltas
+                           WHERE signature=$1 AND event_index=$2
+                             AND program_id=$3""",
+                        signature, event_index, event["program_id"])
+                    await conn.execute(
+                        """DELETE FROM collector_capital_flow_events
+                           WHERE signature=$1 AND event_index=$2
+                             AND program_id=$3""",
+                        signature, event_index, event["program_id"])
+                    if len({v["provider_id"] for v in views}) >= 2:
+                        LOG.warning(
+                            "delta_view_dispute_revoked signature=%s "
+                            "providers=%s", signature[:10],
+                            ",".join(sorted(
+                                v["provider_id"] for v in views)))
+            if delta_agree and relation in {"bought", "sold"}:
                 flow = classify_capital_flow_event(
                     relation, balance_delta, same_actor_token_swap_count,
                     {
@@ -2038,8 +2103,7 @@ async def persist_decoded_event(
                          attribution_status=EXCLUDED.attribution_status,
                          source_attribution=EXCLUDED.source_attribution,
                          observed_at=GREATEST(collector_capital_flow_events.observed_at,EXCLUDED.observed_at),
-                         decoder_version=EXCLUDED.decoder_version,details=EXCLUDED.details
-                       WHERE collector_capital_flow_events.provider_id=EXCLUDED.provider_id""",
+                         decoder_version=EXCLUDED.decoder_version,details=EXCLUDED.details""",
                     signature, slot, event_index, event["program_id"], provider_id,
                     actor, mint, flow["quote_mint"], flow["direction"],
                     flow["quote_amount_raw"], flow["quote_decimals"],
@@ -5441,6 +5505,18 @@ async def record_demand_shadow_snapshots(pool, rows) -> None:
             for row in rows:
                 organic = row["organic_buyers_30s"]
                 unique = row["unique_buyers_5m"]
+                # Batch 13: activity buys_m5 is NULL when snapshot
+                # liquidity is unknown (bonding-curve pairs), which
+                # made every shadow row buys_m5=NULL in production
+                # and hid dead-vs-unmeasured. Record the raw
+                # snapshot max for measurement; ranking/gate keep
+                # the liquidity-proven definition.
+                buys = row["buys_m5"]
+                if buys is None:
+                    try:
+                        buys = row["buys_m5_raw"]
+                    except (KeyError, IndexError, TypeError):
+                        buys = None
                 await conn.execute(
                     """INSERT INTO demand_shadow_snapshots
                        (mint,organic_buyers_30s,unique_buyers_5m,buys_m5,
@@ -5450,10 +5526,11 @@ async def record_demand_shadow_snapshots(pool, rows) -> None:
                     row["mint"],
                     int(organic) if organic is not None else None,
                     int(unique) if unique is not None else None,
-                    int(row["buys_m5"]) if row["buys_m5"] is not None else None,
+                    int(buys) if buys is not None else None,
                     json.dumps(shadow_floors(
                         int(organic) if organic is not None else None,
-                        int(unique) if unique is not None else None)))
+                        int(unique) if unique is not None else None
+                    )["floors"]))
     except Exception as exc:
         LOG.warning("demand_shadow_snapshot_failed error_type=%s",
                     type(exc).__name__)
@@ -5672,6 +5749,14 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                 rows = await conn.fetch(
                     f"""SELECT q.mint,
                               {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
+                              (SELECT MAX(ms.buys_m5)
+                               FROM collector_market_snapshots ms
+                               WHERE ms.token_mint=q.mint
+                                 AND ms.target_is_base=TRUE
+                                 AND ms.observed_at
+                                     >= now()-interval '10 minutes'
+                                 AND ms.observed_at <= now())
+                                AS buys_m5_raw,
                               flow.unique_buyers_5m AS unique_buyers_5m,
                               flow.organic_buyers_30s AS organic_buyers_30s
                        FROM paper_candidate_queue q
@@ -5803,6 +5888,25 @@ async def _hot_signature_page(session, provider, mint):
 HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS = 25
 
 
+async def _record_hot_cycle_empty(pool, mint, reason, discovered) -> None:
+    """Measurable empty hot cycle (batch 13).
+
+    Production hot_decode_grants stayed 0 with no log line: the
+    cycle returned silently before todo, so dead mint, page
+    failure and all-decoded were indistinguishable. Acceptance
+    event only (no RPC, no gate change); fail-soft inside
+    record_acceptance_event.
+    """
+    LOG.debug("hot_activity_empty mint=%s reason=%s discovered=%d",
+              mint[:8], reason, discovered)
+    from .acceptance import record_acceptance_event
+    await record_acceptance_event(
+        pool, kind="hot_activity_cycle", mint=mint,
+        source="hot_activity", outcome="empty",
+        detail={"reason": reason, "discovered": discovered,
+                "decoded_attempts": 0, "failed": 0})
+
+
 async def _hot_activity_cycle(pool, session, providers, provider_map,
                               registry, mint,
                               signatures_per_cycle=None,
@@ -5826,6 +5930,7 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     http_ms = grant_wait_ms
     usable_pages = [page for page in pages if isinstance(page, list)]
     if not usable_pages:
+        await _record_hot_cycle_empty(pool, mint, "no_usable_page", 0)
         return
     # Only signatures that can still land inside the 30 s organic
     # window (plus decode slack) are worth a grant; older ones only
@@ -5833,6 +5938,7 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     cutoff = time.time() - 90
     candidates = merge_signature_pages(usable_pages, cutoff=cutoff)
     if not candidates:
+        await _record_hot_cycle_empty(pool, mint, "no_candidates_90s", 0)
         return
     async with pool.acquire() as conn:
         decoded = {
@@ -5919,6 +6025,10 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
             key=lambda item: (hot_decode_yield_rank(known.get(item[0])),
                               -item[1]))[:signatures_per_cycle]]
     if not todo:
+        await _record_hot_cycle_empty(
+            pool, mint,
+            "all_decoded_or_expired" if organic_deficit
+            else "all_decoded", len(candidates))
         return
     semaphore = asyncio.Semaphore(max(6, len(todo)))
 
