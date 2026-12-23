@@ -13,6 +13,7 @@ import hashlib
 import random
 import re
 import signal
+import uuid
 import time
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from .publicnode_yellowstone import (
     validate_publicnode_provider_binding,
 )
 from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
+from .demand_shadow import shadow_floors
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
 from .pump_trade_events import persist_trade_events, trade_events_enabled
@@ -1958,6 +1960,60 @@ async def persist_decoded_event(
                     observed_at, received_at,
                 )
 
+            if balance_delta is not None:
+                # Batch 12: per-provider delta view. Canonical row
+                # is first-writer-wins, so A=B equality was
+                # unprovable; every provider view persists here and
+                # exact equality is a join, never assumed.
+                await conn.execute(
+                    """INSERT INTO collector_event_balance_delta_views
+                       (signature,event_index,program_id,provider_id,slot,
+                        actor_wallet,mint,relation,token_delta_raw,
+                        token_decimals,quote_mint,quote_delta_raw,
+                        quote_decimals,quote_delta_attribution,
+                        wallet_lamport_delta_raw,transaction_fee_lamports,
+                        actor_paid_fee_lamports,fee_payer_wallet,
+                        direction_consistent,quote_direction_consistent,
+                        balance_status,observed_at,received_at)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+                              $14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+                       ON CONFLICT(signature,event_index,program_id,provider_id)
+                       DO UPDATE SET slot=EXCLUDED.slot,
+                         actor_wallet=EXCLUDED.actor_wallet,
+                         mint=EXCLUDED.mint,relation=EXCLUDED.relation,
+                         token_delta_raw=EXCLUDED.token_delta_raw,
+                         token_decimals=EXCLUDED.token_decimals,
+                         quote_mint=EXCLUDED.quote_mint,
+                         quote_delta_raw=EXCLUDED.quote_delta_raw,
+                         quote_decimals=EXCLUDED.quote_decimals,
+                         quote_delta_attribution=EXCLUDED.quote_delta_attribution,
+                         wallet_lamport_delta_raw=EXCLUDED.wallet_lamport_delta_raw,
+                         transaction_fee_lamports=EXCLUDED.transaction_fee_lamports,
+                         actor_paid_fee_lamports=EXCLUDED.actor_paid_fee_lamports,
+                         fee_payer_wallet=EXCLUDED.fee_payer_wallet,
+                         direction_consistent=EXCLUDED.direction_consistent,
+                         quote_direction_consistent=EXCLUDED.quote_direction_consistent,
+                         balance_status=EXCLUDED.balance_status,
+                         observed_at=COALESCE(EXCLUDED.observed_at,
+                           collector_event_balance_delta_views.observed_at),
+                         received_at=GREATEST(
+                           collector_event_balance_delta_views.received_at,
+                           EXCLUDED.received_at)""",
+                    signature, event_index, event["program_id"], provider_id,
+                    slot, actor, mint, relation,
+                    balance_delta["token_delta_raw"],
+                    balance_delta["token_decimals"], balance_delta["quote_mint"],
+                    balance_delta["quote_delta_raw"],
+                    balance_delta["quote_decimals"],
+                    balance_delta["quote_delta_attribution"],
+                    balance_delta["wallet_lamport_delta_raw"],
+                    balance_delta["transaction_fee_lamports"],
+                    balance_delta["actor_paid_fee_lamports"],
+                    balance_delta["fee_payer_wallet"],
+                    balance_delta["direction_consistent"],
+                    balance_delta["quote_direction_consistent"],
+                    balance_delta["balance_status"], observed_at, received_at,
+                )
             if relation in {"bought", "sold"}:
                 flow = classify_capital_flow_event(
                     relation, balance_delta, same_actor_token_swap_count,
@@ -2371,6 +2427,68 @@ def decode_pending_reason(provider_transactions, expected_provider_ids) -> str:
     return "ab_incomplete:missing=" + ",".join(missing)
 
 
+_DECODE_LEASE_OWNER = uuid.uuid4().hex
+DECODE_LEASE_SECONDS = 45
+
+
+async def acquire_signature_decode_lease(pool, signature, provider_id):
+    """One in-flight decode per (signature, provider) across processes.
+
+    In-memory active sets only dedupe inside one process; a second
+    collector/research process could spend the same free grants on
+    the same signature. Lease expiry bounds a crashed holder.
+    Fail-soft on DB error: decode proceeds (pacing still global).
+    """
+    try:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """INSERT INTO collector_signature_decode_leases
+                   (signature,program_id,provider_id,lease_owner,leased_until)
+                   VALUES($1,'',$2,$3,now()+make_interval(secs=>$4::double precision))
+                   ON CONFLICT(signature,program_id,provider_id) DO UPDATE
+                     SET lease_owner=EXCLUDED.lease_owner,
+                         leased_until=EXCLUDED.leased_until
+                     WHERE collector_signature_decode_leases.leased_until<=now()
+                        OR collector_signature_decode_leases.lease_owner=EXCLUDED.lease_owner
+                   RETURNING lease_owner""",
+                signature, provider_id, _DECODE_LEASE_OWNER,
+                float(DECODE_LEASE_SECONDS))
+        return row is not None
+    except Exception as exc:
+        LOG.warning("decode_lease_unavailable error_type=%s",
+                    type(exc).__name__)
+        return True
+
+
+async def persist_provider_decode_view(pool, signature, slot, provider_id,
+                                       status, event_count=0, digest=None):
+    """Persist one provider's partial view (batch 12), fail-soft."""
+    view_status = {
+        "decoded": "decoded",
+        "no_matching_instruction": "no_matching_instruction",
+        "pending": "pending",
+        "transaction_unavailable": "unavailable",
+    }.get(status, "pending")
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_provider_decode_views
+                   (signature,program_id,provider_id,slot,view_status,
+                    event_count,view_digest,observed_at)
+                   VALUES($1,'',$2,$3,$4,$5,$6,now())
+                   ON CONFLICT(signature,program_id,provider_id) DO UPDATE
+                     SET slot=EXCLUDED.slot,view_status=EXCLUDED.view_status,
+                         event_count=EXCLUDED.event_count,
+                         view_digest=EXCLUDED.view_digest,
+                         observed_at=now()""",
+                signature, provider_id, slot, view_status,
+                int(event_count), digest)
+    except Exception as exc:
+        LOG.warning("provider_decode_view_persist_failed error_type=%s",
+                    type(exc).__name__)
+
+
+
 async def decode_and_persist(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
@@ -2386,6 +2504,11 @@ async def decode_and_persist(
     only_provider_ids: set[str] | None = None,
 ) -> None:
     attempt_started = time.monotonic()
+    if not await acquire_signature_decode_lease(
+            pool, signature, provider.provider_id):
+        LOG.debug("decode_lease_held signature=%s provider=%s",
+                  signature[:10], provider.provider_id)
+        return
     attempt_result = await mark_decode_attempt_started(
         pool, raw_id,
         queue_dispatch_us=queue_dispatch_us,
@@ -2677,6 +2800,8 @@ async def decode_and_persist(
             hydration_ms=hydration_ms,
             decode_persist_ms=decode_persist_us / 1000.0,
         )
+    await persist_provider_decode_view(
+        pool, signature, slot, provider.provider_id, status)
     LOG.debug("decode attempt completed provider=%s signature=%s status=%s attempt=%s",
               provider.provider_id, signature[:10], status, attempt_number)
 
@@ -5262,6 +5387,78 @@ def hot_focus_index(proximities, current_index: int) -> int:
     return current_index if 0 <= current_index < len(proximities) else 0
 
 
+def hot_demand_focus_index(pairs, current_index: int) -> int:
+    """Sticky focus by deficit, not proximity mean (batch 12).
+
+    (organic 7, unique 7) is one perishable buyer from the organic
+    bar but mean proximity 0.6125 rotated away from it, while
+    (5, 14) held focus. A mint with organic>=6, or organic>=5 with
+    unique>=14, holds focus; gate-met mints never hold. Allocation
+    only: thresholds unchanged.
+    """
+    if not pairs:
+        return 0
+    def sticky(pair):
+        organic, unique = pair
+        organic = organic if isinstance(organic, int) and not isinstance(organic, bool) else 0
+        unique = unique if isinstance(unique, int) and not isinstance(unique, bool) else 0
+        if organic >= HOT_ACTIVITY_ORGANIC_MIN and unique >= HOT_ACTIVITY_UNIQUE_MIN:
+            return False
+        return organic >= 6 or (organic >= 5 and unique >= 14)
+    candidates = [i for i, pair in enumerate(pairs) if sticky(pair)]
+    if len(candidates) == 1:
+        return candidates[0]
+    if len(candidates) > 1:
+        return max(candidates, key=lambda i: hot_gate_proximity(*pairs[i]))
+    proximities = [hot_gate_proximity(*pair) for pair in pairs]
+    return hot_focus_index(proximities, current_index)
+
+
+def hot_decode_yield_rank(known) -> int:
+    """Known-yield rank for a hot signature (batch 12).
+
+    known is (relation, actor_is_new) from single-source events
+    already in DB, or None. New-actor buys move both demand counts;
+    sells/duplicates move neither. Ordering only, zero extra RPC.
+    """
+    if known is None:
+        return 1
+    relation, actor_is_new = known
+    if relation == "bought":
+        return 0 if actor_is_new else 2
+    return 3
+
+
+async def record_demand_shadow_snapshots(pool, rows) -> None:
+    """Persist shadow floor snapshots for hot rows, fail-soft.
+
+    Measurement only (shadow_authorizes=false in DB): answers
+    missing-opportunities vs over-strict-filters from data instead
+    of guessing. Never feeds gate, ranking or quote.
+    """
+    try:
+        async with pool.acquire() as conn:
+            for row in rows:
+                organic = row["organic_buyers_30s"]
+                unique = row["unique_buyers_5m"]
+                await conn.execute(
+                    """INSERT INTO demand_shadow_snapshots
+                       (mint,organic_buyers_30s,unique_buyers_5m,buys_m5,
+                        floors,demand_is_lower_bound,shadow_authorizes)
+                       VALUES($1,$2,$3,$4,$5::jsonb,TRUE,FALSE)
+                       ON CONFLICT(mint,observed_at) DO NOTHING""",
+                    row["mint"],
+                    int(organic) if organic is not None else None,
+                    int(unique) if unique is not None else None,
+                    int(row["buys_m5"]) if row["buys_m5"] is not None else None,
+                    json.dumps(shadow_floors(
+                        int(organic) if organic is not None else None,
+                        int(unique) if unique is not None else None)))
+    except Exception as exc:
+        LOG.warning("demand_shadow_snapshot_failed error_type=%s",
+                    type(exc).__name__)
+
+
 def hot_activity_allocation(total: int, primary_meets: bool,
                             secondary_meets: bool | None,
                             *, focus_primary: bool = True) -> tuple[int, int]:
@@ -5508,8 +5705,11 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                 proximities = [hot_gate_proximity(
                     int(row["organic_buyers_30s"] or 0),
                     int(row["unique_buyers_5m"] or 0)) for row in rows]
-                focus_mint = mints[hot_focus_index(
-                    proximities, mints.index(focus_mint))]
+                focus_mint = mints[hot_demand_focus_index(
+                    [(int(row["organic_buyers_30s"] or 0),
+                      int(row["unique_buyers_5m"] or 0)) for row in rows],
+                    mints.index(focus_mint))]
+                await record_demand_shadow_snapshots(pool, rows)
                 allocation = hot_activity_allocation(
                     activity_total, meets[0],
                     meets[1] if len(rows) > 1 else None,
@@ -5663,6 +5863,23 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                 [sig for sig, _slot, _bt in candidates], DECODER_VERSION)
         }
         decoded |= terminal
+        # Known yield (batch 12): single-source events already in
+        # DB tell which signatures are new-actor buys vs sells or
+        # duplicate actors, so the bounded budget decodes demand
+        # first. Zero extra RPC; ordering only.
+        known = {}
+        seen_actors = set()
+        for row in await conn.fetch(
+                """SELECT signature,relation,actor_wallet
+                   FROM collector_decoded_event_sources
+                   WHERE signature = ANY($1::text[]) AND mint=$2
+                   ORDER BY received_at""",
+                [sig for sig, _slot, _bt in candidates], mint):
+            actor = row["actor_wallet"]
+            is_new = actor not in seen_actors
+            seen_actors.add(actor)
+            known.setdefault(
+                row["signature"], (row["relation"], is_new))
     # Recency first: organic_buyers_30s only counts the last 30 s,
     # so the newest signatures must win the bounded decode budget.
     # In organic deficit the todo list is bounded to blockTime age
@@ -5684,7 +5901,8 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
              if sig not in decoded
              and now_epoch - block_time
              <= HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS),
-            key=lambda item: item[2])
+            key=lambda item: (hot_decode_yield_rank(known.get(item[0])),
+                              item[2]))
         todo = []
         for sig, slot, block_time in viable:
             age = now_epoch - block_time
@@ -5694,10 +5912,12 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
             if len(todo) >= signatures_per_cycle:
                 break
     else:
-        todo = sorted(
-            ((sig, slot) for sig, slot, block_time in candidates
+        todo = [(sig, slot) for sig, slot, _bt in sorted(
+            ((sig, slot, block_time)
+             for sig, slot, block_time in candidates
              if sig not in decoded),
-            key=lambda item: item[1], reverse=True)[:signatures_per_cycle]
+            key=lambda item: (hot_decode_yield_rank(known.get(item[0])),
+                              -item[1]))[:signatures_per_cycle]]
     if not todo:
         return
     semaphore = asyncio.Semaphore(max(6, len(todo)))

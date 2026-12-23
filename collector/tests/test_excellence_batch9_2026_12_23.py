@@ -73,7 +73,7 @@ class CompleteOnlyDualTests(unittest.IsolatedAsyncioTestCase):
 class HotDecodeTimingTests(unittest.TestCase):
     def test_edf_and_deadline(self):
         cycle = inspect.getsource(worker._hot_activity_cycle)
-        self.assertIn("key=lambda item: item[2]", cycle)
+        self.assertIn("hot_decode_yield_rank(known.get(item[0]))", cycle)
         self.assertIn("age + (len(todo) + 1) * 1.5 + 2.0 >= 30.0", cycle)
         fetch = inspect.getsource(worker.fetch_transaction)
         self.assertIn("deadline_seconds=(", fetch)

@@ -46,7 +46,7 @@ class _FakeGlobalPacingPool:
 
         return _Acquire()
 
-    async def fetchrow(self, sql, provider_id, interval, timeout=None):
+    async def fetchrow(self, sql, provider_id, interval, *args, timeout=None):
         self.claim_sql.append(sql)
         now = asyncio.get_running_loop().time()
         row = self.rows.setdefault(
@@ -54,10 +54,12 @@ class _FakeGlobalPacingPool:
         due = max(row["next"], row["cooldown"])
         if due <= now:
             row["next"] = now + interval
-            return {"claimed": True, "wait_seconds": interval}
-        return {"claimed": False, "wait_seconds": due - now}
+            return {"claimed": True, "is_head": True, "wait_seconds": interval}
+        return {"claimed": False, "is_head": True, "wait_seconds": due - now}
 
-    async def execute(self, sql, provider_id, delay, base, timeout=None):
+    async def execute(self, sql, provider_id, delay=None, base=None, timeout=None):
+        if "rpc_slot_tickets" in sql:
+            return "DELETE 1"
         self.cooldown_calls.append((sql, provider_id, delay, base))
         now = asyncio.get_running_loop().time()
         row = self.rows.setdefault(

@@ -246,6 +246,13 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("launch_repair_progress", "next_attempt_at"),
     ("launch_repair_progress", "last_attempt_at"),
     ("launch_repair_progress", "failed_reason"),
+    # Batch 12 (migration 153): ticket queue, provider views,
+    # signature lease, delta views, demand shadow.
+    ("rpc_slot_tickets", "ticket_id"),
+    ("collector_provider_decode_views", "view_status"),
+    ("collector_signature_decode_leases", "leased_until"),
+    ("collector_event_balance_delta_views", "provider_id"),
+    ("demand_shadow_snapshots", "shadow_authorizes"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"

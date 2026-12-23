@@ -61,6 +61,7 @@ import logging
 import math
 import os
 import re
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -275,25 +276,80 @@ def configure_global_rpc_pacing_pool(pool) -> None:
 # row lock serializes api vs collector; a losing claim returns how
 # long to sleep before retrying instead of reserving a far-future
 # slot, so contention can never build an unbounded reservation queue.
+# Batch 12 ticket queue: cross-process priority with aging. The
+# local scheduler orders inside one process, but api background
+# could still win the shared claim ahead of collector hot decode
+# purely by timing. Each global claim now takes a ticket; only
+# the head ticket (effective rank = priority - 1 per 10 s waited,
+# FIFO tiebreak) may claim the pacing row. Ceiling unchanged:
+# tickets only order access to the same slot. Expired tickets
+# (deadline passed or >120 s old) are reaped in the same statement
+# so a crashed process cannot head-block the provider.
 _GLOBAL_CLAIM_SQL = """
-WITH claim AS (
+WITH reaped AS (
+    DELETE FROM rpc_slot_tickets
+    WHERE provider_id = $1 AND ticket_id <> $3
+      AND ((deadline_at IS NOT NULL AND deadline_at <= now())
+           OR enqueued_at < now() - interval '120 seconds')
+    RETURNING ticket_id
+), ticket AS (
+    INSERT INTO rpc_slot_tickets
+        (ticket_id, provider_id, priority_rank, caller, deadline_at)
+    VALUES ($3, $1, $4, $5,
+            now() + make_interval(secs => LEAST(120.0,
+                COALESCE($6::double precision, 120.0))))
+    ON CONFLICT (ticket_id) DO NOTHING
+    RETURNING ticket_id
+), head AS (
+    -- WITH sub-statements share one snapshot: the just-inserted
+    -- ticket is invisible to a plain SELECT, so union it in
+    -- synthetically (dedupe keeps the persisted row on retries).
+    SELECT ticket_id FROM (
+        SELECT ticket_id, MIN(priority_rank) AS priority_rank,
+               MIN(enqueued_at) AS enqueued_at
+        FROM (
+            SELECT ticket_id, priority_rank, enqueued_at
+            FROM rpc_slot_tickets WHERE provider_id = $1
+            UNION ALL
+            SELECT $3, $4, now()
+        ) queued
+        GROUP BY ticket_id
+    ) deduped
+    ORDER BY GREATEST(0, priority_rank
+                 - FLOOR(EXTRACT(EPOCH FROM (now() - enqueued_at)) / 10.0)),
+             enqueued_at, ticket_id
+    LIMIT 1
+), claim AS (
     INSERT INTO rpc_provider_pacing (provider_id, next_request_at, updated_at)
-    VALUES ($1, now() + make_interval(secs => $2::double precision), now())
+    SELECT $1, now() + make_interval(secs => $2::double precision), now()
+    WHERE EXISTS (SELECT 1 FROM head WHERE ticket_id = $3)
     ON CONFLICT (provider_id) DO UPDATE
         SET next_request_at =
                 now() + make_interval(secs => $2::double precision),
             updated_at = now()
         WHERE GREATEST(rpc_provider_pacing.next_request_at,
                        rpc_provider_pacing.cooldown_until) <= now()
+          AND EXISTS (SELECT 1 FROM head WHERE ticket_id = $3)
     RETURNING provider_id
 )
 SELECT EXISTS (SELECT 1 FROM claim) AS claimed,
+       EXISTS (SELECT 1 FROM head WHERE ticket_id = $3) AS is_head,
        COALESCE((
            SELECT GREATEST(0, EXTRACT(EPOCH FROM (
                GREATEST(next_request_at, cooldown_until) - now())))
            FROM rpc_provider_pacing WHERE provider_id = $1
        ), 0) AS wait_seconds
 """
+
+_GLOBAL_TICKET_DELETE_SQL = (
+    "DELETE FROM rpc_slot_tickets WHERE ticket_id = $1")
+
+
+def _ticket_priority_rank(priority: str, caller: str) -> int:
+    if caller in HOT_ACTIVITY_CALLERS:
+        return 0
+    return {EVIDENCE_PRIORITY: 0, DECODE_PRIORITY: 1}.get(priority, 2)
+
 
 # Shared 429 cooldown: the streak is counted in the database so
 # consecutive 429s seen by different processes still double the
@@ -340,12 +396,39 @@ def _effective_interval_seconds(provider_id: str, cu_cost: int = 0) -> float:
 async def _reserve_global_provider_slot(
     provider_id: str, *, interval: float, caller: str,
     deadline_at: float | None, state: ProviderRateState,
+    priority: str = DEFAULT_PRIORITY,
 ) -> None:
     """Claim the shared slot after the local grant; fail closed on DB error."""
     pool = _GLOBAL_PACING_POOL
     if pool is None:
         return
     canonical = canonical_provider_id(provider_id)
+    loop = asyncio.get_running_loop()
+    ticket_id = uuid.uuid4().hex
+    rank = _ticket_priority_rank(priority, caller)
+    try:
+        return await _reserve_global_ticket(
+            pool, canonical, interval=interval, caller=caller,
+            deadline_at=deadline_at, state=state,
+            ticket_id=ticket_id, rank=rank)
+    except BaseException:
+        # Never leave a dead ticket head-blocking the provider.
+        try:
+            async with pool.acquire(
+                    timeout=GLOBAL_PACING_DB_TIMEOUT_SECONDS) as conn:
+                await conn.execute(
+                    _GLOBAL_TICKET_DELETE_SQL, ticket_id,
+                    timeout=GLOBAL_PACING_DB_TIMEOUT_SECONDS)
+        except Exception:
+            pass
+        raise
+
+
+async def _reserve_global_ticket(
+    pool, canonical: str, *, interval: float, caller: str,
+    deadline_at: float | None, state: ProviderRateState,
+    ticket_id: str, rank: int,
+) -> None:
     loop = asyncio.get_running_loop()
     for _attempt in range(10_000):
         remaining = None
@@ -361,8 +444,12 @@ async def _reserve_global_provider_slot(
             timeout = min(timeout, remaining)
         try:
             async with pool.acquire(timeout=timeout) as conn:
+                deadline_seconds = (
+                    None if deadline_at is None
+                    else max(0.0, deadline_at - loop.time()))
                 row = await conn.fetchrow(
-                    _GLOBAL_CLAIM_SQL, canonical, interval, timeout=timeout)
+                    _GLOBAL_CLAIM_SQL, canonical, interval, ticket_id,
+                    rank, caller, deadline_seconds, timeout=timeout)
             if row is None:
                 raise ValueError("rpc_global_pacing_empty_result")
             claimed = bool(row["claimed"])
@@ -377,6 +464,16 @@ async def _reserve_global_provider_slot(
             raise RuntimeError("rpc_global_pacing_unavailable") from exc
         if claimed:
             state.global_reservations += 1
+            # Remove the granted ticket before sending so it cannot
+            # head-block the next slot; failure is bounded by the
+            # 120 s ticket expiry/reaper and must not lose the grant.
+            try:
+                async with pool.acquire(timeout=timeout) as conn:
+                    await conn.execute(
+                        _GLOBAL_TICKET_DELETE_SQL, ticket_id,
+                        timeout=timeout)
+            except Exception:
+                state.global_pacing_failures += 1
             return
         if not math.isfinite(wait) or wait < 0:
             state.global_pacing_failures += 1
@@ -387,8 +484,9 @@ async def _reserve_global_provider_slot(
                 state.caller_deadline_expired.get(caller, 0) + 1)
             raise TimeoutError("rpc_slot_deadline_expired")
         # Sleep until the shared slot/cooldown is due, then re-claim.
-        # The 1 ms floor avoids a busy loop on clock-edge waits.
-        sleep_for = max(wait, 0.001)
+        # Poll at most 0.5 s so ticket priority/aging/deadline are
+        # re-judged; the 1 ms floor avoids a busy loop.
+        sleep_for = min(max(wait, 0.001), 0.5)
         state.global_wait_seconds_total += sleep_for
         await asyncio.sleep(sleep_for)
     state.global_pacing_failures += 1
@@ -913,7 +1011,8 @@ async def wait_for_provider_slot(
     await _reserve_global_provider_slot(
         provider_id,
         interval=_effective_interval_seconds(provider_id, waiter.cu_cost),
-        caller=caller, deadline_at=waiter.deadline_at, state=state)
+        caller=caller, deadline_at=waiter.deadline_at, state=state,
+        priority=priority)
 
 
 def record_provider_rate_limit(

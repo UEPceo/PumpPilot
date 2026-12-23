@@ -482,6 +482,38 @@ DERIVED_TABLES = (
         age_is_epoch_ms=False,
         key_columns=("id",),
     ),
+    DerivedTable(
+        # Batch 12 growers: shadow snapshots (telemetry, 14 d),
+        # per-provider delta views (14 d, canonical deltas kept),
+        # provider decode views (7 d). Tickets/leases reap in
+        # their own claim paths (<=120 s / expiry), no retention.
+        name="demand_shadow_snapshots",
+        env_var="COLLECTOR_DEMAND_SHADOW_RETENTION_HOURS",
+        default_hours=24 * 14,
+        min_hours=24 * 7,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("mint", "observed_at"),
+    ),
+    DerivedTable(
+        name="collector_event_balance_delta_views",
+        env_var="COLLECTOR_DELTA_VIEW_RETENTION_HOURS",
+        default_hours=24 * 14,
+        min_hours=24 * 7,
+        age_column="received_at",
+        age_is_epoch_ms=False,
+        key_columns=("signature", "event_index", "program_id",
+                     "provider_id"),
+    ),
+    DerivedTable(
+        name="collector_provider_decode_views",
+        env_var="COLLECTOR_DECODE_VIEW_RETENTION_HOURS",
+        default_hours=24 * 7,
+        min_hours=24 * 3,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("signature", "program_id", "provider_id"),
+    ),
 )
 
 
