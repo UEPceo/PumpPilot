@@ -139,11 +139,13 @@ class HotCoincidenceTests(unittest.TestCase):
 
     def test_launch_repair_finishes_started_paging(self):
         sql = worker.LAUNCH_REPAIR_CANDIDATE_SQL
-        self.assertIn("COALESCE(p.pages_scanned,0)>0", sql)
-        self.assertLess(sql.index("pages_scanned"),
-                        sql.index("q.unique_buyers_5m DESC"))
-        self.assertLess(sql.index("q.unique_buyers_5m DESC"),
-                        sql.index("q.preselection_score DESC"))
+        self.assertIn("COALESCE(pages_scanned,0)>0", sql)
+        # Batch 14: unique counts only when fresh, in the CTE
+        # ordering after started paging, before score.
+        self.assertLess(sql.index("COALESCE(pages_scanned,0)>0"),
+                        sql.index("THEN unique_buyers_5m END"))
+        self.assertLess(sql.index("THEN unique_buyers_5m END"),
+                        sql.index("preselection_score DESC"))
 
 
 if __name__ == "__main__":
