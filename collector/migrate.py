@@ -142,6 +142,11 @@ CONCURRENT_MULTI_INDEX_MIGRATIONS = {
         "idx_funding_links_source_dest_dual",
         "idx_funding_links_dest_source_dual",
     ),
+    "152_batch11_indexes.sql": (
+        "idx_decoded_sources_mint_relation_received",
+        "idx_funding_links_transfer_out_dual",
+        "idx_launch_repair_updated",
+    ),
 }
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),
