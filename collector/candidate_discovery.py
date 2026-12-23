@@ -22,7 +22,10 @@ from collector.provider_pair import configured_provider_ids
 
 LOG = logging.getLogger("pumppilot.candidate_discovery")
 DISCOVERY_INTERVAL_SECONDS = 10
-CANDIDATE_LOOKBACK_MINUTES = 10
+# Batch 9: pending retry may decode up to 900 s after receipt;
+# a 10 min received_at lookback made a create decoded at 12 min
+# invisible to discovery forever. 20 min covers retry horizon.
+CANDIDATE_LOOKBACK_MINUTES = 20
 # The Jupiter poller refreshes sell quotes every 30 s, so a 3 s freshness bar
 # rejected almost every candidate on quote age alone. 30 s matches the
 # poller cadence; the daemon still re-validates with a fresh quote before
@@ -662,7 +665,15 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
            -- was invisible until the next refresh rotation, longer
            -- than the 30 s organic window. Mature subset only, so
            -- the lateral cost stays bounded.
-           OR (is_mature AND buys_m5 >= 40))
+           OR (is_mature AND buys_m5 >= 40)
+           -- Probe-by-age (batch 9): a mature mint whose exact
+           -- demand was last measured >30 s ago can surge past
+           -- both bars inside one organic window while raw/buys
+           -- triggers stay below their cliffs (buys_m5 NULL or
+           -- 39, raw_unique=2). Age alone re-probes it; mature
+           -- subset bounds the lateral cost.
+           OR (is_mature AND unique_buyers_as_of IS NOT NULL
+               AND unique_buyers_as_of < now()-interval '30 seconds'))
 ), flow AS MATERIALIZED (
     -- Gate-identical counts (creator/related/wash excluded, NULL
     -- when the related set is unknown; 2026-12-23 batch 3) for
@@ -712,7 +723,8 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                      -- with organic_buyers_30s<=2 cannot pass the
                      -- rugpull WeakOrganicDemand bar; a fresh lease
                      -- keeps its grace period to be decoded.
-                     AND NOT (organic_buyers_30s <= 2
+                     AND NOT (organic_buyers_30s IS NOT NULL
+                              AND organic_buyers_30s <= 2
                               AND hot_since_at
                                     <= now()-interval '2 minutes')
                 THEN 0 ELSE 1 END AS lease_tier,

@@ -1243,6 +1243,7 @@ async def store_raw_notification(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     program_id: str, payload: dict, prefilter_status: str | None = None,
     transaction_index: int | None = None,
+    return_existing: bool = False,
 ) -> int | None:
     """Persist raw evidence and any conclusive log-only classification in one write."""
     if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
@@ -1262,12 +1263,30 @@ async def store_raw_notification(
                ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
                  transaction_index=COALESCE(
                    collector_raw_notifications.transaction_index,
-                   EXCLUDED.transaction_index)
-               WHERE EXCLUDED.transaction_index IS NOT NULL
+                   EXCLUDED.transaction_index),
+                 -- Repair-only requeue (batch 9): an origin already
+                 -- known to provider B (live pending/terminal, or a
+                 -- first repair decode that settled transient) must
+                 -- be decodable again; live ingest dedupe is
+                 -- unchanged because return_existing defaults False.
+                 -- failed_transaction/decode_error stay terminal.
+                 decode_status=CASE
+                   WHEN $9::boolean AND collector_raw_notifications.decode_status
+                        IN ('decoded','no_matching_instruction','expired',
+                            'retry_exhausted','transaction_unavailable')
+                   THEN 'pending'
+                   ELSE collector_raw_notifications.decode_status END,
+                 retry_exhausted=CASE
+                   WHEN $9::boolean AND collector_raw_notifications.decode_status
+                        IN ('decoded','no_matching_instruction','expired',
+                            'retry_exhausted','transaction_unavailable')
+                   THEN FALSE ELSE collector_raw_notifications.retry_exhausted END
+               WHERE EXCLUDED.transaction_index IS NOT NULL OR $9::boolean
                RETURNING id""",
             provider_id, signature, slot, program_id,
             json.dumps(stored_payload(payload, prefilter_status)),
             prefilter_status, DECODER_VERSION, transaction_index,
+            return_existing,
         )
         return int(row["id"]) if row else None
 
@@ -1504,7 +1523,17 @@ async def fetch_transaction(
     for attempt in range(GET_TRANSACTION_MAX_ATTEMPTS):
         retry_delay = min(0.5 * (2 ** attempt), 2.0)
         try:
-            await _wait_for_provider_slot(provider.provider_id, priority="decode", caller=caller)
+            # Decode is not deadline-free (batch 9): a 429 cooldown
+            # must not hold hot signatures until their organic
+            # window expires and then spend grants on them. The
+            # limiter drops expired waiters without consuming a
+            # grant; the row stays pending for bounded retry.
+            await _wait_for_provider_slot(
+                provider.provider_id, priority="decode", caller=caller,
+                deadline_seconds=(
+                    10.0 if caller == "hot_activity_decode"
+                    else 45.0 if caller == "launch_repair_decode"
+                    else 20.0))
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
             async with session.post(provider.http_url, json=request, headers=headers) as response:
                 forbidden = authorization_failure_reason(response.status)
@@ -1591,6 +1620,7 @@ def transaction_observed_at(transaction: dict) -> datetime | None:
 
 async def persist_token_launch_record(
     conn, provider_id: str, slot: int, observed_at: datetime | None, event: dict,
+    dual_complete: bool = False,
 ) -> None:
     """Track token launches separately from PumpSwap pool creation."""
     relation = event.get("relation")
@@ -1606,8 +1636,12 @@ async def persist_token_launch_record(
     # A PumpSwap create_pool creates a pool, not the original token. Preserve
     # coin-creator provenance but never promote pool creation time/slot to launch time.
     created_slot = slot if is_create and not is_pool_create else None
+    # Complete is quorum evidence (batch 9): a lone provider view
+    # stays partial (creator/slot retained, repairable) until the
+    # dual pair agrees; it never promotes itself.
     metadata_complete = bool(
-        is_create and not is_pool_create
+        dual_complete
+        and is_create and not is_pool_create
         and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         and isinstance(creator, str) and creator.strip()
         and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
@@ -1621,11 +1655,30 @@ async def persist_token_launch_record(
             completeness,first_seen_provider)
            VALUES($1,$2,$3,$4,$5,$6,$7,$8)
            ON CONFLICT(mint) DO UPDATE SET
-             creator=COALESCE(token_launches.creator,EXCLUDED.creator),
-             created_slot=COALESCE(token_launches.created_slot,EXCLUDED.created_slot),
+             -- Atomic provenance (batch 9): a dual-complete create
+             -- replaces creator/slot/at/program together (a partial
+             -- coin_creator argument from create_pool must not
+             -- survive into complete); a partial never overwrites
+             -- fields of an existing complete.
+             creator=CASE WHEN EXCLUDED.completeness='complete'
+                          THEN EXCLUDED.creator
+                          WHEN token_launches.completeness='complete'
+                          THEN token_launches.creator
+                          ELSE COALESCE(token_launches.creator,
+                                        EXCLUDED.creator) END,
+             created_slot=CASE WHEN EXCLUDED.completeness='complete'
+                               THEN EXCLUDED.created_slot
+                               WHEN token_launches.completeness='complete'
+                               THEN token_launches.created_slot
+                               ELSE COALESCE(token_launches.created_slot,
+                                             EXCLUDED.created_slot) END,
              created_at=CASE WHEN EXCLUDED.completeness='complete'
                              THEN EXCLUDED.created_at ELSE token_launches.created_at END,
-             program_id=CASE WHEN $9::boolean THEN token_launches.program_id
+             program_id=CASE WHEN EXCLUDED.completeness='complete'
+                             THEN EXCLUDED.program_id
+                             WHEN $9::boolean THEN token_launches.program_id
+                             WHEN token_launches.completeness='complete'
+                             THEN token_launches.program_id
                              WHEN EXCLUDED.creator IS NOT NULL
                              THEN EXCLUDED.program_id ELSE token_launches.program_id END,
              decoder_version=EXCLUDED.decoder_version,
@@ -1643,6 +1696,7 @@ async def persist_decoded_event(
     pool: asyncpg.Pool, provider_id: str, signature: str, slot: int,
     observed_at: datetime | None, received_at: datetime, event: dict,
     transaction: dict, same_actor_token_swap_count: int = 1,
+    dual_complete: bool = False,
 ) -> bool:
     balance_delta = extract_event_balance_deltas(transaction, event)
     actor = event["actor_wallet"]
@@ -1702,7 +1756,9 @@ async def persist_decoded_event(
             if not decoded:
                 return False
 
-            await persist_token_launch_record(conn, provider_id, slot, observed_at, event)
+            await persist_token_launch_record(
+                conn, provider_id, slot, observed_at, event,
+                dual_complete=dual_complete)
 
             for entity_id, kind in ((actor, "wallet"), (mint, "token")):
                 await conn.execute(
@@ -2413,6 +2469,7 @@ async def decode_and_persist(
                             pool, source.provider_id, signature, slot,
                             observed_at, received_at, event, transaction,
                             swap_counts.get((event["actor_wallet"], event["mint"]), 1),
+                            dual_complete=complete_ab,
                         )
                         if inserted and event.get("relation") == "created":
                             # Mint/holder enrichment is deferred, never inline:
@@ -4511,9 +4568,28 @@ async def _launch_repair_attempt(
             scanned_delta=page_progress["scanned"],
         )
 
-    progress = await _page_mint_signatures(
-        session, resolver, mint, before=before, oldest=oldest,
-        on_page=persist_page)
+    created_anchor = None
+    try:
+        if row["created_anchor_signature"] and row["created_anchor_slot"]:
+            created_anchor = (row["created_anchor_signature"],
+                              row["created_anchor_slot"])
+    except (KeyError, TypeError):
+        created_anchor = None
+    if created_anchor is not None and oldest is None:
+        # Batch 9 shortcut: the create event is already decoded
+        # (only blockTime/completeness missing); decode it dual
+        # directly with zero signature pages instead of paging
+        # the whole history to rediscover it.
+        progress = {
+            "status": "origin_reached",
+            "reason": "created_anchor_shortcut",
+            "cursor": before, "oldest": created_anchor,
+            "pages": 0, "scanned": 0,
+        }
+    else:
+        progress = await _page_mint_signatures(
+            session, resolver, mint, before=before, oldest=oldest,
+            on_page=persist_page)
     # Pages were persisted as they completed; this final write only
     # records the attempt outcome (unresolved reason, origin) with a
     # zero delta so nothing is double-counted.
@@ -4546,6 +4622,7 @@ async def _launch_repair_attempt(
             pool, resolver.provider_id, signature, slot,
             PUMP_PROGRAM_ID,
             {"launch_repair": True, "mint": mint},
+            return_existing=True,
         )
         if raw_id is None:
             LOG.info(
@@ -4557,7 +4634,7 @@ async def _launch_repair_attempt(
         await decode_and_persist(
             pool, session, resolver, raw_id, signature, slot,
             datetime.now(timezone.utc), registry,
-            providers=provider_map,
+            providers=provider_map, caller="launch_repair_decode",
         )
     except Exception as exc:
         # Origin reached but the decode itself failed (DB timeout,
@@ -4589,18 +4666,10 @@ async def _launch_repair_attempt(
         )
         completeness = outcome["completeness"] if outcome else None
         decode_status = outcome["decode_status"] if outcome else None
-        if completeness == "complete":
-            await conn.execute(
-                """UPDATE launch_repair_progress
-                   SET last_reason='complete_launch', updated_at=now()
-                   WHERE mint=$1""",
-                mint,
-            )
-        elif decode_status in ("pending", "transaction_unavailable"):
-            # Dual hydration has not settled yet (provider lag or
-            # disagreement). Retry after a short cooldown; marking
-            # exhausted here would discard a mint whose create may
-            # still decode complete on the next attempt.
+        if decode_status in ("pending", "transaction_unavailable"):
+            # Dual hydration has not settled: a completeness flag
+            # written by an earlier single view is not quorum
+            # evidence (batch 9). Transient, never complete_launch.
             await conn.execute(
                 """UPDATE launch_repair_progress
                    SET last_reason=$2, updated_at=now()
@@ -4609,6 +4678,13 @@ async def _launch_repair_attempt(
             )
             cooldown_until[mint] = (
                 now + LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+        elif completeness == "complete":
+            await conn.execute(
+                """UPDATE launch_repair_progress
+                   SET last_reason='complete_launch', updated_at=now()
+                   WHERE mint=$1""",
+                mint,
+            )
         else:
             # Terminal decode, no complete launch: the oldest
             # transaction is not a usable Pump create (or decoded
@@ -4649,7 +4725,10 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                               p.oldest_slot, p.pages_scanned,
                               p.signatures_scanned, p.status AS progress_status,
                               anchor.signature AS anchor_signature,
-                              anchor.slot AS anchor_slot
+                              anchor.slot AS anchor_slot,
+                              created_anchor.signature
+                                AS created_anchor_signature,
+                              created_anchor.slot AS created_anchor_slot
                        FROM paper_candidate_queue q
                        LEFT JOIN token_launches l ON l.mint=q.mint
                        LEFT JOIN launch_repair_progress p ON p.mint=q.mint
@@ -4660,6 +4739,14 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                            ORDER BY e.slot ASC, e.event_index ASC
                            LIMIT 1
                        ) anchor ON TRUE
+                       LEFT JOIN LATERAL (
+                           SELECT e.signature, e.slot
+                           FROM collector_decoded_events e
+                           WHERE e.mint=q.mint AND e.relation='created'
+                             AND e.instruction_name<>'create_pool'
+                           ORDER BY e.slot ASC, e.event_index ASC
+                           LIMIT 1
+                       ) created_anchor ON TRUE
                        WHERE q.candidate_state IN
                              ('awaiting_engine_input','awaiting_evidence')
                          AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
@@ -4892,8 +4979,13 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids):
                 AND raw_missing.signature=de.signature
                 AND raw_missing.program_id=de.program_id
                WHERE de.mint=ANY($1::text[])
+                 -- Batch 9: the reserved graph slot must serve
+                 -- demand: only bought/sold inside the 5 m unique
+                 -- window can move organic/unique; a 29 min sell
+                 -- permanently cut the focus batch 7->6.
+                 AND de.relation IN ('bought','sold')
                  AND COALESCE(de.observed_at,de.received_at)
-                       >= now()-interval '30 minutes'
+                       >= now()-interval '5 minutes'
                  AND (raw_missing.id IS NULL
                       OR (raw_missing.decode_status IN
                             ('pending','transaction_unavailable')
@@ -5138,7 +5230,9 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                    WHERE signature = ANY($1::text[])
                      AND provider_id = ANY($2::text[])
                    GROUP BY signature
-                   HAVING count(DISTINCT provider_id) >= 2""",
+                   HAVING count(DISTINCT provider_id)
+                          FILTER (WHERE provider_id = ANY($2::text[]))
+                          >= cardinality($2::text[])""",
                 [sig for sig, _slot, _bt in candidates], list(provider_map))
         }
         # Terminal provider-B raw rows can never start a decode
@@ -5166,16 +5260,36 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     # Outside deficit the 90 s discovery cutoff above still applies
     # (unique_buyers_5m feed). Age uses the preserved blockTime.
     now_epoch = time.time()
-    todo = sorted(
-        ((sig, slot) for sig, slot, block_time in candidates
-         if sig not in decoded
-         and (not organic_deficit
-              or now_epoch - block_time
-              <= HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS)),
-        key=lambda item: item[1], reverse=True)[:signatures_per_cycle]
+    # EDF (batch 9): in organic deficit the oldest viable buy has
+    # the least slack in the 30 s window, so it gets the first
+    # grant; newest-first spent the last grant on the signature
+    # closest to expiry. Admit only what can persist inside the
+    # window at 1.5 s pacing + 2 s margin. Outside deficit keep
+    # recency-first for the 5 m unique feed.
+    if organic_deficit:
+        viable = sorted(
+            ((sig, slot, block_time)
+             for sig, slot, block_time in candidates
+             if sig not in decoded
+             and now_epoch - block_time
+             <= HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS),
+            key=lambda item: item[2])
+        todo = []
+        for sig, slot, block_time in viable:
+            age = now_epoch - block_time
+            if age + (len(todo) + 1) * 1.5 + 2.0 >= 30.0:
+                continue
+            todo.append((sig, slot))
+            if len(todo) >= signatures_per_cycle:
+                break
+    else:
+        todo = sorted(
+            ((sig, slot) for sig, slot, block_time in candidates
+             if sig not in decoded),
+            key=lambda item: item[1], reverse=True)[:signatures_per_cycle]
     if not todo:
         return
-    semaphore = asyncio.Semaphore(6)
+    semaphore = asyncio.Semaphore(max(6, len(todo)))
 
     async def decode_one(signature: str, slot: int) -> None:
         async with semaphore:

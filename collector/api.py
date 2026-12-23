@@ -5450,6 +5450,33 @@ async def _internal_strategy_input_evidence_uncached(
                        AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
                    ) END AS unique_buyers_5m,
                  (SELECT known FROM related_known) AS demand_related_known,
+                 -- Demand attribution funnel (batch 9): every dual
+                 -- buyer is accounted raw -> excluded -> counted, so
+                 -- a non-pass reads as market vs unmeasurable.
+                 -- Telemetry only; gate counts above are unchanged.
+                 (EXTRACT(EPOCH FROM now())*1000)::bigint
+                   AS demand_as_of_ms,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought'
+                     AND e.observed_at >= now()-interval '30 seconds')
+                   AS raw_dual_buyers_30s,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought') AS raw_dual_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet=$2)
+                   AS excluded_creator_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM related_actors))
+                   AS excluded_related_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet NOT IN
+                       (SELECT actor_wallet FROM related_actors)
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM wash))
+                   AS excluded_wash_buyers_5m,
                  BOOL_OR(
                    e.relation='sold' AND e.actor_wallet=$2
                    AND e.observed_at >= now()-interval '60 seconds'
@@ -5829,6 +5856,23 @@ async def _internal_strategy_input_evidence_uncached(
                 "organic_buyers_30s": int(launch_flow["organic_buyers_30s"]) if feed_healthy and launch_flow["organic_buyers_30s"] is not None else None,
                 "unique_buyers_5m": int(launch_flow["unique_buyers_5m"]) if feed_healthy and launch_flow["unique_buyers_5m"] is not None else None,
                 "demand_related_known": bool(launch_flow["demand_related_known"]),
+                "demand_as_of_ms": int(launch_flow["demand_as_of_ms"])
+                    if launch_flow["demand_as_of_ms"] is not None else None,
+                "demand_unknown_reason": (
+                    None if launch_flow["demand_related_known"]
+                    else "creator_unknown"),
+                "demand_diagnostics": {
+                    "raw_dual_buyers_30s": int(
+                        launch_flow["raw_dual_buyers_30s"] or 0),
+                    "raw_dual_buyers_5m": int(
+                        launch_flow["raw_dual_buyers_5m"] or 0),
+                    "excluded_creator_buyers_5m": int(
+                        launch_flow["excluded_creator_buyers_5m"] or 0),
+                    "excluded_related_buyers_5m": int(
+                        launch_flow["excluded_related_buyers_5m"] or 0),
+                    "excluded_wash_buyers_5m": int(
+                        launch_flow["excluded_wash_buyers_5m"] or 0),
+                },
                 "creator_sold_within_60s": True if launch_flow["creator_sold_60s"] is True else None,
                 "checkpoint": _json_safe(dict(checkpoint)) if checkpoint else None,
             },
