@@ -233,9 +233,12 @@ class DiscoveryPreselectionTest(unittest.TestCase):
         from pathlib import Path
         source = (Path(__file__).resolve().parents[1]
                   / "candidate_discovery.py").read_text()
-        self.assertLess(source.index("selected AS MATERIALIZED"),
-                        source.index("flow AS ("))
+        discovery = source[source.index("selected AS MATERIALIZED"):]
+        self.assertLess(discovery.index("selected AS MATERIALIZED"),
+                        discovery.index("flow AS ("))
         self.assertEqual(source.count("FROM selected r"), 6)
+        # Router lateral only over probed subset (lote 4 cost bound).
+        self.assertIn("probed AS MATERIALIZED", source)
 
 
 class PumpSwapStageTimingsTest(unittest.TestCase):
