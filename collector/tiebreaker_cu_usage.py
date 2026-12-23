@@ -19,9 +19,18 @@ METHOD_GET_SLOT = "getSlot"
 # Holder samples on provider C charge the same meter (migration 109).
 METHOD_GET_TOKEN_LARGEST_ACCOUNTS = "getTokenLargestAccounts"
 METHOD_GET_MULTIPLE_ACCOUNTS = "getMultipleAccounts"
+# Census (migration 113) and slot-coverage fallback witness
+# (migration 116) also charge Alchemy through this meter: the holder
+# budget path records every Alchemy method it charges here, so omitting
+# these two made record_cu raise and the persistent meter (and the
+# post-restart hydration floor) silently undercount census/fallback
+# spend while the in-memory counter had already charged it.
+METHOD_GET_PROGRAM_ACCOUNTS = "getProgramAccounts"
+METHOD_GET_BLOCK = "getBlock"
 ALLOWED_METHODS = frozenset({
     METHOD_GET_TRANSACTION, METHOD_GET_SLOT,
     METHOD_GET_TOKEN_LARGEST_ACCOUNTS, METHOD_GET_MULTIPLE_ACCOUNTS,
+    METHOD_GET_PROGRAM_ACCOUNTS, METHOD_GET_BLOCK,
 })
 
 

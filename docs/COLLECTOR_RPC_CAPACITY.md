@@ -188,6 +188,31 @@ slow it further). A 429 doubles the shared cooldown exponentially
 circuit (300 s doubling to 3600 s) so a rejected method such as
 census `getProgramAccounts` is not retried every hot cycle.
 
+Provider D / OrbitFlare floor and endpoint identity (2026-12-23,
+batch 3): holder provider D keeps a >=5 s pacing floor in code
+(`PROVIDER_D_MIN_INTERVAL_SECONDS`), like Alchemy's — Compose already
+defaulted `_D` to 5 s, but an env override or a process outside
+Compose could pace D faster; env may now only slow D further.
+Configured-endpoint identity is normalized without a trailing slash
+(`https://host` == `https://host/`), so a spelling difference can no
+longer fall back to a hostname-keyed second limiter state and double
+a provider's budget. The persistent Alchemy CU meter
+(`collector/tiebreaker_cu_usage.py`) accepts every method charged to
+the shared budget, including census `getProgramAccounts` (20 CU) and
+slot-coverage fallback `getBlock` (40 CU): the DB constraint already
+allowed both (migrations 113/116) but the Python allowlist lagged,
+so those charges failed to record and the post-restart hydration
+floor undercounted them. No quota, cap or threshold changed.
+
+Non-RPC market feeds follow the same rule: DexScreener 429s back off
+exponentially (60 s base doubling to 900 s, Retry-After as floor,
+streak reset on success) instead of retrying at the next 2 s hot-lane
+period, and the GeckoTerminal OHLCV envs the code reads
+(`OHLCV_PAIR_REFRESH_SECONDS`, `OHLCV_COLD_PAIR_REFRESH_SECONDS`,
+`GECKO_MIN_REQUEST_INTERVAL_SECONDS` with its 12 s code floor,
+`OHLCV_COLD_ROTATION_MAX_PAIRS`) are plumbed through Compose and
+`.env.example` with defaults identical to the code.
+
 ### Free vs premium settings
 
 | Setting | Free providers (current) | Premium RPC (guide) |

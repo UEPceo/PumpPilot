@@ -27,7 +27,10 @@ from solders.pubkey import Pubkey
 from .pump_fee_quote_integration import (
     fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
 )
-from .candidate_discovery import activity_buys_m5_sql, maturity_reachable_sql
+from .candidate_discovery import (
+    activity_buys_m5_sql, is_terminal_quote_outcome,
+    maturity_reachable_sql,
+)
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 from .pumpswap_quotes import BASE_FEE_LAMPORTS_PER_SIGNATURE
 
@@ -1076,7 +1079,13 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
         stage_ms.get("batch"), stage_ms.get("pumpswap"),
         stage_ms.get("snapshot"), stage_ms.get("priority_wait"),
         stage_ms.get("persist"))
-    if graduated:
+    if graduated and is_terminal_quote_outcome(outcome):
+        # Cross-record only terminal verdicts (2026-12-23 batch 3):
+        # recording ok/transient outcomes here pushed the PumpSwap
+        # owner's next_attempt_at out by this producer's cadence
+        # (non-hot 180 s > the 120 s envelope bound), so the owner
+        # could not refresh its own quote in time. A terminal
+        # verdict is still shared for KNOWN_NONQUOTABLE.
         try:
             from .pumpswap_quotes import record_pumpswap_quote_poll_result
             await record_pumpswap_quote_poll_result(
@@ -1103,6 +1112,13 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
    LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
    LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
    WHERE l.program_id=$1 AND l.completeness<>'invalid'
+     -- Single owner by proven venue (2026-12-23 batch 3): a mint
+     -- with a persisted dual-RPC PumpSwap quote is graduated for
+     -- good and owned by the PumpSwap producer; re-reading its
+     -- bonding curve here burned a grant/provider per refresh
+     -- (the hot fast path already skipped it, non-hot did not).
+     AND NOT EXISTS (SELECT 1 FROM pumpfun_pumpswap_quotes pq
+                     WHERE pq.mint=l.mint)
      AND (p.mint IS NULL OR p.claim_expires_at IS NULL
           OR p.claim_expires_at<=now())
      AND (p.mint IS NULL OR p.next_attempt_at<=now()
@@ -1139,6 +1155,52 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
    LIMIT $2"""
 
 
+
+async def _dispatch_quote_batch(rows, observe, in_flight: dict,
+                                *, wait_seconds: float) -> None:
+    """Start one quote batch without head-of-line blocking on non-hot.
+
+    The old gather waited for every mint in the batch: one slow
+    non-hot fetch (60 s timeout) held the cycle while the hot
+    mints' 100 s due override / 120 s envelope bound expired, so
+    the next hot refresh started a full non-hot timeout late
+    (2026-12-23 batch 3). Non-hot observes now continue as tracked
+    background tasks across cycles; the cycle only waits briefly
+    for hot observes. A mint already in flight is never dispatched
+    twice (its claim may not be taken yet while it queues on the
+    semaphore, so the SQL claim guard alone cannot dedupe it).
+    ``rows`` is an iterable of (mint, is_hot); ``in_flight`` maps
+    mint -> Task and is owned by the loop.
+    """
+    for mint in [m for m, task in in_flight.items() if task.done()]:
+        in_flight.pop(mint, None)
+    hot_tasks = []
+    for mint, is_hot in rows:
+        task = in_flight.get(mint)
+        if task is None:
+            task = asyncio.create_task(observe(mint, is_hot))
+            in_flight[mint] = task
+
+            def _done(done_task, _mint=mint):
+                in_flight.pop(_mint, None)
+                if not done_task.cancelled():
+                    # Observe records its own outcome; retrieve any
+                    # unexpected exception so it is logged, not
+                    # swallowed by the task machinery.
+                    exc = done_task.exception()
+                    if exc is not None:
+                        LOG.warning(
+                            "pump_curve_quote_observe_failed mint=%s "
+                            "error_type=%s", _mint[:10],
+                            type(exc).__name__)
+
+            task.add_done_callback(_done)
+        if is_hot:
+            hot_tasks.append(task)
+    if hot_tasks:
+        await asyncio.wait(hot_tasks, timeout=wait_seconds)
+
+
 async def quote_loop(pool: asyncpg.Pool) -> None:
     validate_quote_size_config()
     timeout = aiohttp.ClientTimeout(total=12)
@@ -1147,68 +1209,93 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
     # A durable per-mint scheduler avoids repeatedly selecting the newest launch
     # batch, and backs off 429s without weakening dual-provider evidence.
     semaphore = asyncio.Semaphore(2)
+    # Reserve one of the two slots for hot mints (2026-12-23
+    # batch 3): non-hot observes hold at most one slot, so a hot
+    # mint dispatched next cycle never queues behind two slow
+    # non-hot fetches. Total concurrency (and grant pacing) is
+    # unchanged. Non-hot observes run as tracked background tasks
+    # across cycles (see _dispatch_quote_batch) instead of holding
+    # the gather while hot freshness expires.
+    nonhot_semaphore = asyncio.Semaphore(1)
+    in_flight: dict[str, asyncio.Task] = {}
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        while True:
-            cycle_started = time.monotonic()
-            try:
-                async with pool.acquire() as conn:
-                    rows = await conn.fetch(
-                        CURVE_QUOTE_CANDIDATE_SQL,
-                        PUMP_PROGRAM_ID, BATCH_LIMIT,
-                    )
+        async def observe(mint: str, is_hot: bool) -> None:
+            if is_hot:
+                await _observe_quoted(pool, session, mint, is_hot,
+                                      semaphore)
+            else:
+                async with nonhot_semaphore:
+                    await _observe_quoted(pool, session, mint, is_hot,
+                                          semaphore)
 
-                async def observe(mint: str, is_hot: bool) -> None:
-                    async with semaphore:
-                        observe_started = time.monotonic()
+        try:
+            while True:
+                cycle_started = time.monotonic()
+                try:
+                    async with pool.acquire() as conn:
+                        rows = await conn.fetch(
+                            CURVE_QUOTE_CANDIDATE_SQL,
+                            PUMP_PROGRAM_ID, BATCH_LIMIT,
+                        )
+                    await _dispatch_quote_batch(
+                        [(row["mint"], bool(row["is_hot"]))
+                         for row in rows],
+                        observe, in_flight,
+                        wait_seconds=float(POLL_SECONDS))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    LOG.warning("pump_curve_quote_cycle_failed error=%s",
+                                type(exc).__name__)
+                await asyncio.sleep(max(
+                    0.0, POLL_SECONDS - (time.monotonic() - cycle_started)))
+        finally:
+            for task in list(in_flight.values()):
+                task.cancel()
+            if in_flight:
+                await asyncio.gather(*in_flight.values(),
+                                     return_exceptions=True)
 
-                        async def fetch_and_record() -> str:
-                            # Record inside the wait_for task: the
-                            # claim token lives in a contextvar set
-                            # by observe_curve_mint, and a child
-                            # task's context never propagates back
-                            # to this caller. Recording here clears
-                            # exactly our claim; claim loser records
-                            # nothing (winner's schedule untouched).
-                            outcome = await observe_curve_mint(
-                                pool, session, mint, hot=is_hot)
-                            if outcome != QUOTE_CLAIM_HELD:
-                                await record_quote_poll_result(
-                                    pool, mint, outcome, hot=is_hot)
-                            return outcome
 
-                        try:
-                            outcome = await asyncio.wait_for(
-                                fetch_and_record(),
-                                timeout=45 if is_hot else 60)
-                        except asyncio.TimeoutError:
-                            # Head-of-line guard: one slow non-hot fetch
-                            # (214 s in production) must not hold the
-                            # batch past the hot freshness window.
-                            # Cancellation releases the claim inside
-                            # observe_curve_mint. Record the timeout
-                            # schedule here (no claim token in this
-                            # context, so a newer claim is untouched).
-                            outcome = "observe_timeout"
-                            await record_quote_poll_result(
-                                pool, mint, outcome, hot=is_hot)
-                        from .acceptance import record_acceptance_event
-                        await record_acceptance_event(
-                            pool, kind="quote_attempt", mint=mint,
-                            venue="curve_or_pumpswap", source="poller",
-                            outcome="served_fresh" if outcome == "ok" else outcome,
-                            fetch_ms=int((time.monotonic() - observe_started) * 1000),
-                            reused=False,
-                            duplicate=outcome == QUOTE_CLAIM_HELD,
-                            detail={"hot": is_hot})
+async def _observe_quoted(pool, session, mint: str, is_hot: bool,
+                          semaphore: asyncio.Semaphore) -> None:
+    async with semaphore:
+        observe_started = time.monotonic()
 
-                await asyncio.gather(*(
-                    observe(row["mint"], bool(row["is_hot"])) for row in rows))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                LOG.warning("pump_curve_quote_cycle_failed error=%s", type(exc).__name__)
-            await asyncio.sleep(max(
-                0.0, POLL_SECONDS - (time.monotonic() - cycle_started)))
+        async def fetch_and_record() -> str:
+            # Record inside the wait_for task: the claim token lives
+            # in a contextvar set by observe_curve_mint, and a child
+            # task's context never propagates back to this caller.
+            # Recording here clears exactly our claim; claim loser
+            # records nothing (winner's schedule untouched).
+            outcome = await observe_curve_mint(
+                pool, session, mint, hot=is_hot)
+            if outcome != QUOTE_CLAIM_HELD:
+                await record_quote_poll_result(
+                    pool, mint, outcome, hot=is_hot)
+            return outcome
+
+        try:
+            outcome = await asyncio.wait_for(
+                fetch_and_record(), timeout=45 if is_hot else 60)
+        except asyncio.TimeoutError:
+            # Head-of-line guard: one slow fetch must not hold its
+            # slot past the freshness window. Cancellation releases
+            # the claim inside observe_curve_mint. Record the
+            # timeout schedule here (no claim token in this context,
+            # so a newer claim is untouched).
+            outcome = "observe_timeout"
+            await record_quote_poll_result(
+                pool, mint, outcome, hot=is_hot)
+        from .acceptance import record_acceptance_event
+        await record_acceptance_event(
+            pool, kind="quote_attempt", mint=mint,
+            venue="curve_or_pumpswap", source="poller",
+            outcome="served_fresh" if outcome == "ok" else outcome,
+            fetch_ms=int((time.monotonic() - observe_started) * 1000),
+            reused=False,
+            duplicate=outcome == QUOTE_CLAIM_HELD,
+            detail={"hot": is_hot})
 
 
 async def start_quote_task(pool: asyncpg.Pool) -> asyncio.Task:

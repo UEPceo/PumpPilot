@@ -191,6 +191,20 @@ def _selection_sql(*, recheck: bool) -> str:
    ORDER BY priority,
             (CASE WHEN {maturity_reachable_sql('c', 'l')}
                   THEN 0 ELSE 1 END) ASC,
+            -- Closest to complete first (2026-12-23 batch 3):
+            -- score-first spread the 4-slot batch across mints, so
+            -- several mints sat at 2/3 covered while none finished
+            -- and launch fields stayed incomplete for all of them.
+            -- A mint missing one slot now completes before a mint
+            -- missing three starts, inside the same priority /
+            -- maturity tier and the same batch budget.
+            (3 - (SELECT count(*)
+                  FROM collector_mint_slot_coverage done
+                  WHERE done.mint=c.mint
+                    AND done.slot IN (l.created_slot,
+                                      l.created_slot+1,
+                                      l.created_slot+2)
+                    AND done.complete=TRUE)) ASC,
             c.preselection_score DESC NULLS LAST,
             c.mint ASC,
             slot ASC

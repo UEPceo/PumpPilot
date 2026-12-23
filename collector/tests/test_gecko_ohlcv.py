@@ -230,12 +230,17 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         # set (not over snapshot rows), cold tier capped by $3.
         self.assertIn("PARTITION BY c.priority", sql)
         self.assertNotIn("PARTITION BY pair_address", sql)
-        self.assertIn("c.priority < 3 OR c.tier_rank <= $3::int", sql)
+        # Tier-2 rotation capped too (2026-12-23 batch 3).
+        self.assertIn("c.priority < 2", sql)
+        self.assertIn("c.priority = 2 AND c.tier_rank <= $4::int", sql)
+        self.assertIn("c.priority = 3 AND c.tier_rank <= $3::int", sql)
         self.assertIn("$2", sql)
         self.assertEqual(
             args,
             (module.POLL_INTERVAL_SECONDS, module.COLD_POLL_INTERVAL_SECONDS,
-             module.COLD_ROTATION_MAX_PAIRS),
+             module.COLD_ROTATION_MAX_PAIRS,
+             module.TIER2_ROTATION_MAX_PAIRS,
+             module.ERROR_RETRY_DUE_SECONDS),
         )
         # 180 s cold cycle / 13 s pacing ~= 13 slots: cap stays
         # completable inside the due window.

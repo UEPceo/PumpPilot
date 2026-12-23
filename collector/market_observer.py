@@ -12,6 +12,7 @@ import logging
 import os
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -44,6 +45,59 @@ HOT_DUE_SECONDS = 2
 # never raises the request rate -- the period-bound loop is the
 # binding cadence -- it only stops a boundary miss.
 HOT_DUE_JITTER_MS = 250
+# DexScreener 429 backoff (2026-12-23): the hot lane polls every 2 s,
+# so a 429 used to be retried at the next period boundary forever --
+# hammering a provider that just said slow down, on a free tier.
+# Consecutive 429s now back off exponentially (60 s base, 900 s cap,
+# same shape as the Gecko/RPC gates) with Retry-After as a floor,
+# never a reduction; a successful batch resets the streak. The 2 s
+# cadence and batch size are unchanged when not rate-limited.
+DEXSCREENER_429_BASE_BACKOFF_SECONDS = 60.0
+DEXSCREENER_429_MAX_BACKOFF_SECONDS = 900.0
+
+
+class DexScreenerRateLimited(RuntimeError):
+    """HTTP 429 from DexScreener, carrying the parsed Retry-After."""
+
+    def __init__(self, retry_after_seconds: float | None = None):
+        super().__init__("dexscreener_transient_http_429")
+        self.retry_after_seconds = retry_after_seconds
+
+
+def dexscreener_retry_after_seconds(
+    value: str | None, *, now: datetime | None = None,
+) -> float | None:
+    """Parse Retry-After (seconds or HTTP-date), bounded to the cap."""
+    if not value:
+        return None
+    try:
+        return min(DEXSCREENER_429_MAX_BACKOFF_SECONDS,
+                   max(1.0, float(value.strip())))
+    except (TypeError, ValueError):
+        try:
+            retry_at = parsedate_to_datetime(value)
+            if retry_at.tzinfo is None:
+                retry_at = retry_at.replace(tzinfo=timezone.utc)
+            reference = now or datetime.now(timezone.utc)
+            return min(DEXSCREENER_429_MAX_BACKOFF_SECONDS,
+                       max(1.0, (retry_at - reference).total_seconds()))
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+
+def dexscreener_429_backoff_seconds(
+    consecutive_429s: int, retry_after_seconds: float | None = None,
+) -> float:
+    """Exponential 429 cooldown; Retry-After is a floor, never less."""
+    streak = max(1, int(consecutive_429s))
+    delay = min(
+        DEXSCREENER_429_MAX_BACKOFF_SECONDS,
+        DEXSCREENER_429_BASE_BACKOFF_SECONDS * (2 ** (streak - 1)),
+    )
+    if retry_after_seconds is not None:
+        delay = max(delay, min(
+            DEXSCREENER_429_MAX_BACKOFF_SECONDS, retry_after_seconds))
+    return delay
 
 
 def period_sleep_seconds(started_monotonic: float, period_seconds: float,
@@ -128,7 +182,10 @@ async def fetch_pairs(session: aiohttp.ClientSession, mints: list[str]) -> list[
         raise ValueError("market batch must contain 1..30 mints")
     url = f"{BASE_URL}/tokens/v1/solana/{','.join(mints)}"
     async with session.get(url, headers={"Accept": "application/json"}) as response:
-        if response.status == 429 or response.status >= 500:
+        if response.status == 429:
+            raise DexScreenerRateLimited(dexscreener_retry_after_seconds(
+                response.headers.get("Retry-After")))
+        if response.status >= 500:
             raise RuntimeError(f"dexscreener_transient_http_{response.status}")
         response.raise_for_status()
         body = await response.json(content_type=None)
@@ -466,7 +523,9 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
             tasks.append(await start_ohlcv_task(pool, session))
             tasks.append(asyncio.create_task(_preselection_loop(pool)))
             tasks.append(asyncio.create_task(_shadow_label_loop(pool)))
+            consecutive_429s = 0
             while True:
+                backoff_seconds = 0.0
                 # Period-bound hot lane: the period starts here and
                 # the loop sleeps only its remainder, so hot mints
                 # refresh every POLL_INTERVAL_SECONDS start-to-start
@@ -494,18 +553,35 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
                         # strategy gate actually sees.
                         observed_at = datetime.now(timezone.utc)
                         pairs = await fetch_pairs(session, mints)
+                        consecutive_429s = 0
                         inserted = await persist_batch(pool, mints, pairs, observed_at)
                         LOG.info("market snapshot batch tokens=%d pairs=%d", len(mints), inserted)
                     except asyncio.CancelledError:
                         raise
+                    except DexScreenerRateLimited as exc:
+                        # 429: exponential cooldown instead of the
+                        # next 2 s period boundary. No claim/fetch
+                        # happens during the backoff sleep below.
+                        consecutive_429s += 1
+                        backoff_seconds = dexscreener_429_backoff_seconds(
+                            consecutive_429s, exc.retry_after_seconds)
+                        try:
+                            await mark_batch_error(pool, mints, type(exc).__name__)
+                        except Exception:
+                            pass
+                        LOG.warning(
+                            "market snapshot rate limited consecutive_429s=%d "
+                            "backoff_seconds=%.0f",
+                            consecutive_429s, backoff_seconds)
                     except Exception as exc:
                         try:
                             await mark_batch_error(pool, mints, type(exc).__name__)
                         except Exception:
                             pass
                         LOG.warning("market snapshot batch failed type=%s", type(exc).__name__)
-                await asyncio.sleep(period_sleep_seconds(
-                    period_started, POLL_INTERVAL_SECONDS))
+                await asyncio.sleep(max(
+                    period_sleep_seconds(period_started, POLL_INTERVAL_SECONDS),
+                    backoff_seconds))
     finally:
         for task in tasks:
             task.cancel()

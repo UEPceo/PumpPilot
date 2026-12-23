@@ -49,9 +49,12 @@ from .live_gates import (
     require_live_gate,
 )
 from .live_order_preflight import (
+    MAX_ENTRY_PRICE_IMPACT_PCT,
+    MAX_EXIT_PRICE_IMPACT_PCT,
     SOL_MINT,
     check_dual_rpc_blockhash_expiry,
     fetch_execution_order,
+    slippage_band_within_limit,
 )
 from .live_rpc import (
     LiveExecutionError,
@@ -77,6 +80,10 @@ from .live_sell_preflight import reconcile_dual_rpc_owner_token_balance
 
 JUPITER_AGGREGATOR_PROGRAM_ID = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
 LAMPORTS_PER_SOL = 1_000_000_000
+# All-in BUY cash reserve: the slippage reserve the cost model
+# already assumes, 2 legs x 50 bps of input (mirrors
+# execution_venue.SLIPPAGE_RESERVE_FRACTION), rounded up.
+ALL_IN_SLIPPAGE_RESERVE_BPS = 100
 
 
 @dataclass(frozen=True)
@@ -212,6 +219,91 @@ async def _broadcast_live(session, rpc_a, rpc_b, signed_b64, signature, *,
     return result
 
 
+
+def _evidence_fee_caps(request: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Declared (priority, all-in) fee caps from request evidence.
+
+    Caps are enforced only when present; a present-but-invalid cap
+    is a malformed request and raises rather than being ignored.
+    """
+    evidence = request.get("request_evidence")
+    if not isinstance(evidence, dict):
+        return None, None
+    caps = []
+    for field in ("max_priority_fee_lamports", "max_all_in_fee_lamports"):
+        value = evidence.get(field)
+        if value is None:
+            caps.append(None)
+            continue
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise LiveExecutionError(f"live_{field}_invalid")
+        caps.append(value)
+    return caps[0], caps[1]
+
+
+def _plan_fee_lamports(plan: dict[str, Any], request: dict[str, Any]):
+    """(signature, priority, rent, jito_tip) lamports, None if unknown.
+
+    Jupiter plans carry the router network fees; Pump/PumpSwap
+    callers declare the same fields in request evidence. Unknown is
+    None, never zero: an unmeasured fee cannot enter an all-in
+    notional or satisfy a declared cap.
+    """
+    fees = plan.get("jupiter_network_fees")
+    if isinstance(fees, dict):
+        values = (fees.get("signatureFeeLamports"),
+                  fees.get("prioritizationFeeLamports"),
+                  fees.get("rentFeeLamports"))
+    else:
+        evidence = request.get("request_evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        values = (evidence.get("signature_fee_lamports"),
+                  evidence.get("priority_fee_lamports"),
+                  evidence.get("rent_fee_lamports",
+                                       evidence.get("rent_lamports")))
+    evidence = request.get("request_evidence")
+    tip = evidence.get("jito_tip_lamports") if isinstance(evidence, dict) else None
+    if tip is None:
+        tip = plan.get("jito_tip_lamports")
+    parsed = []
+    for value in (*values, tip):
+        if value is None:
+            parsed.append(None)
+        elif isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise LiveExecutionError("live_plan_fee_lamports_invalid")
+        else:
+            parsed.append(value)
+    return tuple(parsed)
+
+
+def _enforce_plan_fee_caps(plan: dict[str, Any], request: dict[str, Any]) -> None:
+    """Declared priority/all-in caps bind the plan's actual fees."""
+    max_priority, max_all_in = _evidence_fee_caps(request)
+    if max_priority is None and max_all_in is None:
+        return
+    signature, priority, rent, tip = _plan_fee_lamports(plan, request)
+    if max_priority is not None:
+        if priority is None:
+            raise LiveExecutionError("live_priority_fee_missing_for_cap")
+        if priority > max_priority:
+            raise LiveExecutionError("live_priority_fee_above_cap")
+    if max_all_in is not None:
+        if signature is None or priority is None or rent is None:
+            raise LiveExecutionError("live_all_in_fees_incomplete_for_cap")
+        if signature + priority + rent + (tip or 0) > max_all_in:
+            raise LiveExecutionError("live_all_in_fees_above_cap")
+
+
+def _enforce_impact_gate(leg: str, raw_impact: Any) -> None:
+    try:
+        impact = Decimal(str(raw_impact))
+    except (InvalidOperation, ValueError, TypeError):
+        raise LiveExecutionError("live_price_impact_missing_or_invalid") from None
+    cap = (MAX_ENTRY_PRICE_IMPACT_PCT if leg == "buy"
+           else MAX_EXIT_PRICE_IMPACT_PCT)
+    if not impact.is_finite() or abs(impact) > cap:
+        raise LiveExecutionError("live_price_impact_above_gate")
+
 # ---------------------------------------------------------------------------
 # Unsigned plan builders
 # ---------------------------------------------------------------------------
@@ -246,9 +338,12 @@ async def build_unsigned_live_jupiter_plan(
             session, mint=input_mint, owner=wallet,
             required_amount_raw=int(request["input_amount_raw"]),
         )
+    max_priority, max_all_in = _evidence_fee_caps(request)
     order = await fetch_execution_order(
         session, input_mint=input_mint, output_mint=output_mint,
         amount=int(request["input_amount_raw"]), taker=wallet,
+        max_priority_fee_lamports=max_priority,
+        max_all_in_fee_lamports=max_all_in,
     )
     if order["min_out_amount"] < int(request["minimum_output_raw"]):
         raise LiveExecutionError("live_jupiter_minimum_output_below_request_floor")
@@ -274,6 +369,8 @@ async def build_unsigned_live_jupiter_plan(
         "jupiter_out_amount": str(order["out_amount"]),
         "jupiter_min_out_amount": str(order["min_out_amount"]),
         "jupiter_price_impact": order["price_impact"],
+        "jupiter_network_fees": order["network_fees"],
+        "jupiter_missing_network_fees": order["missing_network_fees"],
         "last_valid_block_height": order["last_valid_block_height"],
         "recent_blockhash": _recent_blockhash_from_transaction(order["transaction"]),
         "lookup_table_evidence": order["lookup_table_evidence"],
@@ -689,6 +786,14 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
             raise LiveExecutionError("live_jupiter_minimum_output_below_request_floor")
         if int(plan["jupiter_out_amount"]) <= 0:
             raise LiveExecutionError("live_jupiter_output_amount_invalid")
+        # The 50 bps slippage band the cost model assumes, and the
+        # strategy impact gate, bind the exact plan being signed --
+        # not only the quote that produced it.
+        if not slippage_band_within_limit(
+                int(plan["jupiter_out_amount"]),
+                int(plan["jupiter_min_out_amount"])):
+            raise LiveExecutionError("live_slippage_band_above_50bps")
+        _enforce_impact_gate(leg, plan.get("jupiter_price_impact"))
     else:
         for field in ("amount_raw", "limit_amount_raw", "base_token_program",
                       "quote_token_program", "account_evidence", "last_valid_block_height"):
@@ -711,6 +816,23 @@ def _validate_unsigned_live_plan(plan: dict[str, Any], request: dict[str, Any]) 
         if (plan["input_mint"], plan["output_mint"]) != expected_pair:
             raise LiveExecutionError("live_pump_leg_mint_direction_mismatch")
         _account_evidence_entries(plan)
+        # Pump/PumpSwap plans carry no router out/impact: when the
+        # caller declares the expected output / impact in evidence,
+        # the same 50 bps band and impact gate bind them. Absent
+        # declarations stay unmodelled here and the all-in notional
+        # fee requirement below still fails closed for BUYs.
+        evidence = request.get("request_evidence")
+        evidence = evidence if isinstance(evidence, dict) else {}
+        expected_output = evidence.get("expected_output_raw")
+        if expected_output is not None:
+            if (isinstance(expected_output, bool)
+                    or not isinstance(expected_output, int)
+                    or not slippage_band_within_limit(
+                        expected_output, int(plan["minimum_output_raw"]))):
+                raise LiveExecutionError("live_slippage_band_above_50bps")
+        if evidence.get("price_impact_pct") is not None:
+            _enforce_impact_gate(leg, evidence["price_impact_pct"])
+    _enforce_plan_fee_caps(plan, request)
 
 
 async def _gate_or_deny(conn, execution_id: UUID, account_id: str, *, phase: str,
@@ -791,7 +913,7 @@ def _sol_usd_price_is_fresh(evidence: Any, *, now: datetime | None = None) -> bo
     return -SOL_USD_MAX_FUTURE_SKEW_SECONDS <= age <= SOL_USD_MAX_AGE_SECONDS
 
 
-def _buy_risk_terms(request: dict[str, Any], *, now: datetime | None = None) -> dict[str, Any]:
+def _buy_risk_terms(request: dict[str, Any], plan: dict[str, Any] | None = None, *, now: datetime | None = None) -> dict[str, Any]:
     """Bucket + USD notional for a BUY, or raise before any reservation.
 
     Missing/invalid bucket or price is a malformed request and raises
@@ -800,6 +922,13 @@ def _buy_risk_terms(request: dict[str, Any], *, now: datetime | None = None) -> 
     fresh price, while a still-planned one is failed and its reservation
     released by the runner. Notional rounds up to the cent so the USD
     caps are never undercounted.
+
+    The notional is all-in cash at risk (2026-12-23 audit): input +
+    signature/priority fees + ATA rent + Jito tip when present + the
+    2-leg x 50 bps slippage reserve, not the bare swap input. Fees
+    must be measured (router network fees on the plan, or declared
+    evidence fields for Pump/PumpSwap); unknown fees fail closed
+    instead of counting as zero against the $50-$100 policy.
     """
     evidence = request.get("request_evidence")
     if not isinstance(evidence, dict) or "bucket" not in evidence:
@@ -815,13 +944,25 @@ def _buy_risk_terms(request: dict[str, Any], *, now: datetime | None = None) -> 
         raise LiveExecutionError("live_risk_notional_invalid") from None
     if isinstance(request["input_amount_raw"], bool) or input_lamports <= 0:
         raise LiveExecutionError("live_risk_notional_invalid")
+    signature, priority, rent, tip = _plan_fee_lamports(plan or {}, request)
+    if signature is None or priority is None or rent is None:
+        raise LiveExecutionError("live_all_in_fees_incomplete")
+    reserve_lamports = -(
+        -input_lamports * ALL_IN_SLIPPAGE_RESERVE_BPS // 10_000)
+    all_in_lamports = (
+        input_lamports + signature + priority + rent + (tip or 0)
+        + reserve_lamports)
     notional = (
-        Decimal(input_lamports) / LAMPORTS_PER_SOL * price
+        Decimal(all_in_lamports) / LAMPORTS_PER_SOL * price
     ).quantize(_CENT, rounding=ROUND_CEILING)
     return {
         "bucket": evidence["bucket"],
         "sol_usd_price": price,
         "notional_usd": notional,
+        "all_in_lamports": all_in_lamports,
+        "input_lamports": input_lamports,
+        "fee_lamports": signature + priority + rent + (tip or 0),
+        "reserve_lamports": reserve_lamports,
         "price_fresh": _sol_usd_price_is_fresh(evidence, now=now),
     }
 
@@ -1083,7 +1224,7 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
     if rpc_a is None or rpc_b is None:
         rpc_a, rpc_b = resolve_mainnet_rpc_endpoints()
     eid = UUID(str(request["execution_id"]))
-    buy_terms = _buy_risk_terms(request) if request["leg"] == "buy" else None
+    buy_terms = _buy_risk_terms(request, unsigned_plan) if request["leg"] == "buy" else None
     sell_price = (
         _fresh_sell_sol_usd_price(request) if request["leg"] == "sell" else None)
     risk_reservation = None
@@ -1134,7 +1275,9 @@ async def execute_live_order(conn, *, request: dict[str, Any], unsigned_plan: di
         )
         expiry_bound = True
         # Gate 1 (signing) + dynamic limits, before anything is signed.
-        amount_lamports = int(request["input_amount_raw"]) if request["leg"] == "buy" else None
+        # The durable gate's per-trade SOL cap judges the same all-in
+        # cash (input + fees + rent + reserve) as the USD notional.
+        amount_lamports = buy_terms["all_in_lamports"] if buy_terms is not None else None
         state = await _gate_or_deny(
             conn, eid, str(request["account_id"]), phase=phase,
             amount_lamports=amount_lamports, require_signing=True,

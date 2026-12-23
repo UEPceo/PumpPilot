@@ -94,10 +94,10 @@ class DecisionThrottleTest(unittest.TestCase):
     def tearDown(self):
         api._curve_decision_quote_last_success.clear()
 
-    def test_usable_serve_throttles_90s_stale_serve_retries_5s(self):
+    def test_usable_serve_throttles_45s_stale_serve_retries_5s(self):
         api._arm_decision_quote_throttle("mint-usable", 1_200)
         _, window = api._curve_decision_quote_last_success["mint-usable"]
-        self.assertEqual(window, 90.0)
+        self.assertEqual(window, 45.0)
         api._arm_decision_quote_throttle("mint-stale", 2_400)
         _, window = api._curve_decision_quote_last_success["mint-stale"]
         self.assertEqual(window, 5.0)

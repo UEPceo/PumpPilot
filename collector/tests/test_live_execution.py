@@ -102,8 +102,15 @@ def _jupiter_plan(request, *, unsigned_b64=None):
         "input_amount_raw": "1000000", "minimum_output_raw": "900000",
         "jupiter_request_id": "req-1", "jupiter_router": "jupiter",
         "jupiter_route_labels": ["Jupiter"],
-        "jupiter_out_amount": "950000", "jupiter_min_out_amount": "900000",
-        "jupiter_price_impact": "0.1", "last_valid_block_height": 1000,
+        "jupiter_out_amount": "950000", "jupiter_min_out_amount": "945250",
+        "jupiter_price_impact": "0.1",
+        "jupiter_network_fees": {
+            "signatureFeeLamports": 5000,
+            "prioritizationFeeLamports": 1000,
+            "rentFeeLamports": 2039280,
+        },
+        "jupiter_missing_network_fees": [],
+        "last_valid_block_height": 1000,
         "recent_blockhash": recent_blockhash,
         "lookup_table_evidence": [], "transaction_integrity": {},
     }
@@ -397,13 +404,15 @@ class LiveRunnerTests(unittest.IsolatedAsyncioTestCase):
                 _jupiter_plan(request)["unsigned_transaction_base64"], validate=True,
             )).hexdigest(),
         )
-        # USD risk reservation: same conn as the journal, position is the
-        # execution, notional 0.001 SOL at $100 = $0.10, bucket carried.
+        # USD risk reservation: same conn as the journal, position is
+        # the execution, all-in notional (input 1_000_000 + fees
+        # 2_045_280 + reserve 10_000 lamports) at $100 = $0.31,
+        # bucket carried.
         self.assertEqual(len(journal.risk_opens), 1)
         self.assertEqual(journal.risk_opens[0]["position_id"], request["execution_id"])
         self.assertEqual(journal.risk_opens[0]["bucket"], "regime=2/setup=5")
-        self.assertEqual(journal.risk_opens[0]["notional_usd"], Decimal("0.10"))
-        self.assertEqual(result["live_risk_notional_usd"], "0.10")
+        self.assertEqual(journal.risk_opens[0]["notional_usd"], Decimal("0.31"))
+        self.assertEqual(result["live_risk_notional_usd"], "0.31")
         self.assertEqual(journal.risk_closes, [])
         event_types = [e["event_type"] for e in journal.events]
         for expected in ("gate_passed", "unsigned_dual_simulation_passed", "turnkey_signed",
@@ -839,8 +848,25 @@ class LiveRiskWiringTests(unittest.IsolatedAsyncioTestCase):
             close.assert_not_awaited()
 
     def test_notional_rounds_up_and_pnl_rounds_down(self):
-        terms = _buy_risk_terms(_buy_request(input_amount_raw="1"))
+        terms = _buy_risk_terms(_buy_request(
+            input_amount_raw="1",
+            request_evidence=_risk_evidence(
+                signature_fee_lamports=0, priority_fee_lamports=0,
+                rent_fee_lamports=0)))
         self.assertEqual(terms["notional_usd"], Decimal("0.01"))
+        # All-in: input + fees + rent + 1% reserve, exact lamports.
+        terms = _buy_risk_terms(_buy_request(
+            input_amount_raw="1000000",
+            request_evidence=_risk_evidence(
+                signature_fee_lamports=5000, priority_fee_lamports=1000,
+                rent_fee_lamports=2039280)))
+        self.assertEqual(terms["all_in_lamports"], 3055280)
+        self.assertEqual(terms["reserve_lamports"], 10000)
+        self.assertEqual(terms["notional_usd"], Decimal("0.31"))
+        # Unknown fees fail closed, never counted as zero.
+        with self.assertRaisesRegex(
+                LiveExecutionError, "live_all_in_fees_incomplete"):
+            _buy_risk_terms(_buy_request())
         self.assertTrue(terms["price_fresh"])
         self.assertEqual(
             _live_risk_pnl_usd(-10_010_000, Decimal("100")), Decimal("-1.01"))
@@ -850,3 +876,56 @@ class LiveRiskWiringTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LivePlanGateTests(unittest.TestCase):
+    """50 bps slippage band, impact gate and declared fee caps."""
+
+    def test_slippage_band_above_50bps_rejected(self):
+        request = _buy_request()
+        plan = _jupiter_plan(request)
+        _validate_unsigned_live_plan(plan, request)  # 945250/950000 = 50bps
+        plan["jupiter_min_out_amount"] = "945249"
+        with self.assertRaisesRegex(
+                LiveExecutionError, "live_slippage_band_above_50bps"):
+            _validate_unsigned_live_plan(plan, request)
+
+    def test_impact_gate_entry_3_exit_5(self):
+        request = _buy_request()
+        plan = _jupiter_plan(request)
+        plan["jupiter_price_impact"] = "3.0"
+        _validate_unsigned_live_plan(plan, request)
+        plan["jupiter_price_impact"] = "3.01"
+        with self.assertRaisesRegex(
+                LiveExecutionError, "live_price_impact_above_gate"):
+            _validate_unsigned_live_plan(plan, request)
+        plan["jupiter_price_impact"] = None
+        with self.assertRaisesRegex(
+                LiveExecutionError, "live_price_impact_missing_or_invalid"):
+            _validate_unsigned_live_plan(plan, request)
+
+    def test_declared_priority_and_all_in_caps_bind_plan_fees(self):
+        plan = _jupiter_plan(_buy_request())
+        # Priority 1000 <= cap, all-in 2_045_280 <= cap: passes.
+        request = _buy_request(request_evidence=_risk_evidence(
+            max_priority_fee_lamports=1000,
+            max_all_in_fee_lamports=2045280))
+        _validate_unsigned_live_plan(plan, request)
+        request = _buy_request(request_evidence=_risk_evidence(
+            max_priority_fee_lamports=999))
+        with self.assertRaisesRegex(
+                LiveExecutionError, "live_priority_fee_above_cap"):
+            _validate_unsigned_live_plan(plan, request)
+        request = _buy_request(request_evidence=_risk_evidence(
+            max_all_in_fee_lamports=2045279))
+        with self.assertRaisesRegex(
+                LiveExecutionError, "live_all_in_fees_above_cap"):
+            _validate_unsigned_live_plan(plan, request)
+        # Declared cap with fees absent from the plan fails closed.
+        plan = _jupiter_plan(_buy_request())
+        del plan["jupiter_network_fees"]
+        request = _buy_request(request_evidence=_risk_evidence(
+            max_priority_fee_lamports=1000))
+        with self.assertRaisesRegex(
+                LiveExecutionError, "live_priority_fee_missing_for_cap"):
+            _validate_unsigned_live_plan(plan, request)

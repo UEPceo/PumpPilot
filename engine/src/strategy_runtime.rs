@@ -2,7 +2,9 @@
 //! This is an in-process paper runtime adapter; the learner state is durable
 //! through the versioned snapshot (`snapshot_json` / `restore_learner_history_with_snapshot`).
 use crate::adaptive::{AdaptiveController, AdaptiveDecision, MarketRegime, PositionAction, RegimeObservation};
-use crate::edge_optimizer::{ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetEdgeLearner, SetupKey};
+use crate::edge_optimizer::{
+    capped_net_edge_lcb, ClosedTradeOutcome, EdgeAction, EdgeAssessment, NetEdgeLearner, SetupKey,
+};
 use crate::paper_execution::PaperBook;
 use crate::paper_ledger_client::PaperLedgerClient;
 use crate::paper_snapshot::{field, integer_field, object, parse_json_value_large, Value};
@@ -362,26 +364,28 @@ pub fn evaluate_entry_with_edge(
     apply_edge_gate(base, &assessment)
 }
 
-/// Derive the gross edge the strategy may use from the closed-trade
+/// Derive the *net* edge the strategy may use from the closed-trade
 /// `NetEdgeLearner` for one setup bucket (brain tanda 2, piece 1). The
-/// HAC 95% lower confidence bound is returned only when `assess(key)`
-/// is `AllowValidated` — at least 30 reconciled closed trades, positive
-/// mean net return, positive lower bound, no five-loss cooldown. Every
-/// other assessment yields `None`: no cohort, insufficient sample,
-/// negative mean, or edge not statistically clear never invents an edge,
-/// so stage 5 stays fail-closed. The thresholds are the learner's own;
-/// nothing is lowered here, and `net_edge_clears` (cost model) still
-/// decides whether the bound clears cost + buffer at the entry boundary.
+/// learner trains on realized net returns (after every cost), so its
+/// HAC 95% lower confidence bound is already net of costs: it must be
+/// compared against the minimum net-edge buffer only. Writing it into
+/// `expected_gross_edge_fraction` unchanged made the stage-5 gate
+/// subtract the round-trip cost a second time (2026-12-23 audit);
+/// `StrategyInputBuild::apply_learner_edge` performs the conversion
+/// to the gross-equivalent the gate consumes. The bound is returned
+/// only when `assess(key)` is `AllowValidated` — at least 30
+/// reconciled closed trades, positive mean net return, positive
+/// lower bound, no five-loss cooldown. Every other assessment yields
+/// `None`: no cohort, insufficient sample, negative mean, or edge not
+/// statistically clear never invents an edge, so stage 5 stays
+/// fail-closed. A bound above +100% is capped at 1.0, not discarded:
+/// it is stronger evidence, and the cap only lowers the claim.
 pub fn learner_edge_for(learner: &NetEdgeLearner, key: SetupKey) -> Option<f64> {
     let assessment = learner.assess(key);
     if assessment.action != EdgeAction::AllowValidated {
         return None;
     }
-    let lcb = assessment.lower_confidence_bound?;
-    if !lcb.is_finite() || lcb <= 0.0 || lcb > 1.0 {
-        return None;
-    }
-    Some(lcb)
+    capped_net_edge_lcb(assessment.lower_confidence_bound?)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -515,7 +519,7 @@ impl AdaptiveNetEdgeRuntime {
         ]
     }
 
-    /// Gross edge for one setup bucket from this runtime's closed-trade
+    /// Net edge for one setup bucket from this runtime's closed-trade
     /// learner: `Some(HAC 95% LCB)` only when the bucket is
     /// `AllowValidated`, `None` otherwise. See `learner_edge_for`.
     pub fn learner_edge_for(&self, key: SetupKey) -> Option<f64> {
@@ -1466,6 +1470,17 @@ mod tests {
         assert_eq!(learner_edge_for(&learner, key), None);
     }
 
+    #[test]
+    fn learner_edge_above_one_is_capped_not_discarded() {
+        let key = SetupKey { regime: 2, setup: 17 };
+        // Consistent +200% net closes validate with an LCB above 1;
+        // the produced edge caps at 1.0 instead of vanishing.
+        let learner = learner_with_trades(40, &[1.99, 2.01]);
+        assert_eq!(learner.assess(key).action, EdgeAction::AllowValidated);
+        assert!(learner.assess(key).lower_confidence_bound.unwrap() > 1.0);
+        assert_eq!(learner_edge_for(&learner, key), Some(1.0));
+    }
+
     fn stage_five_fixture() -> StrategyInput {
         use crate::behavior::{LaunchBehaviour, TraderCohort};
         use crate::market::Candle;
@@ -1511,8 +1526,9 @@ mod tests {
                     sell_depth_to_position_ratio:Some(5.0),feed_gap_detected:false},
             },
             candles,
-            // No edge yet: the collector leaves it None by design. Cost
-            // 2% + buffer 0.5% means a produced edge must clear 2.5%.
+            // No edge yet: the collector leaves it None by design. A
+            // produced net edge must clear the 0.5% buffer; the 2%
+            // cost is already inside the learner's net returns.
             execution:ExecutionReadiness{provider_count:2,matching_provider_count:2,mismatched_provider_count:0,
                 provider_agreement_coverage_pct:Some(100.0),slot_gap_detected:false,sell_quote_fresh:true,sell_quote_age_ms:Some(500),
                 sell_depth_to_position_ratio:Some(3.0),round_trip_cost_fraction:Some(0.02),expected_gross_edge_fraction:None,minimum_net_edge_fraction:Some(0.005),
@@ -1536,13 +1552,16 @@ mod tests {
         assert_eq!(decision.action, EntryAction::Watch);
         assert!(decision.reasons.contains(&"exitability_or_net_edge_after_all_in_costs_failed"));
         assert_eq!(decision.stages_passed, 6);
-        // Validated cohort (+4% consistent): the learner produces an edge
-        // above cost + buffer, and stage 5 passes end to end.
+        // Validated cohort (+4% consistent net): the learner produces
+        // a net edge above the 0.5% buffer, and stage 5 passes end to
+        // end once converted to the gross-equivalent (net + measured
+        // cost) the gate consumes. The net bound itself is never
+        // charged the round-trip cost a second time.
         let learner = learner_with_trades(40, &[0.039, 0.041]);
         let edge = learner_edge_for(&learner, key).expect("validated learner must produce an edge");
-        assert!(edge > 0.025);
+        assert!(edge > 0.005);
         let mut input = stage_five_fixture();
-        input.execution.expected_gross_edge_fraction = Some(edge);
+        input.execution.expected_gross_edge_fraction = Some(edge + 0.02);
         let decision = evaluate_entry_with_edge(&input, key, &learner);
         assert_eq!(decision.action, EntryAction::EnterPaper);
         assert!(!decision.research_mode);

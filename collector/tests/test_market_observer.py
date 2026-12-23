@@ -5,7 +5,9 @@ from decimal import Decimal
 from unittest.mock import AsyncMock, patch
 
 from collector.market_observer import (
-    claim_tokens, decimal_or_none, int_or_none, parse_pair,
+    DexScreenerRateLimited, claim_tokens, decimal_or_none,
+    dexscreener_429_backoff_seconds, dexscreener_retry_after_seconds,
+    fetch_pairs, int_or_none, parse_pair,
     period_sleep_seconds, run_with_pool,
 )
 
@@ -311,3 +313,87 @@ class IndexPredicateAndDecouplingTests(unittest.TestCase):
         source = inspect.getsource(market_observer.persist_preselection_observations)
         self.assertIn("731984214", source)
         self.assertNotIn("731984211)", source)
+
+
+class DexScreener429BackoffTests(unittest.IsolatedAsyncioTestCase):
+    def test_backoff_doubles_caps_and_honours_retry_after_as_floor(self):
+        self.assertEqual(dexscreener_429_backoff_seconds(1), 60.0)
+        self.assertEqual(dexscreener_429_backoff_seconds(2), 120.0)
+        self.assertEqual(dexscreener_429_backoff_seconds(3), 240.0)
+        self.assertEqual(dexscreener_429_backoff_seconds(99), 900.0)
+        # Retry-After extends, never shortens, the exponential delay.
+        self.assertEqual(dexscreener_429_backoff_seconds(1, 300.0), 300.0)
+        self.assertEqual(dexscreener_429_backoff_seconds(3, 5.0), 240.0)
+        self.assertEqual(dexscreener_429_backoff_seconds(1, 99999.0), 900.0)
+
+    def test_retry_after_parsing_seconds_date_and_garbage(self):
+        self.assertEqual(dexscreener_retry_after_seconds("120"), 120.0)
+        self.assertEqual(dexscreener_retry_after_seconds("99999"), 900.0)
+        self.assertIsNone(dexscreener_retry_after_seconds(None))
+        self.assertIsNone(dexscreener_retry_after_seconds("soon"))
+        now = datetime(2026, 12, 23, tzinfo=timezone.utc)
+        self.assertEqual(
+            dexscreener_retry_after_seconds(
+                "Wed, 23 Dec 2026 00:02:00 GMT", now=now),
+            120.0)
+
+    async def test_fetch_pairs_429_raises_rate_limited_with_retry_after(self):
+        class Response:
+            status = 429
+            headers = {"Retry-After": "180"}
+
+        class Session:
+            def get(self, url, headers=None):
+                return FakeSessionContext(Response())
+
+        with self.assertRaises(DexScreenerRateLimited) as ctx:
+            await fetch_pairs(Session(), [TOKEN])
+        self.assertEqual(ctx.exception.retry_after_seconds, 180.0)
+
+    async def test_loop_backs_off_instead_of_retrying_next_period(self):
+        # First fetch 429s: the loop must sleep the backoff, not the
+        # 2 s period, before claiming again. Backoff base is patched
+        # small so the test stays fast; the shape is what matters.
+        import time as time_module
+
+        claim_starts = []
+
+        async def fake_claim(pool):
+            claim_starts.append(time_module.monotonic())
+            if len(claim_starts) >= 2:
+                raise asyncio.CancelledError
+            return [TOKEN]
+
+        async def fake_fetch(session, mints):
+            raise DexScreenerRateLimited(None)
+
+        async def _noop():
+            return None
+
+        fake_task = asyncio.create_task(_noop())
+        await fake_task
+        with (
+            patch("collector.market_observer.aiohttp.ClientSession",
+                  return_value=FakeSessionContext(object())),
+            patch("collector.market_observer.claim_tokens", side_effect=fake_claim),
+            patch("collector.market_observer.fetch_pairs", side_effect=fake_fetch),
+            patch("collector.market_observer.mark_batch_error",
+                  new=AsyncMock()),
+            patch("collector.market_observer.ensure_learning_calibration_session",
+                  new=AsyncMock()),
+            patch("collector.market_observer.start_ohlcv_task",
+                  new=AsyncMock(return_value=fake_task)),
+            patch("collector.market_observer.persist_preselection_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.label_matured_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.label_matured_ohlcv_observations",
+                  new=AsyncMock(return_value=0)),
+            patch("collector.market_observer.POLL_INTERVAL_SECONDS", 0.01),
+            patch("collector.market_observer.DEXSCREENER_429_BASE_BACKOFF_SECONDS",
+                  0.3),
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await run_with_pool(object())
+        self.assertEqual(len(claim_starts), 2)
+        self.assertGreaterEqual(claim_starts[1] - claim_starts[0], 0.29)

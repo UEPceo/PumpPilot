@@ -40,6 +40,12 @@ pub struct ExecutionReadiness {
     /// token transfer fees, spread, price impact and slippage for this size.
     pub round_trip_cost_fraction: Option<f64>,
     /// Conservative expected gross move for this exact strategy setup, before costs.
+    /// The closed-trade learner produces a *net* edge (its outcomes are
+    /// realized net returns); `apply_learner_edge` converts it to the
+    /// gross-equivalent stored here (net LCB + measured round-trip
+    /// cost, capped at 1.0) so the stage-5 comparison
+    /// `gross > cost + buffer` is exactly `net_lcb > buffer` and the
+    /// cost is never subtracted twice.
     pub expected_gross_edge_fraction: Option<f64>,
     /// Additional net edge buffer required after all-in costs (model uncertainty).
     pub minimum_net_edge_fraction: Option<f64>,

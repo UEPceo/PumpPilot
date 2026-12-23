@@ -383,7 +383,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
             "taker": TAKER,
             "inAmount": "10000000",
             "outAmount": "987654321",
-            "otherAmountThreshold": "980000000",
+            "otherAmountThreshold": "983000000",
             "lastValidBlockHeight": 123456,
             "router": "metis",
             "requestId": "req-123",
@@ -415,7 +415,7 @@ class LiveOrderPreflightParserTests(unittest.TestCase):
         parsed = self.parse(self.payload())
         self.assertEqual(parsed["in_amount"], 10_000_000)
         self.assertEqual(parsed["out_amount"], 987654321)
-        self.assertEqual(parsed["min_out_amount"], 980000000)
+        self.assertEqual(parsed["min_out_amount"], 983000000)
         self.assertEqual(parsed["transaction_version"], 0)
         self.assertEqual(parsed["network_fees"]["prioritizationFeeLamports"], 0)
         self.assertEqual(parsed["missing_network_fees"], [])
@@ -720,3 +720,47 @@ class LiveBlockhashExpiryTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LiveOrderPreflightGateTests(LiveOrderPreflightParserTests):
+    def test_slippage_band_above_50bps_rejected(self):
+        payload = self.payload()
+        payload["otherAmountThreshold"] = "980000000"  # 77 bps band
+        with self.assertRaisesRegex(
+                LiveOrderPreflightError, "order_slippage_band_above_50bps"):
+            self.parse(payload)
+
+    def test_entry_impact_gate_3pp(self):
+        payload = self.payload()
+        payload["priceImpact"] = 3.0
+        self.parse(payload)
+        payload["priceImpact"] = 3.01
+        with self.assertRaisesRegex(
+                LiveOrderPreflightError, "price_impact_above_gate"):
+            self.parse(payload)
+
+    def test_declared_priority_and_all_in_caps(self):
+        payload = self.payload()
+        payload["prioritizationFeeLamports"] = 1000
+        parsed = parse_execution_order(
+            payload,
+            input_mint="So11111111111111111111111111111111111111112",
+            output_mint=OUTPUT_MINT, amount=10_000_000, taker=TAKER,
+            max_priority_fee_lamports=1000,
+            max_all_in_fee_lamports=5000 + 1000 + 2039280)
+        self.assertEqual(
+            parsed["network_fees"]["prioritizationFeeLamports"], 1000)
+        with self.assertRaisesRegex(
+                LiveOrderPreflightError, "priority_fee_above_cap"):
+            parse_execution_order(
+                payload,
+                input_mint="So11111111111111111111111111111111111111112",
+                output_mint=OUTPUT_MINT, amount=10_000_000, taker=TAKER,
+                max_priority_fee_lamports=999)
+        with self.assertRaisesRegex(
+                LiveOrderPreflightError, "all_in_fees_above_cap"):
+            parse_execution_order(
+                payload,
+                input_mint="So11111111111111111111111111111111111111112",
+                output_mint=OUTPUT_MINT, amount=10_000_000, taker=TAKER,
+                max_all_in_fee_lamports=5000 + 1000 + 2039280 - 1)

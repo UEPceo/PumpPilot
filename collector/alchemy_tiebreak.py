@@ -16,7 +16,13 @@ Alchemy never votes alone and never invents terminality.
 
 Budget (free tier: 30M CU/month): one ``getTransaction`` costs 40 CU, at
 most 20 tiebreaks per minute and a configurable monthly CU budget
-(``SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET``, default 5,000,000). Usage is
+(``SOLANA_PROVIDER_C_MONTHLY_CU_BUDGET``, default 5,000,000). The same
+shared meter also charges Alchemy holder samples, census
+``getProgramAccounts`` (20 CU) and slot-coverage fallback ``getBlock``
+(40 CU) through ``try_account_cus``/``record_tiebreaker_cu``; every
+method charged in memory must be recordable in
+``collector/tiebreaker_cu_usage.py`` or the persistent meter and the
+post-restart hydration floor undercount it. Usage is
 counted in memory per UTC month and logged per call; since PR 4 it is
 also recorded persistently per method and day in
 ``collector_tiebreaker_cu_usage`` (``collector/tiebreaker_cu_usage.py``)
@@ -55,6 +61,11 @@ LOG = logging.getLogger("pumppilot.collector")
 
 GET_TRANSACTION_CU = 40
 GET_SLOT_CU = 20
+# Shared-meter costs for the other Alchemy callers (holder census and
+# slot-coverage fallback witness); kept here so the meter's method/cost
+# surface is documented in one place. Charging stays with the callers.
+GET_PROGRAM_ACCOUNTS_CU = 20
+GET_BLOCK_CU = 40
 TIEBREAK_MAX_PER_MINUTE = 20
 TIEBREAK_WINDOW_SECONDS = 60.0
 TIEBREAK_REQUEST_TIMEOUT_SECONDS = 5.0
@@ -123,9 +134,12 @@ async def record_tiebreaker_cu(method: str, cost: int) -> None:
         return
     try:
         await _cu_recorder(method, cost)
-    except Exception:
+    except Exception as exc:
+        # Never silent: a recording failure means the persistent meter
+        # and hydration floor undercount this charge until reconciled.
         LOG.warning(
-            "alchemy_tiebreak_cu_record_failed method=%s", method,
+            "alchemy_tiebreak_cu_record_failed method=%s error_type=%s",
+            method, type(exc).__name__,
         )
 
 

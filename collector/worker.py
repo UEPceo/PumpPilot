@@ -41,9 +41,10 @@ from .onchain_transfers import decode_direct_transfers
 from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
-    ACTIVITY_BUYS_M5_SQL, CURVE_QUOTABLE_EXISTS_SQL, MATURITY_CANDLES_1M,
-    MATURITY_NEAR_CANDLES_1M, discovery_loop, emit_trade_event_wakeup,
-    maturity_reachable_sql,
+    ACTIVITY_BUYS_M5_SQL, KNOWN_NONQUOTABLE_EXISTS_SQL,
+    MATURITY_CANDLES_1M, MATURITY_NEAR_CANDLES_1M,
+    QUOTABLE_EXISTS_SQL, demand_flow_lateral_sql, discovery_loop,
+    emit_trade_event_wakeup, maturity_reachable_sql,
 )
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
@@ -210,6 +211,15 @@ TOKEN_RISK_REFRESH_SECONDS = max(30, int(os.getenv("TOKEN_RISK_REFRESH_SECONDS",
 TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS = max(20.0, float(os.getenv("TOKEN_RISK_MAX_CYCLE_PERIOD_SECONDS", "40")))
 TOKEN_RISK_DUE_AGE_SECONDS = 55
 TOKEN_RISK_BATCH_SIZE = max(1, min(10, int(os.getenv("TOKEN_RISK_BATCH_SIZE", "2"))))
+# Per-mint bound inside the token-risk gather (2026-12-23 batch 3):
+# the gather had no timeout, so one mint queued on paced grants
+# (or a hung provider read) held the whole cycle and the other hot
+# mint's authority/holder evidence aged past the 120 s adapter
+# bound. A timed-out mint is cancelled and re-selected next cycle
+# by the same due-age SQL; partial observations already persisted
+# stay valid. Sized inside the 40 s cycle-period bound.
+TOKEN_RISK_MINT_TIMEOUT_SECONDS = max(
+    10.0, float(os.getenv("TOKEN_RISK_MINT_TIMEOUT_SECONDS", "35")))
 # Deferred mint/holder enrichment for freshly decoded `created` events. The
 # decode hot path only enqueues the mint (never awaits RPC); a dedicated
 # background loop drains the queue with its own retry budget, so a slow or
@@ -3992,12 +4002,20 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
             async def refresh(mint: str, hot: bool) -> None:
                 async with semaphore:
                     try:
-                        result = await observe_token_risk_for_mint(
-                            pool, session, providers, mint, hot=hot)
+                        result = await asyncio.wait_for(
+                            observe_token_risk_for_mint(
+                                pool, session, providers, mint, hot=hot),
+                            timeout=TOKEN_RISK_MINT_TIMEOUT_SECONDS)
                         LOG.info("token risk refresh mint=%s authority=%s holders=%s authority_failures=%s holder_failures=%s",
                                  mint[:10], result["authority_status"], result["holder_status"],
                                  result.get("authority_failure_reasons", []),
                                  result.get("holder_failure_reasons", []))
+                    except asyncio.TimeoutError:
+                        LOG.warning(
+                            "token risk refresh timeout mint=%s hot=%s "
+                            "timeout_seconds=%.0f",
+                            mint[:10], hot,
+                            TOKEN_RISK_MINT_TIMEOUT_SECONDS)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -4546,11 +4564,17 @@ async def _launch_repair_attempt(
 # quotable partial (candles=0) created a launch-complete mint that
 # still could not reach 35 candles inside the 8-minute hot lease, so
 # it burned the lease and holder quota ahead of mature partials.
-# Priority: candle-mature \u2227 curve-quotable (repair creates the
-# tier-0 intersection immediately) > candle-mature > curve-quotable
-# \u2227 near-mature (>=29 candles, matures inside the lease) > score.
+# Priority: candle-mature and quotable (repair creates the
+# tier-0 intersection immediately) > candle-mature > quotable
+# and near-mature (>=29 candles, matures inside the lease) > score.
 # Partials prove maturity by candles here: created_at is exactly
 # what repair is trying to recover, so it cannot be trusted yet.
+# Quotable is the full shared predicate (2026-12-23 batch 3:
+# curve OR route OR PumpSwap, not curve only -- a graduated mint
+# quotable via PumpSwap/Jupiter ranked as unquotable), known-
+# nonquotable mints are excluded outright (repairing one can never
+# create a quotable intersection), and proven activity ranks
+# inside each tier before score.
 LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                               p.cursor_signature, p.oldest_signature,
                               p.oldest_slot, p.pages_scanned,
@@ -4569,17 +4593,19 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                        ) anchor ON TRUE
                        WHERE q.candidate_state IN
                              ('awaiting_engine_input','awaiting_evidence')
+                         AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
                          AND (l.mint IS NULL OR l.completeness<>'complete')
                          AND (COALESCE(p.status,'paging')<>'exhausted'
                               OR p.updated_at < now()-({LAUNCH_REPAIR_COOLDOWN_SECONDS}*interval '1 second'))
                        ORDER BY CASE
                                   WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
-                                       AND {CURVE_QUOTABLE_EXISTS_SQL} THEN 0
+                                       AND {QUOTABLE_EXISTS_SQL} THEN 0
                                   WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
                                        THEN 1
                                   WHEN q.candles_1m_count>={MATURITY_NEAR_CANDLES_1M}
-                                       AND {CURVE_QUOTABLE_EXISTS_SQL} THEN 2
+                                       AND {QUOTABLE_EXISTS_SQL} THEN 2
                                   ELSE 3 END ASC,
+                                {ACTIVITY_BUYS_M5_SQL} DESC NULLS LAST,
                                 q.preselection_score DESC NULLS LAST,
                                 q.last_seen_at DESC, q.mint ASC
                        LIMIT 16"""
@@ -4864,69 +4890,27 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                 # (latest snapshot window): a 10-minute-old spike
                 # must not monopolise hot decode (audit 2026-12-19).
                 # Organic uses the envelope's dual-source definition.
+                # Demand counts are gate-identical (2026-12-23
+                # batch 3): creator/related/wash excluded via the
+                # shared lateral, NULL when the related set is
+                # unknown. The raw counts let a mint hold decode
+                # focus on demand the gate counted as zero.
+                provider_ids = list(provider_map)
                 rows = await conn.fetch(
                     f"""SELECT q.mint,
                               {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
-                              (SELECT count(DISTINCT e.actor_wallet)
-                               FROM collector_decoded_events e
-                               JOIN collector_event_balance_deltas d
-                                 ON d.signature=e.signature
-                                AND d.event_index=e.event_index
-                                AND d.program_id=e.program_id
-                                AND d.mint=e.mint
-                                AND d.actor_wallet=e.actor_wallet
-                                AND d.relation=e.relation
-                                AND d.direction_consistent=TRUE
-                                AND d.token_delta_raw>0
-                               WHERE e.mint=q.mint AND e.relation='bought'
-                                 AND COALESCE(e.observed_at,e.received_at)
-                                       >= now()-interval '5 minutes'
-                                 AND COALESCE(e.observed_at,e.received_at)
-                                       <= now()
-                                 AND (SELECT count(DISTINCT s.provider_id)
-                                      FROM collector_decoded_event_sources s
-                                      WHERE s.signature=e.signature
-                                        AND s.event_index=e.event_index
-                                        AND s.program_id=e.program_id
-                                        AND s.slot=e.slot
-                                        AND s.mint=e.mint
-                                        AND s.actor_wallet=e.actor_wallet
-                                        AND s.relation=e.relation
-                                        AND s.provider_id=ANY($1::text[])) >= 2
-                              ) AS unique_buyers_5m,
-                              (SELECT count(DISTINCT e.actor_wallet)
-                               FROM collector_decoded_events e
-                               JOIN collector_event_balance_deltas d
-                                 ON d.signature=e.signature
-                                AND d.event_index=e.event_index
-                                AND d.program_id=e.program_id
-                                AND d.mint=e.mint
-                                AND d.actor_wallet=e.actor_wallet
-                                AND d.relation=e.relation
-                                AND d.direction_consistent=TRUE
-                                AND d.token_delta_raw>0
-                               WHERE e.mint=q.mint AND e.relation='bought'
-                                 AND COALESCE(e.observed_at,e.received_at)
-                                       >= now()-interval '30 seconds'
-                                 AND COALESCE(e.observed_at,e.received_at)
-                                       <= now()
-                                 AND (SELECT count(DISTINCT s.provider_id)
-                                      FROM collector_decoded_event_sources s
-                                      WHERE s.signature=e.signature
-                                        AND s.event_index=e.event_index
-                                        AND s.program_id=e.program_id
-                                        AND s.slot=e.slot
-                                        AND s.mint=e.mint
-                                        AND s.actor_wallet=e.actor_wallet
-                                        AND s.relation=e.relation
-                                        AND s.provider_id=ANY($1::text[])) >= 2
-                              ) AS organic_buyers_30s
+                              flow.unique_buyers_5m AS unique_buyers_5m,
+                              flow.organic_buyers_30s AS organic_buyers_30s
                        FROM paper_candidate_queue q
+                       LEFT JOIN token_launches l ON l.mint=q.mint
+                       JOIN LATERAL {demand_flow_lateral_sql(
+                           'q.mint', 'l.creator', '$1', '$2')}
+                         flow ON TRUE
                        WHERE q.candidate_state='awaiting_engine_input'
                        ORDER BY buys_m5 DESC NULLS LAST,
-                                unique_buyers_5m DESC,
+                                unique_buyers_5m DESC NULLS LAST,
                                 q.hot_since_at NULLS LAST, q.mint LIMIT 2""",
-                    list(provider_map))
+                    provider_ids[0], provider_ids[1])
             if rows:
                 mints = [row["mint"] for row in rows]
                 graph_candidate = await _hot_graph_finalization_candidate(
@@ -5232,7 +5216,9 @@ async def rpc_capacity_diagnostics_loop() -> None:
         for item in _provider_rate_metrics_snapshot(reset=True):
             if (item["slot_grants"] == 0 and item["cooldown_remaining_seconds"] == 0
                     and item["decode_waiters"] == 0
-                    and item["rate_limit_429_events"] == 0):
+                    and item["rate_limit_429_events"] == 0
+                    and item.get("global_pacing_failures", 0) == 0
+                    and item.get("global_reservations", 0) == 0):
                 continue
             grants = item["slot_grants"]
             avg_wait = item["slot_wait_seconds_total"] / grants if grants else 0.0
@@ -5245,7 +5231,10 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 "rate_limit_429_events=%s decode_background_ratio=%s "
                 "hot_decode_grants_last_60s=%s hot_decode_cap_per_minute=%s "
                 "caller_slot_grants=%s caller_wait_seconds_total=%s "
-                "caller_wait_seconds_max=%s",
+                "caller_wait_seconds_max=%s "
+                "global_pacing_configured=%s global_reservations=%s "
+                "global_wait_seconds_total=%s "
+                "global_pacing_failures=%s",
                 item["provider_id"], grants, item["decode_slot_grants"],
                 item["evidence_slot_grants"], item["background_slot_grants"],
                 avg_wait, item["minimum_interval_seconds"],
@@ -5258,6 +5247,15 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 item["caller_slot_grants"],
                 item["caller_wait_seconds_total"],
                 item["caller_wait_seconds_max"],
+                # Global (cross-process) pacing fields from
+                # rpc_rate_limit diagnostics (2026-12-23 batch 3):
+                # the snapshot carried them but the log dropped
+                # them, so global pacing failures/waits were
+                # invisible exactly when the shared ceiling bound.
+                item.get("global_pacing_configured"),
+                item.get("global_reservations"),
+                item.get("global_wait_seconds_total"),
+                item.get("global_pacing_failures"),
             )
         for item in decode_queue_metrics_snapshot(reset=True):
             if item["deferred_queue_full"] == 0 and item["stale_head_evictions"] == 0 and item["dequeued"] == 0:

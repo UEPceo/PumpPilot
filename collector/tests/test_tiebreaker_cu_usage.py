@@ -81,8 +81,25 @@ class RecordCuTests(unittest.IsolatedAsyncioTestCase):
     async def test_unknown_method_rejected(self):
         conn = FakeConn()
         with self.assertRaises(ValueError):
-            await record_cu(conn, method="getBlock", cost=40)
+            await record_cu(conn, method="getAccountInfo", cost=40)
         self.assertEqual(conn.executed, [])
+
+    async def test_census_and_fallback_methods_are_recordable(self):
+        # Census getProgramAccounts (20 CU) and slot-coverage fallback
+        # getBlock (40 CU) charge the shared Alchemy meter through the
+        # holder budget path; the DB constraint allows both
+        # (migrations 113/116), so the Python allowlist must too, or
+        # the persistent meter/hydration floor undercounts them.
+        conn = FakeConn()
+        await record_cu(
+            conn, method="getProgramAccounts", cost=20,
+            day=date(2026, 12, 10))
+        await record_cu(conn, method="getBlock", cost=40, day=date(2026, 12, 10))
+        self.assertEqual(
+            [args for _sql, args in conn.executed],
+            [(date(2026, 12, 10), "getProgramAccounts", 20),
+             (date(2026, 12, 10), "getBlock", 40)],
+        )
 
     async def test_negative_cost_rejected(self):
         conn = FakeConn()

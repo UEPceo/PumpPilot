@@ -150,6 +150,61 @@ class SharedProviderRateLimitTests(unittest.IsolatedAsyncioTestCase):
                 _minimum_interval_seconds("solana-mainnet.g.alchemy.com"), 5.0)
             self.assertEqual(_minimum_interval_seconds("publicnode"), 0.05)
 
+    def test_provider_d_orbitflare_interval_floor_cannot_be_lowered_by_env(self):
+        # D/OrbitFlare keeps >=5 s spacing in code, like Alchemy:
+        # neither the shared interval nor a _D override may pace the
+        # free-tier holder provider faster; env may only slow it.
+        env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS": "0.05",
+               "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D": "0.05",
+               "SOLANA_PROVIDER_D_ID": "orbitflare",
+               "SOLANA_PROVIDER_D_KIND": "orbitflare"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(_minimum_interval_seconds("orbitflare"), 5.0)
+            self.assertEqual(_minimum_interval_seconds("d"), 5.0)
+            self.assertEqual(_minimum_interval_seconds("publicnode"), 0.05)
+        # A D with a non-OrbitFlare id/kind spelling still floors:
+        # suffix D is the holder provider whatever it is called.
+        env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D": "0.05",
+               "SOLANA_PROVIDER_D_ID": "helius",
+               "SOLANA_PROVIDER_D_KIND": "helius"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(_minimum_interval_seconds("helius"), 5.0)
+        # Slowing D further via env still works.
+        env = {"COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D": "9",
+               "SOLANA_PROVIDER_D_ID": "orbitflare",
+               "SOLANA_PROVIDER_D_KIND": "orbitflare"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(_minimum_interval_seconds("orbitflare"), 9.0)
+
+    def test_provider_url_identity_ignores_trailing_slash(self):
+        # Same endpoint spelled with/without trailing slash is one
+        # provider: an exact-string miss used to fall back to a
+        # hostname-keyed second limiter state, doubling the budget.
+        env = {
+            "SOLANA_PROVIDER_A_ID": "publicnode",
+            "SOLANA_PROVIDER_A_HTTP": "https://solana-rpc.publicnode.com/",
+            "SOLANA_PROVIDER_D_ID": "orbitflare",
+            "SOLANA_PROVIDER_D_KIND": "orbitflare",
+            "SOLANA_PROVIDER_D_HTTP": "https://rpc.orbitflare.example/v2/key",
+        }
+        with patch.dict("os.environ", env, clear=True):
+            self.assertEqual(
+                provider_id_for_url("https://solana-rpc.publicnode.com"),
+                "publicnode")
+            self.assertEqual(
+                provider_id_for_url("https://solana-rpc.publicnode.com/"),
+                "publicnode")
+            self.assertEqual(
+                provider_id_for_url("https://rpc.orbitflare.example/v2/key/"),
+                "orbitflare")
+            self.assertEqual(
+                provider_id_for_url(" https://rpc.orbitflare.example/v2/key "),
+                "orbitflare")
+            # A genuinely different path is still a different endpoint.
+            self.assertEqual(
+                provider_id_for_url("https://rpc.orbitflare.example/v2/other"),
+                "rpc.orbitflare.example")
+
     async def test_alchemy_429_backoff_doubles_and_opens_method_circuit(self):
         from collector.rpc_rate_limit import provider_method_cooldown_remaining
         with patch.dict("os.environ",

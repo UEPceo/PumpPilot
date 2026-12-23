@@ -64,6 +64,21 @@ no baja umbrales y no autoriza fondos, firmas ni broadcast.
   proveedores tras recrear; poda de caché de build automática tras
   verificación; migraciones con lock_timeout y reintento ante
   deadlock frente a escritores vivos.
+- Despliegue single-flight (`flock`, el segundo run falla rápido),
+  contenedores Dead limpiados en toda salida —también en fallo, con
+  el error reportado, nunca tragado— y verificación de pacing
+  (paridad api/collector, suelo D/OrbitFlare ≥5 s en código y en
+  config resuelta, tabla `rpc_provider_pacing` presente) y del par
+  research (spender y worker corriendo esta imagen). El wakeup se
+  reporta, no se activa: sigue `false` por defecto y habilitarlo es
+  etapa explícita del operador.
+- Todo cargo al presupuesto compartido Alchemy es registrable en el
+  meter persistente (incluidos census `getProgramAccounts` y
+  fallback `getBlock`); un cargo en memoria que no se puede persistir
+  es un defecto, no un warning. Identidad de proveedor normalizada
+  sin slash final: una grafía distinta nunca duplica un presupuesto.
+  DexScreener con backoff exponencial ante 429 y envs Gecko/OHLCV
+  plumbadas con defaults idénticos al código.
 - Monitor por excepción: disco con proyección, feeds stale,
   funnel recibido=0 sostenido y contenedores Dead alertan.
 - Hot set nunca vacío habiendo elegibles promovibles; demanda

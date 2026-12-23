@@ -229,27 +229,47 @@ impl StrategyInputBuild {
         self.missing_evidence.len() < before
     }
 
-    /// Apply the learner-produced gross edge to an assembled build (brain
-    /// tanda 2, piece 1): when the closed-trade learner validates the
-    /// setup bucket, its HAC 95% lower bound is the strategy's expected
-    /// gross edge. The collector never supplies this value (it stays None
-    /// by design), so the fill only applies when the execution evidence
-    /// has no edge yet and never overwrites collector evidence. A filled
-    /// edge that clears the full execution-evidence condition (fresh
-    /// quote, depth, admissible cost, valid impacts, edge above cost +
-    /// buffer via `net_edge_clears`) drops the exit-quote/cost entry; a
-    /// filled edge that does not clear it is recorded but leaves the
-    /// entry in place, and the build stays WATCH-only. `None` is a
-    /// no-op. Returns true when the entry was cleared.
-    pub fn apply_learner_edge(&mut self, edge: Option<f64>) -> bool {
-        let Some(edge) = edge else { return false; };
+    /// Apply the learner-produced *net* edge to an assembled build
+    /// (brain tanda 2, piece 1): when the closed-trade learner
+    /// validates the setup bucket, its HAC 95% lower bound is a net
+    /// edge — the learner trains on realized net returns, already
+    /// after every cost. The stage-5 gate consumes a gross edge and
+    /// requires `gross > cost + buffer`; storing the net bound there
+    /// unchanged subtracted the round-trip cost a second time
+    /// (2026-12-23 audit), so this converts to the gross-equivalent
+    /// `min(net_capped + measured_cost, 1.0)`, making the gate
+    /// exactly `net_lcb > buffer`. A net bound above +100% caps at
+    /// 1.0 rather than being discarded. The collector never supplies
+    /// this value (it stays None by design), so the fill only applies
+    /// when the execution evidence has no edge yet and never
+    /// overwrites collector evidence. Without a measured, admissible
+    /// round-trip cost the conversion cannot be made and nothing is
+    /// filled (fail-closed; the calibration exemption remains
+    /// available on the uncalibrated edge). Callers must apply this
+    /// after the final cost refresh for the decision. A filled edge
+    /// that clears the full execution-evidence condition (fresh
+    /// quote, depth, admissible cost, valid impacts, net edge above
+    /// buffer via `net_edge_clears` on the gross-equivalent) drops
+    /// the exit-quote/cost entry; a filled edge that does not clear
+    /// it is recorded but leaves the entry in place, and the build
+    /// stays WATCH-only. `None` is a no-op. Returns true when the
+    /// entry was cleared.
+    pub fn apply_learner_edge(&mut self, net_edge: Option<f64>) -> bool {
+        let Some(net_edge) = net_edge else { return false; };
         if self.input.execution.expected_gross_edge_fraction.is_some() {
             return false;
         }
-        if !edge.is_finite() || edge <= 0.0 || edge > 1.0 {
+        let Some(net_edge) = crate::edge_optimizer::capped_net_edge_lcb(net_edge) else {
+            return false;
+        };
+        let Some(cost) = self.input.execution.round_trip_cost_fraction else {
+            return false;
+        };
+        if !cost.is_finite() || !(0.0..=0.20).contains(&cost) {
             return false;
         }
-        self.input.execution.expected_gross_edge_fraction = Some(edge);
+        self.input.execution.expected_gross_edge_fraction =
+            Some((net_edge + cost).min(1.0));
         if !execution_evidence_is_complete(&self.input.execution) {
             return false;
         }
@@ -715,9 +735,10 @@ mod tests {
         assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
     }
 
-    // Brain tanda 2, piece 1: the learner-produced edge fills the
-    // uncalibrated execution evidence and clears the exit-quote/cost
-    // entry only when it clears cost + buffer via net_edge_clears.
+    // Brain tanda 2, piece 1: the learner-produced net edge fills the
+    // uncalibrated execution evidence (converted to gross-equivalent
+    // net + cost) and clears the exit-quote/cost entry only when the
+    // net edge clears the buffer. Fixture: cost 2%, buffer 1%.
     fn parts_with_uncalibrated_edge_and_fresh_quote() -> StrategyInputParts {
         let mut parts = parts_with_uncalibrated_edge();
         let execution = parts.execution.as_mut().unwrap();
@@ -731,9 +752,10 @@ mod tests {
         let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
         assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
         assert_eq!(built.input.execution.expected_gross_edge_fraction, None);
-        // Edge 5% clears cost 2% + buffer 1%: the entry is dropped.
+        // Net edge 5% clears the 1% buffer: stored gross-equivalent
+        // is net + cost = 7%, and the entry is dropped.
         assert!(built.apply_learner_edge(Some(0.05)));
-        assert_eq!(built.input.execution.expected_gross_edge_fraction, Some(0.05));
+        assert!((built.input.execution.expected_gross_edge_fraction.unwrap() - 0.07).abs() < 1e-12);
         assert!(!built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
         // Every other missing-evidence entry is untouched.
         assert!(built.missing_evidence.contains(&"complete_launch_behaviour_evidence"));
@@ -743,15 +765,52 @@ mod tests {
     #[test]
     fn learner_edge_below_cost_plus_buffer_leaves_entry_in_place() {
         let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
-        // Edge 2.5% does not clear cost 2% + buffer 1%: recorded, but the
-        // entry stays and the build stays WATCH-only.
-        assert!(!built.apply_learner_edge(Some(0.025)));
-        assert_eq!(built.input.execution.expected_gross_edge_fraction, Some(0.025));
+        // Net edge 0.5% does not clear the 1% buffer: recorded as
+        // gross-equivalent 2.5%, but the entry stays and the build
+        // stays WATCH-only.
+        assert!(!built.apply_learner_edge(Some(0.005)));
+        assert!((built.input.execution.expected_gross_edge_fraction.unwrap() - 0.025).abs() < 1e-12);
         assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
         // A calibrated edge takes the normal path: the calibration
         // exemption no longer applies once an edge value exists.
         assert!(!built.apply_calibration_mode(true));
         assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+    }
+
+    #[test]
+    fn learner_net_edge_is_not_charged_cost_twice() {
+        // Regression (2026-12-23): net LCB 1.5% with cost 2% and
+        // buffer 1% must clear (net > buffer) even though it is below
+        // cost + buffer; the old gross storage double-subtracted cost.
+        let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
+        assert!(built.apply_learner_edge(Some(0.015)));
+        assert!((built.input.execution.expected_gross_edge_fraction.unwrap() - 0.035).abs() < 1e-12);
+        assert!(!built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+        // Net edge exactly at the buffer does not clear (strict >).
+        let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
+        assert!(!built.apply_learner_edge(Some(0.01)));
+        assert!(built.missing_evidence.contains(&"fresh_size_specific_exit_quote_depth_and_all_in_costs"));
+    }
+
+    #[test]
+    fn learner_net_edge_above_one_caps_and_missing_cost_fails_closed() {
+        // Net LCB above +100% caps instead of being discarded.
+        let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
+        assert!(built.apply_learner_edge(Some(2.0)));
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, Some(1.0));
+        // Without a measured cost the net->gross conversion cannot be
+        // made: nothing is filled and the edge stays uncalibrated.
+        let mut parts = parts_with_uncalibrated_edge_and_fresh_quote();
+        parts.execution.as_mut().unwrap().round_trip_cost_fraction = None;
+        let mut built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(!built.apply_learner_edge(Some(0.05)));
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, None);
+        // Over-ceiling cost likewise fills nothing.
+        let mut parts = parts_with_uncalibrated_edge_and_fresh_quote();
+        parts.execution.as_mut().unwrap().round_trip_cost_fraction = Some(0.25);
+        let mut built = build_strategy_input(parts, 10_000).unwrap();
+        assert!(!built.apply_learner_edge(Some(0.05)));
+        assert_eq!(built.input.execution.expected_gross_edge_fraction, None);
     }
 
     #[test]
