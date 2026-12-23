@@ -2031,11 +2031,27 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             now, now, event, transaction,
         )
         self.assertTrue(stored)
+        # Batch 13: a single provider view never materializes the
+        # canonical delta; exact A=B equality does.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_feeds(provider_id,endpoint_label,enabled)
+                   VALUES('integration-provider-b','integration-test-b',TRUE)
+                   ON CONFLICT(provider_id) DO NOTHING""")
+            single = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_event_balance_deltas
+                   WHERE signature=$1 AND event_index=1""", "6" * 64)
+        self.assertEqual(single, 0)
+        stored_b = await persist_decoded_event(
+            self.pool, "integration-provider-b", "6" * 64, 101,
+            now, now, event, transaction,
+        )
+        self.assertTrue(stored_b)
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """SELECT token_delta_raw,quote_mint,quote_delta_raw,balance_status,
                           transaction_fee_lamports,actor_paid_fee_lamports
-                   FROM collector_event_balance_deltas WHERE signature=$1""",
+                   FROM collector_event_balance_deltas WHERE signature=$1 AND event_index=1""",
                 "6" * 64,
             )
         self.assertIsNotNone(row)
@@ -2045,6 +2061,26 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["balance_status"], "complete")
         self.assertEqual(row["transaction_fee_lamports"], 5_000)
         self.assertEqual(row["actor_paid_fee_lamports"], 5_000)
+        # Dispute: provider B re-decodes with a different delta;
+        # canonical + flow are revoked in the same transaction.
+        disputed = {
+            "transaction": transaction["transaction"],
+            "meta": {**transaction["meta"],
+                     "postBalances": [700_000_000, 0]},
+        }
+        await persist_decoded_event(
+            self.pool, "integration-provider-b", "6" * 64, 101,
+            now, now, event, disputed,
+        )
+        async with self.pool.acquire() as conn:
+            revoked = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_event_balance_deltas
+                   WHERE signature=$1 AND event_index=1""", "6" * 64)
+            flow_revoked = await conn.fetchval(
+                """SELECT COUNT(*) FROM collector_capital_flow_events
+                   WHERE signature=$1 AND event_index=1""", "6" * 64)
+        self.assertEqual(revoked, 0)
+        self.assertEqual(flow_revoked, 0)
 
     async def pair_device(self):
         code = secrets.token_urlsafe(32)
