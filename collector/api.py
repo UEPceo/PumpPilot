@@ -50,7 +50,7 @@ from .pump_trade_events import PUMP_PROGRAM_ID
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
-from .funding_links_sql import creator_funding_links_sql
+from .funding_links_sql import related_membership_sql
 from .gecko_ohlcv import sticky_best_pair_sql
 from .hot_coincidence import (
     HotCoincidenceTracker, component_ledger, format_hot_coincidence,
@@ -5361,40 +5361,18 @@ async def _internal_strategy_input_evidence_uncached(
         # truncate, the related set is unknown and both counts are
         # NULL (missing evidence, fail-closed), never a partial
         # count and never 0.
-        # Funding links via the shared index-driven UNION spelling
-        # (batch 7): the OR spelling seq-scanned 1.68 M rows and
-        # made this evidence section take 5-8 s per mint.
-        funding_sql = creator_funding_links_sql("$2::text")
+        # Related membership, not enumeration (2026-12-23 batch
+        # 8, twin of candidate_discovery.demand_flow_lateral_sql):
+        # enumeration truncated permanently for hyperactive
+        # creators (>2000 funding pairs / >500 graph edges, table
+        # only grows), reading demand NULL forever. Membership
+        # classifies each distinct observed buyer exactly; unknown
+        # means only an unknown creator.
+        membership_sql = related_membership_sql("$2::text", "b.actor_wallet")
         return await conn.fetchrow(
-            f"""WITH funding AS (
-                 {funding_sql}
-                 LIMIT 2001
-               ), graph AS (
-                 SELECT from_entity_id, to_entity_id
-                 FROM wallet_graph_edges e
-                 WHERE relation IN ('funded_by','cluster_candidate')
-                   AND $2::text IS NOT NULL AND $2::text <> ''
-                   AND (from_entity_id=$2 OR to_entity_id=$2)
-                   AND (SELECT COUNT(DISTINCT provider_id)
-                        FROM wallet_graph_evidence ev
-                        WHERE ev.edge_id=e.id) >= 2
-                 LIMIT 501
-               ), related_known AS (
-                 SELECT ($2::text IS NOT NULL AND $2::text <> ''
-                         AND (SELECT COUNT(*) FROM funding) <= 2000
-                         AND (SELECT COUNT(*) FROM graph) <= 500) AS known
-               ), related AS (
-                 SELECT destination_wallet AS wallet FROM funding
-                  WHERE source_wallet=$2
-                 UNION
-                 SELECT destination_wallet FROM funding
-                  WHERE source_wallet IN (
-                    SELECT source_wallet FROM funding
-                     WHERE destination_wallet=$2)
-                 UNION
-                 SELECT CASE WHEN from_entity_id=$2 THEN to_entity_id
-                             ELSE from_entity_id END
-                   FROM graph
+            f"""WITH related_known AS (
+                 SELECT ($2::text IS NOT NULL AND $2::text <> '')
+                        AS known
                ), events AS (
                  SELECT e.signature, e.event_index, e.program_id,
                         e.actor_wallet, e.relation,
@@ -5447,6 +5425,11 @@ async def _internal_strategy_input_evidence_uncached(
                ), wash AS (
                  SELECT actor_wallet FROM per_actor
                  WHERE bought > 0 AND matched_sold * 100 >= bought * 80
+               ), related_actors AS (
+                 SELECT b.actor_wallet FROM (
+                   SELECT DISTINCT actor_wallet FROM events
+                   WHERE relation='bought') b
+                 WHERE {membership_sql}
                )
                SELECT
                  COUNT(DISTINCT (e.signature,e.event_index,e.program_id))
@@ -5456,14 +5439,14 @@ async def _internal_strategy_input_evidence_uncached(
                      WHERE e.relation='bought'
                        AND e.observed_at >= now()-interval '30 seconds'
                        AND e.actor_wallet <> $2
-                       AND e.actor_wallet NOT IN (SELECT wallet FROM related)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
                        AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
                    ) END AS organic_buyers_30s,
                  CASE WHEN (SELECT known FROM related_known) THEN
                    COUNT(DISTINCT e.actor_wallet) FILTER (
                      WHERE e.relation='bought'
                        AND e.actor_wallet <> $2
-                       AND e.actor_wallet NOT IN (SELECT wallet FROM related)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
                        AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
                    ) END AS unique_buyers_5m,
                  (SELECT known FROM related_known) AS demand_related_known,

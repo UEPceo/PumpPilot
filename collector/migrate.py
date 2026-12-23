@@ -136,6 +136,12 @@ CONCURRENT_MULTI_INDEX_MIGRATIONS = {
         "idx_trade_event_journal_persisted",
         "idx_pump_trade_events_received",
     ),
+    # Batch 8: partial covering indexes for hyperactive-creator
+    # funding membership / branch-capped UNION probes.
+    "150_funding_links_covering_indexes.sql": (
+        "idx_funding_links_source_dest_dual",
+        "idx_funding_links_dest_source_dual",
+    ),
 }
 REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "buy_transaction_sha256"),

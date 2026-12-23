@@ -1837,19 +1837,22 @@ async def fetch_strategy_evidence_rows(
             fetched["flows_truncated"] = len(flows) > EVENT_ROW_LIMIT
             fetched["flows"] = flows[:EVENT_ROW_LIMIT]
     async def _funding_group():
-        owners = [owner for owner in holder_owners if isinstance(owner, str) and owner]
         if isinstance(creator, str) and creator:
-            # Shared index-driven UNION spelling (batch 7); the OR
-            # spelling seq-scanned the whole funding table and was
-            # the dominant evidence cost (5-8 s/mint in production).
+            # Shared index-driven UNION spelling (batch 7), branch-
+            # capped (batch 8); the OR spelling seq-scanned the
+            # whole funding table and was the dominant evidence
+            # cost (5-8 s/mint in production). No holder-owner
+            # branches: _related_set never read owner-touching
+            # links, but a hyperactive holder truncated the fetch
+            # and poisoned funding_query_ok for a normal creator.
             links = [dict(row) for row in await _q("funding_links", "fetch",
                 creator_funding_links_sql(
                     "$1::text",
                     columns=("source_wallet, destination_wallet, "
                              "provider_agreement_count"),
-                    owners_expr="$2::text[]")
-                + "\n                   LIMIT $3",
-                creator, owners or [creator], EVENT_ROW_LIMIT + 1,
+                    branch_limit=EVENT_ROW_LIMIT + 1)
+                + "\n                   LIMIT $2",
+                creator, EVENT_ROW_LIMIT + 1,
             )]
             fetched["funding_query_ok"] = len(links) <= EVENT_ROW_LIMIT
             fetched["funding_links"] = links[:EVENT_ROW_LIMIT]

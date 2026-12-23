@@ -430,9 +430,11 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertIn(
             "AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 40)", sql)
         self.assertIn("CASE WHEN buys_m5 >= 120 THEN 0 ELSE 1 END", sql)
+        # Batch 8: lease stickiness ranks before raw activity so a
+        # newcomer cannot evict a nearly-complete sticky mint.
         self.assertLess(
-            sql.index("CASE WHEN buys_m5 >= 120"),
-            sql.index("lease_tier ASC"))
+            sql.index("lease_tier ASC"),
+            sql.index("CASE WHEN buys_m5 >= 120"))
         self.assertLess(
             sql.index("lease_tier ASC"),
             sql.index("(CASE WHEN lease_tier=1 THEN buys_m5 END)"))
