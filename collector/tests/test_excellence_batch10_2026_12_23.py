@@ -2,7 +2,7 @@
 intra-tx wash quarantine, dual delta fingerprint, hot dwell.
 
 Thresholds unchanged (organic 8/30s, unique 20/5m), quorum dual
-intact, free-tier ceilings unchanged, LIVE disabled. CI rerun.
+intact, free-tier ceilings unchanged, LIVE disabled. CI rerun 2.
 """
 import asyncio
 import pathlib
