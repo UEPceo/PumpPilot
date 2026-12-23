@@ -233,6 +233,14 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("rpc_provider_pacing", "cooldown_until"),
     ("rpc_provider_pacing", "consecutive_429_events"),
     ("rpc_provider_pacing", "last_429_at"),
+    # Persisted launch-repair backoff (migration 151): repair code
+    # gates candidates on next_attempt_at, so it must never start
+    # against a pre-151 schema and silently lose the backoff.
+    ("launch_repair_progress", "attempt_count"),
+    ("launch_repair_progress", "consecutive_failures"),
+    ("launch_repair_progress", "next_attempt_at"),
+    ("launch_repair_progress", "last_attempt_at"),
+    ("launch_repair_progress", "failed_reason"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"

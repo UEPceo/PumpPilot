@@ -586,6 +586,28 @@ def generic_trade_sample_shed(notification: dict, signature: str,
     return int.from_bytes(digest[:8], "big") % GENERIC_TRADE_SAMPLE_DENOMINATOR != 0
 
 
+# Admission classes (batch 10): decode-queue admission used to be
+# pure arrival order, so a burst of unknown/sampled rows could fill
+# all 200 slots and defer a later create or hot sibling past the
+# 30 s organic window. Classes rank create > conclusive trade >
+# unknown; a higher-class arrival evicts the oldest lowest-class
+# queued item (its DB row stays pending for persistent retry).
+ADMISSION_CLASS_RANK = {"unknown": 1, "trade": 2, "create": 3}
+
+
+def admission_class(notification: dict, program_id) -> str:
+    scanned = _scan_watched_instructions(notification, program_id)
+    if scanned is None:
+        return "unknown"
+    names, _invocations, _nameless = scanned
+    if any(name in ("create", "create_pool") for name in names):
+        return "create"
+    if names and all(name in _TRADE_ONLY_INSTRUCTIONS
+                     for name in names):
+        return "trade"
+    return "unknown"
+
+
 class FeedPersistenceHub:
     """Coalescing heartbeat cells + bounded log persistence queue.
 
@@ -949,7 +971,10 @@ class FeedPersistenceHub:
                     item["received_at"])
             dispatch_started = time.monotonic()
             accepted = enqueue_persisted_notification(
-                item["decode_queue"], notification, provider.provider_id)
+                item["decode_queue"], notification, provider.provider_id,
+                admission=admission_class(
+                    item.get("message") or item.get("notification") or {},
+                    row["program_id"]))
             dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
             stats["queue_dispatch_ms"] = (
                 (stats["queue_dispatch_ms"] or 0.0) + dispatch_ms)
@@ -1046,7 +1071,9 @@ class FeedPersistenceHub:
             decode_queue,
             (provider, raw_id, item["signature"], item["slot"],
              received_at),
-            provider.provider_id)
+            provider.provider_id,
+            admission=admission_class(item["message"],
+                                      item["program_id"]))
 
     async def _persist_yellowstone_item(self, item: dict) -> None:
         provider = item["provider"]
@@ -1092,7 +1119,9 @@ class FeedPersistenceHub:
                 (provider, raw_id, item["signature"], item["slot"],
                  received_at, item["stream_received_monotonic"],
                  item["stream_received_monotonic_ns"]),
-                provider.provider_id)
+                provider.provider_id,
+                admission=admission_class(item["notification"],
+                                          program_id))
             dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
             queue_dispatch_ms = (queue_dispatch_ms or 0.0) + dispatch_ms
             if accepted:
@@ -1194,7 +1223,13 @@ async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
                       COALESCE(u.prefilter_status,'pending'),
                       CASE WHEN u.prefilter_status IS NULL
                            THEN NULL ELSE $9 END,
-                      now(),u.transaction_index
+                      -- Batch 10: pending rows are born with no
+                      -- attempt; stamping now() imposed a 30 s
+                      -- backoff on rows deferred by a full queue
+                      -- that never had a real decode attempt.
+                      CASE WHEN u.prefilter_status IS NULL
+                           THEN NULL ELSE now() END,
+                      u.transaction_index
                FROM unnest($1::text[],$2::text[],$3::bigint[],
                            $4::text[],$5::jsonb[],$6::jsonb[],
                            $7::text[],$8::bigint[])
@@ -1259,7 +1294,8 @@ async def store_raw_notification(
                (provider_id,signature,slot,program_id,raw_payload,
                 decode_status,decoder_version,last_decode_attempt_at,transaction_index)
                VALUES($1,$2,$3,$4,$5::jsonb,COALESCE($6,'pending'),
-                      CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END,now(),$8)
+                      CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END,
+                      CASE WHEN $6::text IS NULL THEN NULL ELSE now() END,$8)
                ON CONFLICT(provider_id,signature,program_id) DO UPDATE SET
                  transaction_index=COALESCE(
                    collector_raw_notifications.transaction_index,
@@ -1271,13 +1307,17 @@ async def store_raw_notification(
                  -- unchanged because return_existing defaults False.
                  -- failed_transaction/decode_error stay terminal.
                  decode_status=CASE
-                   WHEN $9::boolean AND collector_raw_notifications.decode_status
+                   WHEN $9::boolean
+                        AND collector_raw_notifications.decode_attempts < 20
+                        AND collector_raw_notifications.decode_status
                         IN ('decoded','no_matching_instruction','expired',
                             'retry_exhausted','transaction_unavailable')
                    THEN 'pending'
                    ELSE collector_raw_notifications.decode_status END,
                  retry_exhausted=CASE
-                   WHEN $9::boolean AND collector_raw_notifications.decode_status
+                   WHEN $9::boolean
+                        AND collector_raw_notifications.decode_attempts < 20
+                        AND collector_raw_notifications.decode_status
                         IN ('decoded','no_matching_instruction','expired',
                             'retry_exhausted','transaction_unavailable')
                    THEN FALSE ELSE collector_raw_notifications.retry_exhausted END
@@ -2153,6 +2193,36 @@ def decoded_event_fingerprint(events: list[dict]) -> str:
     return json.dumps(events, sort_keys=True, separators=(",", ":"))
 
 
+def decoded_view_fingerprint(events: list[dict], transaction: dict) -> str:
+    """Instruction + balance-delta projection for A/B comparison.
+
+    Batch 10: the delta table keeps one row per event (first writer
+    wins), so a delta only one provider reported used to decide
+    wash/organic while the other provider merely avaled the
+    instruction. Including each view's extracted deltas in the
+    fingerprint makes A/B delta disagreement a decode conflict
+    (pending, fail-closed) instead of silent single-provider truth.
+    """
+    deltas = []
+    for event in events:
+        if event.get("relation") not in ("bought", "sold"):
+            continue
+        delta = extract_event_balance_deltas(transaction, event)
+        if delta is None:
+            deltas.append(None)
+        else:
+            deltas.append([
+                delta.get("token_delta_raw"), delta.get("token_decimals"),
+                delta.get("quote_mint"), delta.get("quote_delta_raw"),
+                delta.get("quote_decimals"),
+                delta.get("direction_consistent"),
+                delta.get("balance_status"),
+            ])
+    return json.dumps(
+        {"events": events, "deltas": deltas},
+        sort_keys=True, separators=(",", ":"), default=str)
+
+
 async def mark_decode_attempt_started(
     pool: asyncpg.Pool, raw_id: int, *,
     queue_dispatch_us: int | None = None,
@@ -2193,6 +2263,7 @@ async def mark_decode_attempt_started(
                    WHEN $6::boolean AND $9::text IS NOT NULL
                    THEN $9::text ELSE yellowstone_time_namespace_id END
                WHERE id=$1
+                 AND decode_attempts < 20
                  AND (
                    decode_status IN ('pending','transaction_unavailable')
                    OR (
@@ -2412,7 +2483,9 @@ async def decode_and_persist(
                     break
                 decoded_views.append((source, transaction, observed_at, events))
 
-            fingerprints = {decoded_event_fingerprint(events) for _, _, _, events in decoded_views}
+            fingerprints = {
+                decoded_view_fingerprint(events, transaction)
+                for _, transaction, _, events in decoded_views}
             if decode_failed:
                 status = "decode_error"
             elif len(fingerprints) > 1:
@@ -2830,8 +2903,9 @@ PENDING_RETRY_CLAIM_SQL = f"""WITH eligible AS MATERIALIZED (
                       AND s.decode_status IN ('decoded','no_matching_instruction')
                   )
              THEN 2 ELSE 3 END,
-            r.provider_id, r.last_decode_attempt_at ASC NULLS FIRST,
-            r.received_at DESC, r.id
+            r.received_at DESC,
+            r.last_decode_attempt_at ASC NULLS FIRST,
+            r.provider_id, r.id
    LIMIT $1"""
 
 
@@ -3031,13 +3105,49 @@ class FreshnessDecodeQueue(asyncio.Queue):
             item = self._queue[oldest]
             del self._queue[oldest]
             return item
-        freshest = self._freshest_index()
+        # Highest admission class first; freshest within the class.
+        best_rank = max(self._item_class_rank(item)
+                        for item in self._queue)
+        freshest = max(
+            (i for i, item in enumerate(self._queue)
+             if self._item_class_rank(item) == best_rank),
+            key=lambda i: (
+                _notification_received_at(self._queue[i])
+                or datetime.min.replace(tzinfo=timezone.utc), i))
         item = self._queue[freshest]
         del self._queue[freshest]
         if freshest == oldest:
             self._fresh_grants_since_oldest = 0
         else:
             self._fresh_grants_since_oldest += 1
+        return item
+
+    def _item_class_rank(self, item) -> int:
+        trace = item[8] if len(item) > 8 else None
+        cls = trace.get("admission_class") if isinstance(trace, dict) else None
+        return ADMISSION_CLASS_RANK.get(cls, 1)
+
+    def pop_lowest_class_oldest_nowait(self, incoming_rank: int):
+        """Evict oldest item of a strictly lower class, or None."""
+        candidates = [
+            i for i, item in enumerate(self._queue)
+            if self._item_class_rank(item) < incoming_rank]
+        if not candidates:
+            return None
+        index = min(
+            candidates,
+            key=lambda i: (
+                self._item_class_rank(self._queue[i]),
+                _notification_received_at(self._queue[i])
+                or datetime.min.replace(tzinfo=timezone.utc), i))
+        item = self._queue[index]
+        del self._queue[index]
+        if self._unfinished_tasks <= 0:
+            raise ValueError("task_done() called too many times")
+        self._unfinished_tasks -= 1
+        if self._unfinished_tasks == 0:
+            self._finished.set()
+        self._wakeup_next(self._putters)
         return item
 
     def peek_oldest(self) -> tuple | None:
@@ -3168,6 +3278,7 @@ def _evict_stale_decode_queue_head(
 
 def enqueue_persisted_notification(
     decode_queue: asyncio.Queue, notification: tuple, provider_id: str,
+    admission: str = "unknown",
 ) -> bool:
     """Enqueue a notification already persisted in Postgres without blocking WSS intake.
 
@@ -3181,7 +3292,10 @@ def enqueue_persisted_notification(
         return True
     # Preserve tuple slots: index 5 is stream receipt monotonic seconds,
     # index 6 is its absolute monotonic nanosecond anchor, index 7 is enqueue time.
-    dispatch_trace = {"duration_us": None}
+    dispatch_trace = {"duration_us": None,
+                      "admission_class": admission
+                      if admission in ADMISSION_CLASS_RANK
+                      else "unknown"}
     if len(notification) == 5:
         queued_notification = (*notification, None, None, time.monotonic(), dispatch_trace)
     elif len(notification) == 6:
@@ -3199,7 +3313,19 @@ def enqueue_persisted_notification(
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
         return True
     except asyncio.QueueFull:
-        if _evict_stale_decode_queue_head(decode_queue, queued_notification):
+        evicted = None
+        if isinstance(decode_queue, FreshnessDecodeQueue):
+            evicted = decode_queue.pop_lowest_class_oldest_nowait(
+                ADMISSION_CLASS_RANK[dispatch_trace["admission_class"]])
+            if evicted is not None:
+                _DECODE_QUEUE_ACTIVE_IDS.discard(int(evicted[1]))
+                _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(evicted[2]))
+                LOG.info(
+                    "decode_queue_class_eviction provider=%s "
+                    "incoming_class=%s recovery=persistent_retry",
+                    provider_id, dispatch_trace["admission_class"])
+        if evicted is not None or _evict_stale_decode_queue_head(
+                decode_queue, queued_notification):
             decode_queue.put_nowait(queued_notification)
             dispatch_trace["duration_us"] = max(
                 0, (time.monotonic_ns() - dispatch_started_ns) // 1000)
@@ -4336,6 +4462,51 @@ LAUNCH_REPAIR_SLOT_WAIT_SECONDS = max(
 LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS = max(
     30, int(os.getenv(
         "COLLECTOR_LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS", "120")))
+# Combined offered-rate clamp (batch 10): per-variable clamps alone
+# allowed batch 4 x pages 5 / poll 30 s = 40 signature pages/min
+# offered against a 4/min background budget. The product is clamped
+# to the same 4 pages/min whatever the env says; pacing still binds.
+LAUNCH_REPAIR_MAX_PAGES_PER_MINUTE = 4
+while (LAUNCH_REPAIR_BATCH * LAUNCH_REPAIR_PAGES_PER_ATTEMPT * 60
+       > LAUNCH_REPAIR_MAX_PAGES_PER_MINUTE * LAUNCH_REPAIR_POLL_SECONDS):
+    if LAUNCH_REPAIR_PAGES_PER_ATTEMPT > 1:
+        LAUNCH_REPAIR_PAGES_PER_ATTEMPT -= 1
+    elif LAUNCH_REPAIR_BATCH > 1:
+        LAUNCH_REPAIR_BATCH -= 1
+    else:
+        break
+# Persisted geometric backoff (batch 10, migration 151): transient
+# failures double from the transient cooldown to a 1 h cap and turn
+# terminal 'failed' after a bounded number of consecutive failures,
+# so a poison mint's total spend is a finite geometric series, not
+# one grant per poll forever. Deterministic failures fail faster.
+LAUNCH_REPAIR_MAX_CONSECUTIVE_FAILURES = 8
+LAUNCH_REPAIR_DETERMINISTIC_MAX_FAILURES = 3
+LAUNCH_REPAIR_BACKOFF_CAP_SECONDS = 3600
+LAUNCH_REPAIR_DETERMINISTIC_REASONS = frozenset({
+    "invalid_page", "invalid_page_item", "invalid_cursor",
+    "no_successful_signature",
+})
+
+
+def launch_repair_backoff_seconds(consecutive_failures: int) -> int:
+    """Geometric persisted backoff for the nth consecutive failure."""
+    failures = max(1, int(consecutive_failures))
+    return min(
+        LAUNCH_REPAIR_BACKOFF_CAP_SECONDS,
+        LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS * (2 ** (failures - 1)))
+
+
+def launch_repair_is_deterministic(reason: str) -> bool:
+    if reason in LAUNCH_REPAIR_DETERMINISTIC_REASONS:
+        return True
+    if reason.startswith("http_"):
+        try:
+            status = int(reason.split("_", 1)[1])
+        except ValueError:
+            return False
+        return 400 <= status < 500 and status != 429
+    return False
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 
 
@@ -4400,7 +4571,8 @@ async def _page_mint_signatures(
                 if response.status == 429:
                     _record_provider_rate_limit(
                         provider.provider_id,
-                        response.headers.get("Retry-After"))
+                        response.headers.get("Retry-After"),
+                        method="getSignaturesForAddress")
                     return {
                         "status": "unresolved", "reason": "rate_limited",
                         "cursor": before, "oldest": oldest,
@@ -4458,7 +4630,8 @@ async def _page_mint_signatures(
             signature = item.get("signature")
             slot = item.get("slot")
             if not isinstance(signature, str) or not signature \
-                    or not isinstance(slot, int) or slot <= 0:
+                    or not isinstance(slot, int) \
+                    or isinstance(slot, bool) or slot <= 0:
                 return {
                     "status": "unresolved", "reason": "invalid_page_item",
                     "cursor": before, "oldest": oldest,
@@ -4518,15 +4691,37 @@ async def _persist_launch_repair_progress(
                   status,last_reason,updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now())
                ON CONFLICT (mint) DO UPDATE SET
-                 cursor_signature=EXCLUDED.cursor_signature,
-                 oldest_signature=EXCLUDED.oldest_signature,
-                 oldest_slot=EXCLUDED.oldest_slot,
+                 -- Batch 10: a retry must never regress the cursor
+                 -- or degrade a terminal state back to paging (the
+                 -- exhausted gate used to vanish on an unresolved
+                 -- retry, dropping the mint to a 60 s retry loop).
+                 cursor_signature=COALESCE(
+                   EXCLUDED.cursor_signature,
+                   launch_repair_progress.cursor_signature),
+                 oldest_signature=CASE
+                   WHEN EXCLUDED.oldest_slot IS NOT NULL AND (
+                     launch_repair_progress.oldest_slot IS NULL
+                     OR EXCLUDED.oldest_slot
+                        <= launch_repair_progress.oldest_slot)
+                   THEN EXCLUDED.oldest_signature
+                   ELSE launch_repair_progress.oldest_signature END,
+                 oldest_slot=CASE
+                   WHEN EXCLUDED.oldest_slot IS NOT NULL AND (
+                     launch_repair_progress.oldest_slot IS NULL
+                     OR EXCLUDED.oldest_slot
+                        <= launch_repair_progress.oldest_slot)
+                   THEN EXCLUDED.oldest_slot
+                   ELSE launch_repair_progress.oldest_slot END,
                  pages_scanned=launch_repair_progress.pages_scanned
                    + EXCLUDED.pages_scanned,
                  signatures_scanned=
                    launch_repair_progress.signatures_scanned
                    + EXCLUDED.signatures_scanned,
-                 status=EXCLUDED.status,
+                 status=CASE
+                   WHEN launch_repair_progress.status
+                        IN ('exhausted','failed')
+                   THEN launch_repair_progress.status
+                   ELSE EXCLUDED.status END,
                  last_reason=EXCLUDED.last_reason,
                  updated_at=now()""",
             mint, progress["cursor"],
@@ -4540,14 +4735,93 @@ async def _persist_launch_repair_progress(
         )
 
 
+async def _record_launch_repair_outcome(
+    pool, mint: str, *, reason: str, failure: bool,
+    deterministic: bool = False, terminal_status: str | None = None,
+    defer_seconds: int | None = None,
+) -> None:
+    """Persist one attempt outcome with geometric backoff (batch 10).
+
+    Every outcome writes next_attempt_at in Postgres, so restarts and
+    deploys cannot reset cooldowns. A healthy paging advance clears
+    the failure streak and is due next poll; failures back off
+    geometrically and turn terminal 'failed' after a bounded streak
+    (faster for deterministic reasons). Provider-side deferrals
+    (slot wait / 429) defer without counting against the mint.
+    """
+    async with pool.acquire() as conn:
+        if terminal_status is not None:
+            await conn.execute(
+                """UPDATE launch_repair_progress
+                   SET status=$2, last_reason=$3,
+                       failed_reason=CASE WHEN $2='failed' THEN $3
+                                          ELSE failed_reason END,
+                       attempt_count=attempt_count+1,
+                       last_attempt_at=now(),
+                       next_attempt_at=now()
+                         + ($4 * interval '1 second'),
+                       updated_at=now()
+                   WHERE mint=$1""",
+                mint, terminal_status, reason,
+                defer_seconds if defer_seconds is not None
+                else LAUNCH_REPAIR_COOLDOWN_SECONDS)
+            return
+        if defer_seconds is not None:
+            await conn.execute(
+                """UPDATE launch_repair_progress
+                   SET last_reason=$2, attempt_count=attempt_count+1,
+                       last_attempt_at=now(),
+                       next_attempt_at=now()
+                         + ($3 * interval '1 second'),
+                       updated_at=now()
+                   WHERE mint=$1""",
+                mint, reason, defer_seconds)
+            return
+        if not failure:
+            await conn.execute(
+                """UPDATE launch_repair_progress
+                   SET last_reason=$2, attempt_count=attempt_count+1,
+                       consecutive_failures=0,
+                       last_attempt_at=now(), next_attempt_at=NULL,
+                       updated_at=now()
+                   WHERE mint=$1""",
+                mint, reason)
+            return
+        row = await conn.fetchrow(
+            """UPDATE launch_repair_progress
+               SET last_reason=$2, attempt_count=attempt_count+1,
+                   consecutive_failures=consecutive_failures+1,
+                   last_attempt_at=now(), updated_at=now()
+               WHERE mint=$1
+               RETURNING consecutive_failures""",
+            mint, reason)
+        failures = int(row["consecutive_failures"]) if row else 1
+        limit = (LAUNCH_REPAIR_DETERMINISTIC_MAX_FAILURES
+                 if deterministic
+                 else LAUNCH_REPAIR_MAX_CONSECUTIVE_FAILURES)
+        if failures >= limit:
+            await conn.execute(
+                """UPDATE launch_repair_progress
+                   SET status='failed', failed_reason=$2,
+                       next_attempt_at=NULL, updated_at=now()
+                   WHERE mint=$1""",
+                mint, reason)
+        else:
+            await conn.execute(
+                """UPDATE launch_repair_progress
+                   SET next_attempt_at=now()
+                         + ($2 * interval '1 second'),
+                       updated_at=now()
+                   WHERE mint=$1""",
+                mint, launch_repair_backoff_seconds(failures))
+
+
 async def _launch_repair_attempt(
     pool, session: aiohttp.ClientSession, resolver: Provider,
     provider_map: dict, registry: dict, row,
-    cooldown_until: dict[str, float],
 ) -> None:
     """One mint's repair attempt; failures stay inside this mint."""
     mint = row["mint"]
-    now = time.monotonic()
     # Resume from the persisted cursor; first attempt anchors at the
     # earliest decoded event we already hold, which is itself a
     # successful signature touching the mint, so paging only walks
@@ -4608,13 +4882,35 @@ async def _launch_repair_attempt(
             LOG.info(
                 "launch_repair_unresolved mint=%s reason=%s",
                 mint[:8], progress["reason"])
+            # Batch 10: unresolved used to retry every poll with no
+            # cooldown at all. Provider-side deferrals do not count
+            # against the mint; everything else backs off
+            # geometrically in Postgres and can turn terminal.
+            if progress["reason"] in ("slot_wait_timeout",
+                                      "rate_limited"):
+                await _record_launch_repair_outcome(
+                    pool, mint, reason=progress["reason"],
+                    failure=False,
+                    defer_seconds=LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+            else:
+                await _record_launch_repair_outcome(
+                    pool, mint, reason=progress["reason"],
+                    failure=True,
+                    deterministic=launch_repair_is_deterministic(
+                        progress["reason"]))
+        else:
+            # Healthy paging advance: due next poll, streak cleared.
+            await _record_launch_repair_outcome(
+                pool, mint, reason=progress["reason"], failure=False)
         return
     new_oldest = progress["oldest"]
     if new_oldest is None:
         LOG.info(
             "launch_repair_unresolved mint=%s "
             "reason=no_successful_signature", mint[:8])
-        cooldown_until[mint] = now + LAUNCH_REPAIR_COOLDOWN_SECONDS
+        await _record_launch_repair_outcome(
+            pool, mint, reason="no_successful_signature",
+            failure=True, deterministic=True)
         return
     signature, slot = new_oldest
     try:
@@ -4628,8 +4924,9 @@ async def _launch_repair_attempt(
             LOG.info(
                 "launch_repair_unresolved mint=%s "
                 "reason=raw_notification_not_stored", mint[:8])
-            cooldown_until[mint] = (
-                now + LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+            await _record_launch_repair_outcome(
+                pool, mint, reason="raw_notification_not_stored",
+                failure=True)
             return
         await decode_and_persist(
             pool, session, resolver, raw_id, signature, slot,
@@ -4646,15 +4943,8 @@ async def _launch_repair_attempt(
         LOG.warning(
             "launch_repair_unresolved mint=%s reason=%s",
             mint[:8], reason)
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """UPDATE launch_repair_progress
-                   SET last_reason=$2, updated_at=now()
-                   WHERE mint=$1""",
-                mint, reason,
-            )
-        cooldown_until[mint] = (
-            now + LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+        await _record_launch_repair_outcome(
+            pool, mint, reason=reason, failure=True)
         return
     async with pool.acquire() as conn:
         outcome = await conn.fetchrow(
@@ -4676,28 +4966,34 @@ async def _launch_repair_attempt(
                    WHERE mint=$1""",
                 mint, f"origin_decode_transient_{decode_status}",
             )
-            cooldown_until[mint] = (
-                now + LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+            # Persisted geometric backoff; the conn block above only
+            # names the reason, the outcome recorder owns timing.
+            await _record_launch_repair_outcome(
+                pool, mint,
+                reason=f"origin_decode_transient_{decode_status}",
+                failure=True)
         elif completeness == "complete":
             await conn.execute(
                 """UPDATE launch_repair_progress
-                   SET last_reason='complete_launch', updated_at=now()
+                   SET last_reason='complete_launch',
+                       consecutive_failures=0, next_attempt_at=NULL,
+                       attempt_count=attempt_count+1,
+                       last_attempt_at=now(), updated_at=now()
                    WHERE mint=$1""",
                 mint,
             )
         else:
             # Terminal decode, no complete launch: the oldest
             # transaction is not a usable Pump create (or decoded
-            # without launch evidence). Do not re-page every poll.
-            await conn.execute(
-                """UPDATE launch_repair_progress
-                   SET status='exhausted', last_reason=$2,
-                       updated_at=now()
-                   WHERE mint=$1""",
-                mint,
-                f"origin_{decode_status or 'unknown'}_not_complete_launch",
-            )
-            cooldown_until[mint] = now + LAUNCH_REPAIR_COOLDOWN_SECONDS
+            # without launch evidence). Batch 10: terminal 'failed',
+            # never recycled by a 600 s timer into re-paging and
+            # re-decoding the same origin forever.
+            await _record_launch_repair_outcome(
+                pool, mint,
+                reason=(f"origin_{decode_status or 'unknown'}"
+                        "_not_complete_launch"),
+                failure=True, terminal_status="failed",
+                defer_seconds=0)
     LOG.info(
         "launch_repair_attempt mint=%s signature=%s slot=%s "
         "completeness_after=%s decode_status=%s",
@@ -4751,8 +5047,10 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                              ('awaiting_engine_input','awaiting_evidence')
                          AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
                          AND (l.mint IS NULL OR l.completeness<>'complete')
-                         AND (COALESCE(p.status,'paging')<>'exhausted'
-                              OR p.updated_at < now()-({LAUNCH_REPAIR_COOLDOWN_SECONDS}*interval '1 second'))
+                         AND COALESCE(p.status,'paging')
+                               NOT IN ('exhausted','failed')
+                         AND (p.next_attempt_at IS NULL
+                              OR p.next_attempt_at <= now())
                        ORDER BY CASE
                                   WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
                                        AND {QUOTABLE_EXISTS_SQL} THEN 0
@@ -4776,7 +5074,7 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                                 {ACTIVITY_BUYS_M5_SQL} DESC NULLS LAST,
                                 q.preselection_score DESC NULLS LAST,
                                 q.last_seen_at DESC, q.mint ASC
-                       LIMIT 16"""
+                       LIMIT 64"""
 
 
 def _hot_activity_env_int(name: str, default: int) -> int:
@@ -5055,6 +5353,7 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     # Focus mint (all-or-nothing): rotates every cycle with two
     # hot mints; a focus mint leaving the set resets to the top row.
     focus_mint = None
+    focus_cycles = 0
     while True:
         cycle_started = time.monotonic()
         try:
@@ -5096,6 +5395,7 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     int(row["unique_buyers_5m"] or 0)) for row in rows]
                 if focus_mint not in mints:
                     focus_mint = mints[0]
+                    focus_cycles = 0
                 # Near-miss sticky focus (2026-12-20): a mint close
                 # to the unchanged demand gate keeps the whole
                 # decode budget across cycles until it meets the
@@ -5120,16 +5420,21 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                             organic_deficit=(
                                 int(row["organic_buyers_30s"] or 0)
                                 < HOT_ACTIVITY_ORGANIC_MIN)))
-                # Rotate the focus for the next cycle unless a
-                # near-miss holds it (hot_focus_index re-decides at
-                # the top of the next cycle from fresh proximities;
-                # when the focus already meets the gate, allocation
-                # above gave this cycle to the deficit mint).
-                if len(mints) > 1 and not any(
+                # Dwell two cycles before rotating (batch 10):
+                # rotating every 15 s gave each far mint at most
+                # 7 decodes per 30 s organic window, structurally
+                # below the unchanged organic>=8 bar. Two focused
+                # cycles can cross it inside the same 30/min cap;
+                # a near-miss still holds focus via hot_focus_index,
+                # and a mint meeting the gate still yields the
+                # budget to the deficit mint via allocation.
+                focus_cycles += 1
+                if len(mints) > 1 and focus_cycles >= 2 and not any(
                         HOT_NEAR_MISS_PROXIMITY <= p < 1.0
                         for p in proximities):
                     focus_mint = (mints[1] if focus_mint == mints[0]
                                   else mints[0])
+                    focus_cycles = 0
                 if graph_candidate is not None:
                     jobs.append(_hot_graph_finalize_one(
                         pool, session, provider_map, registry,
@@ -5344,7 +5649,6 @@ async def launch_repair_loop(
     # Yellowstone view never does, so signatures resolve via B while
     # decode still hydrates and compares both providers.
     resolver = providers[1]
-    cooldown_until: dict[str, float] = {}
     LOG.info(
         "launch_repair_started batch=%s poll_seconds=%s "
         "pages_per_attempt=%s http_timeout_seconds=%s "
@@ -5356,35 +5660,38 @@ async def launch_repair_loop(
     while True:
         cycle_started = time.monotonic()
         try:
-            now = time.monotonic()
             async with pool.acquire() as conn:
                 rows = await conn.fetch(LAUNCH_REPAIR_CANDIDATE_SQL)
             # Batch mints in parallel (2026-12-19): attempts were
             # sequential, so the second mint waited a full paging
             # cycle; grants stay paced by the shared limiter.
-            selected = []
-            for row in rows:
-                if len(selected) >= LAUNCH_REPAIR_BATCH:
-                    break
-                if cooldown_until.get(row["mint"], 0.0) > now:
-                    continue
-                selected.append(row)
+            # Backoff gate lives in SQL (next_attempt_at, batch 10):
+            # the first BATCH rows are already due, so a window of
+            # cooling-down mints can no longer idle the cycle.
+            selected = list(rows[:LAUNCH_REPAIR_BATCH])
 
             async def attempt(row) -> None:
                 mint = row["mint"]
                 try:
                     await _launch_repair_attempt(
                         pool, session, resolver, provider_map,
-                        registry, row, cooldown_until)
+                        registry, row)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     LOG.warning(
                         "launch_repair_mint_failed mint=%s "
                         "error_type=%s", mint[:8], type(exc).__name__)
-                    cooldown_until[mint] = (
-                        time.monotonic()
-                        + LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+                    try:
+                        await _record_launch_repair_outcome(
+                            pool, mint,
+                            reason=(f"repair_attempt_failed_"
+                                    f"{type(exc).__name__}"),
+                            failure=True)
+                    except Exception:
+                        LOG.warning(
+                            "launch_repair_outcome_record_failed "
+                            "mint=%s", mint[:8])
 
             if selected:
                 await asyncio.gather(*(attempt(row) for row in selected))

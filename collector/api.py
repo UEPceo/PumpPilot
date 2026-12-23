@@ -5200,6 +5200,7 @@ async def _internal_strategy_input_evidence_uncached(
                   AND d.program_id=e.program_id AND d.mint=e.mint
                   AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
                   AND d.direction_consistent=TRUE
+                  AND d.balance_status IN ('complete','quote_delta_missing')
                   AND ((e.relation='bought' AND d.token_delta_raw>0)
                        OR (e.relation='sold' AND d.token_delta_raw<0))
                  WHERE e.mint=$1 AND e.relation IN ('bought','sold')
@@ -5375,7 +5376,7 @@ async def _internal_strategy_input_evidence_uncached(
                         AS known
                ), events AS (
                  SELECT e.signature, e.event_index, e.program_id,
-                        e.actor_wallet, e.relation,
+                        e.actor_wallet, e.relation, e.slot,
                         COALESCE(e.observed_at,e.received_at) AS observed_at,
                         d.token_delta_raw
                  FROM collector_decoded_events e
@@ -5384,6 +5385,7 @@ async def _internal_strategy_input_evidence_uncached(
                   AND d.program_id=e.program_id AND d.mint=e.mint
                   AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
                   AND d.direction_consistent=TRUE
+                  AND d.balance_status IN ('complete','quote_delta_missing')
                   AND ((e.relation='bought' AND d.token_delta_raw>0)
                        OR (e.relation='sold' AND d.token_delta_raw<0))
                  WHERE e.mint=$1
@@ -5405,22 +5407,54 @@ async def _internal_strategy_input_evidence_uncached(
                           AND s.provider_id=($3::text[])[2] AND s.slot=e.slot
                           AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
                           AND s.relation=e.relation)
+               ), quarantined AS (
+                 -- Batch 10 intra-tx wash: the delta is net per
+                 -- owner/tx, so buy+sell in one signature used to
+                 -- count the buy as organic and silently drop the
+                 -- sell. Any actor with >1 swap of this mint in one
+                 -- signature, or swaps on both sides of one
+                 -- signature, is quarantined from demand entirely.
+                 -- Judged on raw decoded swaps, not the filtered
+                 -- events: the intra-tx sell is direction_mismatch
+                 -- and never reaches events, which is exactly how
+                 -- it used to hide.
+                 SELECT actor_wallet FROM collector_decoded_events
+                 WHERE mint=$1 AND relation IN ('bought','sold')
+                   AND COALESCE(observed_at,received_at)
+                         >= now()-interval '5 minutes'
+                 GROUP BY signature, actor_wallet
+                 HAVING COUNT(*) > 1
+                     OR COUNT(DISTINCT relation) > 1
+               ), deduped AS (
+                 -- One net delta per (signature, actor): the same
+                 -- owner-net delta attached to N instructions used
+                 -- to multiply bought/matched_sold by N.
+                 SELECT DISTINCT ON (signature, actor_wallet, relation)
+                        signature, event_index, program_id,
+                        actor_wallet, relation, slot, observed_at,
+                        token_delta_raw
+                 FROM events
+                 ORDER BY signature, actor_wallet, relation,
+                          event_index, program_id
                ), ordered AS (
                  SELECT actor_wallet, relation, token_delta_raw,
                         SUM(token_delta_raw) OVER (
                           PARTITION BY actor_wallet
-                          ORDER BY observed_at,
+                          ORDER BY slot, observed_at,
                             CASE WHEN relation='bought' THEN 0 ELSE 1 END,
                             signature, event_index, program_id
                           ROWS UNBOUNDED PRECEDING) AS prefix
-                 FROM events
+                 FROM deduped
                ), per_actor AS (
                  SELECT actor_wallet,
                         COALESCE(SUM(token_delta_raw) FILTER (
                           WHERE relation='bought'),0) AS bought,
-                        COALESCE(-SUM(token_delta_raw) FILTER (
-                          WHERE relation='sold'),0)
-                          + LEAST(MIN(prefix),0) AS matched_sold
+                        LEAST(
+                          COALESCE(SUM(token_delta_raw) FILTER (
+                            WHERE relation='bought'),0),
+                          COALESCE(-SUM(token_delta_raw) FILTER (
+                            WHERE relation='sold'),0)
+                            + LEAST(MIN(prefix),0)) AS matched_sold
                  FROM ordered GROUP BY actor_wallet
                ), wash AS (
                  SELECT actor_wallet FROM per_actor
@@ -5441,6 +5475,7 @@ async def _internal_strategy_input_evidence_uncached(
                        AND e.actor_wallet <> $2
                        AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
                        AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
                    ) END AS organic_buyers_30s,
                  CASE WHEN (SELECT known FROM related_known) THEN
                    COUNT(DISTINCT e.actor_wallet) FILTER (
@@ -5448,6 +5483,7 @@ async def _internal_strategy_input_evidence_uncached(
                        AND e.actor_wallet <> $2
                        AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
                        AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
                    ) END AS unique_buyers_5m,
                  (SELECT known FROM related_known) AS demand_related_known,
                  -- Demand attribution funnel (batch 9): every dual
