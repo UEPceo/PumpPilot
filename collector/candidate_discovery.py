@@ -13,6 +13,9 @@ import socket
 from decimal import Decimal, InvalidOperation
 
 from collector.balance_deltas import QUOTE_MINTS
+from collector.gecko_ohlcv import (
+    contiguous_candle_suffix_sql, sticky_best_pair_sql,
+)
 from collector.provider_pair import configured_provider_ids
 
 LOG = logging.getLogger("pumppilot.candidate_discovery")
@@ -160,20 +163,186 @@ QUOTABLE_EXISTS_SQL = (
 # PumpSwap loop cross-record, 2026-12-18), so a special-fee verdict
 # proven by either one counts: reading only the curve table missed
 # PumpSwap-proven non-quotable mints and burned hot leases on them.
-KNOWN_NONQUOTABLE_EXISTS_SQL = """(
+# Terminal venue verdicts (2026-12-23 batch 3): the only outcomes a
+# quote producer may cross-record into the other venue's poll state.
+# A non-terminal cross-record (ok/transient) overwrote the owning
+# producer's schedule (next_attempt_at/backoff) with the visitor's
+# cadence, so the curve owner could be parked by a PumpSwap probe
+# (and vice versa) while its own quote aged out. Each mint has one
+# owning producer by proven venue; only a terminal verdict proven
+# by either side is shared, because KNOWN_NONQUOTABLE reads both
+# tables and must not miss it.
+TERMINAL_QUOTE_OUTCOMES = (
+    "pumpswap_special_fee_mode_not_supported",
+    "pump_curve_non_sol_quote_not_supported",
+)
+
+
+def is_terminal_quote_outcome(outcome: str) -> bool:
+    return outcome in TERMINAL_QUOTE_OUTCOMES
+
+
+_TERMINAL_QUOTE_OUTCOMES_SQL = ",".join(
+    f"'{outcome}'" for outcome in TERMINAL_QUOTE_OUTCOMES)
+KNOWN_NONQUOTABLE_EXISTS_SQL = f"""(
     EXISTS (
       SELECT 1 FROM pump_quote_poll_state ps
       WHERE ps.mint=q.mint
-        AND ps.last_result IN (
-          'pumpswap_special_fee_mode_not_supported',
-          'pump_curve_non_sol_quote_not_supported'))
+        AND ps.last_result IN ({_TERMINAL_QUOTE_OUTCOMES_SQL}))
     OR EXISTS (
       SELECT 1 FROM pumpswap_quote_poll_state pps
       WHERE pps.mint=q.mint
-        AND pps.last_result IN (
-          'pumpswap_special_fee_mode_not_supported',
-          'pump_curve_non_sol_quote_not_supported'))
+        AND pps.last_result IN ({_TERMINAL_QUOTE_OUTCOMES_SQL}))
   )"""
+
+
+def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
+                            provider_a_expr: str,
+                            provider_b_expr: str) -> str:
+    """Gate-identical organic/unique demand counts as a LATERAL.
+
+    Mirrors collector/api.py _sec_launch_flow exactly (2026-12-23
+    batch 3): the router and the hot-activity focus counted every
+    dual-source buyer, including the creator, creator-related
+    wallets (dual-agreement funding + provider-confirmed graph
+    edges) and current-window wash round-trippers (sold >=80% of
+    bought in 5m, inventory-matched), so a mint could jump the hot
+    queue / hold decode focus on demand the gate then counted as
+    zero. Unknown related set (creator unknown or the funding
+    >2000 / graph >500 fetch would truncate) yields NULL counts,
+    never a partial count: ranking comparisons against NULL are
+    false, so such a mint neither jumps nor is proven-dead.
+    Expressions are trusted SQL fragments (columns/params), never
+    user input. Returns one row: organic_buyers_30s,
+    unique_buyers_5m.
+    """
+    return f"""(WITH funding AS (
+                 SELECT source_wallet, destination_wallet
+                 FROM collector_wallet_funding_links
+                 WHERE provider_agreement_count >= 2
+                   AND {creator_expr} IS NOT NULL
+                   AND {creator_expr} <> ''
+                   AND (source_wallet={creator_expr}
+                        OR destination_wallet={creator_expr}
+                        OR source_wallet IN (
+                            SELECT source_wallet
+                            FROM collector_wallet_funding_links
+                            WHERE provider_agreement_count >= 2
+                              AND destination_wallet={creator_expr}))
+                 LIMIT 2001
+               ), graph AS (
+                 SELECT from_entity_id, to_entity_id
+                 FROM wallet_graph_edges e
+                 WHERE relation IN ('funded_by','cluster_candidate')
+                   AND {creator_expr} IS NOT NULL
+                   AND {creator_expr} <> ''
+                   AND (from_entity_id={creator_expr}
+                        OR to_entity_id={creator_expr})
+                   AND (SELECT COUNT(DISTINCT provider_id)
+                        FROM wallet_graph_evidence ev
+                        WHERE ev.edge_id=e.id) >= 2
+                 LIMIT 501
+               ), related_known AS (
+                 SELECT ({creator_expr} IS NOT NULL
+                         AND {creator_expr} <> ''
+                         AND (SELECT COUNT(*) FROM funding) <= 2000
+                         AND (SELECT COUNT(*) FROM graph) <= 500)
+                        AS known
+               ), related AS (
+                 SELECT destination_wallet AS wallet FROM funding
+                  WHERE source_wallet={creator_expr}
+                 UNION
+                 SELECT destination_wallet FROM funding
+                  WHERE source_wallet IN (
+                    SELECT source_wallet FROM funding
+                     WHERE destination_wallet={creator_expr})
+                 UNION
+                 SELECT CASE WHEN from_entity_id={creator_expr}
+                             THEN to_entity_id ELSE from_entity_id END
+                   FROM graph
+               ), events AS (
+                 SELECT e.signature, e.event_index, e.program_id,
+                        e.actor_wallet, e.relation,
+                        COALESCE(e.observed_at,e.received_at)
+                          AS observed_at,
+                        d.token_delta_raw
+                 FROM collector_decoded_events e
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature
+                  AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet
+                  AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
+                 WHERE e.mint={mint_expr}
+                   AND e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+                   AND EXISTS (SELECT 1
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature
+                          AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id
+                          AND s.provider_id={provider_a_expr}
+                          AND s.slot=e.slot
+                          AND s.mint=e.mint
+                          AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation)
+                   AND EXISTS (SELECT 1
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature
+                          AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id
+                          AND s.provider_id={provider_b_expr}
+                          AND s.slot=e.slot
+                          AND s.mint=e.mint
+                          AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation)
+               ), ordered AS (
+                 SELECT actor_wallet, relation, token_delta_raw,
+                        SUM(token_delta_raw) OVER (
+                          PARTITION BY actor_wallet
+                          ORDER BY observed_at,
+                            CASE WHEN relation='bought' THEN 0 ELSE 1 END,
+                            signature, event_index, program_id
+                          ROWS UNBOUNDED PRECEDING) AS prefix
+                 FROM events
+               ), per_actor AS (
+                 SELECT actor_wallet,
+                        COALESCE(SUM(token_delta_raw) FILTER (
+                          WHERE relation='bought'),0) AS bought,
+                        COALESCE(-SUM(token_delta_raw) FILTER (
+                          WHERE relation='sold'),0)
+                          + LEAST(MIN(prefix),0) AS matched_sold
+                 FROM ordered GROUP BY actor_wallet
+               ), wash AS (
+                 SELECT actor_wallet FROM per_actor
+                 WHERE bought > 0 AND matched_sold * 100 >= bought * 80
+               )
+               SELECT
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.observed_at >= now()-interval '30 seconds'
+                       AND e.actor_wallet <> {creator_expr}
+                       AND e.actor_wallet NOT IN
+                             (SELECT wallet FROM related)
+                       AND e.actor_wallet NOT IN
+                             (SELECT actor_wallet FROM wash)
+                   ) END AS organic_buyers_30s,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.actor_wallet <> {creator_expr}
+                       AND e.actor_wallet NOT IN
+                             (SELECT wallet FROM related)
+                       AND e.actor_wallet NOT IN
+                             (SELECT actor_wallet FROM wash)
+                   ) END AS unique_buyers_5m
+               FROM events e)"""
 
 
 def activity_buys_m5_sql(queue_alias: str = "q") -> str:
@@ -352,46 +521,20 @@ KNOWN_IRRECOVERABLE_SQL = """(
 # still judge the real evidence.
 HOT_ROUTER_SQL = f"""WITH eligible AS (
     SELECT q.mint,q.preselection_score,q.last_seen_at,q.hot_since_at,l.created_at,
-           q.dual_provider_flow_events,q.unique_buyers_5m,
+           q.dual_provider_flow_events,
+           -- Gate-identical unique count (creator/related/wash
+           -- excluded), not the discovery raw count: the near-miss
+           -- jump must judge the same demand the gate will see.
+           flow.unique_buyers_5m AS unique_buyers_5m,
            q.unique_buyers_as_of,
            {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
            -- Organic buyers in the last 30 s with the envelope's
-           -- exact definition (collector/api.py _sec_launch_flow):
-           -- direction-consistent token delta plus a decoded-event
-           -- source from provider A ($3) AND provider B ($4)
-           -- specifically -- not any two providers, so a tiebreaker
-           -- or fallback witness can never inflate the router count
-           -- above what the gate will see (2026-12-19 unification).
-           (SELECT count(DISTINCT e.actor_wallet)
-            FROM collector_decoded_events e
-            JOIN collector_event_balance_deltas d
-              ON d.signature=e.signature AND d.event_index=e.event_index
-             AND d.program_id=e.program_id AND d.mint=e.mint
-             AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
-             AND d.direction_consistent=TRUE AND d.token_delta_raw>0
-            WHERE e.mint=q.mint AND e.relation='bought'
-              AND COALESCE(e.observed_at,e.received_at)
-                    >= now()-interval '30 seconds'
-              AND COALESCE(e.observed_at,e.received_at) <= now()
-              AND EXISTS (SELECT 1
-                   FROM collector_decoded_event_sources s
-                   WHERE s.signature=e.signature
-                     AND s.event_index=e.event_index
-                     AND s.program_id=e.program_id
-                     AND s.provider_id=$3 AND s.slot=e.slot
-                     AND s.mint=e.mint
-                     AND s.actor_wallet=e.actor_wallet
-                     AND s.relation=e.relation)
-              AND EXISTS (SELECT 1
-                   FROM collector_decoded_event_sources s
-                   WHERE s.signature=e.signature
-                     AND s.event_index=e.event_index
-                     AND s.program_id=e.program_id
-                     AND s.provider_id=$4 AND s.slot=e.slot
-                     AND s.mint=e.mint
-                     AND s.actor_wallet=e.actor_wallet
-                     AND s.relation=e.relation)
-           ) AS organic_buyers_30s,
+           -- exact definition (collector/api.py _sec_launch_flow,
+           -- via demand_flow_lateral_sql): dual A/B sources AND
+           -- creator/related/wash exclusions, NULL when the
+           -- related set is unknown (2026-12-23 batch 3; the raw
+           -- count let creator/wash demand jump the hot queue).
+           flow.organic_buyers_30s AS organic_buyers_30s,
            {QUOTABLE_EXISTS_SQL} AS is_quotable,
            {KNOWN_NONQUOTABLE_EXISTS_SQL} AS is_known_nonquotable,
            {KNOWN_IRRECOVERABLE_SQL} AS is_known_irrecoverable,
@@ -421,6 +564,8 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
     JOIN token_launches l ON l.mint=q.mint
       AND l.completeness='complete'
       AND l.created_slot IS NOT NULL AND l.created_at IS NOT NULL
+    JOIN LATERAL {demand_flow_lateral_sql('q.mint', 'l.creator', '$3', '$4')}
+      flow ON TRUE
     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
 ), tiered AS (
     SELECT *,
@@ -478,8 +623,12 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
                       -- cycles in 6 h, stamps days old) while
                       -- eligible mints waited. A proven-dead mint
                       -- now only fills a slot no live mint takes,
-                      -- as a re-probe; oldest stamp first so the
-                      -- re-probe rotates. Gates unchanged.
+                      -- as a re-probe; oldest latch first. The
+                      -- latch stamp is never refreshed by the
+                      -- re-probe (see promoted), so the mint
+                      -- stays behind live candidates until its
+                      -- organic demand actually recovers.
+                      -- Gates unchanged.
                       (CASE WHEN proven_dead THEN 1 ELSE 0 END) ASC,
                       (CASE WHEN proven_dead THEN hot_since_at END)
                         ASC NULLS LAST,
@@ -549,23 +698,36 @@ HOT_ROUTER_SQL = f"""WITH eligible AS (
 ), promoted AS (
     UPDATE paper_candidate_queue q
     SET candidate_state='awaiting_engine_input',
-        -- Re-probe proven-dead (2026-12-22): refresh the stamp
-        -- on promotion so the re-probe rotates to the next
-        -- proven-dead mint instead of monopolising the slot
-        -- until lease expiry, and gets its decode grace window.
-        hot_since_at=CASE WHEN q.hot_since_at IS NULL
-                               OR q.hot_since_at < now()-($2::int*interval '1 minute')
-                               OR EXISTS (SELECT 1 FROM hot h
-                                          WHERE h.mint=q.mint
-                                            AND h.proven_dead)
+        -- Proven-dead latch separated from the re-probe
+        -- (2026-12-23 batch 3): hot_since_at is the latch that
+        -- proves >=2 min of weak organic demand. Refreshing it
+        -- on re-probe promotion (2026-12-22) erased the proof:
+        -- next cycle the mint read as a fresh live lease (not
+        -- proven-dead, lease-sticky) and held the slot ahead of
+        -- live candidates for a full lease. A proven-dead mint
+        -- now keeps its latch stamp through promotion and
+        -- demotion, so it stays ranked behind every live mint
+        -- and only fills a slot no live mint takes; the lease
+        -- expiry refresh also exempts it, or an 8-minute-old
+        -- latch would reset the same way. Re-entry as live is
+        -- automatic once organic>=3 (proven_dead false), and
+        -- only then does the normal lease stamp apply.
+        hot_since_at=CASE WHEN EXISTS (SELECT 1 FROM hot h
+                                       WHERE h.mint=q.mint
+                                         AND h.proven_dead)
+                          THEN q.hot_since_at
+                          WHEN q.hot_since_at IS NULL
+                               OR q.hot_since_at
+                                    < now()-($2::int*interval '1 minute')
                           THEN now() ELSE q.hot_since_at END,
         updated_at=now()
     WHERE q.mint IN (SELECT mint FROM hot)
       AND (q.candidate_state<>'awaiting_engine_input'
            OR q.hot_since_at IS NULL
-           OR q.hot_since_at < now()-($2::int*interval '1 minute')
-           OR EXISTS (SELECT 1 FROM hot h
-                      WHERE h.mint=q.mint AND h.proven_dead))
+           OR (q.hot_since_at < now()-($2::int*interval '1 minute')
+               AND NOT EXISTS (SELECT 1 FROM hot h
+                               WHERE h.mint=q.mint
+                                 AND h.proven_dead)))
     RETURNING q.mint
 )
 UPDATE paper_candidate_queue q
@@ -834,7 +996,7 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
     async with pool.acquire() as conn:
         await block_stale_quote_asset_candidates(conn)
         rows = await conn.fetch(
-            """WITH recent AS MATERIALIZED (
+            f"""WITH recent AS MATERIALIZED (
                  SELECT mint,MAX(last_seen) AS last_seen,
                         MAX(last_slot) AS last_slot,
                         MAX(queue_priority) AS queue_priority,
@@ -927,12 +1089,20 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                  GROUP BY e.mint
                ),
                candles AS (
-                 SELECT c.token_mint,count(*) AS candle_count
+                 -- Contiguous suffix on the sticky pair only
+                 -- (2026-12-23 batch 3): counting every pair's
+                 -- candles in 45 min let two half histories (or a
+                 -- gappy one) read as 35 mature candles while the
+                 -- envelope, which reads the sticky pair's
+                 -- contiguous closed window, saw far fewer. The
+                 -- router maturity tier and launch repair judge
+                 -- this count, so it must be the gate's count.
+                 SELECT r.mint AS token_mint,
+                        {contiguous_candle_suffix_sql('r.mint', 's.pair_address')}
+                          AS candle_count
                  FROM selected r
-                 JOIN collector_ohlcv_candles c ON c.token_mint=r.mint
-                 WHERE c.timeframe_seconds=60
-                   AND c.candle_opened_at >= now()-interval '45 minutes'
-                 GROUP BY c.token_mint
+                 LEFT JOIN LATERAL ({sticky_best_pair_sql('r.mint')})
+                   s ON TRUE
                ),
                graph AS (
                  SELECT r.mint,

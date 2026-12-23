@@ -7,6 +7,61 @@ ROOT="$(git rev-parse --show-toplevel 2>/dev/null)" || {
 }
 cd "$ROOT"
 
+# Single-flight deploy (2026-12-23): two concurrent runs would race
+# git pull, backup rotation, migrations and force-recreate against
+# each other. Hold an flock for the whole script; a second run fails
+# fast instead of queueing behind (or interleaving with) the first.
+if ! command -v flock >/dev/null 2>&1; then
+  echo "ERROR: flock is required for single-flight deploys." >&2
+  exit 1
+fi
+DEPLOY_LOCK_FILE="${PUMPPILOT_DEPLOY_LOCK_FILE:-/tmp/pumppilot-apply-vps-update.lock}"
+exec 9>"$DEPLOY_LOCK_FILE"
+if ! flock -n 9; then
+  echo "ERROR: another apply_vps_update.sh run holds $DEPLOY_LOCK_FILE; refusing to deploy concurrently." >&2
+  exit 1
+fi
+echo "Deploy lock acquired: $DEPLOY_LOCK_FILE"
+
+# Dead ghost containers are removed on EVERY exit path, not only
+# after a successful verification: a failed deploy is exactly when
+# they accumulate. Cleanup failures are reported, never swallowed;
+# they turn a successful deploy nonzero but never mask the original
+# failure's exit code. No volumes are touched.
+BACKUP_RESERVE_FILE=""
+cleanup_backup_reserve() {
+  if [[ -n "$BACKUP_RESERVE_FILE" ]]; then
+    rm -f -- "$BACKUP_RESERVE_FILE"
+    BACKUP_RESERVE_FILE=""
+  fi
+}
+cleanup_dead_containers() {
+  command -v docker >/dev/null 2>&1 || return 0
+  local dead_ids
+  if ! dead_ids="$(docker ps -aq --filter label=com.docker.compose.project=pumppilot --filter status=dead)"; then
+    echo "ERROR: could not list Dead containers for cleanup." >&2
+    return 1
+  fi
+  if [[ -z "$dead_ids" ]]; then
+    return 0
+  fi
+  echo "Removing Dead ghost containers: $dead_ids"
+  # shellcheck disable=SC2086
+  if ! docker rm $dead_ids; then
+    echo "ERROR: failed to remove Dead containers: $dead_ids" >&2
+    return 1
+  fi
+}
+on_deploy_exit() {
+  local rc=$?
+  cleanup_backup_reserve
+  if ! cleanup_dead_containers && (( rc == 0 )); then
+    rc=1
+  fi
+  exit "$rc"
+}
+trap on_deploy_exit EXIT
+
 if [[ "$(git branch --show-current)" != "main" ]]; then
   echo "ERROR: VPS checkout must be on main; no branch switching is performed." >&2
   exit 1
@@ -132,6 +187,53 @@ if hosts[0] == hosts[1]:
 print("VPS RPC pair preflight: independent HTTPS hosts")
 '
 
+# Pacing preflight (2026-12-23): api and collector claim the same
+# global rpc_provider_pacing rows, so their resolved pacing envs
+# must be identical or the two processes pace to different ceilings.
+# Provider D/OrbitFlare keeps its >=5 s floor in the resolved config
+# too (the code floor is the second line of defence), and the
+# Gecko/OHLCV envs must actually reach the collector. Wakeup state
+# is reported, never changed: enabling it is an operator stage.
+"${COMPOSE[@]}" config --format json | python3 -c '
+import json, sys
+config = json.load(sys.stdin)
+services = config.get("services", {})
+api = services.get("api", {}).get("environment", {})
+collector = services.get("collector", {}).get("environment", {})
+pacing_keys = (
+    "COLLECTOR_RPC_MIN_INTERVAL_SECONDS",
+    "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_A",
+    "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_B",
+    "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_C",
+    "COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D",
+    "COLLECTOR_RPC_BACKGROUND_MAX_DEFER_SECONDS",
+    "COLLECTOR_RPC_DECODE_BACKGROUND_RATIO",
+    "COLLECTOR_RPC_429_COOLDOWN_SECONDS",
+)
+for key in pacing_keys:
+    if str(api.get(key, "")) != str(collector.get(key, "")):
+        raise SystemExit(
+            "VPS_RPC_PACING_API_COLLECTOR_MISMATCH:" + key
+            + " api=" + str(api.get(key)) + " collector=" + str(collector.get(key)))
+    try:
+        value = float(collector[key])
+    except (KeyError, TypeError, ValueError):
+        raise SystemExit("VPS_RPC_PACING_INVALID:" + key) from None
+    if value <= 0:
+        raise SystemExit("VPS_RPC_PACING_INVALID:" + key)
+if float(collector["COLLECTOR_RPC_MIN_INTERVAL_SECONDS_D"]) < 5:
+    raise SystemExit("VPS_RPC_PACING_D_BELOW_5S_FLOOR")
+for key in ("OHLCV_PAIR_REFRESH_SECONDS", "OHLCV_COLD_PAIR_REFRESH_SECONDS",
+            "GECKO_MIN_REQUEST_INTERVAL_SECONDS", "OHLCV_COLD_ROTATION_MAX_PAIRS"):
+    if key not in collector:
+        raise SystemExit("VPS_GECKO_OHLCV_ENV_MISSING:" + key)
+if float(collector["GECKO_MIN_REQUEST_INTERVAL_SECONDS"]) < 12:
+    raise SystemExit("VPS_GECKO_PACING_BELOW_12S_FLOOR")
+print("VPS RPC pacing preflight: api=collector, D>=5s, Gecko/OHLCV plumbed")
+print("PAPER wakeup resolved state (not changed by deploy): collector="
+      + str(collector.get("PAPER_RUNTIME_WAKEUP_ENABLED", "false")).lower())
+'
+
 # Check the actual Docker volume backing PostgreSQL as well as the checkout
 # and host-side backup destination; these can reside on different filesystems.
 BACKUP_DIR="/var/backups/pumppilot"
@@ -193,15 +295,9 @@ df -h "$ROOT" "$BACKUP_DIR" "$POSTGRES_DATA_PATH"
 # compression ratio for the raw-notification history: if the dump grows beyond
 # available space, pg_dump fails before migrations and the partial file is
 # removed. The reserve also guarantees that the backup cannot consume the
-# filesystem's final 5 GiB.
-BACKUP_RESERVE_FILE=""
-cleanup_backup_reserve() {
-  if [[ -n "$BACKUP_RESERVE_FILE" ]]; then
-    rm -f -- "$BACKUP_RESERVE_FILE"
-    BACKUP_RESERVE_FILE=""
-  fi
-}
-trap cleanup_backup_reserve EXIT
+# filesystem's final 5 GiB. The EXIT trap installed at the top
+# (on_deploy_exit) releases the reserve and removes Dead containers
+# on success and failure alike.
 BACKUP_RESERVE_FILE="$(mktemp "$BACKUP_DIR/.pumppilot-backup-reserve-XXXXXX")"
 if ! fallocate -l "$((minimum_kb * 1024))" "$BACKUP_RESERVE_FILE"; then
   echo "ERROR: could not reserve 5 GiB of backup filesystem headroom." >&2
@@ -350,7 +446,46 @@ if grep -q '^PAPER_RESEARCH_ACCOUNT_ID=..*' deployment/.env 2>/dev/null; then
     exit 1
   fi
   echo "Shared paper-runtime image verified: paper-runtime=paper-runtime-research=$paper_image"
+  # Research pair must actually be running this deploy, not merely
+  # share its image: the research runtime is the sole decision-quote
+  # spender and intent creator, so a stopped/failed research service
+  # is a failed deploy, not a warning. Wakeup state is reported
+  # only; this script never enables it (operator stage decision).
+  research_running="$("${RESEARCH_COMPOSE[@]}" ps --status running --services)"
+  for service in paper-runtime-research localnet-paper-worker-research; do
+    if ! grep -Fxq "$service" <<<"$research_running"; then
+      echo "ERROR: required research service is not running: $service" >&2
+      "${RESEARCH_COMPOSE[@]}" ps
+      exit 1
+    fi
+  done
+  "${RESEARCH_COMPOSE[@]}" config --format json | python3 -c '
+import json, sys
+config = json.load(sys.stdin)
+services = config.get("services", {})
+research = services.get("paper-runtime-research", {}).get("environment", {})
+if str(research.get("PAPER_DECISION_QUOTE_SPENDER", "")).lower() != "true":
+    raise SystemExit("VPS_RESEARCH_SPENDER_NOT_TRUE")
+collector = services.get("collector", {}).get("environment", {})
+hosts = str(collector.get("PAPER_RUNTIME_WAKEUP_HOSTS", ""))
+if "paper-runtime-research" not in hosts:
+    raise SystemExit("VPS_RESEARCH_WAKEUP_HOSTS_MISSING_SPENDER")
+print("Research verification: spender=true, wakeup hosts include spender, "
+      "wakeup_enabled="
+      + str(research.get("PAPER_RUNTIME_WAKEUP_ENABLED", "false")).lower()
+      + " (reported only, never enabled by deploy)")
+'
+  echo "Research services verified running: paper-runtime-research localnet-paper-worker-research"
 fi
+
+# Global pacing table (migration 144) must exist after migrations:
+# without it api/collector cannot claim shared slots and fail closed.
+pacing_table="$(db_query "SELECT to_regclass('rpc_provider_pacing') IS NOT NULL;")"
+if [[ "$pacing_table" != "t" ]]; then
+  echo "ERROR: rpc_provider_pacing table is missing; global RPC pacing cannot engage." >&2
+  exit 1
+fi
+echo "Global RPC pacing table verified: rpc_provider_pacing present"
 
 expected_migrations="$(for f in collector/migrations/*.sql; do basename "$f"; done | sort)"
 applied_migrations="$(db_query "SELECT version FROM schema_migrations ORDER BY version;")"
@@ -648,10 +783,9 @@ if [[ "$funnel_ok" != true ]]; then
   echo "ERROR: deploy unverified: no raw reception from both providers within 240s" >&2
   exit 1
 fi
-# Remove Dead ghost containers (no volumes) and prune build cache
-# older than 72h only after verification passed. Never -a/volume prune.
-dead_ids="$(docker ps -aq --filter label=com.docker.compose.project=pumppilot --filter status=dead || true)"
-if [[ -n "$dead_ids" ]]; then echo "Removing Dead ghost containers: $dead_ids"; docker rm $dead_ids || true; fi
+# Dead ghost containers are removed by the EXIT trap on every path
+# (success and failure, errors reported). Build-cache/image prune
+# stays success-only, after verification passed. Never -a/volume prune.
 docker system df || true
 docker builder prune -f --filter until=72h || echo "WARNING: builder prune failed"
 docker image prune -f || echo "WARNING: image prune failed"

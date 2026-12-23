@@ -226,7 +226,7 @@ def executable_sell_depth_ratio(quotes, *, max_age_ms: int = DEPTH_EVIDENCE_MAX_
     return float(max(passed))
 
 
-def _quote_view(multiple: int, sell: dict | None, position_lamports: int, age_ms: int) -> dict:
+def _quote_view(multiple: int, sell: dict | None, position_lamports: int, age_ms: int = 0) -> dict:
     if not sell or not str(sell.get("out_amount", "")).isdigit() or int(sell["out_amount"]) <= 0:
         return {"multiple": multiple, "successful": False}
     return {
@@ -237,6 +237,27 @@ def _quote_view(multiple: int, sell: dict | None, position_lamports: int, age_ms
         "buy_in_lamports": position_lamports * multiple,
         "sell_out_lamports": int(sell["out_amount"]),
     }
+
+
+def _finalize_ladder_ages(legs: list, batch_end_mono: float) -> list:
+    """Age each leg from its own observation instant.
+
+    ``legs`` is a list of (quote_view, leg_completed_mono | None).
+    The previous age was elapsed-since-batch-start at each leg's
+    completion, which inverted reality (2026-12-23 audit): the
+    first leg reported the youngest age although it is the oldest
+    quote in the batch, and the last leg reported the full batch
+    span although it was just observed. Age at batch end is
+    end - leg_observed; _cached_ladder then adds cache age anchored
+    at completion, so a served age is exactly now - leg_observed.
+    """
+    quotes = []
+    for view, leg_completed_mono in legs:
+        if view.get("successful") and leg_completed_mono is not None:
+            view = {**view, "age_ms": max(
+                0, int((batch_end_mono - leg_completed_mono) * 1000))}
+        quotes.append(view)
+    return quotes
 
 
 def _cached_ladder(key: tuple, now_ms: int) -> tuple[bool, list | None]:
@@ -311,9 +332,10 @@ async def _run_ladder(key: tuple, mint: str, position_lamports: int, now_ms: int
     # Anchor the cache entry at completion, not at request: a keyless
     # ladder takes ~11 s, so a request-anchored entry was already older
     # than CACHE_TTL_MS when stored and background completion could never
-    # serve a later cycle. Quote age_ms is measured from batch start and
-    # _cached_ladder adds cache age on top, so completion anchoring keeps
-    # the reported age exact against the evidence age bound.
+    # serve a later cycle. Each leg's age_ms is measured from its own
+    # observation to batch end and _cached_ladder adds cache age on
+    # top, so completion anchoring keeps the reported age exact
+    # (now - leg_observed) against the evidence age bound.
     completed_now_ms = now_ms + int((time.monotonic() - started) * 1000)
     async with _cache_lock:
         _cache[key] = (completed_now_ms, payload)
@@ -422,11 +444,11 @@ async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:
             if not isinstance(token_out, str) or not token_out.isdigit() or int(token_out) <= 0:
                 return None
             base_tokens = int(token_out)
-            quotes = []
+            legs = []
             for multiple in DEPTH_MULTIPLES:
                 raw_tokens = base_tokens * multiple
                 if raw_tokens <= 0 or raw_tokens > 2**64 - 1:
-                    quotes.append({"multiple": multiple, "successful": False})
+                    legs.append(({"multiple": multiple, "successful": False}, None))
                     continue
                 try:
                     sell = await fetch_order_quote(
@@ -436,20 +458,24 @@ async def _fetch_ladder(mint: str, position_lamports: int) -> list | None:
                     raise
                 except Exception as exc:
                     LOG.warning("sell depth sell quote failed error_type=%s", type(exc).__name__)
-                    quotes.append({"multiple": multiple, "successful": False})
+                    legs.append(({"multiple": multiple, "successful": False}, None))
                     continue
-                age_ms = int((time.monotonic() - started) * 1000)
-                quotes.append(_quote_view(multiple, sell, position_lamports, age_ms))
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        if elapsed_ms > DEPTH_BATCH_MAX_MS:
+                legs.append((_quote_view(multiple, sell, position_lamports),
+                             time.monotonic()))
+        batch_end = time.monotonic()
+        if int((batch_end - started) * 1000) > DEPTH_BATCH_MAX_MS:
             return None
-        return quotes
+        return _finalize_ladder_ages(legs, batch_end)
 
 
 async def _fetch_ladder_gateway(mint, position_lamports, timeout, gateway):
     """Ladder legs reserve gateway turns at ladder priority; exit/entry
     quotes interleave between legs. Abort remaining legs on 429 or when
     projected batch age would exceed the freshness bound."""
+    # Batch span starts at the buy leg: the token basis every sell
+    # leg is sized from is observed then, so excluding it understated
+    # batch age/coherence span (2026-12-23 audit).
+    started = time.monotonic()
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
             buy = await fetch_order_quote(
@@ -463,12 +489,11 @@ async def _fetch_ladder_gateway(mint, position_lamports, timeout, gateway):
         except Exception as exc:
             LOG.warning("sell depth buy quote failed error_type=%s", type(exc).__name__)
             return None
-        started = time.monotonic()
         token_out = buy.get("out_amount") if isinstance(buy, dict) else None
         if not isinstance(token_out, str) or not token_out.isdigit() or int(token_out) <= 0:
             return None
         base_tokens = int(token_out)
-        quotes = []
+        legs = []
         for index, multiple in enumerate(DEPTH_MULTIPLES):
             remaining_legs = len(DEPTH_MULTIPLES) - index
             elapsed_ms = int((time.monotonic() - started) * 1000)
@@ -476,7 +501,7 @@ async def _fetch_ladder_gateway(mint, position_lamports, timeout, gateway):
                 return None
             raw_tokens = base_tokens * multiple
             if raw_tokens <= 0 or raw_tokens > 2**64 - 1:
-                quotes.append({"multiple": multiple, "successful": False})
+                legs.append(({"multiple": multiple, "successful": False}, None))
                 continue
             try:
                 sell = await fetch_order_quote(
@@ -489,10 +514,11 @@ async def _fetch_ladder_gateway(mint, position_lamports, timeout, gateway):
                 raise
             except Exception as exc:
                 LOG.warning("sell depth sell quote failed error_type=%s", type(exc).__name__)
-                quotes.append({"multiple": multiple, "successful": False})
+                legs.append(({"multiple": multiple, "successful": False}, None))
                 continue
-            age_ms = int((time.monotonic() - started) * 1000)
-            quotes.append(_quote_view(multiple, sell, position_lamports, age_ms))
-    if int((time.monotonic() - started) * 1000) > DEPTH_BATCH_MAX_MS:
+            legs.append((_quote_view(multiple, sell, position_lamports),
+                         time.monotonic()))
+    batch_end = time.monotonic()
+    if int((batch_end - started) * 1000) > DEPTH_BATCH_MAX_MS:
         return None
-    return quotes
+    return _finalize_ladder_ages(legs, batch_end)

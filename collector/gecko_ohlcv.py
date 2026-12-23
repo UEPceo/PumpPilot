@@ -66,6 +66,27 @@ CLAIM_RETRY_DELAY_SECONDS = 5
 COLD_ROTATION_MAX_PAIRS = max(
     1, int(os.getenv("OHLCV_COLD_ROTATION_MAX_PAIRS", "12"))
 )
+# Bounded tier-2 rotation (2026-12-23 batch 3): tier 2 (Enter
+# decisions + maturity-reachable awaiting) was uncapped like the
+# cold tier used to be, so under the ~4.6/min free-tier ceiling a
+# large mature-awaiting set spread the slots and no tier-2 pair
+# stayed inside the 300 s provenance window. At 13 s pacing a
+# 180 s due cycle holds ~13 slots total; capping tier 2 at 8
+# leaves room for hot/position preemption while keeping the set
+# completable. Membership churns by relevance; pacing unchanged.
+TIER2_ROTATION_MAX_PAIRS = max(
+    1, int(os.getenv("OHLCV_TIER2_ROTATION_MAX_PAIRS", "8"))
+)
+# Short error due for priority<=2 (2026-12-23 batch 3): a failed
+# poll stamped last_polled_at=now(), so a hot/mature pair waited
+# the full 60/180 s due window after one transient error and its
+# candles aged past the gate. Errored priority<=2 pairs are due
+# again after this bound instead; the global 13 s pacing (and the
+# 429 cooldown) still bounds the actual request rate, and cold
+# tier-3 errors keep the full cold window.
+ERROR_RETRY_DUE_SECONDS = max(
+    15, int(os.getenv("OHLCV_ERROR_RETRY_DUE_SECONDS", "30"))
+)
 
 
 def sticky_best_pair_sql(mint_expr: str) -> str:
@@ -107,6 +128,37 @@ def sticky_best_pair_sql(mint_expr: str) -> str:
                         latest_pairs.observed_at DESC,
                         latest_pairs.pair_address
                LIMIT 1"""
+
+
+def contiguous_candle_suffix_sql(mint_expr: str, pair_expr: str) -> str:
+    """Closed contiguous 1m-candle suffix length on one pair.
+
+    The envelope reads the sticky pair's newest closed candles and
+    rejects gaps/staleness, so maturity must be judged on the
+    contiguous suffix ending at the pair's latest closed candle,
+    not a multi-pair count in a window (2026-12-23 batch 3: two
+    half histories summed to 35 while the gate saw neither).
+    Window is 45 minutes (the discovery lookback); a pair with no
+    closed candles, or a NULL pair, counts 0. Expressions are
+    trusted SQL fragments, never user input.
+    """
+    return f"""(SELECT count(*) FROM (
+                 SELECT oc.candle_opened_at,
+                        row_number() OVER (
+                          ORDER BY oc.candle_opened_at DESC) AS rn,
+                        MAX(oc.candle_opened_at) OVER () AS latest
+                 FROM collector_ohlcv_candles oc
+                 WHERE oc.token_mint={mint_expr}
+                   AND oc.pair_address={pair_expr}
+                   AND oc.timeframe_seconds=60
+                   AND oc.candle_opened_at
+                         >= now()-interval '45 minutes'
+                   AND oc.candle_opened_at
+                         <= now()-interval '60 seconds'
+               ) suffix
+               WHERE suffix.candle_opened_at
+                     = suffix.latest
+                       - (suffix.rn-1)*interval '1 minute')"""
 
 
 def retry_after_seconds(value: str | None, *, now: datetime | None = None) -> float:
@@ -304,12 +356,14 @@ async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
 
 # Claim SQL: every branch resolves its pair through the shared
 # sticky_best_pair_sql lateral, branches collapse to one row per
-# (mint, pair) at their best priority, and the cold tier (priority
-# 3) is bounded to the COLD_ROTATION_MAX_PAIRS most relevant pairs
-# before the due check, so scarce free-tier slots rotate a set that
-# can actually complete its 180 s cycle. Hot/mature tiers are not
-# capped. $1 = hot due seconds, $2 = cold due seconds,
-# $3 = cold rotation cap.
+# (mint, pair) at their best priority, and the tier-2 / cold
+# (priority 3) rotations are bounded to the most relevant pairs
+# before the due check, so scarce free-tier slots rotate sets that
+# can actually complete their due cycle (2026-12-23 batch 3:
+# tier 2 capped too, errored priority<=2 pairs due short).
+# $1 = hot due seconds, $2 = cold due seconds,
+# $3 = cold rotation cap, $4 = tier-2 rotation cap,
+# $5 = error retry due seconds.
 CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      SELECT p.mint AS token_mint, s.pair_address, 0 AS priority,
                             max(p.opened_at) AS relevance
@@ -340,8 +394,10 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                                  WHEN EXISTS (SELECT 1 FROM token_launches tl
                                               WHERE tl.mint=q.mint
                                                 AND tl.created_at<=now()-interval '29 minutes')
-                                   OR (SELECT count(*) FROM collector_ohlcv_candles oc
-                                       WHERE oc.token_mint=q.mint)>=29 THEN 2
+                                   -- Contiguous suffix on the sticky
+                                   -- pair, not a multi-pair count
+                                   -- (2026-12-23 batch 3).
+                                   OR {contiguous_candle_suffix_sql('q.mint', 's.pair_address')}>=29 THEN 2
                                  ELSE 3 END,
                             max(q.last_seen_at) AS relevance
                      FROM paper_candidate_queue q
@@ -377,10 +433,18 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                    SELECT c.token_mint,c.pair_address
                    FROM ranked c
                    LEFT JOIN collector_ohlcv_poll_state p ON p.pair_address=c.pair_address
-                   WHERE (c.priority < 3 OR c.tier_rank <= $3::int)
+                   WHERE (c.priority < 2
+                          OR (c.priority = 2 AND c.tier_rank <= $4::int)
+                          OR (c.priority = 3 AND c.tier_rank <= $3::int))
                      AND (p.last_polled_at IS NULL
                       OR p.last_polled_at < now() - (
-                           CASE WHEN c.priority <= 1
+                           CASE WHEN c.priority <= 2
+                                     AND p.last_status='error'
+                                THEN LEAST(
+                                  CASE WHEN c.priority <= 1
+                                       THEN $1::int ELSE $2::int END,
+                                  $5::int) * interval '1 second'
+                                WHEN c.priority <= 1
                                 THEN ($1::int * interval '1 second')
                                 ELSE ($2::int * interval '1 second') END
                          ))
@@ -399,6 +463,8 @@ async def claim_next_pair(pool: asyncpg.Pool) -> tuple[str, str] | None:
                 POLL_INTERVAL_SECONDS,
                 COLD_POLL_INTERVAL_SECONDS,
                 COLD_ROTATION_MAX_PAIRS,
+                TIER2_ROTATION_MAX_PAIRS,
+                ERROR_RETRY_DUE_SECONDS,
             )
             if row is None:
                 return None

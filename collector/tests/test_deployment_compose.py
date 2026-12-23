@@ -349,3 +349,68 @@ class GlobalRpcPacingAndWakeupComposeTests(unittest.TestCase):
         env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
         self.assertIn("PAPER_RUNTIME_WAKEUP_HOSTS=", env)
         self.assertIn("PAPER_RUNTIME_WAKEUP_ENABLED=false", env)
+
+
+class Batch3GeckoAndDeployTests(unittest.TestCase):
+    """Batch 3 (2026-12-23): Gecko/OHLCV plumbing, deploy hardening."""
+
+    def test_collector_gecko_ohlcv_envs_plumbed_with_code_defaults(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        start = compose.index("  collector:\n")
+        block = compose[start:compose.index("\n  paper-runtime:\n", start)]
+        for setting in (
+            "OHLCV_PAIR_REFRESH_SECONDS: ${OHLCV_PAIR_REFRESH_SECONDS:-60}",
+            "OHLCV_COLD_PAIR_REFRESH_SECONDS: ${OHLCV_COLD_PAIR_REFRESH_SECONDS:-180}",
+            "GECKO_MIN_REQUEST_INTERVAL_SECONDS: ${GECKO_MIN_REQUEST_INTERVAL_SECONDS:-13}",
+            "OHLCV_COLD_ROTATION_MAX_PAIRS: ${OHLCV_COLD_ROTATION_MAX_PAIRS:-12}",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, block)
+        root = Path(__file__).resolve().parents[2]
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        for setting in (
+            "OHLCV_PAIR_REFRESH_SECONDS=60",
+            "OHLCV_COLD_PAIR_REFRESH_SECONDS=180",
+            "GECKO_MIN_REQUEST_INTERVAL_SECONDS=13",
+            "OHLCV_COLD_ROTATION_MAX_PAIRS=12",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, env)
+
+    def test_wakeup_stays_default_false_everywhere(self):
+        # Enabling wakeup is an operator stage decision; no compose
+        # file or env example may turn it on as a side effect.
+        root = Path(__file__).resolve().parents[2]
+        for path in ("deployment/docker-compose.yml",
+                     "deployment/docker-compose.research.yml"):
+            text = (root / path).read_text(encoding="utf-8")
+            self.assertNotIn("PAPER_RUNTIME_WAKEUP_ENABLED:-true", text)
+            self.assertIn(
+                "PAPER_RUNTIME_WAKEUP_ENABLED: ${PAPER_RUNTIME_WAKEUP_ENABLED:-false}",
+                text)
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("\nPAPER_RUNTIME_WAKEUP_ENABLED=false\n", env)
+        self.assertNotIn("\nPAPER_RUNTIME_WAKEUP_ENABLED=true", env)
+
+    def test_deploy_script_flock_dead_cleanup_and_verification(self):
+        root = Path(__file__).resolve().parents[2]
+        script = (root / "deployment" / "apply_vps_update.sh").read_text(
+            encoding="utf-8")
+        # Single-flight: flock held for the whole run, fail fast.
+        self.assertIn("flock -n 9", script)
+        self.assertIn("PUMPPILOT_DEPLOY_LOCK_FILE", script)
+        # Dead cleanup on every exit path via the EXIT trap, with
+        # failures reported instead of swallowed by `|| true`.
+        self.assertIn("trap on_deploy_exit EXIT", script)
+        self.assertIn("cleanup_dead_containers", script)
+        self.assertNotIn("docker rm $dead_ids || true", script)
+        self.assertNotIn("status=dead || true", script)
+        # Pacing + research verification, wakeup reported not enabled.
+        self.assertIn("VPS_RPC_PACING_API_COLLECTOR_MISMATCH", script)
+        self.assertIn("VPS_RPC_PACING_D_BELOW_5S_FLOOR", script)
+        self.assertIn("VPS_GECKO_OHLCV_ENV_MISSING", script)
+        self.assertIn("rpc_provider_pacing", script)
+        self.assertIn("required research service is not running", script)
+        self.assertIn("VPS_RESEARCH_SPENDER_NOT_TRUE", script)
+        self.assertNotIn("PAPER_RUNTIME_WAKEUP_ENABLED=true", script)
+        self.assertNotIn("docker volume prune", script)

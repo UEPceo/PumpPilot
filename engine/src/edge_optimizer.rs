@@ -12,6 +12,23 @@ const WINDOW: usize = 200;
 const MIN_SAMPLES: usize = 30;
 const MAX_BUCKETS: usize = 128;
 const MAX_CONSECUTIVE_LOSSES: u8 = 5;
+/// Cap applied to a validated net-edge LCB before it is consumed as an
+/// edge fraction. Realized net returns may exceed +100% (the learner
+/// accepts up to +1000%), so a consistent bucket can produce an LCB
+/// above 1.0; that is stronger evidence, not invalid evidence, and
+/// must be capped rather than discarded. The cap only ever lowers the
+/// claimed edge, never raises it.
+pub const MAX_LEARNER_NET_EDGE_FRACTION: f64 = 1.0;
+
+/// Cap a net-edge lower confidence bound at
+/// `MAX_LEARNER_NET_EDGE_FRACTION`. Non-finite or non-positive bounds
+/// yield `None` (fail-closed); a bound above the cap yields the cap.
+pub fn capped_net_edge_lcb(lcb: f64) -> Option<f64> {
+    if !lcb.is_finite() || lcb <= 0.0 {
+        return None;
+    }
+    Some(lcb.min(MAX_LEARNER_NET_EDGE_FRACTION))
+}
 /// Version of the durable learner snapshot document (D6). A reader must
 /// reject any other version rather than guess at an unknown schema.
 // v2: outcomes must carry a sealed cost-manifest digest; v1
@@ -51,6 +68,10 @@ pub struct EdgeAssessment {
     pub mean_net_return: Option<f64>,
     /// Mean deterministic 0..100 score derived from each reconciled net return; diagnostic, not a second independent reward.
     pub mean_profit_score: Option<f64>,
+    /// HAC 95% lower bound of the realized *net* return (after every
+    /// cost). It is a net edge: consumers must compare it against the
+    /// minimum net-edge buffer only, never subtract round-trip cost
+    /// from it a second time.
     pub lower_confidence_bound: Option<f64>,
     pub risk_multiplier: f64,
     pub reason: &'static str,
@@ -470,6 +491,29 @@ mod tests {
                 key: key(), position_id: format!("p-{i}"), net_return_fraction: r, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
         }
     }
+    #[test]
+    fn net_edge_lcb_above_one_is_capped_not_discarded() {
+        // Consistent +200% net closes: LCB > 1 is valid strong
+        // evidence and caps at 1.0 instead of vanishing.
+        let mut l = NetEdgeLearner::default();
+        for i in 0..40 {
+            l.record_closed(ClosedTradeOutcome {
+                key: key(), position_id: format!("big-{i}"),
+                net_return_fraction: if i % 2 == 0 { 1.99 } else { 2.01 },
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+        }
+        let assessment = l.assess(key());
+        assert_eq!(assessment.action, EdgeAction::AllowValidated);
+        let lcb = assessment.lower_confidence_bound.unwrap();
+        assert!(lcb > 1.0, "fixture LCB must exceed the cap: {lcb}");
+        assert_eq!(capped_net_edge_lcb(lcb), Some(1.0));
+        assert_eq!(capped_net_edge_lcb(0.02), Some(0.02));
+        assert_eq!(capped_net_edge_lcb(0.0), None);
+        assert_eq!(capped_net_edge_lcb(-0.01), None);
+        assert_eq!(capped_net_edge_lcb(f64::NAN), None);
+        assert_eq!(capped_net_edge_lcb(f64::INFINITY), None);
+    }
+
     #[test]
     fn profit_score_is_monotonic_and_break_even_is_fifty() {
         assert_eq!(profit_score_from_net_return(0.0), Some(50));

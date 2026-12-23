@@ -54,7 +54,10 @@ from .pump_fee_evidence import (
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
 )
-from .candidate_discovery import activity_buys_m5_sql, maturity_reachable_sql
+from .candidate_discovery import (
+    activity_buys_m5_sql, is_terminal_quote_outcome,
+    maturity_reachable_sql,
+)
 
 LOG = logging.getLogger("pumppilot.pumpswap_quotes")
 PUMPSWAP_QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPSWAP_QUOTE_SIZE_SOL", "0.03"))
@@ -1084,6 +1087,16 @@ def validate_quote_size_config() -> None:
 # (snapshot freshness is not a quote input; the quote re-reads pool
 # state dual-RPC). Proven activity (liquid-pair buys_m5) ranks
 # inside each tier. Batch size and pacing unchanged.
+#
+# Single owner by proven venue (2026-12-23 batch 3): the awaiting
+# branch admitted every queue mint, so curve-venue mints burned
+# dual-RPC grants here on pool reads that could only fail, and
+# this loop's cross-record then overwrote the curve owner's poll
+# schedule. Awaiting mints now enter only with proven PumpSwap
+# venue: a persisted dual-RPC PumpSwap quote or a proven pool
+# vault identity (graduation is irreversible; the curve producer
+# discovers it and persists the first quote, then ownership moves
+# here). Fresh pumpswap snapshots remain a discovery branch.
 PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
      SELECT token_mint,MAX(observed_at) AS latest
      FROM collector_market_snapshots
@@ -1095,9 +1108,15 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
    ), universe AS (
      SELECT token_mint AS mint,latest FROM eligible
      UNION ALL
-     SELECT mint,NULL::timestamptz AS latest
-     FROM paper_candidate_queue
-     WHERE candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+     SELECT q.mint,NULL::timestamptz AS latest
+     FROM paper_candidate_queue q
+     WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')
+       AND (EXISTS (SELECT 1 FROM pumpfun_pumpswap_quotes pq
+                    WHERE pq.mint=q.mint)
+            OR EXISTS (SELECT 1
+                       FROM collector_venue_vault_observations v
+                       WHERE v.mint=q.mint
+                         AND v.venue='pumpswap_pool'))
    ), candidates AS (
      SELECT u.mint,MAX(u.latest) AS latest,
             COALESCE(MAX(CASE WHEN c.candidate_state='awaiting_engine_input'
@@ -1267,19 +1286,29 @@ async def pumpswap_quote_loop(pool) -> None:
                             outcome="served_fresh" if outcome == "ok" else outcome,
                             fetch_ms=int((time.monotonic() - observe_started) * 1000),
                             reused=False, detail={"hot": is_hot})
-                        # Shared real-venue poll state (mirror of the
-                        # curve producer): a graduated mint quoted
-                        # here must not be re-spent by the curve loop
-                        # in the same window, and a special-fee
-                        # verdict must be visible to
-                        # KNOWN_NONQUOTABLE from either table.
+                        # Cross-record only terminal verdicts
+                        # (2026-12-23 batch 3): a special-fee /
+                        # non-SOL verdict must be visible to
+                        # KNOWN_NONQUOTABLE from either table, but
+                        # recording ok/transient outcomes here
+                        # overwrote the curve owner's poll schedule
+                        # (next_attempt_at, failures, source) with
+                        # this loop's cadence. Non-terminal: just
+                        # release our claim so neither producer is
+                        # blocked by its TTL; the shared claim plus
+                        # each owner's own poll state bound spend.
                         try:
                             from .pumpfun_curve_quotes import (
-                                record_quote_poll_result)
-                            await record_quote_poll_result(
-                                pool, mint, outcome, hot=is_hot,
-                                source="pumpswap_poller",
-                                claim_token=claim_token)
+                                record_quote_poll_result,
+                                release_quote_claim)
+                            if is_terminal_quote_outcome(outcome):
+                                await record_quote_poll_result(
+                                    pool, mint, outcome, hot=is_hot,
+                                    source="pumpswap_poller",
+                                    claim_token=claim_token)
+                            else:
+                                await release_quote_claim(
+                                    pool, mint, claim_token)
                         except Exception:
                             LOG.warning(
                                 "curve_poll_state_cross_record_failed "

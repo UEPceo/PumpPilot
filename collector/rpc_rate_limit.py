@@ -141,6 +141,13 @@ DEFAULT_PRIORITY = BACKGROUND_PRIORITY
 # simultaneous burst. Env pacing may only slow Alchemy further.
 ALCHEMY_PROVIDER_ID = "alchemy"
 ALCHEMY_MIN_INTERVAL_SECONDS = 5.0
+# Holder provider D (OrbitFlare free tier in production) pacing floor,
+# in code like Alchemy's: Compose defaults _D to 5 s, but an env
+# override or a process started outside Compose must not be able to
+# pace D faster than the reviewed free-tier spacing. Env may only
+# slow D further; this never raises any quota.
+PROVIDER_D_MIN_INTERVAL_SECONDS = 5.0
+ORBITFLARE_PROVIDER_ID = "orbitflare"
 ALCHEMY_MAX_CU_PER_SECOND = 50.0
 ALCHEMY_DEFAULT_CU_COST = 40
 # 429 backoff: exponential per consecutive event, capped; a method
@@ -419,6 +426,22 @@ def _schedule_global_cooldown(provider_id: str, delay: float, base: float) -> No
     task.add_done_callback(_GLOBAL_COOLDOWN_TASKS.discard)
 
 
+def _normalize_provider_url(url: str) -> str:
+    """Endpoint identity spelling: trimmed, no trailing slash.
+
+    The same configured endpoint spelled with or without a trailing
+    slash (``https://host`` vs ``https://host/``, ``.../v2/key`` vs
+    ``.../v2/key/``) is one provider: an exact-string miss fell back
+    to a hostname-keyed second limiter state and doubled that
+    provider's pacing budget. Only the trailing slash is normalized;
+    path and query (which may carry the key) stay case-sensitive.
+    """
+    normalized = url.strip()
+    while normalized.endswith("/") and not normalized.endswith("://"):
+        normalized = normalized[:-1]
+    return normalized
+
+
 def provider_id_for_url(url: str) -> str:
     """Resolve configured provider identity; use hostname only for unknown endpoints."""
     host = (urlparse(url).hostname or "").lower()
@@ -427,9 +450,10 @@ def provider_id_for_url(url: str) -> str:
         # (trailing slash, rotated key): a hostname-keyed second
         # state would double the Alchemy rate.
         return ALCHEMY_PROVIDER_ID
+    normalized = _normalize_provider_url(url)
     for suffix in ("A", "B", "C", "D"):
-        configured = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "").strip()
-        if configured and configured == url:
+        configured = os.getenv(f"SOLANA_PROVIDER_{suffix}_HTTP", "")
+        if configured.strip() and _normalize_provider_url(configured) == normalized:
             return canonical_provider_id(
                 os.getenv(f"SOLANA_PROVIDER_{suffix}_ID", suffix.lower()).strip()
                 or suffix.lower())
@@ -452,6 +476,17 @@ def _minimum_interval_seconds(provider_id: str) -> float:
         raise ValueError("rpc_min_interval_out_of_range")
     if canonical_provider_id(provider_id) == ALCHEMY_PROVIDER_ID:
         interval = max(interval, ALCHEMY_MIN_INTERVAL_SECONDS)
+    # Provider D / OrbitFlare floor (see PROVIDER_D_MIN_INTERVAL_SECONDS):
+    # the configured D id, the bare "d"/"orbitflare" spellings, and a D
+    # whose kind is orbitflare all keep >=5 s spacing whatever env says.
+    lowered = provider_id.strip().lower()
+    d_kind = os.getenv("SOLANA_PROVIDER_D_KIND", "").strip().lower()
+    if (suffix == "D" or lowered in ("d", ORBITFLARE_PROVIDER_ID)
+            or (d_kind == ORBITFLARE_PROVIDER_ID
+                and lowered == os.getenv(
+                    "SOLANA_PROVIDER_D_ID", "").strip().lower()
+                and lowered)):
+        interval = max(interval, PROVIDER_D_MIN_INTERVAL_SECONDS)
     return interval
 
 

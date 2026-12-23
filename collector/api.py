@@ -170,26 +170,160 @@ def _network_fee_object_complete(value) -> bool:
 # the uncached read would not (cohort only labels strategy history; entry
 # gates re-check live state at the ledger). Failures are never cached.
 _COHORT_CACHE_TTL_SECONDS = 60.0
-_cohort_cache: dict[uuid.UUID, tuple[float, list[dict]]] = {}
+_cohort_cache: dict[uuid.UUID, tuple[float, tuple[list[dict], int]]] = {}
 
 
-async def _fetch_cohort_rows(conn, account_id: uuid.UUID) -> list[dict]:
+def _sealed_manifest_verified(row: dict) -> bool:
+    """Verify one closed trade against its sealed cost manifest.
+
+    The cohort previously trusted any outcome_version=2 row carrying a
+    non-null digest string (2026-12-23 audit): the digest was never
+    recomputed and the net was never checked for coherence, so a
+    corrupt or hand-edited outcome/manifest pair labelled strategy
+    history. Verification is fail-closed and mirrors the edge-history
+    reconciliation: the manifest JSON must hash (canonical JSON,
+    digest field excluded) to the stored digest, the manifest,
+    outcome and manifest-table columns must agree field for field,
+    net must equal gross - success - failed - rent_loss, and both
+    the position PnL and the outcome net_return_fraction must
+    reconcile with the sealed net/entry-notional within the same
+    2-lamport rounding tolerance the edge-history query uses.
+    """
+    manifest = _json_object(row.get("manifest"))
+    if not manifest:
+        return False
+    digest = row.get("manifest_digest")
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(ch not in "0123456789abcdef" for ch in digest)
+            or manifest.get("manifest_digest") != digest
+            or row.get("outcome_manifest_digest") != digest):
+        return False
+    if manifest.get("schema_version") != 2:
+        return False
+    if str(manifest.get("trade_id")) != str(row.get("position_id")):
+        return False
+    if row.get("outcome_version") != 2:
+        return False
+    unsigned = {k: v for k, v in manifest.items() if k != "manifest_digest"}
+    try:
+        encoded = json.dumps(
+            unsigned, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return False
+    if hashlib.sha256(encoded).hexdigest() != digest:
+        return False
+    fields = ("gross_lamports", "success_cost_lamports",
+              "failed_cost_lamports", "rent_loss_lamports", "net_lamports")
+    values = {}
+    for field in fields:
+        manifest_value = manifest.get(field)
+        if isinstance(manifest_value, bool) or not isinstance(manifest_value, int):
+            return False
+        # Manifest-table and outcome columns must carry the sealed values.
+        if row.get(field) != manifest_value:
+            return False
+        if row.get(f"outcome_{field}") != manifest_value:
+            return False
+        values[field] = manifest_value
+    if (values["success_cost_lamports"] < 0
+            or values["failed_cost_lamports"] < 0
+            or values["rent_loss_lamports"] < 0):
+        return False
+    if values["net_lamports"] != (
+            values["gross_lamports"] - values["success_cost_lamports"]
+            - values["failed_cost_lamports"] - values["rent_loss_lamports"]):
+        return False
+    entry_notional = manifest.get("entry_notional_lamports")
+    if (isinstance(entry_notional, bool)
+            or not isinstance(entry_notional, int) or entry_notional <= 0
+            or row.get("entry_notional_lamports") != entry_notional):
+        return False
+    attempt_count = manifest.get("attempt_count")
+    if (isinstance(attempt_count, bool)
+            or not isinstance(attempt_count, int) or attempt_count <= 0
+            or row.get("attempt_count") != attempt_count):
+        return False
+    # Net coherence: position PnL and outcome net return must both
+    # reconcile with the sealed net (2-lamport rounding tolerance).
+    try:
+        position_net_lamports = Decimal(str(row["net_pnl_sol"])) * Decimal(1_000_000_000)
+        net_return = Decimal(str(row["net_return_fraction"]))
+    except (KeyError, InvalidOperation, ValueError, TypeError):
+        return False
+    if not position_net_lamports.is_finite() or not net_return.is_finite():
+        return False
+    if abs(position_net_lamports - values["net_lamports"]) > 2:
+        return False
+    if abs(net_return * entry_notional - values["net_lamports"]) > 2:
+        return False
+    manifest_net_return = manifest.get("net_return_fraction")
+    if manifest_net_return is not None:
+        try:
+            manifest_net_return = Decimal(str(manifest_net_return))
+        except (InvalidOperation, ValueError, TypeError):
+            return False
+        if abs(manifest_net_return * entry_notional
+               - values["net_lamports"]) > 2:
+            return False
+    return True
+
+
+async def _fetch_cohort_rows(conn, account_id: uuid.UUID) -> tuple[list[dict], int]:
+    """Verified closed-trade cohort rows plus the excluded count.
+
+    Every closed position of the account is read (LEFT JOINs, so an
+    unsealed or incoherent close is counted, never silently dropped
+    by a JOIN) and only rows whose sealed manifest verifies enter
+    the cohort. Excluded closes are counted, logged and surfaced in
+    the envelope cohort data; they never label strategy history.
+    """
     now = time.monotonic()
     cached = _cohort_cache.get(account_id)
     if cached is not None and now - cached[0] < _COHORT_CACHE_TTL_SECONDS:
         return cached[1]
-    rows = [dict(row) for row in await conn.fetch(
-        """SELECT p.realized_net_pnl_sol::text AS net_pnl_sol,
-                  (EXTRACT(EPOCH FROM p.closed_at)*1000)::BIGINT AS closed_at_ms
+    raw_rows = [dict(row) for row in await conn.fetch(
+        """SELECT p.position_id,
+                  p.realized_net_pnl_sol::text AS net_pnl_sol,
+                  (EXTRACT(EPOCH FROM p.closed_at)*1000)::BIGINT AS closed_at_ms,
+                  o.outcome_version,
+                  o.manifest_digest AS outcome_manifest_digest,
+                  o.net_return_fraction::text AS net_return_fraction,
+                  o.gross_lamports AS outcome_gross_lamports,
+                  o.success_cost_lamports AS outcome_success_cost_lamports,
+                  o.failed_cost_lamports AS outcome_failed_cost_lamports,
+                  o.rent_loss_lamports AS outcome_rent_loss_lamports,
+                  o.net_lamports AS outcome_net_lamports,
+                  m.manifest_digest, m.manifest, m.attempt_count,
+                  m.gross_lamports, m.success_cost_lamports,
+                  m.failed_cost_lamports, m.rent_loss_lamports,
+                  m.net_lamports, m.entry_notional_lamports
            FROM paper_positions p
-           JOIN paper_edge_outcomes o ON o.position_id=p.position_id
-             AND o.outcome_version=2 AND o.manifest_digest IS NOT NULL
+           LEFT JOIN paper_edge_outcomes o ON o.position_id=p.position_id
+           LEFT JOIN trade_cost_manifests m
+             ON m.trade_id=p.position_id::text
+            AND m.account_id=p.account_id
            WHERE p.account_id=$1 AND p.status='closed' AND p.closed_at IS NOT NULL
            ORDER BY p.closed_at,p.position_id LIMIT 5000""",
         account_id,
     )]
-    _cohort_cache[account_id] = (now, rows)
-    return rows
+    rows = []
+    excluded = 0
+    for row in raw_rows:
+        if _sealed_manifest_verified(row):
+            rows.append({
+                "net_pnl_sol": row["net_pnl_sol"],
+                "closed_at_ms": row["closed_at_ms"],
+            })
+        else:
+            excluded += 1
+    if excluded:
+        LOG.warning("cohort_excluded_unverified account=%s count=%s",
+                    account_id, excluded)
+    result = (rows, excluded)
+    _cohort_cache[account_id] = (now, result)
+    return result
 
 
 async def _evidence_section(pool, slots, timings, name, fn):
@@ -213,7 +347,7 @@ async def _evidence_timed(slots, timings, name, coro_fn):
         timings[name] = round((time.monotonic() - started) * 1000)
 
 
-def _derive_paper_strategy_cohort(rows: list[dict]) -> dict:
+def _derive_paper_strategy_cohort(rows: list[dict], excluded_unverified: int = 0) -> dict:
     """Mirror Rust's closed-trade cohort policy; no history is explicitly Unproven."""
     trades = []
     for row in rows:
@@ -230,6 +364,7 @@ def _derive_paper_strategy_cohort(rows: list[dict]) -> dict:
         return {
             "cohort": "unproven", "closed_trades": 0, "net_pnl_sol": "0",
             "profit_factor": None, "active_30d_periods": 0, "positive_30d_periods": 0,
+            "excluded_unverified": int(excluded_unverified),
         }
     net = sum((pnl for _, pnl in trades), Decimal(0))
     gross_profit = sum((pnl for _, pnl in trades if pnl > 0), Decimal(0))
@@ -255,6 +390,7 @@ def _derive_paper_strategy_cohort(rows: list[dict]) -> dict:
         "cohort": cohort, "closed_trades": len(trades), "net_pnl_sol": str(net),
         "profit_factor": str(profit_factor) if profit_factor is not None else None,
         "active_30d_periods": len(periods), "positive_30d_periods": positive_periods,
+        "excluded_unverified": int(excluded_unverified),
     }
 
 
@@ -2954,21 +3090,25 @@ async def internal_paper_round_trip_quote(request: web.Request) -> web.Response:
 
 # Decision-boundary curve quote throttle: one full dual-RPC fetch
 # (curve + fee batch + epoch + priority ~= 4 background grants/provider)
-# per mint per 90 s AFTER a fresh success. The daemon asks every cycle
-# while the fresh-quote gate is the blocker; without this, hot=2 would
-# offer ~32 background grants/min/provider against a ~8/min background
-# share. A throttled ask is fail-closed (409), never a stale quote
-# dressed as fresh. Failures do NOT start the throttle (2026-12-18):
-# a config/quorum/fee failure throttled for 90 s made the fresh-quote
-# gate unreachable for whole leases even after the cause cleared;
-# retry cadence stays bounded by the daemon cycle and the shared
-# provider pacing grants every RPC call already waits on.
-_CURVE_DECISION_QUOTE_THROTTLE_SECONDS = 90.0
+# per mint per 45 s AFTER a fresh success (halved from 90 s,
+# 2026-12-23: the daemon only spends this after demand + could-unblock
+# and the atomic claim in observe_curve_mint still prevents duplicate
+# RPC, so 90 s only delayed fresh-quote coincidence with the 30 s
+# organic window). The daemon asks every cycle while the fresh-quote
+# gate is the blocker; without this, hot=2 would offer ~32 background
+# grants/min/provider against a ~8/min background share. A throttled
+# ask is fail-closed (409), never a stale quote dressed as fresh.
+# Failures do NOT start the throttle (2026-12-18): a
+# config/quorum/fee failure throttled for the full window made the
+# fresh-quote gate unreachable for whole leases even after the cause
+# cleared; retry cadence stays bounded by the daemon cycle and the
+# shared provider pacing grants every RPC call already waits on.
+_CURVE_DECISION_QUOTE_THROTTLE_SECONDS = 45.0
 # A quote served already older than the 1.5 s rugpull gate must not
-# burn the full 90 s throttle (2026-12-19): it gets a 5 s retry
+# burn the full throttle (2026-12-19): it gets a 5 s retry
 # window (spend is now reserved for could-unblock cycles, so this
 # cannot become diagnostic burn), while a usable (<=1.5 s) serve
-# keeps 90 s.
+# keeps 45 s.
 _CURVE_DECISION_QUOTE_STALE_RETRY_SECONDS = 5.0
 _curve_decision_quote_last_success: dict[str, tuple] = {}
 
@@ -5210,7 +5350,7 @@ async def _internal_strategy_input_evidence_uncached(
 
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
-     holder_rows, cohort_rows, route_quote, curve_quote_rows, feed_rows,
+     holder_rows, cohort_result, route_quote, curve_quote_rows, feed_rows,
      account_risk, vault_identity_rows, pumpswap_quote_rows,
      hot_candidate) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
@@ -5971,7 +6111,10 @@ async def _internal_strategy_input_evidence_uncached(
                          if _jito_ok else "unknown"),
             "rent": "observed" if _exec.get("rent_and_ata_cost_lamports") is not None else "unknown",
         })
-    cohort_data = _derive_paper_strategy_cohort([dict(row) for row in cohort_rows])
+    cohort_rows, cohort_excluded_unverified = cohort_result
+    cohort_data = _derive_paper_strategy_cohort(
+        [dict(row) for row in cohort_rows],
+        excluded_unverified=cohort_excluded_unverified)
     components["strategy_cohort"] = {
         "status": "available",
         "source": "postgresql_reconciled_paper_edge_outcomes",

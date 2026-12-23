@@ -555,7 +555,11 @@ async def record_jupiter_quote_poll_result(
     known no-route mint must not re-spend keyless gateway turns after
     every deploy, and the sanitized upstream errorCode names why no
     route row persisted. Success clears failures; failure backs off
-    60 s (15 s hot, matching the previous in-memory semantics).
+    60 s doubling (hot: 15 s doubling capped at 30 s, 2026-12-23
+    batch 3 -- the uncapped hot exponential reached 240 s and
+    parked a hot mint for half its lease on transient failures,
+    while the candidate due-override then had to defeat the
+    backoff to compensate).
     """
     safe_outcome = outcome if re.fullmatch(r"[a-z0-9_]{1,96}", outcome or "") else "unknown_error"
     async with pool.acquire() as conn:
@@ -572,8 +576,11 @@ async def record_jupiter_quote_poll_result(
                  last_attempt_at=now(),
                  next_attempt_at=now()+(
                    CASE WHEN $2='ok' THEN 30
-                        ELSE (CASE WHEN $4 THEN 15 ELSE 60 END)
-                             * (1 << LEAST(
+                        WHEN $4 THEN LEAST(
+                             15 * (1 << LEAST(
+                                  collector_jupiter_quote_poll_state.consecutive_failures,
+                                  4)), 30)
+                        ELSE 60 * (1 << LEAST(
                                   collector_jupiter_quote_poll_state.consecutive_failures,
                                   4))
                    END) * interval '1 second',
@@ -614,8 +621,12 @@ QUOTE_CANDIDATE_SQL = f"""SELECT COALESCE(l.mint,c.mint) AS mint,
          AND q.observed_at > now()-interval '30 seconds'
      )
      AND (ps.mint IS NULL OR ps.next_attempt_at<=now()
+          -- Hot due-override only with zero failures (2026-12-23
+          -- batch 3): it exists to refresh a successful hot quote
+          -- at 15 s instead of the stored 30 s, not to defeat the
+          -- failure backoff (capped at 30 s hot) after a failure.
           OR (c.candidate_state='awaiting_engine_input'
-              AND ps.consecutive_failures<=1
+              AND ps.consecutive_failures=0
               AND ps.last_attempt_at <= now()-interval '15 seconds'))
    ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
                  WHEN c.candidate_state='awaiting_evidence'

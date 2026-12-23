@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -27,6 +28,10 @@ MIN_OOS_CLOSED_TRADES = 300
 GRADUATION_MIN_PROFIT_FACTOR = 1.35
 GRADUATION_MAX_DRAWDOWN_FRACTION = 0.15
 GRADUATION_MIN_HAC_LCB95 = 0.0
+# Fee drag = sealed costs / sealed gross PnL over the pooled OOS
+# series (same definition as portfolio_allocator MAX_FEE_DRAG).
+GRADUATION_MAX_FEE_DRAG_FRACTION = 0.40
+GRADUATION_MIN_REGIMES = 2
 MAX_ROWS = 1_000_000
 FOLD_FRACTIONS = ((0.50, 0.65), (0.65, 0.80), (0.80, 1.00))
 
@@ -38,6 +43,16 @@ SELECT p.position_id, p.status, p.opened_at, p.closed_at,
        ts.net_pnl_sol::text AS scored_net_pnl_sol,
        ts.entry_notional_sol::text AS scored_entry_notional_sol,
        p.realized_net_pnl_sol::text AS position_net_pnl_sol,
+       e.manifest_digest AS outcome_manifest_digest,
+       e.gross_lamports AS outcome_gross_lamports,
+       e.success_cost_lamports AS outcome_success_cost_lamports,
+       e.failed_cost_lamports AS outcome_failed_cost_lamports,
+       e.rent_loss_lamports AS outcome_rent_loss_lamports,
+       e.net_lamports AS outcome_net_lamports,
+       m.manifest_digest, m.manifest, m.attempt_count,
+       m.gross_lamports, m.success_cost_lamports,
+       m.failed_cost_lamports, m.rent_loss_lamports,
+       m.net_lamports, m.entry_notional_lamports,
        COALESCE(SUM(f.realized_net_pnl_sol), 0)::text AS fills_net_pnl_sol,
        COALESCE(SUM(f.token_quantity) FILTER (WHERE f.side='buy'), 0)::text AS buy_qty,
        COALESCE(SUM(f.token_quantity) FILTER (WHERE f.side='sell'), 0)::text AS sell_qty,
@@ -46,13 +61,20 @@ FROM paper_positions p
 LEFT JOIN paper_edge_outcomes e ON e.position_id=p.position_id
   AND e.outcome_version=2 AND e.manifest_digest IS NOT NULL
 LEFT JOIN paper_trade_scores ts ON ts.position_id=p.position_id
+LEFT JOIN trade_cost_manifests m ON m.trade_id=p.position_id::text
+  AND m.account_id=p.account_id
 LEFT JOIN paper_fills f ON f.position_id=p.position_id
 WHERE ($1::uuid IS NULL OR p.account_id=$1)
   AND ($2::timestamptz IS NULL OR p.opened_at >= $2)
   AND ($3::timestamptz IS NULL OR p.opened_at < $3)
 GROUP BY p.position_id, p.status, p.opened_at, p.closed_at,
          e.outcome_id, e.regime, e.setup, e.net_return_fraction,
-         e.closed_at, ts.net_return_fraction, ts.net_pnl_sol, ts.entry_notional_sol, p.realized_net_pnl_sol
+         e.closed_at, ts.net_return_fraction, ts.net_pnl_sol, ts.entry_notional_sol, p.realized_net_pnl_sol,
+         e.manifest_digest, e.gross_lamports, e.success_cost_lamports,
+         e.failed_cost_lamports, e.rent_loss_lamports, e.net_lamports,
+         m.manifest_digest, m.manifest, m.attempt_count, m.gross_lamports,
+         m.success_cost_lamports, m.failed_cost_lamports,
+         m.rent_loss_lamports, m.net_lamports, m.entry_notional_lamports
 ORDER BY COALESCE(e.closed_at,p.closed_at,p.opened_at), p.position_id
 LIMIT $4
 """
@@ -86,6 +108,74 @@ def _finite(value):
     except (TypeError, ValueError):
         return None
     return result if math.isfinite(result) else None
+
+
+def _sealed_fee_fields(row, *, net_return, position_pnl_sol):
+    """(gross_lamports, cost_lamports, reason) from the sealed manifest.
+
+    Fee drag is only ever computed from a verified sealed manifest:
+    the canonical digest is recomputed, manifest/outcome/table
+    columns must agree, and net must reconcile with gross - costs,
+    the position PnL and the net return (2-lamport tolerance, as in
+    the edge-history reconciliation). Absent manifest data yields
+    (None, None, None): the row may still be studied, but the
+    graduation fee-drag gate then fails closed as unavailable.
+    Present-but-incoherent data excludes the row by name.
+    """
+    manifest = row.get("manifest")
+    if isinstance(manifest, str):
+        try:
+            manifest = json.loads(manifest)
+        except ValueError:
+            return None, None, "sealed_manifest_unparseable"
+    if manifest is None and row.get("manifest_digest") is None:
+        return None, None, None
+    if not isinstance(manifest, dict):
+        return None, None, "sealed_manifest_missing"
+    digest = row.get("manifest_digest")
+    if (not isinstance(digest, str) or len(digest) != 64
+            or manifest.get("manifest_digest") != digest
+            or row.get("outcome_manifest_digest") != digest
+            or manifest.get("schema_version") != 2
+            or str(manifest.get("trade_id")) != str(row.get("position_id"))):
+        return None, None, "sealed_manifest_identity_mismatch"
+    unsigned = {k: v for k, v in manifest.items() if k != "manifest_digest"}
+    try:
+        encoded = json.dumps(
+            unsigned, sort_keys=True, separators=(",", ":"),
+            ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return None, None, "sealed_manifest_not_canonicalizable"
+    if hashlib.sha256(encoded).hexdigest() != digest:
+        return None, None, "sealed_manifest_digest_mismatch"
+    values = {}
+    for field in ("gross_lamports", "success_cost_lamports",
+                  "failed_cost_lamports", "rent_loss_lamports",
+                  "net_lamports"):
+        value = manifest.get(field)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return None, None, "sealed_manifest_amount_invalid"
+        if row.get(field) != value or row.get(f"outcome_{field}") != value:
+            return None, None, "sealed_manifest_column_mismatch"
+        values[field] = value
+    costs = (values["success_cost_lamports"]
+             + values["failed_cost_lamports"]
+             + values["rent_loss_lamports"])
+    if min(values["success_cost_lamports"], values["failed_cost_lamports"],
+           values["rent_loss_lamports"]) < 0:
+        return None, None, "sealed_manifest_amount_invalid"
+    if values["net_lamports"] != values["gross_lamports"] - costs:
+        return None, None, "sealed_manifest_net_incoherent"
+    entry_notional = manifest.get("entry_notional_lamports")
+    if (isinstance(entry_notional, bool)
+            or not isinstance(entry_notional, int) or entry_notional <= 0
+            or row.get("entry_notional_lamports") != entry_notional):
+        return None, None, "sealed_manifest_notional_invalid"
+    if abs(position_pnl_sol * 1_000_000_000 - values["net_lamports"]) > 2:
+        return None, None, "sealed_manifest_net_pnl_mismatch"
+    if abs(net_return * entry_notional - values["net_lamports"]) > 2:
+        return None, None, "sealed_manifest_net_return_mismatch"
+    return values["gross_lamports"], costs, None
 
 
 def normalize_ledger_row(row):
@@ -137,13 +227,20 @@ def normalize_ledger_row(row):
         return None, "fill_position_score_pnl_mismatch"
     if abs(net - scored_pnl / entry_notional) > 1e-9:
         return None, "score_return_not_derived_from_net_pnl"
+    gross_lamports, cost_lamports, fee_reason = _sealed_fee_fields(
+        row, net_return=net, position_pnl_sol=position_pnl)
+    if fee_reason:
+        return None, fee_reason
     return {
         "position_id": str(row["position_id"]),
         "outcome_id": outcome_id,
         "opened_at": opened.astimezone(timezone.utc),
         "closed_at": closed.astimezone(timezone.utc),
+        "regime": regime,
         "bucket": f"regime={regime}/setup={setup}",
         "net_return_fraction": net,
+        "gross_lamports": gross_lamports,
+        "cost_lamports": cost_lamports,
     }, None
 
 
@@ -196,7 +293,11 @@ def graduation_verdict(metrics):
     """Fail-closed graduation verdict over pooled selected OOS metrics.
 
     Gates: n>=300 reconciled closed OOS trades, net profit factor >=1.35,
-    compounded-equity max drawdown <=15%, HAC LCB95 > 0. Every unmet or
+    compounded-equity max drawdown <=15%, HAC LCB95 > 0, sealed fee
+    drag (costs/gross) <=40% and at least 2 distinct regimes in the
+    pooled OOS series. Missing fee/regime data fails closed by name:
+    an unmeasured drag or an unknown regime spread never passes.
+    Every unmet or
     uncomputable gate is named in ``failures``; ``passed`` is True only
     when the list is empty. An infinite profit factor (zero losing trades
     in the OOS series) satisfies the PF gate and is flagged as such.
@@ -222,6 +323,17 @@ def graduation_verdict(metrics):
         failures.append("hac_lcb95_unavailable")
     elif hac <= GRADUATION_MIN_HAC_LCB95:
         failures.append("hac_lcb95_not_positive")
+    fee_drag = metrics.get("fee_drag_fraction")
+    if fee_drag is None or not math.isfinite(fee_drag) or fee_drag < 0:
+        failures.append("fee_drag_unavailable")
+    elif fee_drag > GRADUATION_MAX_FEE_DRAG_FRACTION:
+        failures.append("fee_drag_above_40_pct_of_gross")
+    regime_count = metrics.get("regime_count")
+    if regime_count is None or isinstance(regime_count, bool) \
+            or not isinstance(regime_count, int) or regime_count < 0:
+        failures.append("regime_data_unavailable")
+    elif regime_count < GRADUATION_MIN_REGIMES:
+        failures.append("insufficient_regimes")
     return {
         "passed": not failures,
         "failures": failures,
@@ -230,6 +342,8 @@ def graduation_verdict(metrics):
             "min_profit_factor": GRADUATION_MIN_PROFIT_FACTOR,
             "max_drawdown_fraction": GRADUATION_MAX_DRAWDOWN_FRACTION,
             "hac_lcb95_must_exceed": GRADUATION_MIN_HAC_LCB95,
+            "max_fee_drag_fraction": GRADUATION_MAX_FEE_DRAG_FRACTION,
+            "min_regimes": GRADUATION_MIN_REGIMES,
         },
         "observed": {
             "oos_closed_trades": n,
@@ -237,6 +351,8 @@ def graduation_verdict(metrics):
             "profit_factor_infinite": bool(metrics.get("profit_factor_infinite")),
             "max_drawdown_fraction": drawdown,
             "hac_lcb95": hac,
+            "fee_drag_fraction": fee_drag,
+            "regime_count": regime_count,
         },
         "interpretation": (
             "Graduation is a research acceptance gate over reconciled PAPER "
@@ -382,6 +498,27 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
     # oos_rows are chronological, so the compounded-equity drawdown inside
     # _metrics follows real event time, not fold or bucket order.
     metrics = _metrics([row["net_return_fraction"] for row in oos_rows])
+    # Fee drag from sealed manifests only, over the pooled OOS
+    # series: sum(costs)/sum(gross). Any OOS row without verified
+    # sealed fee data, or a non-positive gross sum, leaves the drag
+    # unavailable and the graduation gate fails closed.
+    if oos_rows and all(
+            isinstance(row.get("gross_lamports"), int)
+            and isinstance(row.get("cost_lamports"), int)
+            for row in oos_rows):
+        gross_sum = sum(row["gross_lamports"] for row in oos_rows)
+        cost_sum = sum(row["cost_lamports"] for row in oos_rows)
+        metrics["fee_drag_fraction"] = (
+            cost_sum / gross_sum if gross_sum > 0 and cost_sum >= 0 else None)
+    else:
+        metrics["fee_drag_fraction"] = None
+    regimes = {row["regime"] for row in oos_rows
+               if isinstance(row.get("regime"), int)
+               and not isinstance(row.get("regime"), bool)}
+    metrics["regime_count"] = (
+        len(regimes) if oos_rows and len(regimes) >= 1
+        and all(isinstance(row.get("regime"), int) for row in oos_rows)
+        else None)
     graduation = graduation_verdict(metrics)
     if graduation["passed"]:
         status = "reported"

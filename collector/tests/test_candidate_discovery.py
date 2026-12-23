@@ -413,9 +413,10 @@ class HotSetRouterTests(unittest.TestCase):
         self.assertIn("rn <= $1::int", sql)
         # Promotion stamps the lease only when NULL or expired, so a
         # surviving sticky member does not renew its lease each cycle.
-        self.assertIn("hot_since_at=CASE WHEN q.hot_since_at IS NULL", sql)
-        self.assertIn(
-            "OR q.hot_since_at < now()-($2::int*interval '1 minute')", sql)
+        # Proven-dead rows keep their latch stamp (2026-12-23 batch 3).
+        self.assertIn("hot_since_at=CASE WHEN EXISTS (SELECT 1 FROM hot h", sql)
+        self.assertIn("THEN q.hot_since_at", sql)
+        self.assertIn("WHEN q.hot_since_at IS NULL", sql)
         self.assertIn("THEN now() ELSE q.hot_since_at END", sql)
         # Activity ranking (2026-12-18): latest fresh snapshot
         # buys_m5, non-lease rows only, before coverage and score;
@@ -479,13 +480,13 @@ class HotSetRouterTests(unittest.TestCase):
             sql.index("organic_buyers_30s >= 8"))
         self.assertIn(
             "WHERE rn <= $1::int AND reachability_tier < 4\n", sql)
-        # Re-probe stamp refreshes on promotion so rotation moves
-        # to the next proven-dead mint (2026-12-22).
+        # Re-probe never refreshes the latch stamp (2026-12-23
+        # batch 3): refreshing erased the proven-dead proof and
+        # the mint read as a fresh live lease next cycle.
         self.assertIn("SELECT mint,proven_dead FROM ranked", sql)
         self.assertIn("AND h.proven_dead", sql)
         # Demotion keeps the stamp only for proven-dead rows, so
-        # the re-probe rotation persists across cycles; re-entry
-        # is automatic
+        # the latch persists across cycles; re-entry is automatic
         # once organic>=3 because proven_dead then evaluates false
         # (no other state to clear). Fresh mints (NULL stamp) are
         # never proven-dead by construction of the predicate.

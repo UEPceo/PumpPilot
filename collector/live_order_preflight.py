@@ -37,6 +37,26 @@ ORDER_URL = "https://api.jup.ag/swap/v2/order"
 SOL_MINT = "So11111111111111111111111111111111111111112"
 MAX_TX_BYTES = 1232
 MAX_SIMULATION_LOGS = 100
+# Slippage band the cost model already assumes (50 bps per leg,
+# PAPER slippage reserve): a LIVE order whose router minimum output
+# sits further below the quoted output than the assumed band would
+# execute outside the modelled cost, so it is rejected, never
+# averaged in. Exact integer comparison: (out-min_out)/out <= 50bps.
+MAX_SLIPPAGE_BAND_BPS = 50
+# Price-impact gates, same bars as the strategy exitability gate
+# (entry <=3%, exit <=5%, percentage points).
+MAX_ENTRY_PRICE_IMPACT_PCT = Decimal("3")
+MAX_EXIT_PRICE_IMPACT_PCT = Decimal("5")
+
+
+def slippage_band_within_limit(out_amount: int, min_out_amount: int) -> bool:
+    if (isinstance(out_amount, bool) or isinstance(min_out_amount, bool)
+            or not isinstance(out_amount, int)
+            or not isinstance(min_out_amount, int)
+            or out_amount <= 0 or min_out_amount <= 0
+            or min_out_amount > out_amount):
+        return False
+    return (out_amount - min_out_amount) * 10_000 <= out_amount * MAX_SLIPPAGE_BAND_BPS
 
 
 class LiveOrderPreflightError(ValueError):
@@ -65,6 +85,8 @@ def parse_execution_order(
     taker: str,
     resolved_lookup_tables: dict[str, list[str]] | None = None,
     lookup_table_evidence: list[dict] | None = None,
+    max_priority_fee_lamports: int | None = None,
+    max_all_in_fee_lamports: int | None = None,
 ) -> dict:
     if not isinstance(payload, dict):
         raise LiveOrderPreflightError("order_payload_invalid")
@@ -90,6 +112,8 @@ def parse_execution_order(
     if (not isinstance(min_out_amount, str) or not min_out_amount.isdigit()
             or int(min_out_amount) <= 0 or int(min_out_amount) > int(out_amount)):
         raise LiveOrderPreflightError("order_minimum_output_invalid")
+    if not slippage_band_within_limit(int(out_amount), int(min_out_amount)):
+        raise LiveOrderPreflightError("order_slippage_band_above_50bps")
     last_valid_block_height = payload.get("lastValidBlockHeight")
     if (isinstance(last_valid_block_height, bool)
             or not isinstance(last_valid_block_height, int)
@@ -180,6 +204,13 @@ def parse_execution_order(
         raise LiveOrderPreflightError("price_impact_missing_or_invalid") from None
     if not impact.is_finite() or impact < -100 or impact > 100:
         raise LiveOrderPreflightError("price_impact_out_of_range")
+    # Impact gate: entry (SOL in) <=3pp, exit (SOL out) <=5pp, the
+    # same bars the strategy gate enforces. Magnitude is judged: a
+    # large favourable print is as unmodelled as a large adverse one.
+    impact_cap = (MAX_ENTRY_PRICE_IMPACT_PCT if input_mint == SOL_MINT
+                  else MAX_EXIT_PRICE_IMPACT_PCT)
+    if abs(impact) > impact_cap:
+        raise LiveOrderPreflightError("price_impact_above_gate")
     fee_bps = payload.get("feeBps")
     if isinstance(fee_bps, bool) or not isinstance(fee_bps, (int, float)) or not 0 <= fee_bps <= 10000:
         raise LiveOrderPreflightError("platform_fee_bps_missing_or_invalid")
@@ -192,6 +223,26 @@ def parse_execution_order(
             missing_fees.append(key)
         else:
             fee_fields[key] = _nonnegative_int(value, key)
+    # Priority / all-in fee caps, enforced when the caller declares
+    # them: a declared cap with the corresponding fee missing is
+    # unverifiable and fails closed, never treated as zero.
+    for cap, reason in (
+            (max_priority_fee_lamports, "priority_fee_cap_invalid"),
+            (max_all_in_fee_lamports, "all_in_fee_cap_invalid")):
+        if cap is not None and (isinstance(cap, bool)
+                                or not isinstance(cap, int) or cap < 0):
+            raise LiveOrderPreflightError(reason)
+    if max_priority_fee_lamports is not None:
+        priority = fee_fields["prioritizationFeeLamports"]
+        if priority is None:
+            raise LiveOrderPreflightError("priority_fee_missing_for_cap")
+        if priority > max_priority_fee_lamports:
+            raise LiveOrderPreflightError("priority_fee_above_cap")
+    if max_all_in_fee_lamports is not None:
+        if missing_fees:
+            raise LiveOrderPreflightError("all_in_fees_incomplete_for_cap")
+        if sum(fee_fields.values()) > max_all_in_fee_lamports:
+            raise LiveOrderPreflightError("all_in_fees_above_cap")
     return {
         "input_mint": input_mint,
         "output_mint": output_mint,
@@ -228,6 +279,8 @@ async def fetch_execution_order(
     output_mint: str,
     amount: int,
     taker: str,
+    max_priority_fee_lamports: int | None = None,
+    max_all_in_fee_lamports: int | None = None,
 ) -> dict:
     if amount <= 0 or not input_mint or not output_mint or not taker:
         raise LiveOrderPreflightError("order_request_parameters_invalid")
@@ -269,6 +322,8 @@ async def fetch_execution_order(
         amount=amount, taker=taker,
         resolved_lookup_tables=resolved_lookup_tables,
         lookup_table_evidence=lookup_table_evidence,
+        max_priority_fee_lamports=max_priority_fee_lamports,
+        max_all_in_fee_lamports=max_all_in_fee_lamports,
     )
 
 

@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import sys
 
@@ -14,16 +15,51 @@ from collector.closed_trade_walk_forward import (
 )
 
 
-def ledger_row(index, *, status="closed", buy="100", sell="100", net="0.10"):
+def ledger_row(index, *, status="closed", buy="100", sell="100", net="0.10", regime=1, sealed=True, fee_cost_lamports=100_000_000):
     opened = datetime(2026, 1, 1, tzinfo=timezone.utc) + timedelta(minutes=index)
     closed = opened + timedelta(seconds=30)
+    net_pnl_sol = 0.5 if float(net) >= 0 else -0.5
+    net_lamports = int(net_pnl_sol * 1_000_000_000)
+    gross_lamports = net_lamports + fee_cost_lamports
+    entry_notional_lamports = int(abs(net_pnl_sol / float(net)) * 1_000_000_000) if float(net) else 0
+    manifest = {
+        "schema_version": 2, "trade_id": f"position-{index}",
+        "source": "paper_model_fills", "attempt_count": 2,
+        "gross_lamports": gross_lamports,
+        "success_cost_lamports": fee_cost_lamports,
+        "failed_cost_lamports": 0, "rent_loss_lamports": 0,
+        "net_lamports": net_lamports,
+        "entry_notional_lamports": entry_notional_lamports,
+    }
+    digest = hashlib.sha256(json.dumps(
+        manifest, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+    manifest["manifest_digest"] = digest
+    sealed_fields = {
+        "outcome_manifest_digest": digest,
+        "outcome_gross_lamports": gross_lamports,
+        "outcome_success_cost_lamports": fee_cost_lamports,
+        "outcome_failed_cost_lamports": 0,
+        "outcome_rent_loss_lamports": 0,
+        "outcome_net_lamports": net_lamports,
+        "manifest_digest": digest,
+        "manifest": manifest,
+        "attempt_count": 2,
+        "gross_lamports": gross_lamports,
+        "success_cost_lamports": fee_cost_lamports,
+        "failed_cost_lamports": 0,
+        "rent_loss_lamports": 0,
+        "net_lamports": net_lamports,
+        "entry_notional_lamports": entry_notional_lamports,
+    } if sealed and status == "closed" else {}
     return {
+        **sealed_fields,
         "position_id": f"position-{index}",
         "status": status,
         "opened_at": opened,
         "closed_at": closed if status == "closed" else None,
         "outcome_id": index + 1 if status == "closed" else None,
-        "regime": 1,
+        "regime": regime,
         "setup": 7,
         "net_return_fraction": net,
         "outcome_closed_at": closed if status == "closed" else None,
@@ -84,7 +120,8 @@ def test_walk_forward_uses_only_training_selected_buckets_and_disjoint_oos():
     rows = []
     for index in range(600):
         value = str(0.09 + ((index * 37) % 101) * 0.0002)
-        row, reason = normalize_ledger_row(ledger_row(index, net=value))
+        row, reason = normalize_ledger_row(
+            ledger_row(index, net=value, regime=1 + index % 2))
         assert reason is None
         rows.append(row)
 
@@ -92,7 +129,10 @@ def test_walk_forward_uses_only_training_selected_buckets_and_disjoint_oos():
     assert report["status"] == "reported"
     assert report["oos_selected_closed_trades"] == 300
     assert len(report["folds"]) == 3
-    assert all(fold["selected_buckets"] == ["regime=1/setup=7"] for fold in report["folds"])
+    assert all(fold["selected_buckets"] == ["regime=1/setup=7", "regime=2/setup=7"]
+               for fold in report["folds"])
+    assert report["pooled_selected_oos"]["regime_count"] == 2
+    assert report["pooled_selected_oos"]["fee_drag_fraction"] <= 0.40
     assert sum(fold["selected_bucket_oos"]["n"] for fold in report["folds"]) == 300
     assert report["pooled_selected_oos"]["mean_net_return"] > 0
     assert report["pooled_selected_oos"]["profit_factor"] is None
@@ -170,6 +210,8 @@ def test_graduation_verdict_names_every_failed_gate():
         "profit_factor_below_1_35",
         "max_drawdown_above_15pct",
         "hac_lcb95_not_positive",
+        "fee_drag_unavailable",
+        "regime_data_unavailable",
     ]
     # Uncomputable metrics fail closed by name, never pass silently.
     verdict = graduation_verdict({"n": 300})
@@ -183,6 +225,7 @@ def test_graduation_passes_only_when_all_gates_met():
     verdict = graduation_verdict({
         "n": 300, "profit_factor": 1.35, "profit_factor_infinite": False,
         "max_drawdown_fraction": 0.15, "hac_lcb95": 0.0001,
+        "fee_drag_fraction": 0.40, "regime_count": 2,
     })
     assert verdict["passed"] is True
     assert verdict["failures"] == []
@@ -190,6 +233,7 @@ def test_graduation_passes_only_when_all_gates_met():
     verdict = graduation_verdict({
         "n": 300, "profit_factor": None, "profit_factor_infinite": True,
         "max_drawdown_fraction": 0.0, "hac_lcb95": 0.01,
+        "fee_drag_fraction": 0.10, "regime_count": 3,
     })
     assert verdict["passed"] is True
 
@@ -214,3 +258,56 @@ def test_insufficient_sample_stays_insufficient_data_with_named_failures():
     report = analyze(_normalized_series([0.10] * 10))
     assert report["status"] == "insufficient_data"
     assert "insufficient_oos_closed_trades" in report["graduation"]["failures"]
+
+
+def test_graduation_fee_drag_and_regime_gates_fail_closed():
+    base = {
+        "n": 300, "profit_factor": 2.0, "profit_factor_infinite": False,
+        "max_drawdown_fraction": 0.05, "hac_lcb95": 0.01,
+        "fee_drag_fraction": 0.20, "regime_count": 2,
+    }
+    assert graduation_verdict(base)["passed"] is True
+    verdict = graduation_verdict({**base, "fee_drag_fraction": 0.41})
+    assert verdict["passed"] is False
+    assert "fee_drag_above_40_pct_of_gross" in verdict["failures"]
+    verdict = graduation_verdict({**base, "fee_drag_fraction": None})
+    assert "fee_drag_unavailable" in verdict["failures"]
+    verdict = graduation_verdict({**base, "regime_count": 1})
+    assert "insufficient_regimes" in verdict["failures"]
+    verdict = graduation_verdict({**base, "regime_count": None})
+    assert "regime_data_unavailable" in verdict["failures"]
+
+
+def test_single_regime_or_unsealed_oos_never_reports():
+    # 600 profitable closes in ONE regime: graduation must fail on
+    # regime spread even with sealed fee data present.
+    rows = []
+    for index in range(600):
+        value = str(0.09 + ((index * 37) % 101) * 0.0002)
+        row, reason = normalize_ledger_row(ledger_row(index, net=value, regime=1))
+        assert reason is None
+        rows.append(row)
+    report = analyze(rows)
+    assert report["status"] == "failed"
+    assert "insufficient_regimes" in report["graduation"]["failures"]
+    # Two regimes but no sealed manifest: fee drag is unavailable
+    # and graduation fails closed instead of assuming zero fees.
+    rows = []
+    for index in range(600):
+        value = str(0.09 + ((index * 37) % 101) * 0.0002)
+        row, reason = normalize_ledger_row(
+            ledger_row(index, net=value, regime=1 + index % 2, sealed=False))
+        assert reason is None
+        assert row["gross_lamports"] is None
+        rows.append(row)
+    report = analyze(rows)
+    assert report["status"] == "failed"
+    assert "fee_drag_unavailable" in report["graduation"]["failures"]
+
+
+def test_tampered_sealed_manifest_excludes_row():
+    raw = ledger_row(7)
+    raw["manifest"] = {**raw["manifest"], "gross_lamports": 1}
+    row, reason = normalize_ledger_row(raw)
+    assert row is None
+    assert reason == "sealed_manifest_digest_mismatch"
