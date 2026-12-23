@@ -927,8 +927,9 @@ class CoveragePairClaimSaturationTests(unittest.IsolatedAsyncioTestCase):
                 await reprocess_pending(
                     pool, providers, object(), {}, asyncio.Semaphore(1),
                     decode_queue=queue)
-        # Only the coverage phase fetched; general claim yielded.
-        self.assertEqual(len(pool.connection.queries), 1)
+        # Coverage + hot-sibling phases fetched (both yield-exempt,
+        # batch 11); the general claim yielded.
+        self.assertEqual(len(pool.connection.queries), 2)
         self.assertIn("collector_mint_slot_pairs",
                       pool.connection.queries[0][0])
         claimed = processed.await_args.args[-1]
