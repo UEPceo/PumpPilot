@@ -5307,9 +5307,12 @@ async def _launch_repair_attempt(
 # curve OR route OR PumpSwap, not curve only -- a graduated mint
 # quotable via PumpSwap/Jupiter ranked as unquotable), known-
 # nonquotable mints are excluded outright (repairing one can never
-# create a quotable intersection), and proven activity ranks
-# inside each tier before score.
-LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
+# create a quotable intersection). Batch 14: snapshot-proven high
+# activity (buys_m5>=120) jumps every tier (see ORDER BY).
+LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
+                       SELECT q.mint, q.candles_1m_count,
+                              q.unique_buyers_5m, q.unique_buyers_as_of,
+                              q.preselection_score, q.last_seen_at,
                               p.cursor_signature, p.oldest_signature,
                               p.oldest_slot, p.pages_scanned,
                               p.signatures_scanned, p.status AS progress_status,
@@ -5317,7 +5320,16 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                               anchor.slot AS anchor_slot,
                               created_anchor.signature
                                 AS created_anchor_signature,
-                              created_anchor.slot AS created_anchor_slot
+                              created_anchor.slot AS created_anchor_slot,
+                              {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
+                              CASE
+                                  WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
+                                       AND {QUOTABLE_EXISTS_SQL} THEN 0
+                                  WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
+                                       THEN 1
+                                  WHEN q.candles_1m_count>={MATURITY_NEAR_CANDLES_1M}
+                                       AND {QUOTABLE_EXISTS_SQL} THEN 2
+                                  ELSE 3 END AS repair_tier
                        FROM paper_candidate_queue q
                        LEFT JOIN token_launches l ON l.mint=q.mint
                        LEFT JOIN launch_repair_progress p ON p.mint=q.mint
@@ -5344,14 +5356,55 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                                NOT IN ('exhausted','failed')
                          AND (p.next_attempt_at IS NULL
                               OR p.next_attempt_at <= now())
-                       ORDER BY CASE
-                                  WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
-                                       AND {QUOTABLE_EXISTS_SQL} THEN 0
-                                  WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
-                                       THEN 1
-                                  WHEN q.candles_1m_count>={MATURITY_NEAR_CANDLES_1M}
-                                       AND {QUOTABLE_EXISTS_SQL} THEN 2
-                                  ELSE 3 END ASC,
+                       )
+                       SELECT mint, candles_1m_count,
+                              cursor_signature, oldest_signature,
+                              oldest_slot, pages_scanned,
+                              signatures_scanned, progress_status,
+                              anchor_signature, anchor_slot,
+                              created_anchor_signature,
+                              created_anchor_slot, buys_m5
+                       FROM candidates
+                       ORDER BY
+                                -- Activity jump (batch 14): production
+                                -- 2026-12-23 had 53 partials with
+                                -- buys_m5>=120 (max 2767), all
+                                -- candles=0, 45 with no repair row:
+                                -- tier-3 young partials never started
+                                -- repair behind mature/started dead
+                                -- mints, so launch completeness could
+                                -- not coincide with maturity/demand.
+                                -- Snapshot-proven high activity now
+                                -- jumps every tier; a started mint
+                                -- keeps the jump at buys_m5>=40
+                                -- (hysteresis, cursor persists if
+                                -- preempted). The router still ranks
+                                -- young complete mints below mature
+                                -- ones, so repairing early cannot
+                                -- burn the hot lease (2026-12-18
+                                -- lesson). Ranking only: batch,
+                                -- pages and the 4 pages/min ceiling
+                                -- are unchanged.
+                                (CASE WHEN buys_m5 >= 120
+                                           OR (COALESCE(pages_scanned,0) > 0
+                                               AND buys_m5 >= 40)
+                                      THEN 0 ELSE 1 END) ASC,
+                                repair_tier ASC,
+                                -- Inside the jump class hottest
+                                -- first (batch 14): started-first
+                                -- alone let 246-page buys_m5=193
+                                -- paging monopolize the jump ahead
+                                -- of unstarted buys_m5=2767 partials
+                                -- in production. Cursor persists, so
+                                -- a preempted started mint resumes
+                                -- when its activity cools into the
+                                -- hysteresis band; non-jump ordering
+                                -- below is unchanged.
+                                (CASE WHEN buys_m5 >= 120
+                                           OR (COALESCE(pages_scanned,0) > 0
+                                               AND buys_m5 >= 40)
+                                      THEN buys_m5 END)
+                                  DESC NULLS LAST,
                                 -- Finish started paging first
                                 -- (batch 8): buys_m5 fluctuation
                                 -- rotated the 2 repair slots among
@@ -5360,13 +5413,20 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""SELECT q.mint, q.candles_1m_count,
                                 -- (unique buyers) before raw buys:
                                 -- demand is the scarce coincidence
                                 -- input, buys can be wash/repeats.
-                                (CASE WHEN COALESCE(p.pages_scanned,0)>0
+                                -- Batch 14: unique only counts when
+                                -- fresh; a stale count from a dead
+                                -- mint beat buys_m5=500 outside hot,
+                                -- where unique is decode-starved.
+                                (CASE WHEN COALESCE(pages_scanned,0)>0
                                       THEN 0 ELSE 1 END) ASC,
-                                COALESCE(p.pages_scanned,0) DESC,
-                                q.unique_buyers_5m DESC NULLS LAST,
-                                {ACTIVITY_BUYS_M5_SQL} DESC NULLS LAST,
-                                q.preselection_score DESC NULLS LAST,
-                                q.last_seen_at DESC, q.mint ASC
+                                COALESCE(pages_scanned,0) DESC,
+                                (CASE WHEN unique_buyers_as_of
+                                            >= now()-interval '60 seconds'
+                                      THEN unique_buyers_5m END)
+                                  DESC NULLS LAST,
+                                buys_m5 DESC NULLS LAST,
+                                preselection_score DESC NULLS LAST,
+                                last_seen_at DESC, mint ASC
                        LIMIT 64"""
 
 
@@ -6105,6 +6165,14 @@ async def launch_repair_loop(
             # the first BATCH rows are already due, so a window of
             # cooling-down mints can no longer idle the cycle.
             selected = list(rows[:LAUNCH_REPAIR_BATCH])
+            for row in selected:
+                # Batch 14 observability: prove the activity jump
+                # is what fills repair slots in production.
+                LOG.info(
+                    "launch_repair_selected mint=%s buys_m5=%s "
+                    "candles=%s pages_scanned=%s",
+                    row["mint"][:8], row["buys_m5"],
+                    row["candles_1m_count"], row["pages_scanned"])
 
             async def attempt(row) -> None:
                 mint = row["mint"]

@@ -747,4 +747,5 @@ if __name__ == "__main__":
 class ImprovementPlanRouterTests(unittest.TestCase):
     def test_tier4_does_not_consume_rn_slots(self):
         sql = HOT_ROUTER_SQL
-        self.assertIn("WHERE reachability_tier < 4\n), hot AS", sql)
+        # Batch 14 adds the re-probe dwell cap to the same WHERE.
+        self.assertIn("WHERE reachability_tier < 4\n      AND NOT (proven_dead", sql)

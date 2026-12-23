@@ -227,7 +227,10 @@ class LaunchRepairQuotablePriorityTests(unittest.TestCase):
         # quotable (2) > score (3). A young quotable partial
         # (candles=0) must not jump ahead of a mature partial: after
         # repair it still cannot reach 35 candles inside the lease.
-        order = sql[sql.rindex("ORDER BY CASE"):]
+        # Batch 14: tier CASE lives in the candidates CTE and the
+        # activity jump precedes repair_tier in the outer ORDER BY;
+        # inside the jump class maturity still ranks first.
+        order = sql[sql.index("CASE\n                                  WHEN q.candles_1m_count>=35"):]
         self.assertIn("WHEN q.candles_1m_count>=35", order)
         self.assertIn(") THEN 0", order)
         self.assertLess(order.index(") THEN 0"),
@@ -236,6 +239,8 @@ class LaunchRepairQuotablePriorityTests(unittest.TestCase):
         self.assertLess(order.index("THEN 1"),
                         order.index("WHEN q.candles_1m_count>=29"))
         self.assertLess(order.index(") THEN 2"),
-                        order.index("ELSE 3 END ASC"))
-        self.assertLess(order.index("ELSE 3 END ASC"),
-                        order.index("q.preselection_score"))
+                        order.index("ELSE 3 END AS repair_tier"))
+        self.assertLess(sql.index("buys_m5 >= 120"),
+                        sql.index("repair_tier ASC"))
+        self.assertLess(sql.index("repair_tier ASC"),
+                        sql.index("preselection_score DESC"))

@@ -214,8 +214,9 @@ class LaunchRepairTests(unittest.TestCase):
         self.assertIn("AND NOT (", sql)
         self.assertIn("pumpswap_special_fee_mode_not_supported", sql)
         # Proven activity ranks before preselection score.
-        self.assertLess(sql.index("buys_m5"),
-                        sql.index("q.preselection_score DESC"))
+        # Batch 14 CTE: activity jump/order before score.
+        self.assertLess(sql.index("buys_m5 >= 120"),
+                        sql.index("preselection_score DESC"))
 
 
 class SlotCoverageOrderTests(unittest.TestCase):

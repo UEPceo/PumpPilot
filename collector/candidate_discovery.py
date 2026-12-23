@@ -843,8 +843,16 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
             -- longer proves current weak demand (production hot
             -- sat on 12 h latches). The mint re-enters as live,
             -- gets a fresh lease if promoted, and re-latches only
-            -- on fresh <=2 evidence.
-            AND hot_since_at >= now()-interval '60 minutes'
+            -- on fresh <=2 evidence. Batch 14: known-weak
+            -- activity (buys_m5<40, the bar that already kills
+            -- stickiness) gets no fresh grace at latch expiry --
+            -- production 2026-12-23 had a buys_m5=6/organic=0
+            -- mint holding a hot slot ~58 min as re-probe, about
+            -- to reset as live for another hour. Unknown buys
+            -- still expires (unknown never expels) and buys>=40
+            -- keeps the batch-8 re-entry.
+            AND (hot_since_at >= now()-interval '60 minutes'
+                 OR (buys_m5 IS NOT NULL AND buys_m5 < 40))
             AND organic_buyers_30s <= 2
             AND (hot_since_at <= now()-interval '2 minutes'
                  OR (buys_m5 IS NOT NULL AND buys_m5 < 120
@@ -871,6 +879,15 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                       -- organic demand actually recovers.
                       -- Gates unchanged.
                       (CASE WHEN proven_dead THEN 1 ELSE 0 END) ASC,
+                      -- Batch 14: among proven-dead re-probes,
+                      -- snapshot activity first, oldest latch
+                      -- second. Oldest-latch-first let a
+                      -- buys_m5=0 latch monopolize the empty
+                      -- slot while a buys_m5>=120 complete mint
+                      -- (organic unmeasured outside hot) waited
+                      -- behind it for decode focus.
+                      (CASE WHEN proven_dead THEN buys_m5 END)
+                        DESC NULLS LAST,
                       (CASE WHEN proven_dead THEN hot_since_at END)
                         ASC NULLS LAST,
                       -- Proven organic demand at the strategy bar
@@ -951,7 +968,20 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
     -- Tier 4 must not consume rn slots (2026-12-22 improvement plan):
     -- two live tier-4 rows ranked rn=1,2 left hot empty while a
     -- tier<4 re-probe sat at rn=3 and was discarded.
+    -- Batch 14 re-probe dwell cap: a proven-dead mint fills an
+    -- empty slot for at most one lease ($2 minutes); after that
+    -- the slot stays empty (costs nothing) or rotates to the
+    -- next proven-dead mint instead of monopolizing hot-only
+    -- producer quota. Snapshot-proven high activity
+    -- (buys_m5>=120) is exempt: activity contradicts death and
+    -- decode focus is exactly what it needs to prove organic.
+    -- Organic>=3 still readmits instantly at any latch age:
+    -- proven_dead is then false and this clause cannot bite.
     WHERE reachability_tier < 4
+      AND NOT (proven_dead
+               AND NOT (buys_m5 IS NOT NULL AND buys_m5 >= 120)
+               AND hot_since_at
+                     < now()-($2::int*interval '1 minute'))
 ), hot AS (
     -- Tier 4 (known-nonquotable / known-irrecoverable, including
     -- single-provider first-3-slots launches) never fills the hot
