@@ -154,7 +154,7 @@ docker compose --env-file deployment/.env -f deployment/docker-compose.yml confi
 # (deploy #706). migrate has no pull_policy=build for this reason,
 # so skipping the explicit build can run stale migrations.
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml build collector paper-runtime
-docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --no-build --rm migrate
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm migrate
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --no-build api collector paper-runtime
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml ps
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml logs -f collector paper-runtime
@@ -257,7 +257,7 @@ The execution journal is stored in PostgreSQL migration 039, separate from PAPER
 ```bash
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml stop paper-runtime collector api
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml build collector paper-runtime
-docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --no-build --rm migrate
+docker compose --env-file deployment/.env -f deployment/docker-compose.yml run --rm migrate
 docker compose --env-file deployment/.env -f deployment/docker-compose.yml up -d --no-build api collector paper-runtime
 ```
 

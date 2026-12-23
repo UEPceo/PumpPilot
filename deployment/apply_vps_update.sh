@@ -17,7 +17,9 @@ if ! command -v flock >/dev/null 2>&1; then
 fi
 DEPLOY_LOCK_FILE="${PUMPPILOT_DEPLOY_LOCK_FILE:-/tmp/pumppilot-apply-vps-update.lock}"
 exec 9>"$DEPLOY_LOCK_FILE"
-if ! flock -n 9; then
+if [[ "${PUMPPILOT_DEPLOY_REEXEC:-}" == "1" ]]; then
+  echo "Deploy re-exec after self-update; lock already held."
+elif ! flock -n 9; then
   echo "ERROR: another apply_vps_update.sh run holds $DEPLOY_LOCK_FILE; refusing to deploy concurrently." >&2
   exit 1
 fi
@@ -71,7 +73,17 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
+pre_pull_head="$(git rev-parse HEAD)"
 git pull --ff-only origin main
+# Self-update hazard (2026-12-23, deploy #708): git pull can replace
+# this very script while bash is executing it; bash keeps reading by
+# byte offset, so the run continues with the OLD code (the build
+# --no-deps fix in the pulled commit never took effect). Re-exec the
+# pulled script once so deploy fixes apply in the same run.
+if [[ "$(git rev-parse HEAD)" != "$pre_pull_head" && "${PUMPPILOT_DEPLOY_REEXEC:-}" != "1" ]]; then
+  echo "Deploy script updated by pull ($pre_pull_head -> $(git rev-parse --short HEAD)); re-executing."
+  PUMPPILOT_DEPLOY_REEXEC=1 exec bash "$ROOT/deployment/apply_vps_update.sh" "$@"
+fi
 
 ENV_FILE="deployment/.env"
 COMPOSE_FILE="deployment/docker-compose.yml"
@@ -388,7 +400,9 @@ fi
 # failing the api/collector image verification. Now each shared
 # tag is built exactly once, through one representative service,
 # before anything is recreated; the resulting image IDs are
-# captured and every later step is --no-build, so no tag can move
+# captured and recreate is up --no-build (compose run has no
+# --no-build flag in 2.40; run without --build reuses the built
+# image), so no tag can move
 # under a running container. Verification below compares running
 # containers against these captured IDs and re-checks the tags.
 research_enabled=false
@@ -441,7 +455,7 @@ fi
 echo "Built image IDs: collector=$collector_image_expected paper-runtime=$paper_image_expected localnet=${localnet_image_expected:-not-built}"
 
 echo "Applying ordered migrations. Migration 052 builds its large index concurrently and may take several minutes."
-"${COMPOSE[@]}" run --no-build --rm migrate
+"${COMPOSE[@]}" run --rm migrate
 
 echo "Recreating from the single build (no rebuild): ${RECREATE_SERVICES[*]}"
 "${DEPLOY_COMPOSE[@]}" up -d --no-build --force-recreate "${RECREATE_SERVICES[@]}"
