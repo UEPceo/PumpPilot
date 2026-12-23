@@ -1,6 +1,50 @@
+import asyncio
 import unittest
 
-from collector.acceptance import summarize_hot_cycles, summarize_quote_attempts
+from collector.acceptance import (
+    record_acceptance_event, summarize_hot_cycles, summarize_quote_attempts,
+)
+
+
+class _FakeConn:
+    def __init__(self):
+        self.executed = []
+
+    async def execute(self, sql, *args):
+        self.executed.append(sql)
+        return "INSERT 0 1"
+
+
+class _FakePool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def acquire(self):
+        conn = self.conn
+
+        class _Acquire:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *args):
+                return False
+        return _Acquire()
+
+
+class AcceptanceRecordTests(unittest.TestCase):
+    def test_record_never_prunes_inline(self):
+        # Batch 5: pruning moved to derived_retention bounded
+        # batches; the insert path must never run the former
+        # probabilistic unbounded DELETE.
+        conn = _FakeConn()
+        for _ in range(200):
+            self.assertTrue(asyncio.run(record_acceptance_event(
+                _FakePool(conn), kind="quote_attempt", mint="m",
+                outcome="served_fresh", age_ms=100)))
+        self.assertEqual(len(conn.executed), 200)
+        self.assertTrue(all(
+            sql.lstrip().upper().startswith("INSERT")
+            for sql in conn.executed))
 
 
 class AcceptanceSummaryTests(unittest.TestCase):

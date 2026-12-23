@@ -188,7 +188,18 @@ pub fn apply_edge_gate(mut decision: StrategyDecision, edge: &EdgeAssessment) ->
 #[derive(Clone, Copy, Debug)]
 pub struct OnchainFlowEvidence {
     pub age_ms: u64,
+    /// Valid dual-provider quote-attributed flow events as a percentage of
+    /// the coverage denominator. The denominator excludes only dual-provider
+    /// native-SOL legacy curve sells whose quote is unattributable by
+    /// construction (counted/exposed separately by the collector, never as
+    /// valid flow); ambiguous, unattributed-missing-quote and single-source
+    /// events stay in the denominator, so anything below exactly 100.0
+    /// blocks. `None` means a zero denominator (no attributable events),
+    /// never a fabricated 100.
     pub provider_coverage_pct: Option<f64>,
+    /// Valid dual-provider quote-attributed events only. By-construction
+    /// excluded sells do not increment this count, so a window containing
+    /// only excluded sells has `event_count_5m == 0` and still blocks.
     pub event_count_5m: u32,
     pub unique_buyers_30s: u32,
     pub unique_sellers_30s: u32,
@@ -1599,6 +1610,46 @@ mod tests {
         assert!(diagnostic.reasons.contains(&"onchain_flow_negative_distribution"));
     }
 
+
+    #[test]
+    fn onchain_flow_gate_coverage_semantics_stay_fail_closed() {
+        // Coverage semantics (collector): the denominator excludes only
+        // dual-provider native-SOL curve sells unattributable by
+        // construction, and those never count in event_count_5m. The gate
+        // itself is unchanged: exactly 100% and at least one valid event.
+        let base = OnchainFlowEvidence {
+            age_ms: 500, provider_coverage_pct: Some(100.0), event_count_5m: 20,
+            unique_buyers_30s: 10, unique_sellers_30s: 3, net_flow_ratio_pct: Some(12.0),
+            top_wallet_share_pct: Some(25.0), buyer_change_pct: Some(15.0),
+            creator_sold_60s: Some(false), price_change_pct: Some(3.0),
+        };
+        // Only by-construction excluded sells in the window: zero valid
+        // events and NULL (zero-denominator) coverage must not pass.
+        let only_excluded = OnchainFlowEvidence {
+            provider_coverage_pct: None, event_count_5m: 0, ..base
+        };
+        assert_eq!(
+            apply_onchain_flow_gate(paper_decision(), &only_excluded).action,
+            EntryAction::Watch
+        );
+        assert_ne!(diagnose_onchain_flow_gate(&only_excluded).state, GateState::Pass);
+        // Even a reported 100% cannot substitute for valid events.
+        let hundred_without_events = OnchainFlowEvidence { event_count_5m: 0, ..base };
+        assert_eq!(
+            apply_onchain_flow_gate(paper_decision(), &hundred_without_events).action,
+            EntryAction::Watch
+        );
+        // Ambiguous / unattributed-missing / single-source events remain in
+        // the denominator, so coverage below 100 still blocks.
+        let below_hundred = OnchainFlowEvidence {
+            provider_coverage_pct: Some(99.0), ..base
+        };
+        assert_eq!(
+            apply_onchain_flow_gate(paper_decision(), &below_hundred).action,
+            EntryAction::Watch
+        );
+        assert_eq!(diagnose_onchain_flow_gate(&below_hundred).state, GateState::Fail);
+    }
 
     #[test]
     fn onchain_flow_diagnostics_pass_complete_fresh_neutral_flow() {

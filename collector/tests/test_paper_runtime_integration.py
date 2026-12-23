@@ -16,6 +16,7 @@ from collector.api import create_app, _runtime_calibration_status
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
 from collector.decoder import b58encode
+from collector.onchain_flows import MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
 from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, claim_next_pair, reserve_global_request_slot
 from collector.pumpfun_curve_quotes import CurveState, persist_quote, PUMP_PROGRAM_ID
 
@@ -1188,6 +1189,9 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         signature_buy = f"sig-buy-{uuid.uuid4().hex}"
         signature_sell = f"sig-sell-{uuid.uuid4().hex}"
         previous_signature = f"sig-previous-buy-{uuid.uuid4().hex}"
+        curve_sell_signature = f"sig-curve-sell-{uuid.uuid4().hex}"
+        ambiguous_signature = f"sig-ambiguous-{uuid.uuid4().hex}"
+        curve_seller = b58encode(uuid.uuid4().bytes * 2)
         program = "Pump111111111111111111111111111111111111"
         now = await self.pool.fetchval("SELECT now()")
         try:
@@ -1276,6 +1280,116 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(result["feed_healthy"])
             self.assertTrue(result["onchain_evidence_fresh"])
 
+            # A dual-provider native-SOL curve sell whose quote is
+            # unattributable by construction must not poison coverage: it
+            # leaves the denominator, stays counted/exposed, and never
+            # inflates onchain_event_count_5m (valid events only).
+            async with self.pool.acquire() as conn:
+                for provider in (provider_a, provider_b):
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_event_sources(
+                             signature,slot,event_index,program_id,provider_id,instruction_name,
+                             relation,actor_wallet,mint,decoder_version,observed_at,account_map
+                           ) VALUES($1,1,4,$2,$3,'sell','sold',$4,$5,'test-decoder',now(),'{}'::jsonb)""",
+                        curve_sell_signature, program, provider, curve_seller, mint,
+                    )
+                await conn.execute(
+                    """INSERT INTO collector_capital_flow_events(
+                         signature,slot,event_index,program_id,provider_id,actor_wallet,
+                         token_mint,quote_mint,direction,quote_amount_raw,quote_decimals,
+                         attribution_status,source_attribution,observed_at,decoder_version,details
+                       ) VALUES($1,1,4,$2,$3,$4,$5,NULL,'outflow_from_token',NULL,NULL,
+                         'missing_quote','none',now(),'test-decoder',$6::jsonb)""",
+                    curve_sell_signature, program, provider_a, curve_seller, mint,
+                    json.dumps({
+                        "missing_quote_kind": MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+                        "coverage_denominator_excluded": True,
+                    }),
+                )
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a,
+                "SOLANA_PROVIDER_B_ID": provider_b,
+            }):
+                response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            self.assertEqual(response.status, 200)
+            with_curve_sell = await response.json()
+            self.assertTrue(with_curve_sell["onchain_evidence_fresh"])
+            self.assertEqual(with_curve_sell["onchain_provider_agreement_coverage_pct"], 100.0)
+            self.assertEqual(with_curve_sell["onchain_event_count_5m"], 3)
+            self.assertEqual(with_curve_sell["onchain_all_flow_events_5m"], 4)
+            self.assertEqual(with_curve_sell["onchain_coverage_denominator_event_count_5m"], 3)
+            self.assertEqual(with_curve_sell["onchain_unattributable_by_construction_event_count_5m"], 1)
+            self.assertEqual(with_curve_sell["onchain_coverage_excluded_event_count_5m"], 1)
+
+            # The same sell seen by a single provider stays in the
+            # denominator and blocks (fail-closed, no lowered bar).
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """DELETE FROM collector_decoded_event_sources
+                       WHERE signature=$1 AND provider_id=$2""",
+                    curve_sell_signature, provider_b,
+                )
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a,
+                "SOLANA_PROVIDER_B_ID": provider_b,
+            }):
+                response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            self.assertEqual(response.status, 200)
+            single_source = await response.json()
+            self.assertFalse(single_source["onchain_evidence_fresh"])
+            self.assertLess(single_source["onchain_provider_agreement_coverage_pct"], 100)
+            self.assertEqual(single_source["onchain_coverage_denominator_event_count_5m"], 4)
+            self.assertEqual(single_source["onchain_unattributable_by_construction_event_count_5m"], 1)
+            self.assertEqual(single_source["onchain_coverage_excluded_event_count_5m"], 0)
+
+            # Restore dual observation; an ambiguous dual-provider event
+            # still blocks coverage.
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    """INSERT INTO collector_decoded_event_sources(
+                         signature,slot,event_index,program_id,provider_id,instruction_name,
+                         relation,actor_wallet,mint,decoder_version,observed_at,account_map
+                       ) VALUES($1,1,4,$2,$3,'sell','sold',$4,$5,'test-decoder',now(),'{}'::jsonb)""",
+                    curve_sell_signature, program, provider_b, curve_seller, mint,
+                )
+                for provider in (provider_a, provider_b):
+                    await conn.execute(
+                        """INSERT INTO collector_decoded_event_sources(
+                             signature,slot,event_index,program_id,provider_id,instruction_name,
+                             relation,actor_wallet,mint,decoder_version,observed_at,account_map
+                           ) VALUES($1,1,5,$2,$3,'buy','bought',$4,$5,'test-decoder',now(),'{}'::jsonb)""",
+                        ambiguous_signature, program, provider, buyer, mint,
+                    )
+                await conn.execute(
+                    """INSERT INTO collector_capital_flow_events(
+                         signature,slot,event_index,program_id,provider_id,actor_wallet,
+                         token_mint,quote_mint,direction,quote_amount_raw,quote_decimals,
+                         attribution_status,source_attribution,observed_at,decoder_version,details
+                       ) VALUES($1,1,5,$2,$3,$4,$5,NULL,'inflow_to_token',NULL,NULL,
+                         'ambiguous_transaction_quote','none',now(),'test-decoder','{}'::jsonb)""",
+                    ambiguous_signature, program, provider_a, buyer, mint,
+                )
+            with patch.dict(os.environ, {
+                "SOLANA_PROVIDER_A_ID": provider_a,
+                "SOLANA_PROVIDER_B_ID": provider_b,
+            }):
+                response = await self.client.get(path, headers=self.signed_headers("GET", path))
+            self.assertEqual(response.status, 200)
+            ambiguous = await response.json()
+            self.assertFalse(ambiguous["onchain_evidence_fresh"])
+            self.assertLess(ambiguous["onchain_provider_agreement_coverage_pct"], 100)
+            self.assertEqual(ambiguous["onchain_coverage_denominator_event_count_5m"], 4)
+            self.assertEqual(ambiguous["onchain_coverage_excluded_event_count_5m"], 1)
+            async with self.pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM collector_capital_flow_events WHERE signature=$1",
+                    ambiguous_signature,
+                )
+                await conn.execute(
+                    "DELETE FROM collector_decoded_event_sources WHERE signature=$1",
+                    ambiguous_signature,
+                )
+
             # A third, stale provider must not substitute for the configured pair.
             async with self.pool.acquire() as conn:
                 await conn.execute(
@@ -1316,15 +1430,18 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             async with self.pool.acquire() as conn:
                 await conn.execute(
                     "DELETE FROM collector_capital_flow_events WHERE signature=ANY($1::text[])",
-                    [signature_buy, signature_sell, previous_signature],
+                    [signature_buy, signature_sell, previous_signature,
+                     curve_sell_signature, ambiguous_signature],
                 )
                 await conn.execute(
                     "DELETE FROM collector_decoded_event_sources WHERE signature=ANY($1::text[])",
-                    [signature_buy, signature_sell, previous_signature],
+                    [signature_buy, signature_sell, previous_signature,
+                     curve_sell_signature, ambiguous_signature],
                 )
                 await conn.execute(
                     "DELETE FROM collector_decoded_events WHERE signature=ANY($1::text[])",
-                    [signature_buy, signature_sell, previous_signature],
+                    [signature_buy, signature_sell, previous_signature,
+                     curve_sell_signature, ambiguous_signature],
                 )
                 await conn.execute("DELETE FROM token_launches WHERE mint=$1", mint)
                 await conn.execute(

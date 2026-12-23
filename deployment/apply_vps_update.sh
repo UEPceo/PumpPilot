@@ -405,7 +405,7 @@ if [[ "$localnet_worker_enabled" == "true" ]]; then
   RECREATE_SERVICES+=(localnet-paper-worker)
 fi
 echo "Building each shared image tag once from main: ${BUILD_SERVICES[*]}"
-"${DEPLOY_COMPOSE[@]}" build --no-deps "${BUILD_SERVICES[@]}"
+"${DEPLOY_COMPOSE[@]}" build "${BUILD_SERVICES[@]}"
 collector_image_expected="$(docker image inspect --format '{{.Id}}' pumppilot-collector:latest 2>/dev/null || true)"
 paper_image_expected="$(docker image inspect --format '{{.Id}}' pumppilot-paper-runtime:latest 2>/dev/null || true)"
 localnet_image_expected=""

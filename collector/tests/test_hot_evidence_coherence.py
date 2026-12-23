@@ -147,9 +147,10 @@ class CensusOrderTests(unittest.IsolatedAsyncioTestCase):
     async def test_sequential_solana_first_both_attempted_charged_first(self):
         order, charges = [], []
 
-        async def fake_charge(pool, provider, *a, **k):
-            charges.append(provider.provider_id)
-            return True
+        async def fake_charge(pool, pair):
+            # Atomic pair charge: both witnesses in one call.
+            charges.extend(provider.provider_id for provider, _ in pair)
+            return None
 
         async def fake_fetch(session, provider, mint, program, supply):
             order.append(provider.provider_id)
@@ -161,7 +162,7 @@ class CensusOrderTests(unittest.IsolatedAsyncioTestCase):
 
         providers = [hs.HolderProvider("orbitflare", "https://o", "orbitflare"),
                      hs.HolderProvider("solana-public", "https://s", "solana-public")]
-        with patch.object(hs, "_charge_holder_budget",
+        with patch.object(hs, "_charge_holder_budget_pair",
                           side_effect=fake_charge), \
              patch.object(hs, "_census_fresh_existing",
                           AsyncMock(return_value=False)), \

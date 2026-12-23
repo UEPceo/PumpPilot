@@ -3,7 +3,11 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from collector.onchain_flows import (aggregate_token_flows, classify_capital_flow_event, classify_flow_regime, trace_funding_paths)
+from collector.onchain_flows import (
+    MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL, MISSING_QUOTE_KIND_UNATTRIBUTED,
+    aggregate_token_flows, classify_capital_flow_event, classify_flow_regime,
+    trace_funding_paths,
+)
 
 WSOL = "So11111111111111111111111111111111111111112"
 
@@ -87,6 +91,105 @@ class OnchainFlowsTests(unittest.TestCase):
         self.assertIsNone(multiple["quote_amount_raw"])
         self.assertEqual(missing["attribution_status"], "missing_quote")
         self.assertIsNone(missing["quote_amount_raw"])
+
+    def _native_sol_curve_sell_balance(self):
+        # Legacy curve sell: token leg reconciled, meta present, zero quote
+        # candidates because proceeds settle in native SOL, not a quote
+        # token account.
+        return {
+            "balance_status": "quote_delta_missing", "quote_mint": None,
+            "quote_delta_raw": None, "quote_decimals": None,
+            "quote_delta_attribution": None,
+            "token_delta_raw": -1_000_000, "token_decimals": 6,
+            "direction_consistent": True, "quote_direction_consistent": None,
+            "details": {
+                "source": "pre_post_token_balances",
+                "quote_candidates_with_nonzero_delta": 0,
+                "native_sol_is_not_quote": True,
+            },
+        }
+
+    def test_native_sol_curve_sell_missing_quote_is_unattributable_by_construction(self):
+        flow = classify_capital_flow_event(
+            "sold", self._native_sol_curve_sell_balance(), 1,
+            {"quote_mint": None, "quote_amount_raw": None,
+             "quote_decimals": None, "source": None},
+        )
+        # Status vocabulary is unchanged (DB CHECK); distinction is in details.
+        self.assertEqual(flow["attribution_status"], "missing_quote")
+        self.assertIsNone(flow["quote_amount_raw"])
+        self.assertEqual(flow["direction"], "outflow_from_token")
+        self.assertEqual(
+            flow["details"]["missing_quote_kind"],
+            MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+        )
+        self.assertTrue(flow["details"]["coverage_denominator_excluded"])
+
+    def test_other_missing_quote_kinds_stay_unattributed_and_blocking(self):
+        legacy_instruction = {"quote_mint": None, "quote_amount_raw": None,
+                              "quote_decimals": None, "source": None}
+        cases = {}
+        # Legacy buy: scope is sells only; a missing buy quote still blocks.
+        buy_balance = self._native_sol_curve_sell_balance()
+        buy_balance["token_delta_raw"] = 1_000_000
+        cases["legacy_buy"] = classify_capital_flow_event(
+            "bought", buy_balance, 1, legacy_instruction)
+        # sell_v2/PumpSwap resolve a quote mint: missing quote there is
+        # indistinguishable from a real failure, so it stays blocking.
+        cases["resolved_quote_mint_sell"] = classify_capital_flow_event(
+            "sold", self._native_sol_curve_sell_balance(), 1,
+            {"quote_mint": WSOL, "quote_amount_raw": None,
+             "quote_decimals": None, "source": None})
+        # No instruction provenance at all: fail closed.
+        cases["no_instruction_quote"] = classify_capital_flow_event(
+            "sold", self._native_sol_curve_sell_balance(), 1, None)
+        cases["empty_instruction_quote"] = classify_capital_flow_event(
+            "sold", self._native_sol_curve_sell_balance(), 1, {})
+        # Real extraction failures never qualify.
+        for status in ("meta_missing", "invalid_balances",
+                       "token_delta_missing", "direction_mismatch",
+                       "quote_direction_mismatch"):
+            balance = self._native_sol_curve_sell_balance()
+            balance["balance_status"] = status
+            cases[status] = classify_capital_flow_event(
+                "sold", balance, 1, legacy_instruction)
+        # Token leg not reconciled / a quote candidate existed.
+        balance = self._native_sol_curve_sell_balance()
+        balance["direction_consistent"] = False
+        cases["direction_inconsistent"] = classify_capital_flow_event(
+            "sold", balance, 1, legacy_instruction)
+        balance = self._native_sol_curve_sell_balance()
+        balance["details"] = {**balance["details"],
+                              "quote_candidates_with_nonzero_delta": 1}
+        cases["quote_candidate_existed"] = classify_capital_flow_event(
+            "sold", balance, 1, legacy_instruction)
+        balance = self._native_sol_curve_sell_balance()
+        balance["token_delta_raw"] = None
+        cases["token_delta_absent"] = classify_capital_flow_event(
+            "sold", balance, 1, legacy_instruction)
+        for name, flow in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(flow["attribution_status"], "missing_quote")
+                self.assertIsNone(flow["quote_amount_raw"])
+                self.assertEqual(
+                    flow["details"]["missing_quote_kind"],
+                    MISSING_QUOTE_KIND_UNATTRIBUTED,
+                )
+                self.assertFalse(flow["details"]["coverage_denominator_excluded"])
+
+    def test_ambiguous_sell_is_never_coverage_excluded(self):
+        legacy_instruction = {"quote_mint": None, "quote_amount_raw": None,
+                              "quote_decimals": None, "source": None}
+        multi = classify_capital_flow_event(
+            "sold", self._native_sol_curve_sell_balance(), 2, legacy_instruction)
+        self.assertEqual(multi["attribution_status"], "ambiguous_transaction_quote")
+        self.assertNotIn("missing_quote_kind", multi["details"])
+        balance = self._native_sol_curve_sell_balance()
+        balance["balance_status"] = "quote_delta_ambiguous"
+        ambiguous = classify_capital_flow_event(
+            "sold", balance, 1, legacy_instruction)
+        self.assertEqual(ambiguous["attribution_status"], "ambiguous_transaction_quote")
+        self.assertNotIn("missing_quote_kind", ambiguous["details"])
 
     def test_wrong_direction_never_becomes_capital_flow(self):
         balance = {

@@ -865,21 +865,59 @@ LEFT JOIN token_launches l ON l.mint=q.mint
 WHERE q.candidate_state IN ('awaiting_engine_input','awaiting_evidence')"""
 
 
-async def route_hot_candidates(conn) -> None:
+def _hot_route_recent(now: float) -> bool:
+    """True when a route completed <8 s ago (batch 4 maintenance skip)."""
+    return (_LAST_HOT_ROUTE_AT is not None
+            and now - _LAST_HOT_ROUTE_AT
+            < HOT_ROUTER_MAINTENANCE_MIN_INTERVAL_SECONDS)
+
+
+async def route_hot_candidates(conn, *, maintenance: bool = False,
+                               now: float | None = None) -> bool:
     """Cap awaiting_engine_input at HOT_SET_MAX with lease stickiness.
 
     Always log the eligibility funnel by condition, including when
     eligible_complete=0: production 2026-12-17 had 64 awaiting
     candidates, all partial launches, and a silently empty hot set
-    that only a manual query could name.
+    that only a manual query could name. The funnel counts are pure
+    logging, so they are cached for
+    HOT_ELIGIBILITY_COUNTS_CACHE_SECONDS and labelled with their age
+    (batch 4 constants, wired 2026-12-23 batch 5); the router itself
+    still runs on every call. A maintenance call skips entirely when
+    a route completed <HOT_ROUTER_MAINTENANCE_MIN_INTERVAL_SECONDS
+    ago (discovery just routed; expire+route would be a duplicate).
+    Discovery never skips: it carries fresh upserts. The stamp is
+    written only after the router execute succeeds, so a hung/failed
+    discovery ages out and maintenance resumes on its next tick.
+    Selection semantics and thresholds are unchanged. Returns True
+    when the router ran, False when maintenance skipped.
     """
-    counts = await conn.fetchrow(HOT_ELIGIBILITY_COUNTS_SQL)
+    global _LAST_HOT_ROUTE_AT
+    routed_at = time.monotonic() if now is None else now
+    if maintenance and _hot_route_recent(routed_at):
+        LOG.info(
+            "hot_router_maintenance_skipped last_route_age_seconds=%.1f",
+            routed_at - _LAST_HOT_ROUTE_AT)
+        return False
+    cached_at = _HOT_ELIGIBILITY_COUNTS_CACHE.get("fetched_at")
+    if (cached_at is not None
+            and routed_at - cached_at
+            < HOT_ELIGIBILITY_COUNTS_CACHE_SECONDS):
+        counts = _HOT_ELIGIBILITY_COUNTS_CACHE["counts"]
+        counts_age_seconds = routed_at - cached_at
+    else:
+        counts = dict(await conn.fetchrow(HOT_ELIGIBILITY_COUNTS_SQL))
+        _HOT_ELIGIBILITY_COUNTS_CACHE.clear()
+        _HOT_ELIGIBILITY_COUNTS_CACHE.update(
+            fetched_at=routed_at, counts=counts)
+        counts_age_seconds = 0.0
     provider_ids = configured_provider_ids()
     provider_a = provider_ids[0] if len(provider_ids) == 2 else ""
     provider_b = provider_ids[1] if len(provider_ids) == 2 else ""
     await conn.execute(
         HOT_ROUTER_SQL, HOT_SET_MAX, HOT_LEASE_MINUTES,
         provider_a, provider_b)
+    _LAST_HOT_ROUTE_AT = routed_at
     hot_after = await conn.fetchval(
         "SELECT count(*) FROM paper_candidate_queue "
         "WHERE candidate_state='awaiting_engine_input'"
@@ -892,7 +930,7 @@ async def route_hot_candidates(conn) -> None:
         "partial=%s "
         "partial_creator_slot_no_created_at=%s partial_missing_creator=%s "
         "partial_missing_slot=%s no_launch_row=%s candles_ge_35=%s "
-        "candles_ge_35_complete=%s hot_after=%s",
+        "candles_ge_35_complete=%s hot_after=%s counts_age_seconds=%.1f",
         counts["awaiting"], counts["eligible_complete"], counts["quotable"],
         counts["mature_complete"], counts["quotable_mature"],
         counts["quotable_young"],
@@ -902,8 +940,9 @@ async def route_hot_candidates(conn) -> None:
         counts["partial_creator_slot_no_created_at"],
         counts["partial_missing_creator"], counts["partial_missing_slot"],
         counts["no_launch_row"], counts["candles_ge_35"],
-        counts["candles_ge_35_complete"], hot_after,
+        counts["candles_ge_35_complete"], hot_after, counts_age_seconds,
     )
+    return True
 
 
 def is_candidate_mint(mint: str) -> bool:
@@ -1431,18 +1470,31 @@ def emit_candidate_wakeup(count: int, *, environ=None, socket_factory=None) -> b
         socket_factory=socket_factory, log_prefix="candidate")
 
 
-async def hot_router_maintenance(pool) -> None:
+async def hot_router_maintenance(pool, *,
+                                 now: float | None = None) -> bool:
     """Expire + route independently of the heavy discovery fetch.
 
     Production 2026-12-19: discovery timed out every cycle under DB
     load and, because expire/route lived at the end of its
     transaction, the hot lease never rotated for >2 h. Maintenance
     is cheap (router ~52 ms) and must run even when discovery fails.
+    It skips (batch 4, wired batch 5) when a route completed <8 s
+    ago: discovery just expired+routed, so repeating it is pure DB
+    cost. The stamp only advances on a successful route, so when
+    discovery hangs/fails it ages out and maintenance resumes.
+    Returns True when expire+route ran, False when skipped.
     """
+    checked_at = time.monotonic() if now is None else now
+    if _hot_route_recent(checked_at):
+        LOG.info(
+            "hot_router_maintenance_skipped last_route_age_seconds=%.1f",
+            checked_at - _LAST_HOT_ROUTE_AT)
+        return False
     async with pool.acquire() as conn:
         async with conn.transaction():
             await expire_stale_candidates(conn)
-            await route_hot_candidates(conn)
+            return await route_hot_candidates(
+                conn, maintenance=True, now=checked_at)
 
 
 async def discovery_loop(pool) -> None:

@@ -45,6 +45,7 @@ from .provider_pair import (
     configured_holder_provider_ids, configured_provider_ids,
     healthy_provider_ids, pair_slot_dispersion, provider_pair_healthy,
 )
+from .onchain_flows import MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
 from .pump_trade_events import PUMP_PROGRAM_ID
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
@@ -1522,6 +1523,18 @@ async def internal_market_context(request: web.Request) -> web.Response:
                FROM event_rows""",
             mint, list(provider_ids),
         )
+        # Flow-gate coverage semantics: provider_coverage_pct is
+        # valid dual-provider quote-attributed events over a denominator of
+        # every capital-flow event in the window EXCEPT dual-provider
+        # native-SOL legacy curve sells whose quote is unattributable by
+        # construction (details.missing_quote_kind, see onchain_flows).
+        # Those excluded events are still counted/exposed below and never
+        # count as valid/seller/net-flow evidence. Ambiguous events,
+        # unattributed missing_quote events and any single-source event
+        # (including a single-source by-construction sell) stay in the
+        # denominator, so coverage stays below 100 and the gate blocks.
+        # A zero denominator (no attributable events at all) yields NULL
+        # coverage, never a fabricated 100.
         capital_flow = await conn.fetchrow(
             """WITH evidence AS (
                  SELECT f.*,COALESCE(src.provider_count,0) AS provider_count
@@ -1543,6 +1556,17 @@ async def internal_market_context(request: web.Request) -> web.Response:
                  COUNT(*) FILTER (WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                                    AND provider_count=2) AS valid_events_5m,
                  COUNT(*) AS all_events_5m,
+                 COUNT(*) FILTER (WHERE attribution_status='missing_quote'
+                                   AND details->>'missing_quote_kind'=$3
+                 ) AS unattributable_by_construction_events_5m,
+                 COUNT(*) FILTER (WHERE attribution_status='missing_quote'
+                                   AND details->>'missing_quote_kind'=$3
+                                   AND provider_count=2
+                 ) AS coverage_excluded_events_5m,
+                 COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
+                                   AND details->>'missing_quote_kind'=$3
+                                   AND provider_count=2)
+                 ) AS coverage_denominator_events_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
                    WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                      AND direction='inflow_to_token'
@@ -1565,12 +1589,16 @@ async def internal_market_context(request: web.Request) -> web.Response:
                  MAX(observed_at) FILTER (
                    WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                  ) AS latest_valid_event_at,
-                 CASE WHEN COUNT(*)=0 THEN NULL
+                 CASE WHEN COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
+                                   AND details->>'missing_quote_kind'=$3
+                                   AND provider_count=2))=0 THEN NULL
                       ELSE COUNT(*) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
-                      )*100.0/COUNT(*) END AS provider_coverage_pct
+                      )*100.0/COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
+                                   AND details->>'missing_quote_kind'=$3
+                                   AND provider_count=2)) END AS provider_coverage_pct
                FROM evidence""",
-            mint, list(provider_ids),
+            mint, list(provider_ids), MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
         )
         flow_metrics = await conn.fetchrow(
             """WITH valid AS (
@@ -1642,8 +1670,19 @@ async def internal_market_context(request: web.Request) -> web.Response:
     previous_buyers = int(capital_flow["buyers_previous_30s"] or 0)
     current_buyers = int(capital_flow["buyers_30s"] or 0)
     current_sellers = int(capital_flow["sellers_30s"] or 0)
+    # onchain_event_count_5m counts valid dual-provider quote-attributed
+    # events only; by-construction excluded sells never inflate it.
     valid_flow_events = int(capital_flow["valid_events_5m"] or 0)
     all_flow_events = int(capital_flow["all_events_5m"] or 0)
+    unattributable_by_construction_events = int(
+        capital_flow["unattributable_by_construction_events_5m"] or 0
+    )
+    coverage_excluded_flow_events = int(
+        capital_flow["coverage_excluded_events_5m"] or 0
+    )
+    coverage_denominator_flow_events = int(
+        capital_flow["coverage_denominator_events_5m"] or 0
+    )
     buyer_change_pct = (
         ((current_buyers-previous_buyers)/previous_buyers)*100.0
         if previous_buyers > 0 else None
@@ -1657,7 +1696,9 @@ async def internal_market_context(request: web.Request) -> web.Response:
         and (now-latest_onchain_event).total_seconds() <= 120
         and valid_flow_events > 0
         and flow_provider_coverage == 100.0
-        and all_flow_events == valid_flow_events
+        # Every denominator event must be valid; only dual-provider
+        # by-construction sells may sit outside the denominator.
+        and coverage_denominator_flow_events == valid_flow_events
     )
     async with request.app[POOL_KEY].acquire() as conn:
         curve_quote = await conn.fetchrow(
@@ -1765,7 +1806,18 @@ async def internal_market_context(request: web.Request) -> web.Response:
         "price_change_pct": price_change_pct,
         "liquidity_drop_pct": liquidity_drop_pct,
         "onchain_evidence_fresh": onchain_evidence_fresh,
+        # Valid dual-provider quote-attributed events only (gate input).
         "onchain_event_count_5m": valid_flow_events,
+        "onchain_all_flow_events_5m": all_flow_events,
+        "onchain_coverage_denominator_event_count_5m": coverage_denominator_flow_events,
+        "onchain_unattributable_by_construction_event_count_5m": unattributable_by_construction_events,
+        "onchain_coverage_excluded_event_count_5m": coverage_excluded_flow_events,
+        "onchain_flow_coverage_semantics": (
+            "valid_dual_provider_quote_attributed_over_denominator_excluding_"
+            "dual_provider_native_sol_curve_sell_missing_quote_"
+            "unattributable_by_construction;event_count_5m_counts_valid_only;"
+            "zero_denominator_coverage_is_null"
+        ),
         "onchain_unique_buyers_30s": current_buyers,
         "onchain_unique_sellers_30s": current_sellers,
         "onchain_unique_buyers_previous_30s": previous_buyers,
@@ -1900,6 +1952,13 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                                         AND matching_provider_count=2) AS valid_events,
                       COUNT(*) FILTER (WHERE attribution_status NOT IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                                         OR matching_provider_count<>2) AS excluded_events,
+                      COUNT(*) FILTER (WHERE attribution_status='missing_quote'
+                                        AND details->>'missing_quote_kind'=$4
+                      ) AS unattributable_by_construction_events,
+                      COUNT(*) FILTER (WHERE attribution_status='missing_quote'
+                                        AND details->>'missing_quote_kind'=$4
+                                        AND matching_provider_count=2
+                      ) AS coverage_excluded_events,
                       COALESCE(SUM(quote_amount_raw) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                           AND matching_provider_count=2 AND direction='inflow_to_token'),0)::text AS buy_quote_raw,
@@ -1921,6 +1980,7 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                GROUP BY quote_mint,quote_decimals
                ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC""",
             mint, window_seconds, list(provider_ids),
+            MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
         )
         top_wallets = await conn.fetch(
             """SELECT f.actor_wallet,f.quote_mint,f.quote_decimals,
@@ -1957,7 +2017,13 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
             "unique_sellers": int(row["unique_sellers"] or 0),
             "unique_wallets": int(row["unique_wallets"] or 0),
             "reconciled_event_count": int(row["valid_events"] or 0),
+            # excluded_event_count keeps its meaning (every non-valid or
+            # non-dual-provider event); the two counts below are the visible
+            # by-construction subset of it, of which only the dual-provider
+            # part leaves the flow-gate coverage denominator.
             "excluded_event_count": int(row["excluded_events"] or 0),
+            "unattributable_by_construction_event_count": int(row["unattributable_by_construction_events"] or 0),
+            "coverage_excluded_event_count": int(row["coverage_excluded_events"] or 0),
             "provider_count": int(row["provider_count"] or 0),
             "latest_observed_at": _json_time(row["latest_observed_at"]) if row["latest_observed_at"] else None,
             "notional_unit": "raw_quote_units",

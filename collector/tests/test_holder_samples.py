@@ -372,7 +372,7 @@ class HolderDriftAndBackoffTests(unittest.IsolatedAsyncioTestCase):
             "SOLANA_PROVIDER_D_HTTP": "https://example.invalid/?api-key=key",
         }
         with patch.dict(os.environ, env, clear=False), patch(
-            "collector.holder_samples._charge_holder_budget", new=AsyncMock()
+            "collector.holder_samples._charge_holder_budget_pair", new=AsyncMock()
         ) as charge:
             result = await hs.observe_holder_sample_external(
                 object(), object(), "mint", TOKEN_PROGRAM, "1000")
@@ -425,8 +425,8 @@ class CensusSubstitutionPersistTests(unittest.IsolatedAsyncioTestCase):
 
         providers = [hs.HolderProvider("alchemy", "https://a.example", "alchemy"),
                      hs.HolderProvider("orbitflare", "https://o.example", "orbitflare")]
-        with patch.object(hs, "_charge_holder_budget",
-                          AsyncMock(return_value=True)), \
+        with patch.object(hs, "_charge_holder_budget_pair",
+                          AsyncMock(return_value=None)), \
              patch.object(hs, "_census_fresh_existing",
                           AsyncMock(return_value=False)), \
              patch.object(hs, "_load_related_set",
@@ -440,3 +440,234 @@ class CensusSubstitutionPersistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(persisted, [("alchemy", "solana-public", "available"),
                                      ("orbitflare", "orbitflare", "available")])
         # Sequential: substitution (solana-public) attempted first.
+
+
+class _PairChargeConn:
+    def __init__(self, used_by_provider):
+        self.used_by_provider = used_by_provider
+        self.executed = []
+
+    def transaction(self):
+        conn = self
+
+        class _Tx:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *args):
+                return False
+        return _Tx()
+
+    async def execute(self, sql, *args):
+        self.executed.append((sql, args))
+        return "OK"
+
+    async def fetchval(self, sql, *args):
+        return self.used_by_provider.get(args[0], 0)
+
+
+class _PairChargePool:
+    def __init__(self, conn):
+        self.conn = conn
+
+    def acquire(self):
+        conn = self.conn
+
+        class _Acquire:
+            async def __aenter__(self):
+                return conn
+
+            async def __aexit__(self, *args):
+                return False
+        return _Acquire()
+
+
+class AtomicPairChargeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refused_second_witness_charges_neither(self):
+        import collector.holder_samples as hs
+        # OrbitFlare cap 400_000; sample cost 2. Used 399_999 refuses.
+        conn = _PairChargeConn({"orbitflare": 399_999, "helius": 0})
+        providers = [
+            hs.HolderProvider("helius", "https://h.example", "helius"),
+            hs.HolderProvider("orbitflare", "https://o.example", "orbitflare"),
+        ]
+        refused = await hs._charge_holder_budget_pair(
+            _PairChargePool(conn), [(p, None) for p in providers])
+        self.assertEqual(refused.provider_id, "orbitflare")
+        inserts = [sql for sql, _ in conn.executed
+                   if "INSERT INTO collector_holder_provider_usage" in sql]
+        self.assertEqual(inserts, [])
+        locks = [args[0] for sql, args in conn.executed
+                 if "pg_advisory_xact_lock" in sql]
+        # Deterministic lock order by provider_id (deadlock-free).
+        self.assertEqual(
+            locks,
+            sorted(locks))
+
+    async def test_pair_charges_both_when_caps_allow(self):
+        import collector.holder_samples as hs
+        conn = _PairChargeConn({})
+        providers = [
+            hs.HolderProvider("helius", "https://h.example", "helius"),
+            hs.HolderProvider("orbitflare", "https://o.example", "orbitflare"),
+        ]
+        refused = await hs._charge_holder_budget_pair(
+            _PairChargePool(conn), [(p, None) for p in providers])
+        self.assertIsNone(refused)
+        inserts = [args for sql, args in conn.executed
+                   if "INSERT INTO collector_holder_provider_usage" in sql]
+        # Two methods per provider.
+        self.assertEqual(len(inserts), 4)
+
+    async def test_unknown_kind_in_pair_charges_neither(self):
+        import collector.holder_samples as hs
+        conn = _PairChargeConn({})
+        providers = [
+            hs.HolderProvider("helius", "https://h.example", "helius"),
+            hs.HolderProvider("x", "https://x.example", "mystery"),
+        ]
+        refused = await hs._charge_holder_budget_pair(
+            _PairChargePool(conn), [(p, None) for p in providers])
+        self.assertEqual(refused.provider_id, "x")
+        self.assertEqual(conn.executed, [])
+
+
+class CensusQueueBatch5Tests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import collector.holder_samples as hs
+        self.hs = hs
+        hs._reset_census_queue_for_tests()
+
+    def tearDown(self):
+        self.hs._reset_census_queue_for_tests()
+
+    def _providers(self):
+        return [
+            self.hs.HolderProvider("alchemy", "https://a", "alchemy"),
+            self.hs.HolderProvider("orbitflare", "https://o", "orbitflare"),
+        ]
+
+    async def test_duplicate_enqueue_replaces_payload_with_fresh(self):
+        hs = self.hs
+        observed = []
+
+        async def fake_observe(pool, session, providers, mint, owner,
+                               supply, accounts):
+            observed.append((supply, accounts))
+            return {"status": "available"}
+
+        with patch.object(hs, "_observe_holder_census",
+                          side_effect=fake_observe), \
+             patch.object(hs, "_census_mint_still_hot",
+                          AsyncMock(return_value=True)):
+            # Block the worker on a first mint so the second mint's
+            # duplicate lands while still queued.
+            gate = __import__("asyncio").Event()
+            real_fake = fake_observe
+
+            async def gated(pool, session, providers, mint, owner,
+                            supply, accounts):
+                if mint == "mint-blocker":
+                    await gate.wait()
+                return await real_fake(
+                    pool, session, providers, mint, owner, supply, accounts)
+
+            with patch.object(hs, "_observe_holder_census",
+                              side_effect=gated):
+                first = hs._enqueue_holder_census(
+                    object(), object(), self._providers(), "mint-blocker",
+                    "prog", "1000000", [{"amount_raw": "100000"}])
+                self.assertEqual(first["status"], "queued")
+                queued = hs._enqueue_holder_census(
+                    object(), object(), self._providers(), "mint-target",
+                    "prog", "1000000", [{"amount_raw": "100000"}])
+                replaced = hs._enqueue_holder_census(
+                    object(), object(), self._providers(), "mint-target",
+                    "prog", "2000000", [{"amount_raw": "200000"}])
+                self.assertEqual(queued["status"], "queued")
+                self.assertEqual(
+                    replaced["status"], "queued_duplicate_replaced")
+                gate.set()
+                await hs._CENSUS_QUEUE.join()
+        # Blocker ran first; the target census ran once, with the
+        # fresh payload, not the stale queued one.
+        self.assertEqual(observed, [
+            ("1000000", [{"amount_raw": "100000"}]),
+            ("2000000", [{"amount_raw": "200000"}]),
+        ])
+
+    async def test_dequeue_revalidates_hot_and_spends_nothing(self):
+        hs = self.hs
+        with patch.object(hs, "_observe_holder_census",
+                          new=AsyncMock()) as observe, \
+             patch.object(hs, "_census_mint_still_hot",
+                          AsyncMock(return_value=False)):
+            result = hs._enqueue_holder_census(
+                object(), object(), self._providers(), "mint-cold",
+                "prog", "1000000", [{"amount_raw": "100000"}])
+            self.assertEqual(result["status"], "queued")
+            await hs._CENSUS_QUEUE.join()
+        observe.assert_not_awaited()
+
+    async def test_expired_total_deadline_drops_without_spending(self):
+        hs = self.hs
+        with patch.object(hs, "_observe_holder_census",
+                          new=AsyncMock()) as observe, \
+             patch.object(hs, "_census_mint_still_hot",
+                          AsyncMock(return_value=True)), \
+             patch.object(hs, "CENSUS_TOTAL_DEADLINE_SECONDS", 0.0):
+            hs._enqueue_holder_census(
+                object(), object(), self._providers(), "mint-late",
+                "prog", "1000000", [{"amount_raw": "100000"}])
+            await hs._CENSUS_QUEUE.join()
+        observe.assert_not_awaited()
+
+
+class HolderRpcEvidencePriorityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rpc_uses_evidence_priority_with_deadline(self):
+        import collector.holder_samples as hs
+        provider = hs.HolderProvider("orbitflare", "https://o", "orbitflare")
+        waits = []
+
+        async def fake_wait(provider_id, **kwargs):
+            waits.append((provider_id, kwargs))
+
+        class _Response:
+            status = 200
+            headers = {}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self, content_type=None):
+                return {"result": {"context": {"slot": 100}, "value": []}}
+
+        class _Session:
+            def post(self, url, json=None, headers=None):
+                return _Response()
+
+        with patch.object(hs, "wait_for_provider_slot",
+                          side_effect=fake_wait):
+            result = await hs._rpc(
+                _Session(), provider, "getProgramAccounts", [])
+        self.assertEqual(result["context"]["slot"], 100)
+        self.assertEqual(len(waits), 1)
+        self.assertEqual(waits[0][1]["priority"], "evidence")
+        self.assertEqual(
+            waits[0][1]["deadline_seconds"],
+            hs.HOLDER_EVIDENCE_DEADLINE_SECONDS)
+
+    async def test_rpc_slot_deadline_is_named_fail_closed(self):
+        import collector.holder_samples as hs
+        provider = hs.HolderProvider("orbitflare", "https://o", "orbitflare")
+        with patch.object(
+                hs, "wait_for_provider_slot",
+                AsyncMock(side_effect=TimeoutError("rpc_slot_deadline_expired"))):
+            with self.assertRaises(HolderSampleError) as ctx:
+                await hs._rpc(object(), provider, "getProgramAccounts", [])
+        self.assertEqual(
+            str(ctx.exception),
+            "holder_rpc_slot_deadline_expired:getProgramAccounts")

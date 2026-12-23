@@ -429,7 +429,7 @@ class Batch4BuildOnceAndHealthcheckTests(unittest.TestCase):
         # One build invocation, one representative per shared tag,
         # before any recreate; every later step is --no-build so no
         # tag can move under a running container (#706).
-        self.assertEqual(script.count('build --no-deps "${BUILD_SERVICES[@]}"'), 1)
+        self.assertEqual(script.count('build "${BUILD_SERVICES[@]}"'), 1)
         self.assertIn("BUILD_SERVICES=(collector paper-runtime)", script)
         self.assertIn('run --no-build --rm migrate', script)
         self.assertIn(
@@ -491,10 +491,10 @@ class Batch4BuildOnceAndHealthcheckTests(unittest.TestCase):
         script = (root / "deployment" / "start_paper_research.sh").read_text(
             encoding="utf-8")
         self.assertIn(
-            "build --no-deps paper-runtime-research localnet-paper-worker-research",
+            "build paper-runtime-research localnet-paper-worker-research",
             script)
         self.assertIn(
-            "up -d --no-build --no-deps paper-runtime-research "
+            "up -d --no-build paper-runtime-research "
             "localnet-paper-worker-research",
             script)
         self.assertNotIn("up -d --build", script)

@@ -3811,6 +3811,12 @@ fn execute_review_exit_if_ready(
     position: &pumppilot_engine::paper_execution::PaperPosition,
     fresh_quote: Option<FreshPositionExitQuote>,
     reasons: &[&str],
+    // When the adaptive decision that demanded this review exit was
+    // made, for decision->intent latency (batch 5). None when the
+    // exit_review flag predates this cycle: the original decision
+    // moment is unknown, so latency stays missing instead of being
+    // understated with a fresh stamp. Never blocks the exit.
+    decision_observed_at_ms: Option<u64>,
 ) -> Result<bool, String> {
     let quote = match fresh_quote.and_then(|fresh| fresh.into_fresh_quote(position)) {
         Some(value) => value,
@@ -3840,7 +3846,7 @@ fn execute_review_exit_if_ready(
     );
     client.create_exit_intent(
         account_id, &position.position_id, &position.mint,
-        "exit_review", 1.0, &intent_key,
+        "exit_review", 1.0, &intent_key, decision_observed_at_ms,
     ).map_err(|error| format!("review_exit_intent_create:{error}"))?;
     let request = PaperCloseRequest {
         idempotency_key: intent_key,
@@ -3956,6 +3962,10 @@ fn execute_exit_engine_if_ready(
     let recommendation = pumppilot_engine::exit_engine::recommend(config, observation)
         .map_err(|error| format!("exit_engine_recommendation:{error:?}"))?;
     let Some(reason) = recommendation.reason else { return Ok(false); };
+    // Exit decision is final here: stamp it so the intent below
+    // carries decision->intent latency (batch 5). Captured after the
+    // recommendation, before any intent/quote/close work.
+    let decision_observed_at_ms = now_ms();
 
     let paper_reason = match reason {
         pumppilot_engine::exit_engine::ExitReason::HardStop => PaperExitReason::StopLoss,
@@ -3981,6 +3991,7 @@ fn execute_exit_engine_if_ready(
     client.create_exit_intent(
         account_id, &position.position_id, &position.mint,
         paper_reason.as_str(), close_fraction, &intent_key,
+        Some(decision_observed_at_ms),
     ).map_err(|error| format!("exit_engine_intent_create:{error}"))?;
 
     // A partial take-profit must have its own exact-quantity sell quote. Never
@@ -4182,6 +4193,18 @@ fn persist_and_apply_market_directives(
         } else {
             runtime.evaluate_position_market_with_edge(&position_id, &observation, setup_key)
         };
+        // Adaptive exit decision stamp for decision->intent latency
+        // (batch 5): only actions decided in this cycle carry it. A
+        // pre-existing exit_review/reduction flag resuming from an
+        // earlier cycle has no known decision moment here, so its
+        // latency stays missing rather than understated.
+        let decision_observed_at_ms = now_ms();
+        let review_decision_observed_at_ms = decision.actions.iter()
+            .any(|action| matches!(action, PositionAction::ExitReview))
+            .then_some(decision_observed_at_ms);
+        let reduce_decision_observed_at_ms = decision.actions.iter()
+            .any(|action| matches!(action, PositionAction::ReduceExposure { .. }))
+            .then_some(decision_observed_at_ms);
         // Persist the updated hysteresis counter before persisting/applying any resulting directive.
         runtime.persist_position_controller_state(client, account_id, &position_id, now_ms())
             .map_err(|error| format!("persist_adaptive_controller_state:{error}"))?;
@@ -4218,7 +4241,7 @@ fn persist_and_apply_market_directives(
         // This is not a transaction simulation or an on-chain fill.
         let review_position = book.position(&position_id).cloned();
         if let Some(position) = review_position.filter(|position| position.exit_review_required && !position.closed) {
-            match execute_review_exit_if_ready(client, account_id, book, &position, fresh_sell_quote, &decision.reasons) {
+            match execute_review_exit_if_ready(client, account_id, book, &position, fresh_sell_quote, &decision.reasons, review_decision_observed_at_ms) {
                 Ok(true) => {
                     directives_written += 1;
                     eprintln!("paper_runtime_review_exit_reconciled position_id={}", position_id);
@@ -4338,7 +4361,8 @@ fn persist_and_apply_market_directives(
                     basis_points as f64 / 10_000.0);
                 if let Err(error) = client.create_exit_intent(
                     account_id, &position_id, &mint, "reduce_exposure",
-                    basis_points as f64 / 10_000.0, &idempotency_key) {
+                    basis_points as f64 / 10_000.0, &idempotency_key,
+                    reduce_decision_observed_at_ms) {
                     eprintln!("paper_partial_exit_intent_create_failed position_id={} error={}", position_id, error);
                     continue;
                 }
