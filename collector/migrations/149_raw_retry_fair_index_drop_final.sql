@@ -1,0 +1,11 @@
+-- Migration 124 dropped idx_collector_raw_retry_fair (0 scans,
+-- ~1.9 GB maintained on every raw insert/delete) and 135 dropped
+-- the hand-recreated copy, but collector.migrate's repair loop
+-- still listed migration 052 in CONCURRENT_INDEX_MIGRATIONS and
+-- recreated the index (778 MB) on every migrator run. Deploy
+-- verification then failed (index must stay absent) after an
+-- otherwise healthy recreate. The repair loop now skips indexes
+-- superseded by a drop migration; drop the recreated copy once
+-- more. Dropped concurrently by collector.migrate; do not wrap in
+-- a transaction.
+DROP INDEX CONCURRENTLY IF EXISTS idx_collector_raw_retry_fair;

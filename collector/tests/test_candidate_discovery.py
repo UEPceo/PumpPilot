@@ -51,7 +51,7 @@ class CandidateDiscoveryTests(unittest.TestCase):
             def __init__(self):
                 self.sql = ""
                 self.args = None
-            async def execute(self, sql, *args):
+            async def execute(self, sql, *args, **kwargs):
                 self.sql = sql
                 self.args = args
 
@@ -67,7 +67,7 @@ class CandidateDiscoveryTests(unittest.TestCase):
 
     def test_expiration_preserves_explicit_quote_asset_blocks(self):
         class FakeConnection:
-            async def execute(self, sql, *args):
+            async def execute(self, sql, *args, **kwargs):
                 self.sql = sql
                 self.args = args
 
@@ -524,7 +524,7 @@ class HotSetRouterTests(unittest.TestCase):
             def __init__(self):
                 self.calls = []
 
-            async def fetchrow(self, sql, *args):
+            async def fetchrow(self, sql, *args, **kwargs):
                 self.calls.append(("fetchrow", sql, args))
                 return {
                     "awaiting": 64, "eligible_complete": 0,
@@ -540,7 +540,7 @@ class HotSetRouterTests(unittest.TestCase):
                     "candles_ge_35": 7, "candles_ge_35_complete": 0,
                 }
 
-            async def execute(self, sql, *args):
+            async def execute(self, sql, *args, **kwargs):
                 self.calls.append(("execute", sql, args))
                 self.sql = sql
                 self.args = args
@@ -637,11 +637,11 @@ class RouterCountsCacheAndMaintenanceSkipTests(unittest.TestCase):
                 self.fetchrow_calls = 0
                 self.execute_sql = []
 
-            async def fetchrow(self, sql, *args):
+            async def fetchrow(self, sql, *args, **kwargs):
                 self.fetchrow_calls += 1
                 return dict(counts)
 
-            async def execute(self, sql, *args):
+            async def execute(self, sql, *args, **kwargs):
                 self.execute_sql.append(sql)
                 if fail_execute:
                     raise RuntimeError("router_failed")

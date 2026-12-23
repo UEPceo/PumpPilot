@@ -97,7 +97,26 @@ CONCURRENT_DROP_INDEX_MIGRATIONS = {
     "135_raw_retry_fair_index_drop_again.sql": (
         "idx_collector_raw_retry_fair",
     ),
+    # 135 dropped it, but the repair loop below still listed 052 in
+    # CONCURRENT_INDEX_MIGRATIONS and recreated it (778 MB) on every
+    # migrator run, so deploy verification (index must stay absent)
+    # failed rc=1 after an otherwise healthy recreate
+    # (2026-12-23). The repair loop now skips superseded indexes;
+    # drop the recreated copy once more.
+    "149_raw_retry_fair_index_drop_final.sql": (
+        "idx_collector_raw_retry_fair",
+    ),
 }
+# Indexes a later drop migration superseded. Their create migration
+# stays registered so a fresh install still applies it in order
+# (CREATE INDEX CONCURRENTLY cannot run in the transactional path),
+# but the post-apply repair loop must never recreate an index a
+# drop migration removed: absence is its correct final state.
+SUPERSEDED_INDEXES = frozenset(
+    index_name
+    for index_names in CONCURRENT_DROP_INDEX_MIGRATIONS.values()
+    for index_name in index_names
+)
 # Migrations building several indexes concurrently (batch 6,
 # migration 148): one CREATE INDEX CONCURRENTLY per statement, run
 # one by one like the concurrent drops, because a multi-statement
@@ -528,6 +547,11 @@ async def main() -> None:
                         await apply_transactional_migration(conn, path.name, sql)
                     print(f"applied {path.name}", flush=True)
                 for migration_name, index_name in CONCURRENT_INDEX_MIGRATIONS.items():
+                    if index_name in SUPERSEDED_INDEXES:
+                        # A later drop migration removed it on
+                        # purpose; absence is correct, never repair
+                        # it back into existence (batch 7).
+                        continue
                     recorded = await conn.fetchval(
                         "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)",
                         migration_name,
@@ -553,8 +577,14 @@ async def main() -> None:
                             "INSERT INTO schema_migrations(version) VALUES($1) ON CONFLICT DO NOTHING",
                             migration_name,
                         )
-                for migration_name, index_names in \
+                for migration_name, all_index_names in \
                         CONCURRENT_MULTI_INDEX_MIGRATIONS.items():
+                    # Superseded members stay absent (batch 7).
+                    index_names = tuple(
+                        name for name in all_index_names
+                        if name not in SUPERSEDED_INDEXES)
+                    if not index_names:
+                        continue
                     recorded = await conn.fetchval(
                         "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=$1)",
                         migration_name,
@@ -576,6 +606,13 @@ async def main() -> None:
                     if recorded and all(valid_flags):
                         continue
                     sql = (root / migration_name).read_text(encoding="utf-8")
+                    if len(index_names) != len(all_index_names):
+                        # Rebuild only the non-superseded members.
+                        statements = split_concurrent_index_statements(sql)
+                        sql = ";\n".join(
+                            statement for statement in statements
+                            if any(name in statement
+                                   for name in index_names))
                     await apply_concurrent_multi_indexes(
                         conn, sql, index_names)
                     if not recorded:
