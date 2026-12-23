@@ -68,6 +68,77 @@ HOT_ROUTER_MAINTENANCE_MIN_INTERVAL_SECONDS = 8.0
 _HOT_ELIGIBILITY_COUNTS_CACHE: dict = {}
 _LAST_HOT_ROUTE_AT: float | None = None
 
+# Resilient discovery (2026-12-23 batch 6): the awaiting/hot refresh
+# and the new-mint scan are separate fetches with separate budgets,
+# so a heavy new-mint aggregate timing out can no longer starve the
+# refresh that keeps the hot set's evidence current (and vice
+# versa). After DISCOVERY_DEGRADED_AFTER_FAILURES consecutive failed
+# cycles the loop switches to degraded scope: refresh-only, reduced
+# limit, full per-mint evidence (absent evidence stays marked
+# missing by assess_candidate, never fabricated), which keeps the
+# hot set routed while the database recovers. Expiry is suspended
+# while discovery is unhealthy (see expire_stale_candidates): a
+# discovery outage must not empty the queue and collapse the funnel
+# to received=0 while eligible mints sit in it; stale evidence is
+# still judged by every downstream freshness gate, and queue
+# presence never authorizes an entry.
+DISCOVERY_DEGRADED_AFTER_FAILURES = 3
+DISCOVERY_DEGRADED_LIMIT = 20
+DISCOVERY_REFRESH_SHARE = 0.7
+DISCOVERY_HEALTHY_WINDOW_SECONDS = 120.0
+_LAST_DISCOVERY_SUCCESS_AT: float | None = None
+_DISCOVERY_CONSECUTIVE_FAILURES = 0
+
+
+class DiscoveryStageError(RuntimeError):
+    """One discovery stage failed; carries stage name + stage timings.
+
+    The loop log names the failing stage and how long each stage
+    took, instead of a bare error_type that cannot distinguish a
+    refresh timeout from an upsert or router failure.
+    """
+
+    def __init__(self, stage: str, timings_ms: dict, original: BaseException):
+        super().__init__(f"candidate_discovery_stage_failed:{stage}")
+        self.stage = stage
+        self.timings_ms = dict(timings_ms)
+        self.original = original
+
+
+def note_discovery_success(now: float | None = None) -> None:
+    global _LAST_DISCOVERY_SUCCESS_AT, _DISCOVERY_CONSECUTIVE_FAILURES
+    _LAST_DISCOVERY_SUCCESS_AT = time.monotonic() if now is None else now
+    _DISCOVERY_CONSECUTIVE_FAILURES = 0
+
+
+def note_discovery_failure() -> int:
+    global _DISCOVERY_CONSECUTIVE_FAILURES
+    _DISCOVERY_CONSECUTIVE_FAILURES += 1
+    return _DISCOVERY_CONSECUTIVE_FAILURES
+
+
+def discovery_degraded(failures: int | None = None) -> bool:
+    count = (_DISCOVERY_CONSECUTIVE_FAILURES if failures is None
+             else failures)
+    return count >= DISCOVERY_DEGRADED_AFTER_FAILURES
+
+
+def discovery_unhealthy(now: float | None = None) -> bool:
+    """True when refresh has not succeeded recently after failures.
+
+    Before the first recorded failure the process may simply be
+    starting, so expiry keeps its ordinary behaviour; once cycles
+    are failing and the last success ages past the healthy window,
+    expiry suspends instead of draining the queue.
+    """
+    if _DISCOVERY_CONSECUTIVE_FAILURES <= 0:
+        return False
+    checked_at = time.monotonic() if now is None else now
+    if _LAST_DISCOVERY_SUCCESS_AT is None:
+        return True
+    return (checked_at - _LAST_DISCOVERY_SUCCESS_AT
+            > DISCOVERY_HEALTHY_WINDOW_SECONDS)
+
 # Maturity: evidence validation needs 35 one-minute candles, i.e. a
 # mint at least ~35 minutes old, but the hot lease is only 8 minutes.
 # The reachability layer (2026-12-17) optimised quotable \u2229
@@ -968,15 +1039,42 @@ async def block_stale_quote_asset_candidates(conn) -> None:
     )
 
 
-async def expire_stale_candidates(conn) -> None:
-    """Expire stale research candidates without overwriting explicit quote-asset blocks."""
-    await conn.execute(
+async def expire_stale_candidates(conn, *, now: float | None = None) -> int:
+    """Expire stale research candidates without overwriting quote-asset blocks.
+
+    Batch 6 guards: expiry never touches a hot member inside its
+    lease, and it suspends entirely while discovery is unhealthy
+    (failing cycles + no recent refresh success), so a discovery
+    outage cannot empty the queue / hot set and collapse the funnel
+    to received=0 with eligible mints present. Rows kept by the
+    suspension carry ageing evidence that every freshness gate
+    still judges; presence in the queue authorizes nothing.
+    Returns rows expired (0 when suspended).
+    """
+    if discovery_unhealthy(now):
+        LOG.warning(
+            "candidate_expiry_suspended_discovery_unhealthy "
+            "failures=%s last_success_age_seconds=%s",
+            _DISCOVERY_CONSECUTIVE_FAILURES,
+            ("never" if _LAST_DISCOVERY_SUCCESS_AT is None else
+             f"{(time.monotonic() if now is None else now) - _LAST_DISCOVERY_SUCCESS_AT:.1f}"),
+        )
+        return 0
+    status = await conn.execute(
         """UPDATE paper_candidate_queue SET candidate_state='expired',updated_at=now()
            WHERE last_seen_at < now()-interval '15 minutes'
              AND candidate_state<>'expired'
-             AND mint<>ALL($1::text[])""",
-        list(EXCLUDED_QUOTE_MINTS),
+             AND mint<>ALL($1::text[])
+             AND NOT (candidate_state='awaiting_engine_input'
+                      AND hot_since_at IS NOT NULL
+                      AND hot_since_at
+                            >= now()-($2::int*interval '1 minute'))""",
+        list(EXCLUDED_QUOTE_MINTS), HOT_LEASE_MINUTES,
     )
+    try:
+        return int(str(status).rsplit(" ", 1)[-1])
+    except (TypeError, ValueError):
+        return 0
 
 
 def assess_candidate(row: dict) -> dict:
@@ -1081,43 +1179,85 @@ def assess_candidate(row: dict) -> dict:
     }
 
 
-async def discover_candidates(pool, *, limit: int = 100) -> int:
+async def discover_candidates(pool, *, limit: int = 100,
+                              degraded: bool = False) -> int:
+    """One discovery cycle: refresh awaiting/hot first, then scan new.
+
+    Batch 6 split (see DISCOVERY_* constants): the refresh fetch and
+    the new-mint scan are separate queries with separate timeouts,
+    upserts commit in one short batch transaction per scope, and
+    expire+route runs after the refresh even when the new scan then
+    fails, so a heavy aggregate timeout keeps the hot set routed
+    instead of freezing it. Degraded scope (after consecutive
+    failures) is refresh-only with a reduced limit; per-mint
+    evidence is still computed in full and absent evidence stays
+    marked missing, never fabricated. Stage timings ride along on
+    DiscoveryStageError and in the success log. Returns rows
+    upserted across scopes.
+    """
     if not 1 <= limit <= 500:
         raise ValueError("candidate_discovery_limit_out_of_range")
     provider_ids = configured_provider_ids()
-    async with pool.acquire() as conn:
-        await block_stale_quote_asset_candidates(conn)
-        rows = await conn.fetch(
-            f"""WITH recent AS MATERIALIZED (
-                 SELECT mint,MAX(last_seen) AS last_seen,
-                        MAX(last_slot) AS last_slot,
-                        MAX(queue_priority) AS queue_priority,
-                        MAX(buyers_as_of) AS buyers_as_of
-                 FROM (
-                   SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
+    timings_ms: dict[str, int] = {}
+
+    async def _stage(name, factory):
+        started = time.monotonic()
+        try:
+            return await factory()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            timings_ms[name] = round((time.monotonic() - started) * 1000)
+            raise DiscoveryStageError(name, timings_ms, exc) from exc
+        finally:
+            timings_ms.setdefault(
+                name, round((time.monotonic() - started) * 1000))
+
+    def _recent_cte(scope: str) -> str:
+        if scope == "refresh":
+            # Awaiting queue mints stay in the refresh universe even
+            # when generic decode produced no event for them inside
+            # the lookback: otherwise their unique_buyers_5m froze
+            # at the last decoded value and the router judged leases
+            # on a stale count (2026-12-18). Flow is recomputed
+            # from dual decoded events either way; a mint with no
+            # fresh flow honestly reads zero with a fresh as_of.
+            # $1 stays referenced so both scopes share one arg list.
+            return """SELECT q.mint,q.last_seen_at AS last_seen,
+                          q.last_event_slot AS last_slot,
+                          CASE WHEN q.candidate_state='awaiting_engine_input'
+                               THEN 2 ELSE 1 END AS queue_priority,
+                          q.unique_buyers_as_of AS buyers_as_of
+                   FROM paper_candidate_queue q
+                   WHERE q.candidate_state IN
+                           ('awaiting_engine_input','awaiting_evidence')
+                     AND q.mint <> ALL($2::text[])
+                     AND $1::int > 0"""
+        # New-mint scan: decoded mints not already awaiting (those
+        # are the refresh scope's job). Blocked/expired mints may
+        # re-enter here exactly as before the split.
+        return """SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
                           max(slot) AS last_slot,0 AS queue_priority,
                           NULL::timestamptz AS buyers_as_of
                    FROM collector_decoded_events
                    WHERE received_at >= now()-($1::int*interval '1 minute')
                      AND mint <> ALL($2::text[])
-                   GROUP BY mint
-                   UNION ALL
-                   -- Awaiting queue mints stay in the refresh universe
-                   -- even when generic decode produced no event for
-                   -- them inside the lookback: otherwise their
-                   -- unique_buyers_5m froze at the last decoded value
-                   -- and the router judged leases on a stale count
-                   -- (2026-12-18). Flow is recomputed from dual
-                   -- decoded events either way; a mint with no fresh
-                   -- flow honestly reads zero with a fresh as_of.
-                   SELECT q.mint,q.last_seen_at,q.last_event_slot,
-                          CASE WHEN q.candidate_state='awaiting_engine_input'
-                               THEN 2 ELSE 1 END,
-                          q.unique_buyers_as_of
-                   FROM paper_candidate_queue q
-                   WHERE q.candidate_state IN
-                           ('awaiting_engine_input','awaiting_evidence')
-                     AND q.mint <> ALL($2::text[])
+                     AND NOT EXISTS (
+                       SELECT 1 FROM paper_candidate_queue q
+                       WHERE q.mint=collector_decoded_events.mint
+                         AND q.candidate_state IN
+                               ('awaiting_engine_input','awaiting_evidence'))
+                   GROUP BY mint"""
+
+    def _fetch_sql(scope: str) -> str:
+        return f"""-- discovery_scope:{scope}
+            WITH recent AS MATERIALIZED (
+                 SELECT mint,MAX(last_seen) AS last_seen,
+                        MAX(last_slot) AS last_slot,
+                        MAX(queue_priority) AS queue_priority,
+                        MAX(buyers_as_of) AS buyers_as_of
+                 FROM (
+                   {_recent_cte(scope)}
                  ) sources
                  GROUP BY mint
                ),
@@ -1288,25 +1428,9 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                         (CASE WHEN r.queue_priority>0
                               THEN r.buyers_as_of END)
                           ASC NULLS FIRST,
-                        r.last_seen DESC,r.mint ASC LIMIT $3""",
-            CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS), limit,
-            list(provider_ids),
-            # Explicit budget above the pool's 10 s command timeout
-            # (2026-12-22): after a deploy/backup the cold-cache
-            # aggregate exceeded 10 s every cycle, discovery never
-            # refreshed, the queue expired wholesale (awaiting=0)
-            # and the hot set stayed empty. The loop's exponential
-            # backoff still bounds how often a slow fetch can run;
-            # hot-router maintenance is a separate cheap loop.
-            timeout=60,
-        )
-        count = 0
-        async with conn.transaction():
-            for source in rows:
-                row = dict(source)
-                readiness = assess_candidate(row)
-                await conn.execute(
-                    """INSERT INTO paper_candidate_queue
+                        r.last_seen DESC,r.mint ASC LIMIT $3"""
+
+    _UPSERT_SQL = """INSERT INTO paper_candidate_queue
                        (mint,last_seen_at,last_event_slot,latest_market_snapshot_id,
                         candidate_state,preselection_score,dual_provider_flow_events,
                         unique_buyers_5m,unique_sellers_5m,unique_buyers_as_of,
@@ -1326,53 +1450,135 @@ async def discover_candidates(pool, *, limit: int = 100) -> int:
                          market_data_age_ms=EXCLUDED.market_data_age_ms,
                          missing_evidence=EXCLUDED.missing_evidence,
                          readiness_evidence=EXCLUDED.readiness_evidence,
-                         strategy_input_ready=FALSE,entry_authorized=FALSE,updated_at=now()""",
-                    row["mint"], row["last_seen"], int(row["last_slot"] or 0),
-                    row["snapshot_id"], readiness["candidate_state"],
-                    readiness["preselection_score"], int(row["dual_provider_flow_events"] or 0),
-                    int(row["unique_buyers_5m"] or 0), int(row["unique_sellers_5m"] or 0),
-                    int(row["candles_1m_count"] or 0), row["market_data_age_ms"],
-                    json.dumps(readiness["missing_evidence"]),
-                    json.dumps({
-                        "price_usd": row["price_usd"], "liquidity_usd": row["liquidity_usd"],
-                        "launch_completeness": row["launch_completeness"],
-                        "checkpoint_completeness": row["checkpoint_completeness"],
-                        "onchain_graph": {
-                            "source": "wallet_graph_evidence",
-                            "edge_count": int(row["graph_edge_count"] or 0),
-                            "connected_wallets": int(row["graph_connected_wallets"] or 0),
-                            "event_count": int(row["graph_event_count"] or 0),
-                            "evidence_count": int(row["graph_evidence_count"] or 0),
-                            "relation_types": int(row["graph_relation_types"] or 0),
-                            "latest_event_age_ms": row["graph_latest_event_age_ms"],
-                            "scope": "direct_wallet_token_edges_only",
-                            "confidence_semantics": "observed_instruction_evidence_not_beneficial_ownership",
-                        },
-                        "sell_quote_available": row["sell_quote_available"],
-                        "sell_quote_age_ms": row["sell_quote_age_ms"],
-                        "sell_depth_to_position_ratio": row["sell_depth_to_position_ratio"],
-                        "sell_price_impact_pct": row["sell_price_impact_pct"],
-                        "creator_sold_supply_pct": row["creator_sold_supply_pct"],
-                        "related_wallet_sold_supply_pct": row["related_wallet_sold_supply_pct"],
-                        "top1_holder_pct": row["top1_holder_pct"],
-                        "top5_holder_pct": row["top5_holder_pct"],
-                        "top10_holder_pct": row["top10_holder_pct"],
-                        "checkpoint_risk_sell_quote": "checkpoint_null_by_design",
-                        "source": "collector_preselection_only",
-                    }),
-                )
-                count += 1
-            await expire_stale_candidates(conn)
-            # Hot-tier router (see HOT_ROUTER_SQL): the six-condition
-            # conjunction (35 candles, complete launch, 8 dual flows,
-            # fresh snapshot, graph) is practically unreachable for the
-            # mints discovery sees, so the hot refreshes keyed on
-            # awaiting_engine_input never fired and evidence could never
-            # become fresh (2026-12-17 follow-up). Keep a small provable
-            # hot set producers can actually keep fresh: at most
-            # HOT_SET_MAX members, sticky for HOT_LEASE_MINUTES.
-            await route_hot_candidates(conn)
-        return count
+                         strategy_input_ready=FALSE,entry_authorized=FALSE,updated_at=now()"""
+
+    def _upsert_args(rows, scope: str) -> list[tuple]:
+        as_of_ms = int(time.time() * 1000)
+        args = []
+        for source in rows:
+            row = dict(source)
+            readiness = assess_candidate(row)
+            args.append((
+                row["mint"], row["last_seen"], int(row["last_slot"] or 0),
+                row["snapshot_id"], readiness["candidate_state"],
+                readiness["preselection_score"],
+                int(row["dual_provider_flow_events"] or 0),
+                int(row["unique_buyers_5m"] or 0),
+                int(row["unique_sellers_5m"] or 0),
+                int(row["candles_1m_count"] or 0), row["market_data_age_ms"],
+                json.dumps(readiness["missing_evidence"]),
+                json.dumps({
+                    "price_usd": row["price_usd"],
+                    "liquidity_usd": row["liquidity_usd"],
+                    "launch_completeness": row["launch_completeness"],
+                    "checkpoint_completeness": row["checkpoint_completeness"],
+                    # Persisted graph with explicit as_of (batch 6):
+                    # the candidate-queue read serves this snapshot
+                    # with its age instead of recomputing a lateral
+                    # OR aggregate per candidate per poll.
+                    "onchain_graph": {
+                        "source": "wallet_graph_evidence",
+                        "as_of_ms": as_of_ms,
+                        "edge_count": int(row["graph_edge_count"] or 0),
+                        "connected_wallets": int(row["graph_connected_wallets"] or 0),
+                        "event_count": int(row["graph_event_count"] or 0),
+                        "evidence_count": int(row["graph_evidence_count"] or 0),
+                        "relation_types": int(row["graph_relation_types"] or 0),
+                        "latest_event_age_ms": row["graph_latest_event_age_ms"],
+                        "scope": "direct_wallet_token_edges_only",
+                        "confidence_semantics": "observed_instruction_evidence_not_beneficial_ownership",
+                    },
+                    "sell_quote_available": row["sell_quote_available"],
+                    "sell_quote_age_ms": row["sell_quote_age_ms"],
+                    "sell_depth_to_position_ratio": row["sell_depth_to_position_ratio"],
+                    "sell_price_impact_pct": row["sell_price_impact_pct"],
+                    "creator_sold_supply_pct": row["creator_sold_supply_pct"],
+                    "related_wallet_sold_supply_pct": row["related_wallet_sold_supply_pct"],
+                    "top1_holder_pct": row["top1_holder_pct"],
+                    "top5_holder_pct": row["top5_holder_pct"],
+                    "top10_holder_pct": row["top10_holder_pct"],
+                    "checkpoint_risk_sell_quote": "checkpoint_null_by_design",
+                    "discovery_scope": scope,
+                    "discovery_degraded": degraded,
+                    "source": "collector_preselection_only",
+                }),
+            ))
+        return args
+
+    refresh_limit = (min(limit, DISCOVERY_DEGRADED_LIMIT) if degraded
+                     else max(1, round(limit * DISCOVERY_REFRESH_SHARE)))
+    new_limit = max(1, limit - refresh_limit)
+    total = 0
+    async with pool.acquire() as conn:
+        await _stage(
+            "block_quote_assets",
+            lambda: block_stale_quote_asset_candidates(conn))
+
+        async def _run_scope(scope: str, scope_limit: int,
+                             fetch_timeout: int) -> int:
+            rows = await _stage(
+                f"fetch_{scope}",
+                lambda: conn.fetch(
+                    _fetch_sql(scope),
+                    CANDIDATE_LOOKBACK_MINUTES, list(EXCLUDED_QUOTE_MINTS),
+                    scope_limit, list(provider_ids),
+                    # Explicit budget above the pool's 10 s command
+                    # timeout (2026-12-22): after a deploy/backup
+                    # the cold-cache aggregate exceeded 10 s every
+                    # cycle, discovery never refreshed, the queue
+                    # expired wholesale (awaiting=0) and the hot set
+                    # stayed empty. Refresh gets timeout=30 (smaller
+                    # universe), the new scan keeps timeout=60; the
+                    # loop's exponential backoff still bounds how
+                    # often a slow fetch can run.
+                    timeout=fetch_timeout,
+                ))
+            args = _upsert_args(rows, scope)
+            if args:
+                async def _batch_upsert():
+                    # One short batch transaction per scope instead
+                    # of a row-at-a-time loop holding the discovery
+                    # transaction (and its locks) across the router.
+                    async with conn.transaction():
+                        await conn.executemany(_UPSERT_SQL, args)
+                await _stage(f"upsert_{scope}", _batch_upsert)
+            return len(args)
+
+        async def _expire_and_route():
+            async with conn.transaction():
+                await expire_stale_candidates(conn)
+                # Hot-tier router (see HOT_ROUTER_SQL): keep a
+                # small provable hot set producers can actually
+                # keep fresh: at most HOT_SET_MAX members, sticky
+                # for HOT_LEASE_MINUTES.
+                await route_hot_candidates(conn)
+
+        refresh_rows = await _run_scope("refresh", refresh_limit, 30)
+        total += refresh_rows
+        # Refresh success alone proves discovery healthy for expiry
+        # purposes, even if the new scan below then fails.
+        note_discovery_success()
+        if degraded:
+            await _stage("expire_route", _expire_and_route)
+            LOG.info(
+                "candidate_discovery_cycle degraded=true refresh_rows=%s "
+                "new_rows=0 stage_ms=%s", refresh_rows,
+                " ".join(f"{k}={v}" for k, v in timings_ms.items()))
+            return total
+        try:
+            new_rows = await _run_scope("new", new_limit, 60)
+        except DiscoveryStageError:
+            # Hot set first: route the refreshed awaiting set
+            # before surfacing the new-scan failure to the loop.
+            await _stage("expire_route", _expire_and_route)
+            raise
+        total += new_rows
+        await _stage("expire_route", _expire_and_route)
+        LOG.info(
+            "candidate_discovery_cycle degraded=false refresh_rows=%s "
+            "new_rows=%s stage_ms=%s", refresh_rows, new_rows,
+            " ".join(f"{k}={v}" for k, v in timings_ms.items()))
+        return total
 
 
 
@@ -1514,7 +1720,12 @@ async def discovery_loop(pool) -> None:
         while True:
             cycle_started = asyncio.get_running_loop().time()
             try:
-                count = await discover_candidates(pool)
+                # Degraded scope after consecutive failures (batch
+                # 6): refresh-only reduced limit keeps the hot set
+                # routed fail-closed while the heavy scan recovers;
+                # a degraded success resets the failure count.
+                count = await discover_candidates(
+                    pool, degraded=discovery_degraded(failures))
                 failures = 0
                 if count:
                     LOG.info("candidate_discovery_refresh_count=%s", count)
@@ -1523,9 +1734,22 @@ async def discovery_loop(pool) -> None:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                failures += 1
-                LOG.warning("candidate_discovery_failed error_type=%s failures=%s",
-                            type(exc).__name__, failures)
+                failures = note_discovery_failure()
+                if isinstance(exc, DiscoveryStageError):
+                    LOG.warning(
+                        "candidate_discovery_failed stage=%s "
+                        "error_type=%s failures=%s degraded_next=%s "
+                        "stage_ms=%s",
+                        exc.stage, type(exc.original).__name__, failures,
+                        str(discovery_degraded(failures)).lower(),
+                        " ".join(f"{k}={v}"
+                                 for k, v in exc.timings_ms.items()))
+                else:
+                    LOG.warning(
+                        "candidate_discovery_failed stage=unknown "
+                        "error_type=%s failures=%s degraded_next=%s",
+                        type(exc).__name__, failures,
+                        str(discovery_degraded(failures)).lower())
             elapsed = asyncio.get_running_loop().time() - cycle_started
             interval = min(120.0, DISCOVERY_INTERVAL_SECONDS * (2 ** min(failures, 4)))
             await asyncio.sleep(max(0.0, interval - elapsed))

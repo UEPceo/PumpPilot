@@ -17,7 +17,9 @@ if ! command -v flock >/dev/null 2>&1; then
 fi
 DEPLOY_LOCK_FILE="${PUMPPILOT_DEPLOY_LOCK_FILE:-/tmp/pumppilot-apply-vps-update.lock}"
 exec 9>"$DEPLOY_LOCK_FILE"
-if ! flock -n 9; then
+if [[ "${PUMPPILOT_DEPLOY_REEXEC:-}" == "1" ]]; then
+  echo "Deploy re-exec after self-update; lock already held."
+elif ! flock -n 9; then
   echo "ERROR: another apply_vps_update.sh run holds $DEPLOY_LOCK_FILE; refusing to deploy concurrently." >&2
   exit 1
 fi
@@ -71,7 +73,17 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
+pre_pull_head="$(git rev-parse HEAD)"
 git pull --ff-only origin main
+# Self-update hazard (2026-12-23, deploy #708): git pull can replace
+# this very script while bash is executing it; bash keeps reading by
+# byte offset, so the run continues with the OLD code (the build
+# --no-deps fix in the pulled commit never took effect). Re-exec the
+# pulled script once so deploy fixes apply in the same run.
+if [[ "$(git rev-parse HEAD)" != "$pre_pull_head" && "${PUMPPILOT_DEPLOY_REEXEC:-}" != "1" ]]; then
+  echo "Deploy script updated by pull ($pre_pull_head -> $(git rev-parse --short HEAD)); re-executing."
+  PUMPPILOT_DEPLOY_REEXEC=1 exec bash "$ROOT/deployment/apply_vps_update.sh" "$@"
+fi
 
 ENV_FILE="deployment/.env"
 COMPOSE_FILE="deployment/docker-compose.yml"
@@ -320,10 +332,14 @@ fi
 # the ~58 GB database, are deleted by retention within days anyway, and
 # made the 2026-12-19 pre-deploy dump run 1 h 45 min, hold a snapshot
 # that blocked vacuum and index drops, and push the shared disk to 90%.
-# This backup exists to roll back migrations and the PAPER ledger
-# (accounts, positions, fills, decisions, controls, decoded evidence,
-# quotes, graph evidence), all of which stay in the dump. Restoring it
-# recreates the excluded tables empty; ingestion refills them.
+# Batch 5/6 retention tables (quotes, acceptance events, per-mint
+# evidence observations, capital-flow, checkpoints, slot coverage,
+# Pump trade events, Jito tip floor, pump.fun read telemetry) are
+# excluded the same way: restoring recreates them empty and producers
+# refill them fail-closed. This backup exists to roll back migrations
+# and the PAPER ledger (accounts, positions, fills, decisions,
+# controls, decoded evidence, graph evidence, candidate queue,
+# trade-event journal + cursors), all of which stay in the dump.
 BACKUP_FILE="$(mktemp "$BACKUP_DIR/pumppilot-$(date -u +%Y%m%dT%H%M%SZ)-XXXXXX")"
 echo "Creating a PostgreSQL custom-format backup before migrations (5 GiB reserve held, retention-bound telemetry data excluded)."
 if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
@@ -334,6 +350,20 @@ if ! "${COMPOSE[@]}" exec -T postgres sh -lc \
      --exclude-table-data=collector_ohlcv_candles \
      --exclude-table-data=paper_strategy_shadow_outcomes \
      --exclude-table-data=collector_transfer_observations \
+     --exclude-table-data=pumpfun_curve_quotes \
+     --exclude-table-data=collector_jupiter_route_quotes \
+     --exclude-table-data=pumpfun_pumpswap_quotes \
+     --exclude-table-data=collector_acceptance_events \
+     --exclude-table-data=collector_holder_sample_observations \
+     --exclude-table-data=collector_mint_authority_observations \
+     --exclude-table-data=collector_venue_vault_observations \
+     --exclude-table-data=pumpfun_read_observations \
+     --exclude-table-data=collector_jito_tip_floor_observations \
+     --exclude-table-data=collector_capital_flow_events \
+     --exclude-table-data=collector_capital_flow_windows \
+     --exclude-table-data=launch_checkpoints \
+     --exclude-table-data=collector_mint_slot_coverage \
+     --exclude-table-data=collector_pump_trade_events \
      -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > "$BACKUP_FILE"; then
   rm -f "$BACKUP_FILE"
   echo "ERROR: PostgreSQL backup failed; migrations were not started." >&2
@@ -370,7 +400,9 @@ fi
 # failing the api/collector image verification. Now each shared
 # tag is built exactly once, through one representative service,
 # before anything is recreated; the resulting image IDs are
-# captured and every later step is --no-build, so no tag can move
+# captured and recreate is up --no-build (compose run has no
+# --no-build flag in 2.40; run without --build reuses the built
+# image), so no tag can move
 # under a running container. Verification below compares running
 # containers against these captured IDs and re-checks the tags.
 research_enabled=false
@@ -423,7 +455,7 @@ fi
 echo "Built image IDs: collector=$collector_image_expected paper-runtime=$paper_image_expected localnet=${localnet_image_expected:-not-built}"
 
 echo "Applying ordered migrations. Migration 052 builds its large index concurrently and may take several minutes."
-"${COMPOSE[@]}" run --no-build --rm migrate
+"${COMPOSE[@]}" run --rm migrate
 
 echo "Recreating from the single build (no rebuild): ${RECREATE_SERVICES[*]}"
 "${DEPLOY_COMPOSE[@]}" up -d --no-build --force-recreate "${RECREATE_SERVICES[@]}"

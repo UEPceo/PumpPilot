@@ -431,7 +431,11 @@ class Batch4BuildOnceAndHealthcheckTests(unittest.TestCase):
         # tag can move under a running container (#706).
         self.assertEqual(script.count('build "${BUILD_SERVICES[@]}"'), 1)
         self.assertIn("BUILD_SERVICES=(collector paper-runtime)", script)
-        self.assertIn('run --no-build --rm migrate', script)
+        self.assertIn('run --rm migrate', script)
+        # compose 2.40: run has no --no-build, build has no --no-deps
+        self.assertNotIn('run --no-build', script)
+        self.assertNotIn('build --no-deps', script)
+        self.assertIn('PUMPPILOT_DEPLOY_REEXEC=1 exec bash', script)
         self.assertIn(
             'up -d --no-build --force-recreate "${RECREATE_SERVICES[@]}"', script)
         self.assertNotIn("up -d --build", script)
