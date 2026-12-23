@@ -25,6 +25,8 @@ class FakeConnection:
         return self.fetchval_result
 
     async def fetchrow(self, sql, *args):
+        if "collector_signature_decode_leases" in sql:
+            return {"lease_owner": "test"}
         if "RETURNING decode_attempts" in sql:
             return {"decode_attempts": self.fetchval_result, "yellowstone_trace": bool(args[5])}
         return None
