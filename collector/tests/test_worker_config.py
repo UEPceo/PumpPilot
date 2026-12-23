@@ -76,7 +76,7 @@ class RawNotificationAtomicPrefilterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("decode_status,decoder_version,last_decode_attempt_at", sql)
         self.assertIn("COALESCE($6,'pending')", sql)
         self.assertIn("CASE WHEN $6::text IS NULL THEN NULL ELSE $7 END", sql)
-        self.assertEqual(args[5:], ("no_matching_instruction", DECODER_VERSION, 17))
+        self.assertEqual(args[5:], ("no_matching_instruction", DECODER_VERSION, 17, False))
 
     async def test_yellowstone_raw_insert_persists_prefilter_status_in_one_statement(self):
         from collector.worker import store_raw_yellowstone_notification
@@ -550,7 +550,8 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
             "program_id": "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
             "decoder_version": "test",
         }
-        await persist_token_launch_record(connection, "helius", 456, observed_at, event)
+        await persist_token_launch_record(
+            connection, "helius", 456, observed_at, event, dual_complete=True)
         self.assertEqual(connection.args[1], "Creator")
         self.assertEqual(connection.args[2], 456)
         self.assertEqual(connection.args[3], observed_at)
@@ -584,7 +585,7 @@ class TokenLaunchTrackingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(connection.args[6], "partial")
         self.assertEqual(connection.args[7], "chainstack")
         self.assertTrue(connection.args[8])
-        self.assertIn("program_id=CASE WHEN $9::boolean THEN token_launches.program_id", connection.sql)
+        self.assertIn("WHEN $9::boolean THEN token_launches.program_id", connection.sql)
 
     async def test_create_event_without_block_time_remains_partial(self):
         class FakeConnection:
