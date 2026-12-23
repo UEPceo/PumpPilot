@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from .funding_links_sql import creator_funding_links_sql
 from .provider_pair import healthy_provider_ids
 from .sell_depth import executable_sell_depth_ratio
 from .token2022_extensions import TOKEN_2022_PROGRAM, TOKEN_PROGRAM
@@ -1838,19 +1839,16 @@ async def fetch_strategy_evidence_rows(
     async def _funding_group():
         owners = [owner for owner in holder_owners if isinstance(owner, str) and owner]
         if isinstance(creator, str) and creator:
+            # Shared index-driven UNION spelling (batch 7); the OR
+            # spelling seq-scanned the whole funding table and was
+            # the dominant evidence cost (5-8 s/mint in production).
             links = [dict(row) for row in await _q("funding_links", "fetch",
-                """SELECT source_wallet, destination_wallet, provider_agreement_count
-                   FROM collector_wallet_funding_links
-                   WHERE provider_agreement_count >= 2
-                     AND (source_wallet=$1 OR destination_wallet=$1
-                          OR source_wallet = ANY($2::text[])
-                          OR destination_wallet = ANY($2::text[])
-                          OR source_wallet IN (
-                              SELECT source_wallet
-                              FROM collector_wallet_funding_links
-                              WHERE provider_agreement_count >= 2
-                                AND destination_wallet=$1))
-                   LIMIT $3""",
+                creator_funding_links_sql(
+                    "$1",
+                    columns=("source_wallet, destination_wallet, "
+                             "provider_agreement_count"),
+                    owners_expr="$2::text[]")
+                + "\n                   LIMIT $3",
                 creator, owners or [creator], EVENT_ROW_LIMIT + 1,
             )]
             fetched["funding_query_ok"] = len(links) <= EVENT_ROW_LIMIT

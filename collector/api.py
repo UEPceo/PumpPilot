@@ -50,6 +50,7 @@ from .pump_trade_events import PUMP_PROGRAM_ID
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
 )
+from .funding_links_sql import creator_funding_links_sql
 from .gecko_ohlcv import sticky_best_pair_sql
 from .hot_coincidence import (
     HotCoincidenceTracker, component_ledger, format_hot_coincidence,
@@ -5360,18 +5361,13 @@ async def _internal_strategy_input_evidence_uncached(
         # truncate, the related set is unknown and both counts are
         # NULL (missing evidence, fail-closed), never a partial
         # count and never 0.
+        # Funding links via the shared index-driven UNION spelling
+        # (batch 7): the OR spelling seq-scanned 1.68 M rows and
+        # made this evidence section take 5-8 s per mint.
+        funding_sql = creator_funding_links_sql("$2::text")
         return await conn.fetchrow(
-            """WITH funding AS (
-                 SELECT source_wallet, destination_wallet
-                 FROM collector_wallet_funding_links
-                 WHERE provider_agreement_count >= 2
-                   AND $2::text IS NOT NULL AND $2::text <> ''
-                   AND (source_wallet=$2 OR destination_wallet=$2
-                        OR source_wallet IN (
-                            SELECT source_wallet
-                            FROM collector_wallet_funding_links
-                            WHERE provider_agreement_count >= 2
-                              AND destination_wallet=$2))
+            f"""WITH funding AS (
+                 {funding_sql}
                  LIMIT 2001
                ), graph AS (
                  SELECT from_entity_id, to_entity_id

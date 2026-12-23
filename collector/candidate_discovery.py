@@ -14,6 +14,7 @@ import time
 from decimal import Decimal, InvalidOperation
 
 from collector.balance_deltas import QUOTE_MINTS
+from collector.funding_links_sql import creator_funding_links_sql
 from collector.gecko_ohlcv import (
     contiguous_candle_suffix_sql, sticky_best_pair_sql,
 )
@@ -65,6 +66,18 @@ HOT_LEASE_MINUTES = 8
 # maintenance resumes on its next tick.
 HOT_ELIGIBILITY_COUNTS_CACHE_SECONDS = 60.0
 HOT_ROUTER_MAINTENANCE_MIN_INTERVAL_SECONDS = 8.0
+# Router budget above the worker pool's 10 s command timeout
+# (batch 7): routing is the only path into the hot set, and a
+# cold-cache cycle that needs 11 s must finish instead of leaving
+# hot empty forever (2026-12-23: expire_route=10.2 s TimeoutError
+# every cycle, hot_received=0 sustained). Bounded well under the
+# 8-minute lease; the funding seq-scan that made it slow is fixed
+# in funding_links_sql, this is the resilience margin. The
+# eligibility counts are pure logging: a counts failure/timeout
+# must never block routing, so they get a short budget and fall
+# back to the stale cache (or unknown) while the router runs.
+HOT_ROUTER_TIMEOUT_SECONDS = 25
+HOT_ELIGIBILITY_COUNTS_TIMEOUT_SECONDS = 5
 _HOT_ELIGIBILITY_COUNTS_CACHE: dict = {}
 _LAST_HOT_ROUTE_AT: float | None = None
 
@@ -302,19 +315,12 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
     user input. Returns one row: organic_buyers_30s,
     unique_buyers_5m.
     """
+    # Funding links via the shared index-driven UNION spelling
+    # (batch 7): the OR spelling seq-scanned 1.68 M funding rows
+    # per probed mint and the router timed out every cycle.
+    funding_sql = creator_funding_links_sql(creator_expr)
     return f"""(WITH funding AS (
-                 SELECT source_wallet, destination_wallet
-                 FROM collector_wallet_funding_links
-                 WHERE provider_agreement_count >= 2
-                   AND {creator_expr} IS NOT NULL
-                   AND {creator_expr} <> ''
-                   AND (source_wallet={creator_expr}
-                        OR destination_wallet={creator_expr}
-                        OR source_wallet IN (
-                            SELECT source_wallet
-                            FROM collector_wallet_funding_links
-                            WHERE provider_agreement_count >= 2
-                              AND destination_wallet={creator_expr}))
+                 {funding_sql}
                  LIMIT 2001
                ), graph AS (
                  SELECT from_entity_id, to_entity_id
@@ -669,11 +675,14 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
            OR COALESCE(raw_unique_buyers_5m,0) >= 3
            OR unique_buyers_as_of IS NULL
            OR buys_m5 >= 120)
-), flow AS (
+), flow AS MATERIALIZED (
     -- Gate-identical counts (creator/related/wash excluded, NULL
     -- when the related set is unknown; 2026-12-23 batch 3) for
-    -- the probed subset only. The lateral is driven by probed,
-    -- so unprobed mints never pay it.
+    -- the probed subset only. MATERIALIZED (batch 7): without it
+    -- the planner nested-looped eligible over base and re-ran
+    -- this lateral once per (base x probed) pair -- 180 executions
+    -- for 4 probed mints in production -- instead of once per
+    -- probed mint. Unprobed mints never pay it either way.
     SELECT p.mint,
            f.unique_buyers_5m AS unique_buyers_5m,
            f.organic_buyers_30s AS organic_buyers_30s
@@ -691,7 +700,9 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
            END AS organic_buyers_30s
     FROM base
     LEFT JOIN flow ON flow.mint=base.mint
-), tiered AS (
+), tiered AS MATERIALIZED (
+    -- MATERIALIZED (batch 7): tiered is read by ranked and by the
+    -- demotion update; compute it once.
     SELECT *,
            CASE WHEN is_known_nonquotable OR is_known_irrecoverable THEN 4
                 WHEN is_quotable AND is_mature THEN 0
@@ -977,17 +988,28 @@ async def route_hot_candidates(conn, *, maintenance: bool = False,
         counts = _HOT_ELIGIBILITY_COUNTS_CACHE["counts"]
         counts_age_seconds = routed_at - cached_at
     else:
-        counts = dict(await conn.fetchrow(HOT_ELIGIBILITY_COUNTS_SQL))
-        _HOT_ELIGIBILITY_COUNTS_CACHE.clear()
-        _HOT_ELIGIBILITY_COUNTS_CACHE.update(
-            fetched_at=routed_at, counts=counts)
-        counts_age_seconds = 0.0
+        try:
+            counts = dict(await conn.fetchrow(
+                HOT_ELIGIBILITY_COUNTS_SQL,
+                timeout=HOT_ELIGIBILITY_COUNTS_TIMEOUT_SECONDS))
+            _HOT_ELIGIBILITY_COUNTS_CACHE.clear()
+            _HOT_ELIGIBILITY_COUNTS_CACHE.update(
+                fetched_at=routed_at, counts=counts)
+            counts_age_seconds = 0.0
+        except Exception as exc:
+            # Logging-only counts must never block routing (batch 7).
+            LOG.warning(
+                "hot_eligibility_counts_failed error_type=%s "
+                "routing_continues=true", type(exc).__name__)
+            counts = _HOT_ELIGIBILITY_COUNTS_CACHE.get("counts") or {}
+            counts_age_seconds = (
+                routed_at - cached_at if cached_at is not None else -1.0)
     provider_ids = configured_provider_ids()
     provider_a = provider_ids[0] if len(provider_ids) == 2 else ""
     provider_b = provider_ids[1] if len(provider_ids) == 2 else ""
     await conn.execute(
         HOT_ROUTER_SQL, HOT_SET_MAX, HOT_LEASE_MINUTES,
-        provider_a, provider_b)
+        provider_a, provider_b, timeout=HOT_ROUTER_TIMEOUT_SECONDS)
     _LAST_HOT_ROUTE_AT = routed_at
     hot_after = await conn.fetchval(
         "SELECT count(*) FROM paper_candidate_queue "
@@ -1002,16 +1024,16 @@ async def route_hot_candidates(conn, *, maintenance: bool = False,
         "partial_creator_slot_no_created_at=%s partial_missing_creator=%s "
         "partial_missing_slot=%s no_launch_row=%s candles_ge_35=%s "
         "candles_ge_35_complete=%s hot_after=%s counts_age_seconds=%.1f",
-        counts["awaiting"], counts["eligible_complete"], counts["quotable"],
-        counts["mature_complete"], counts["quotable_mature"],
-        counts["quotable_young"],
-        counts["unknown_quotable"], counts["known_nonquotable"],
-        counts["coverage_complete"], counts["known_irrecoverable"],
-        counts["partial"],
-        counts["partial_creator_slot_no_created_at"],
-        counts["partial_missing_creator"], counts["partial_missing_slot"],
-        counts["no_launch_row"], counts["candles_ge_35"],
-        counts["candles_ge_35_complete"], hot_after, counts_age_seconds,
+        counts.get("awaiting"), counts.get("eligible_complete"), counts.get("quotable"),
+        counts.get("mature_complete"), counts.get("quotable_mature"),
+        counts.get("quotable_young"),
+        counts.get("unknown_quotable"), counts.get("known_nonquotable"),
+        counts.get("coverage_complete"), counts.get("known_irrecoverable"),
+        counts.get("partial"),
+        counts.get("partial_creator_slot_no_created_at"),
+        counts.get("partial_missing_creator"), counts.get("partial_missing_slot"),
+        counts.get("no_launch_row"), counts.get("candles_ge_35"),
+        counts.get("candles_ge_35_complete"), hot_after, counts_age_seconds,
     )
     return True
 

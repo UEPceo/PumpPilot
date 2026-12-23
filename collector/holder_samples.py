@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+from .funding_links_sql import creator_funding_links_sql
 from .provider_pair import configured_holder_providers, holder_provider_gap_reasons
 from .rpc_rate_limit import (
     provider_method_cooldown_remaining,
@@ -959,17 +960,11 @@ async def _load_related_set(pool, mint: str):
             "SELECT creator FROM token_launches WHERE mint=$1", mint)
         if not isinstance(creator, str) or not creator:
             return None, None, None
+        # Shared index-driven UNION spelling (batch 7); the OR
+        # spelling seq-scanned the whole funding table per census.
         links = await conn.fetch(
-            """SELECT source_wallet, destination_wallet
-               FROM collector_wallet_funding_links
-               WHERE provider_agreement_count >= 2
-                 AND (source_wallet=$1 OR destination_wallet=$1
-                      OR source_wallet IN (
-                          SELECT source_wallet
-                          FROM collector_wallet_funding_links
-                          WHERE provider_agreement_count >= 2
-                            AND destination_wallet=$1))
-               LIMIT 2001""", creator)
+            creator_funding_links_sql("$1") + "\n               LIMIT 2001",
+            creator)
         if len(links) > 2000:
             return None, None, None
         edges = await conn.fetch(

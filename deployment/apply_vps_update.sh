@@ -651,9 +651,11 @@ if [[ -n "$missing_migrations" ]]; then
 fi
 
 # idx_collector_raw_retry_fair was dropped by migration 124 (0 scans,
-# ~1.9 GB maintained per raw insert/delete) and again by 135 after this
+# ~1.9 GB maintained per raw insert/delete), again by 135 after this
 # script's old validity check forced a manual recreation during the
-# 2026-12-20 deploy. It must stay absent.
+# 2026-12-20 deploy, and again by 149 after the migrator repair loop
+# recreated it on every run (fixed batch 7: superseded indexes are
+# never repaired back). It must stay absent.
 retry_fair_present="$(db_query "
 SELECT EXISTS(
   SELECT 1 FROM pg_class c
@@ -663,7 +665,7 @@ SELECT EXISTS(
 );
 ")"
 if [[ "$retry_fair_present" != "f" ]]; then
-  echo "ERROR: idx_collector_raw_retry_fair exists; migrations 124/135 drop it." >&2
+  echo "ERROR: idx_collector_raw_retry_fair exists; migrations 124/135/149 drop it." >&2
   exit 1
 fi
 received_index_valid="$(db_query "

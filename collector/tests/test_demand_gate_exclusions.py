@@ -38,8 +38,14 @@ def test_launch_flow_excludes_creator_related_and_wash():
     # Related definition mirrors strategy_evidence._related_set:
     # dual funding creator->dest and funder-of-creator->dest, plus
     # provider-confirmed funded_by/cluster_candidate graph edges.
-    assert "collector_wallet_funding_links" in sql
-    assert "provider_agreement_count >= 2" in sql
+    # Batch 7: funding links come from the shared index-driven
+    # UNION helper (the inline OR spelling seq-scanned 1.68 M rows).
+    assert "creator_funding_links_sql" in sql
+    from collector.funding_links_sql import creator_funding_links_sql
+    funding_sql = creator_funding_links_sql("$2::text")
+    assert "collector_wallet_funding_links" in funding_sql
+    assert "provider_agreement_count >= 2" in funding_sql
+    assert "OR destination_wallet" not in funding_sql
     assert "wallet_graph_edges" in sql
     assert "'funded_by','cluster_candidate'" in sql
     assert "COUNT(DISTINCT provider_id)" in sql

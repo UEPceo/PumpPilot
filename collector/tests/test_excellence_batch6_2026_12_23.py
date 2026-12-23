@@ -89,11 +89,11 @@ class _DiscoveryConn:
     async def executemany(self, sql, args):
         self.upserts.extend(args)
 
-    async def execute(self, sql, *args):
+    async def execute(self, sql, *args, **kwargs):
         self.execute_sql.append(sql)
         return "UPDATE 0"
 
-    async def fetchrow(self, sql, *args):
+    async def fetchrow(self, sql, *args, **kwargs):
         return dict(COUNTS)
 
     async def fetchval(self, sql, *args):
