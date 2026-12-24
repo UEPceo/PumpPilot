@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -15,6 +16,16 @@ from urllib.parse import urlparse
 import aiohttp
 
 from .rpc_rate_limit import wait_for_rpc_url, record_rpc_rate_limit
+
+LOG = logging.getLogger(__name__)
+
+# Batch 19: evidence-priority alignment re-reads are capped at 2
+# (background keeps 4). Volatile pool/vault bytes keep changing
+# under a hot mint, so re-reads 3-4 mostly burned evidence grants
+# and aged the quote past freshness without converging; the
+# byte-identity + slot-gap bars are unchanged either way.
+EVIDENCE_ALIGNMENT_REREAD_CAP = 2
+BACKGROUND_ALIGNMENT_REREAD_CAP = 4
 
 from .pump_account_decoders import (
     PUMP_FEES_PROGRAM_ID,
@@ -221,6 +232,7 @@ async def fetch_dual_rpc_account_batch(
     bearer_a: str = "", bearer_b: str = "", min_context_slot: int | None = None,
     max_slot_gap: int = 2, priority: str = "background",
     allow_missing: frozenset = frozenset(),
+    account_classes: tuple | None = None,
 ) -> dict:
     """Fetch one account batch from each independent RPC and require byte-identical quorum.
 
@@ -245,6 +257,16 @@ async def fetch_dual_rpc_account_batch(
         raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
     if addresses[0] in allow_missing or not allow_missing.issubset(set(addresses)):
         raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
+    if account_classes is not None and (
+            len(account_classes) != len(addresses)
+            or any(not isinstance(c, str) or not c
+                   or not all(ch.isalnum() or ch == "_" for ch in c)
+                   for c in account_classes)):
+        raise PumpFeeEvidenceError("rpc_account_batch_request_invalid")
+    reread_cap = (EVIDENCE_ALIGNMENT_REREAD_CAP
+                  if priority == "evidence"
+                  else BACKGROUND_ALIGNMENT_REREAD_CAP)
+    rereads = 0
     rows_a, rows_b = await asyncio.gather(
         _rpc_multiple_accounts(session, rpc_a, bearer_a, addresses,
                                min_context_slot, priority=priority,
@@ -255,10 +277,10 @@ async def fetch_dual_rpc_account_batch(
     )
     # Volatile accounts (pool/vault/supply) change between reads:
     # differing bytes at differing slots is timing, not disagreement.
-    # Re-read the lagging side aligned (max 2, alternating on
-    # overshoot); final byte-identity + gap bar unchanged, same-slot
-    # disagreement fails closed without retry.
-    for _ in range(4):
+    # Re-read the lagging side aligned (evidence cap 2, background
+    # 4, alternating on overshoot); final byte-identity + gap bar
+    # unchanged, same-slot disagreement fails closed without retry.
+    for _ in range(reread_cap):
         identical = all(
             (account_a is None and account_b is None)
             or (account_a is not None and account_b is not None
@@ -269,6 +291,7 @@ async def fetch_dual_rpc_account_batch(
             break
         if identical and abs(rows_a[0].slot - rows_b[0].slot) <= max_slot_gap:
             break
+        rereads += 1
         if rows_a[0].slot < rows_b[0].slot:
             rows_a = await _aligned_reread(
                 _rpc_multiple_accounts(
@@ -283,20 +306,51 @@ async def fetch_dual_rpc_account_batch(
                     priority=priority, aged=True,
                     allow_missing=allow_missing),
                 "rpc_account_batch_provider_slot_gap")
-    if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
-        raise PumpFeeEvidenceError("rpc_account_batch_provider_slot_gap")
-    result = {}
-    for address, account_a, account_b in zip(addresses, rows_a, rows_b):
+    # Batch 19: record every conflicting account class. The
+    # primary class rides in the error token before the first
+    # colon so existing sanitizers keep it and poll-state /
+    # acceptance aggregate conflicts by class in the DB.
+    conflicts = []
+    for index, (address, account_a, account_b) in enumerate(
+            zip(addresses, rows_a, rows_b)):
         if account_a is None and account_b is None:
-            result[address] = (None, None)
             continue
         if account_a is None or account_b is None \
-                or account_a.owner != account_b.owner or account_a.data != account_b.data:
-            raise PumpFeeEvidenceError(
-                f"fee_account_provider_state_conflict:{address[:10]}"
-                f":slots={account_a.slot}/{account_b.slot}")
-        result[address] = (account_a, account_b)
-    return result
+                or account_a.owner != account_b.owner \
+                or account_a.data != account_b.data:
+            conflicts.append((
+                account_classes[index] if account_classes else "unknown",
+                address, account_a, account_b))
+    conflict_classes = ",".join(c[0] for c in conflicts)
+    if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
+        LOG.warning(
+            "rpc_account_batch_slot_gap classes=%s slots=%s/%s "
+            "rereads=%d cap=%d priority=%s",
+            conflict_classes or "none", rows_a[0].slot, rows_b[0].slot,
+            rereads, reread_cap, priority)
+        raise PumpFeeEvidenceError(
+            "rpc_account_batch_provider_slot_gap"
+            f":classes={conflict_classes or 'none'}"
+            f":slots={rows_a[0].slot}/{rows_b[0].slot}"
+            f":rereads={rereads}")
+    if conflicts:
+        account_class, address, account_a, account_b = conflicts[0]
+        LOG.warning(
+            "rpc_account_batch_conflict class=%s classes=%s "
+            "address=%s slots=%s/%s rereads=%d cap=%d priority=%s",
+            account_class, conflict_classes, address[:10],
+            account_a.slot if account_a else None,
+            account_b.slot if account_b else None,
+            rereads, reread_cap, priority)
+        raise PumpFeeEvidenceError(
+            f"fee_account_provider_state_conflict_{account_class}"
+            f":{address[:10]}:classes={conflict_classes}"
+            f":slots={account_a.slot if account_a else None}"
+            f"/{account_b.slot if account_b else None}"
+            f":rereads={rereads}")
+    return {address: (account_a, account_b)
+            for address, account_a, account_b
+            in zip(addresses, rows_a, rows_b)}
 
 
 async def fetch_dual_rpc_fee_evidence(

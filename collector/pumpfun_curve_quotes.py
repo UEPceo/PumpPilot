@@ -576,7 +576,8 @@ async def persist_quote(
 
 
 async def claim_quote_fetch(pool, mint: str, *, source: str,
-                            ttl_seconds: int = QUOTE_CLAIM_TTL_SECONDS):
+                            ttl_seconds: int = QUOTE_CLAIM_TTL_SECONDS,
+                            min_attempt_age_seconds: int = 0):
     """Atomically claim one mint's quote fetch; token or None.
 
     Single upsert guarded by claim expiry: exactly one producer
@@ -603,10 +604,18 @@ async def claim_quote_fetch(pool, mint: str, *, source: str,
                  last_attempt_at=now(),
                  last_attempt_source=EXCLUDED.last_attempt_source,
                  updated_at=now()
-               WHERE pump_quote_poll_state.claim_expires_at IS NULL
-                  OR pump_quote_poll_state.claim_expires_at<=now()
+               WHERE (pump_quote_poll_state.claim_expires_at IS NULL
+                      OR pump_quote_poll_state.claim_expires_at<=now())
+                 -- Batch 19 substitution claim: atomically require
+                 -- the shared last attempt to be at least
+                 -- min_attempt_age old (poller-due), so a decision
+                 -- substitution can never add spend on top of the
+                 -- poller cadence. 0 keeps the legacy claim.
+                 AND pump_quote_poll_state.last_attempt_at
+                     <= now()-$5::int*interval '1 second'
                RETURNING claim_token""",
-            mint, token, source, int(ttl_seconds))
+            mint, token, source, int(ttl_seconds),
+            max(0, int(min_attempt_age_seconds)))
     return token if won == token else None
 
 
@@ -635,6 +644,7 @@ async def shared_quote_last_attempt_age_seconds(pool, mint: str):
 async def record_quote_poll_result(
     pool: asyncpg.Pool, mint: str, result: str, *, hot: bool = False,
     source: str = "poller", claim_token: str | None = None,
+    substitution_next_seconds: int | None = None,
 ) -> None:
     """Persist per-mint due time and bounded exponential backoff.
 
@@ -657,7 +667,9 @@ async def record_quote_poll_result(
         "rpc_transport_failed", "rpc_timeout",
     }
     refresh_seconds = (
-        DECISION_QUOTE_NEXT_ATTEMPT_SECONDS
+        substitution_next_seconds
+        if substitution_next_seconds is not None
+        else DECISION_QUOTE_NEXT_ATTEMPT_SECONDS
         if source == "decision_endpoint"
         else HOT_QUOTE_REFRESH_SECONDS if hot else QUOTE_REFRESH_SECONDS)
     async with pool.acquire() as conn:
@@ -674,7 +686,7 @@ async def record_quote_poll_result(
                    ELSE LEAST(pump_quote_poll_state.consecutive_failures+1,8) END,
                  next_attempt_at=now()+CASE
                    WHEN $2='ok' THEN $3::int
-                   WHEN $6='decision_endpoint' THEN $3::int
+                   WHEN $6='decision_endpoint' AND NOT $8 THEN $3::int
                    ELSE LEAST($4::int * (1 << LEAST(
                      pump_quote_poll_state.consecutive_failures,3)), $5::int)
                  END*interval '1 second',
@@ -697,6 +709,7 @@ async def record_quote_poll_result(
             if not hot else HOT_QUOTE_RETRY_BASE_SECONDS,
             HOT_QUOTE_RETRY_MAX_SECONDS if hot else QUOTE_RETRY_MAX_SECONDS,
             source, claim_token,
+            substitution_next_seconds is not None,
         )
 
 
@@ -746,6 +759,7 @@ async def _fetch_merged_curve_batch(session, mint: str, *, priority: str):
                    addresses["fee_config"], addresses["mint"]],
         rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
         max_slot_gap=PUMP_PROVIDER_MAX_SLOT_GAP, priority=priority,
+        account_classes=("curve", "global_config", "fee_config", "mint"),
     )
     sampled_at = datetime.now(timezone.utc)
     curve_a, curve_b = account_pairs[curve_address]
@@ -854,7 +868,8 @@ async def _observe_pumpswap_mint(pool, session, mint: str, *, hot: bool,
 
 
 async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
-                             *, hot: bool = False, source: str = "poller") -> str:
+                             *, hot: bool = False, source: str = "poller",
+                             min_attempt_age_seconds: int = 0) -> str:
     """Claim, then fetch and persist one quorum curve/PumpSwap quote.
 
     The shared atomic claim is taken before any RPC (2026-12-19):
@@ -865,7 +880,9 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     schedule, not the TTL, governs the next attempt.
     """
     try:
-        token = await claim_quote_fetch(pool, mint, source=source)
+        token = await claim_quote_fetch(
+            pool, mint, source=source,
+            min_attempt_age_seconds=min_attempt_age_seconds)
     except asyncio.CancelledError:
         raise
     except Exception:

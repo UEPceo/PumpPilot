@@ -3528,6 +3528,24 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         # claim in observe_curve_mint prevents duplicate RPC. The
         # old 75 s gate made fresh exit quote coincide with the
         # 30 s organic window only ~25% of cycles.
+        substitution = request.query.get("substitution") == "1"
+        substitution_min_age = 0
+        substitution_next = None
+        if substitution:
+            # Owner poller cadence (batch 19): PumpSwap-known mints
+            # refresh hot at 60 s, curve mints due-override at
+            # 100 s / refresh 105 s. The claim enforces min age
+            # atomically; record keeps the same next cadence and
+            # poller failure backoff, so substitution occupies
+            # exactly the poller slot it replaces.
+            async with pool.acquire() as conn:
+                pumpswap_known = await conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM "
+                    "pumpfun_pumpswap_quotes WHERE mint=$1)", mint)
+            if pumpswap_known:
+                substitution_min_age, substitution_next = 60, 60
+            else:
+                substitution_min_age, substitution_next = 100, 105
         timeout = ClientTimeout(total=30)
         fetch_started_at = datetime.now(timezone.utc)
         fetch_started_mono = time.monotonic()
@@ -3535,7 +3553,11 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             async with ClientSession(timeout=timeout) as session:
                 outcome = await observe_curve_mint(
                     pool, session, mint, hot=True,
-                    source="decision_endpoint")
+                    source="decision_endpoint",
+                    # Batch 19: substitution requests only claim
+                    # when the shared last attempt is poller-due
+                    # (>=45 s), enforced atomically in the claim.
+                    min_attempt_age_seconds=substitution_min_age)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3608,7 +3630,8 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         _, row, pool_row = await asyncio.gather(
             record_quote_poll_result(
                 pool, mint, outcome, hot=True,
-                source="decision_endpoint"),
+                source="decision_endpoint",
+                substitution_next_seconds=substitution_next),
             fetch_latest_curve_row(),
             fetch_latest_pool_row())
         # Lock held through selection/throttle/response: releasing
