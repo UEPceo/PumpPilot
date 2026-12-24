@@ -5148,6 +5148,7 @@ def launch_repair_is_deterministic(reason: str) -> bool:
         return 400 <= status < 500 and status != 429
     return False
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 
 
 async def _page_mint_signatures(
@@ -5749,6 +5750,9 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                        OR right(q.mint,4) = 'pump'
                                        THEN 2
                                   ELSE 3 END AS yield_rank,
+                              (l.program_id = '{PUMPSWAP_PROGRAM_ID}'
+                               AND l.created_slot IS NULL)
+                                  AS pumpswap_stub,
                               CASE
                                   WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
                                        AND {QUOTABLE_EXISTS_SQL} THEN 0
@@ -5790,7 +5794,31 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                               signatures_scanned, progress_status,
                               anchor_signature, anchor_slot,
                               created_anchor_signature,
-                              created_anchor_slot, buys_m5, yield_rank
+                              created_anchor_slot, buys_m5, yield_rank,
+                              -- Batch 19 stub demotion: a young
+                              -- PumpSwap-only partial (candles=0,
+                              -- paging not started, no proven
+                              -- activity: buys_m5<120 and no fresh
+                              -- unique>=20) with yield_rank=2 was
+                              -- most of the 1655 missing_slot
+                              -- partials expiring before repair
+                              -- (2 mints/min) could touch them,
+                              -- while Pump partials with activity
+                              -- waited behind. Ordering only,
+                              -- never exclusion: a stub that gains
+                              -- activity or candles stops being a
+                              -- stub and ranks normally; if only
+                              -- stubs are due they still run.
+                              (candles_1m_count = 0
+                               AND COALESCE(pages_scanned,0) = 0
+                               AND yield_rank >= 2
+                               AND pumpswap_stub
+                               AND COALESCE(buys_m5,0) < 120
+                               AND NOT (unique_buyers_as_of
+                                            >= now()-interval '60 seconds'
+                                        AND COALESCE(unique_buyers_5m,0)
+                                            >= 20))
+                                  AS stub_no_activity
                        FROM candidates
                        ORDER BY
                                 -- Activity jump (batch 14): production
@@ -5816,6 +5844,7 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                            OR (COALESCE(pages_scanned,0) > 0
                                                AND buys_m5 >= 40)
                                       THEN 0 ELSE 1 END) ASC,
+                                stub_no_activity ASC,
                                 repair_tier ASC,
                                 -- Expected yield inside the
                                 -- activity/tier class (batch 16):
@@ -6737,10 +6766,11 @@ async def launch_repair_loop(
                 # is what fills repair slots in production.
                 LOG.info(
                     "launch_repair_selected mint=%s buys_m5=%s "
-                    "candles=%s pages_scanned=%s yield_rank=%s",
+                    "candles=%s pages_scanned=%s yield_rank=%s "
+                    "stub_no_activity=%s",
                     row["mint"][:8], row["buys_m5"],
                     row["candles_1m_count"], row["pages_scanned"],
-                    row["yield_rank"])
+                    row["yield_rank"], row["stub_no_activity"])
 
             async def attempt(row, paging_provider) -> None:
                 mint = row["mint"]

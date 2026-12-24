@@ -322,6 +322,8 @@ async def fetch_pumpswap_snapshot(
         bearer_a=bearer_a, bearer_b=bearer_b, max_slot_gap=max_slot_age,
         priority=priority,
         allow_missing=frozenset(candidate_addresses),
+        account_classes=("pool", "global_config", "fee_config", "mint",
+                         *("candidate_vault",) * len(candidate_addresses)),
     )
     # observed_at is the coherent batch reception time, not sampling
     # start: age at serve then measures only persist+transport, the
@@ -397,6 +399,8 @@ async def fetch_pumpswap_snapshot(
             rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
             min_context_slot=max(pool_a.slot, pool_b.slot),
             max_slot_gap=max_slot_age, priority=priority,
+            account_classes=("pool", "global_config", "fee_config",
+                             "mint", "base_vault", "quote_vault"),
         )
         sampled_at = datetime.now(timezone.utc)
     pool_a, pool_b = coherent[pool_address]

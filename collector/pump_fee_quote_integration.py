@@ -117,6 +117,7 @@ async def fetch_bonding_curve_fee_schedule(session, *, curve_state: Any,
         rpc_a=rpc_a, rpc_b=rpc_b, bearer_a=bearer_a, bearer_b=bearer_b,
         min_context_slot=curve_state.slot, max_slot_gap=PUMP_PROVIDER_MAX_SLOT_GAP,
         priority=priority,
+        account_classes=("global_config", "fee_config", "mint"),
     )
     return await build_fee_schedule_from_pairs(
         session, curve_state=curve_state, addresses=addresses,

@@ -1813,6 +1813,69 @@ fn decision_quote_worth_spending(
     relevant && is_hot && rugpull_could_unblock && demand_confirmed
 }
 
+/// Batch 19 poller substitution: quote_validated stayed 0 because
+/// the decision quote was never attempted -- organic never reached
+/// 8 in the evidence population, so the spend gate never opened,
+/// while the poller kept refreshing the same hot mint on its own
+/// cadence. When unique >= 20 (the scarce coincidence input is
+/// present), the stored quote is already poller-due (age >= 45 s,
+/// the earliest hot due-override, or absent), and a fresh quote
+/// could unblock rugpull, the decision endpoint attempt replaces
+/// -- not adds to -- the poller attempt: the shared claim stamps
+/// last_attempt_source=decision_endpoint with next_attempt +90 s
+/// and both pollers' due-overrides exclude that source, so the
+/// mint is not re-spent inside the window. Same claim, same
+/// throttle, zero extra free-tier quota. Entry gates unchanged:
+/// organic >= 8 is still required to enter; this only lets the
+/// quote tuple validate and persist for the coherent cycle.
+fn decision_quote_poller_substitution_eligible(
+    missing_evidence: &[&str], rugpull_could_unblock: bool,
+    is_hot: bool, spender: bool, organic_buyers_30s: Option<u32>,
+    unique_buyers_5m: Option<u32>,
+    stored_sell_quote_age_ms: Option<u64>,
+) -> bool {
+    let relevant = missing_evidence.iter().any(|entry|
+        *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"
+        || *entry == "complete_token_control_ownership_and_exit_risk"
+        || *entry == "execution_readiness"
+        || *entry == "incomplete_execution_exit_depth_and_all_in_costs");
+    let poller_due = stored_sell_quote_age_ms
+        .map(|age| age >= 45_000).unwrap_or(true);
+    // Organic unknown is fail-closed (no substitution), matching
+    // demand confirmation; organic >= 8 takes the normal path.
+    relevant && is_hot && spender && rugpull_could_unblock
+        && organic_buyers_30s.is_some()
+        && unique_buyers_5m.map(|v| v >= 20).unwrap_or(false)
+        && poller_due
+}
+
+/// Why the decision quote was not spent, as a funnel blocker
+/// counter (batch 19). Before this, decision_quote_attempts=0 was
+/// indistinguishable from a broken producer; now every hot
+/// evidence cycle that does not spend names the binding gate.
+fn decision_quote_no_spend_reason(
+    spender: bool, is_hot: bool, rugpull_could_unblock: bool,
+    organic_buyers_30s: Option<u32>, unique_buyers_5m: Option<u32>,
+) -> Option<&'static str> {
+    if !spender {
+        return Some("decision_quote_no_spend_not_spender");
+    }
+    if !is_hot {
+        return Some("decision_quote_no_spend_not_hot");
+    }
+    if !rugpull_could_unblock {
+        return Some("decision_quote_no_spend_rugpull_cannot_unblock");
+    }
+    match (organic_buyers_30s, unique_buyers_5m) {
+        (Some(organic), Some(unique)) if organic >= 8 && unique >= 20 => None,
+        (Some(_), Some(unique)) if unique < 20 =>
+            Some("decision_quote_no_spend_unique_below_20"),
+        (Some(_), Some(_)) =>
+            Some("decision_quote_no_spend_organic_below_8"),
+        _ => Some("decision_quote_no_spend_demand_unknown"),
+    }
+}
+
 /// Exactly one runtime spends decision quotes (the research /
 /// calibration runtime; compose sets it). Fail-closed parse:
 /// anything but explicit true/1 means do not call.
@@ -1853,10 +1916,11 @@ fn decision_quote_adapt_retry_eligible(
 /// age are enforced; a mismatched or future-dated quote is None.
 fn fetch_fresh_decision_quote(
     client: &PaperLedgerClient, mint: &str, quote_size_lamports: u64,
-    venue_quote_first: bool,
+    venue_quote_first: bool, substitution: bool,
 ) -> Option<FreshDecisionQuote> {
     let curve_quote = |client: &PaperLedgerClient| client
-        .paper_curve_round_trip_quote(mint, quote_size_lamports)
+        .paper_curve_round_trip_quote(
+            mint, quote_size_lamports, substitution)
         .ok()
         .filter(|quote| quote.mint == mint
             && quote.quote_size_lamports == quote_size_lamports)
@@ -1896,7 +1960,12 @@ fn fetch_fresh_decision_quote(
                 &quote, quote_size_lamports as f64),
             sell_depth_to_position_ratio: None,
         });
-    if venue_quote_first {
+    if substitution {
+        // Batch 19: substitution replaces the curve/PumpSwap
+        // poller attempt only; Jupiter is a separate gateway and
+        // asking it would add spend, so curve endpoint only.
+        curve_quote(client)
+    } else if venue_quote_first {
         // Curve first, but a stale/unusable curve quote (e.g. the
         // mint graduated) must not block a usable Jupiter quote.
         pick_fresh_quote(curve_quote(client), || jupiter_quote(client))
@@ -2496,9 +2565,36 @@ fn process_candidate_preselection(
                         behaviour.organic_buyers_30s,
                         behaviour.unique_buyers_5m))
                     .unwrap_or(false);
+                let adapt_substitution =
+                    decision_quote_poller_substitution_eligible(
+                        missing, could_unblock, candidate_is_hot,
+                        decision_quote_spender,
+                        decoded.parts.behaviour.as_ref()
+                            .and_then(|b| b.organic_buyers_30s),
+                        decoded.parts.behaviour.as_ref()
+                            .and_then(|b| b.unique_buyers_5m),
+                        decoded.parts.rugpull.as_ref()
+                            .and_then(|r| r.market.sell_quote_age_ms));
+                if !decision_quote_adapt_retry_eligible(
+                    missing, candidate_is_hot, could_unblock,
+                    decision_quote_spender, demand_confirmed)
+                    && !adapt_substitution
+                {
+                    if let Some(reason) = decision_quote_no_spend_reason(
+                        decision_quote_spender, candidate_is_hot,
+                        could_unblock,
+                        decoded.parts.behaviour.as_ref()
+                            .and_then(|b| b.organic_buyers_30s),
+                        decoded.parts.behaviour.as_ref()
+                            .and_then(|b| b.unique_buyers_5m))
+                    {
+                        decision_funnel.record_blocker(reason);
+                    }
+                }
                 if decision_quote_adapt_retry_eligible(
                     missing, candidate_is_hot, could_unblock,
                     decision_quote_spender, demand_confirmed)
+                    || adapt_substitution
                 {
                     let venue_quote_first =
                         pumpfun_pumpswap_quote != "null"
@@ -2506,7 +2602,8 @@ fn process_candidate_preselection(
                     let quote_fetch_started = Instant::now();
                     let adapt_retry_quote = fetch_fresh_decision_quote(
                         client, mint, quote_size_lamports,
-                        venue_quote_first);
+                        venue_quote_first,
+                        adapt_substitution && !demand_confirmed);
                     let elapsed_us = quote_fetch_started.elapsed().as_micros()
                         .min(u64::MAX as u128) as u64;
                     decision_quote_fetch_us = Some(
@@ -2589,15 +2686,37 @@ fn process_candidate_preselection(
                         eprintln!("{}", rugpull_blocker_log(
                             mint, &build.input.rugpull));
                     }
-                    if adapt_retry_fresh_quote.is_some()
-                        || (decision_quote_spender
+                    let ok_substitution =
+                        decision_quote_poller_substitution_eligible(
+                            &build.missing_evidence, rugpull_could_unblock,
+                            candidate_is_hot, decision_quote_spender,
+                            build.input.behaviour.organic_buyers_30s,
+                            build.input.behaviour.unique_buyers_5m,
+                            build.input.rugpull.market.sell_quote_age_ms);
+                    let ok_worth_spending = decision_quote_spender
                         && !decision_quote_already_spent
-                        && decision_quote_worth_spending(
+                        && (decision_quote_worth_spending(
                             &build.missing_evidence, rugpull_could_unblock,
                             candidate_is_hot,
                             decision_quote_demand_confirmed(
                                 build.input.behaviour.organic_buyers_30s,
-                                build.input.behaviour.unique_buyers_5m)))
+                                build.input.behaviour.unique_buyers_5m))
+                            || ok_substitution);
+                    if adapt_retry_fresh_quote.is_none()
+                        && !ok_worth_spending
+                    {
+                        if let Some(reason) =
+                            decision_quote_no_spend_reason(
+                                decision_quote_spender, candidate_is_hot,
+                                rugpull_could_unblock,
+                                build.input.behaviour.organic_buyers_30s,
+                                build.input.behaviour.unique_buyers_5m)
+                        {
+                            decision_funnel.record_blocker(reason);
+                        }
+                    }
+                    if adapt_retry_fresh_quote.is_some()
+                        || ok_worth_spending
                     {
                         // Venue semantics: Jupiter cannot route a
                         // pre-graduation bonding-curve mint
@@ -2620,7 +2739,13 @@ fn process_candidate_preselection(
                             Some(carried) => Some(carried),
                             None => fetch_fresh_decision_quote(
                                 client, mint, quote_size_lamports,
-                                venue_quote_first),
+                                venue_quote_first,
+                                ok_substitution
+                                    && !decision_quote_demand_confirmed(
+                                        build.input.behaviour
+                                            .organic_buyers_30s,
+                                        build.input.behaviour
+                                            .unique_buyers_5m)),
                         };
                         let elapsed_us = quote_fetch_started.elapsed().as_micros()
                             .min(u64::MAX as u128) as u64;
@@ -4579,6 +4704,66 @@ mod tests {
         assert!(!decision_quote_demand_confirmed(None, Some(50)));
         assert!(!decision_quote_demand_confirmed(Some(12), None));
         assert!(!decision_quote_demand_confirmed(None, None));
+    }
+
+    #[test]
+    fn decision_quote_poller_substitution_batch19() {
+        let fresh = "fresh_size_specific_exit_quote_depth_and_all_in_costs";
+        // Unique>=20 + poller-due stored quote: substitution spends
+        // even though organic<8 keeps entry closed.
+        assert!(decision_quote_poller_substitution_eligible(
+            &[fresh], true, true, true, Some(4), Some(20), Some(45_000)));
+        assert!(decision_quote_poller_substitution_eligible(
+            &[fresh], true, true, true, Some(4), Some(64), None));
+        // Organic unknown: fail-closed, no substitution.
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], true, true, true, None, Some(64), Some(90_000)));
+        // Not poller-due yet: no addition on top of the poller.
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], true, true, true, Some(4), Some(64), Some(44_999)));
+        // Unique below bar / unknown: never substitute.
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], true, true, true, Some(4), Some(19), Some(90_000)));
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], true, true, true, Some(4), None, Some(90_000)));
+        // Non-hot, non-spender, cannot unblock, no relevant gap.
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], true, false, true, Some(4), Some(64), Some(90_000)));
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], true, true, false, Some(4), Some(64), Some(90_000)));
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], false, true, true, Some(4), Some(64), Some(90_000)));
+        assert!(!decision_quote_poller_substitution_eligible(
+            &["closed_trade_strategy_cohort"], true, true, true,
+            Some(4), Some(64), Some(90_000)));
+        // Adapt-Err execution gap is a relevant substitution gap.
+        assert!(decision_quote_poller_substitution_eligible(
+            &["execution_readiness"], true, true, true,
+            Some(4), Some(20), Some(60_000)));
+    }
+
+    #[test]
+    fn decision_quote_no_spend_reason_batch19() {
+        assert_eq!(decision_quote_no_spend_reason(
+            false, true, true, Some(9), Some(30)),
+            Some("decision_quote_no_spend_not_spender"));
+        assert_eq!(decision_quote_no_spend_reason(
+            true, false, true, Some(9), Some(30)),
+            Some("decision_quote_no_spend_not_hot"));
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, false, Some(9), Some(30)),
+            Some("decision_quote_no_spend_rugpull_cannot_unblock"));
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, true, Some(4), Some(64)),
+            Some("decision_quote_no_spend_organic_below_8"));
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, true, Some(9), Some(19)),
+            Some("decision_quote_no_spend_unique_below_20"));
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, true, None, Some(64)),
+            Some("decision_quote_no_spend_demand_unknown"));
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, true, Some(8), Some(20)), None);
     }
 
     #[test]
