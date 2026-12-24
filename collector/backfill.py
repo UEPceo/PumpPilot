@@ -39,7 +39,7 @@ async def rpc_call(
     last_error = "rpc_request_failed"
     for attempt in range(5):
         try:
-            await wait_for_provider_slot(provider.provider_id, caller="backfill")
+            await wait_for_provider_slot(provider.provider_id, caller="backfill", deadline_seconds=45.0)
             async with session.post(provider.http_url, json=request, headers=headers) as response:
                 if response.status == 429:
                     record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))

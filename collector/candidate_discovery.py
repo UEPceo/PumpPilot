@@ -817,7 +817,13 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                      -- cannot reach the activity gates inside the
                      -- lease. buys_m5 NULL (no fresh snapshot)
                      -- never evicts.
-                     AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 40)
+                     AND NOT (buys_m5 IS NOT NULL AND buys_m5 < 40
+                              -- Batch 15: proven unique>=12/5m is
+                              -- demand evidence a stale buys
+                              -- snapshot cannot override; unique
+                              -- reached 12 in production and the
+                              -- lease still rotated away.
+                              AND COALESCE(unique_buyers_5m,0) < 12)
                      -- Sustained weak organic demand loses
                      -- stickiness (2026-12-19): a lease held >=2 min
                      -- with organic_buyers_30s<=2 cannot pass the
@@ -825,6 +831,7 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                      -- keeps its grace period to be decoded.
                      AND NOT (organic_buyers_30s IS NOT NULL
                               AND organic_buyers_30s <= 2
+                              AND COALESCE(unique_buyers_5m,0) < 12
                               AND hot_since_at
                                     <= now()-interval '2 minutes')
                 THEN 0 ELSE 1 END AS lease_tier,
@@ -854,6 +861,7 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
             AND (hot_since_at >= now()-interval '60 minutes'
                  OR (buys_m5 IS NOT NULL AND buys_m5 < 40))
             AND organic_buyers_30s <= 2
+            AND COALESCE(unique_buyers_5m,0) < 12
             AND (hot_since_at <= now()-interval '2 minutes'
                  OR (buys_m5 IS NOT NULL AND buys_m5 < 120
                      AND hot_since_at
@@ -919,8 +927,13 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                       -- by construction; the proxy stamp only
                       -- blocked the mints the jump exists to rescue.
                       -- Maturity required, as above.
-                      (CASE WHEN organic_buyers_30s >= 5
-                                 AND unique_buyers_5m >= 14
+                      (CASE WHEN ((organic_buyers_30s >= 5
+                                 AND unique_buyers_5m >= 14)
+                                -- Batch 15: unique 12 with organic
+                                -- 3 is one focused decode burst from
+                                -- both bars; jump it like 14/5.
+                                OR (organic_buyers_30s >= 3
+                                    AND unique_buyers_5m >= 12))
                                  AND reachability_tier < 4
                                  AND (is_mature
                                       OR candles_1m_count >= 29)

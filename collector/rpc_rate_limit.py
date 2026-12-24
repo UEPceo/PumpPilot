@@ -74,6 +74,18 @@ DEFAULT_429_COOLDOWN_SECONDS = 60.0
 DEFAULT_BACKGROUND_MAX_DEFER_SECONDS = 5.0
 DEFAULT_DECODE_BACKGROUND_RATIO = 4
 BACKGROUND_FAIRNESS_WINDOW_SECONDS = 60.0
+# Batch 15: equal-by-caller fairness starved launch repair. Its
+# offered rate is already hard-clamped to 4 signature pages/min,
+# but ~7 background callers on provider B split ~8 background
+# grants/min equally, so repair got ~1/min and one fairness round
+# (~45 s) exactly equalled its slot deadline: slot_wait_timeout
+# in production with pages_total=0. Weighted fairness reorders
+# only inside the existing background share; total ceiling and
+# hot/evidence/decode shares are unchanged.
+BACKGROUND_CALLER_WEIGHTS = {
+    "launch_repair_signatures": 4.0,
+    "slot_coverage": 0.5,
+}
 _CALLER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 LOG = logging.getLogger("pumppilot.rpc_rate_limit")
 # Bound on acquiring a pooled connection + the pacing statement.
@@ -315,7 +327,11 @@ WITH reaped AS (
         ) queued
         GROUP BY ticket_id
     ) deduped
-    ORDER BY GREATEST(0, priority_rank
+    -- Batch 15: aging never crosses a class boundary. A
+    -- background ticket aged 20 s used to reach effective rank
+    -- 0 and beat fresh hot/evidence from another process by
+    -- FIFO, undoing the local scheduler's class protection.
+    ORDER BY GREATEST(priority_rank - 0.5, priority_rank
                  - FLOOR(EXTRACT(EPOCH FROM (now() - enqueued_at)) / 10.0)),
              enqueued_at, ticket_id
     LIMIT 1
@@ -453,6 +469,7 @@ async def _reserve_global_ticket(
             if row is None:
                 raise ValueError("rpc_global_pacing_empty_result")
             claimed = bool(row["claimed"])
+            is_head = bool(row["is_head"])
             wait = float(row["wait_seconds"])
         except asyncio.CancelledError:
             raise
@@ -485,8 +502,11 @@ async def _reserve_global_ticket(
             raise TimeoutError("rpc_slot_deadline_expired")
         # Sleep until the shared slot/cooldown is due, then re-claim.
         # Poll at most 0.5 s so ticket priority/aging/deadline are
-        # re-judged; the 1 ms floor avoids a busy loop.
-        sleep_for = min(max(wait, 0.001), 0.5)
+        # re-judged. Batch 15: a non-head ticket with pacing due
+        # read wait=0 and busy-polled the full claim SQL at ~1 ms
+        # against the shared pool; floor non-head polls at 0.25 s.
+        floor = 0.001 if is_head else 0.25
+        sleep_for = min(max(wait, floor), 0.5)
         state.global_wait_seconds_total += sleep_for
         await asyncio.sleep(sleep_for)
     state.global_pacing_failures += 1
@@ -728,8 +748,10 @@ def _fairest_background(state: ProviderRateState,
         recent[caller] = recent.get(caller, 0) + 1
     return min(
         background,
-        key=lambda waiter: (recent.get(waiter.caller, 0),
-                            waiter.requested_at),
+        key=lambda waiter: (
+            recent.get(waiter.caller, 0)
+            / BACKGROUND_CALLER_WEIGHTS.get(waiter.caller, 1.0),
+            waiter.requested_at),
     )
 
 

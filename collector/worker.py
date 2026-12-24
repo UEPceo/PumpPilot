@@ -4851,6 +4851,19 @@ async def _page_mint_signatures(
                 "cursor": before, "oldest": oldest,
                 "pages": page_index, "scanned": scanned,
             }
+        except RuntimeError as exc:
+            # Batch 15: global pacing DB failure is provider-side,
+            # like slot_wait_timeout. It used to escape as a
+            # generic attempt failure and back the mint off
+            # geometrically for a problem it did not cause.
+            if str(exc) != "rpc_global_pacing_unavailable":
+                raise
+            return {
+                "status": "unresolved",
+                "reason": "rpc_global_pacing_unavailable",
+                "cursor": before, "oldest": oldest,
+                "pages": page_index, "scanned": scanned,
+            }
         headers = (
             {"Authorization": f"Bearer {provider.bearer_token}"}
             if provider.bearer_token else None
@@ -5112,6 +5125,7 @@ async def _record_launch_repair_outcome(
 async def _launch_repair_attempt(
     pool, session: aiohttp.ClientSession, resolver: Provider,
     provider_map: dict, registry: dict, row,
+    paging_provider: Provider | None = None,
 ) -> None:
     """One mint's repair attempt; failures stay inside this mint."""
     mint = row["mint"]
@@ -5154,9 +5168,14 @@ async def _launch_repair_attempt(
             "pages": 0, "scanned": 0,
         }
     else:
+        # Batch 15: signature paging only needs signature/slot,
+        # so the batch splits across A and B (2 pages/min each)
+        # instead of concentrating all 4 on B, which also carries
+        # hot signature pages exclusively. Origin decode below
+        # still hydrates dual via resolver/provider_map.
         progress = await _page_mint_signatures(
-            session, resolver, mint, before=before, oldest=oldest,
-            on_page=persist_page)
+            session, paging_provider or resolver, mint,
+            before=before, oldest=oldest, on_page=persist_page)
     # Pages were persisted as they completed; this final write only
     # records the attempt outcome (unresolved reason, origin) with a
     # zero delta so nothing is double-counted.
@@ -5180,11 +5199,15 @@ async def _launch_repair_attempt(
             # against the mint; everything else backs off
             # geometrically in Postgres and can turn terminal.
             if progress["reason"] in ("slot_wait_timeout",
-                                      "rate_limited"):
+                                      "rate_limited",
+                                      "rpc_global_pacing_unavailable"):
+                # Batch 15: no grant was consumed, so the old
+                # 120 s defer excluded a top candidate for two
+                # polls for nothing; 30 s re-offers it next poll
+                # while the 4 pages/min clamp still bounds spend.
                 await _record_launch_repair_outcome(
                     pool, mint, reason=progress["reason"],
-                    failure=False,
-                    defer_seconds=LAUNCH_REPAIR_TRANSIENT_COOLDOWN_SECONDS)
+                    failure=False, defer_seconds=30)
             else:
                 await _record_launch_repair_outcome(
                     pool, mint, reason=progress["reason"],
@@ -5528,7 +5551,11 @@ def hot_demand_focus_index(pairs, current_index: int) -> int:
         unique = unique if isinstance(unique, int) and not isinstance(unique, bool) else 0
         if organic >= HOT_ACTIVITY_ORGANIC_MIN and unique >= HOT_ACTIVITY_UNIQUE_MIN:
             return False
-        return organic >= 6 or (organic >= 5 and unique >= 14)
+        return (organic >= 6 or (organic >= 5 and unique >= 14)
+                # Batch 15 closing sticky: unique>=12 with
+                # organic>=4 rotated away at proximity 0.6125
+                # and unique expired outside focus.
+                or (organic >= 4 and unique >= 12))
     candidates = [i for i, pair in enumerate(pairs) if sticky(pair)]
     if len(candidates) == 1:
         return candidates[0]
@@ -5921,7 +5948,7 @@ async def _hot_signature_page(session, provider, mint):
         if provider.bearer_token else None)
     request = {
         "jsonrpc": "2.0", "id": 1, "method": "getSignaturesForAddress",
-        "params": [mint, {"limit": 50, "commitment": COMMITMENT}],
+        "params": [mint, {"limit": 200, "commitment": COMMITMENT}],
     }
     async with session.post(
             provider.http_url, json=request, headers=headers,
@@ -5995,7 +6022,9 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     # Only signatures that can still land inside the 30 s organic
     # window (plus decode slack) are worth a grant; older ones only
     # feed the 5 m count, which generic decode already samples.
-    cutoff = time.time() - 90
+    # Batch 15: 270 s cutoff keeps unique-5m backfill stock
+    # visible; fresh EDF tranche still orders first below.
+    cutoff = time.time() - 270
     candidates = merge_signature_pages(usable_pages, cutoff=cutoff)
     if not candidates:
         await _record_hot_cycle_empty(pool, mint, "no_candidates_90s", 0)
@@ -6077,6 +6106,27 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
             todo.append((sig, slot))
             if len(todo) >= signatures_per_cycle:
                 break
+        # Batch 15 backfill fill: EDF admission often left cycle
+        # budget idle (age 20-25 s admits 2-5 of 7), and >25 s
+        # signatures were abandoned though they still raise
+        # unique_5m (generic decode samples 1/200, it does not
+        # cover the stock). Fill only unused slots, yield then
+        # expiry-first; fresh tranche is never displaced.
+        if len(todo) < signatures_per_cycle:
+            chosen = {sig for sig, _slot in todo}
+            backfill = sorted(
+                ((sig, slot, block_time)
+                 for sig, slot, block_time in candidates
+                 if sig not in decoded and sig not in chosen
+                 and HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS
+                 < now_epoch - block_time <= 270),
+                key=lambda item: (
+                    hot_decode_yield_rank(known.get(item[0])),
+                    item[2]))
+            for sig, slot, _bt in backfill:
+                todo.append((sig, slot))
+                if len(todo) >= signatures_per_cycle:
+                    break
     else:
         todo = [(sig, slot) for sig, slot, _bt in sorted(
             ((sig, slot, block_time)
@@ -6174,12 +6224,13 @@ async def launch_repair_loop(
                     row["mint"][:8], row["buys_m5"],
                     row["candles_1m_count"], row["pages_scanned"])
 
-            async def attempt(row) -> None:
+            async def attempt(row, paging_provider) -> None:
                 mint = row["mint"]
                 try:
                     await _launch_repair_attempt(
                         pool, session, resolver, provider_map,
-                        registry, row)
+                        registry, row,
+                        paging_provider=paging_provider)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -6198,7 +6249,9 @@ async def launch_repair_loop(
                             "mint=%s", mint[:8])
 
             if selected:
-                await asyncio.gather(*(attempt(row) for row in selected))
+                await asyncio.gather(*(
+                    attempt(row, providers[index % len(providers)])
+                    for index, row in enumerate(selected)))
         except asyncio.CancelledError:
             raise
         except Exception as exc:

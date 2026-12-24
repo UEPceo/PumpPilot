@@ -115,6 +115,7 @@ class LiveRpcPacingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order[0][2], {
             "priority": "evidence", "caller": "live_critical",
             "method": "sendTransaction", "aged": True,
+            "deadline_seconds": 20.0,
         })
 
     async def test_rpc_pacing_failure_never_sends(self):

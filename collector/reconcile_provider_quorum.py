@@ -295,7 +295,7 @@ async def witness_confirmed_slot(session: aiohttp.ClientSession, url: str) -> in
     await record_tiebreaker_cu("getSlot", GET_SLOT_CU)
     try:
         await wait_for_rpc_url(url, priority=BACKGROUND_PRIORITY, caller="reconcile_quorum",
-                               cu_cost=GET_SLOT_CU, method="getSlot")
+                               cu_cost=GET_SLOT_CU, method="getSlot", deadline_seconds=45.0)
         async with session.post(
             url,
             json={
