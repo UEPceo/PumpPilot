@@ -17,6 +17,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.AccountBalanceWallet
+import androidx.compose.material.icons.filled.Science
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.*
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -268,7 +274,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { RADAR, MAP, WALLET, SETTINGS }
+private enum class Tab { HOME, RADAR, MAP, WALLET, LAB, SETTINGS }
 
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
@@ -286,7 +292,7 @@ fun PumpPilotScreen() {
     val sessionManager = remember(apiBaseUrl) { DeviceSessionManager(context, apiBaseUrl) }
     val repository = remember(apiBaseUrl) { FeedRepository(apiBaseUrl) }
     val scope = rememberCoroutineScope()
-    var tab by remember { mutableStateOf(Tab.RADAR) }
+    var tab by remember { mutableStateOf(Tab.HOME) }
     var running by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Backend no configurado") }
@@ -798,80 +804,141 @@ fun PumpPilotScreen() {
         }
     }
     MaterialTheme(colorScheme = darkColorScheme(primary=Cyan, background=Navy, surface=Panel, onSurface=Color.White)) {
-        Scaffold(containerColor=Navy, bottomBar={
-            NavigationBar(containerColor=Panel) {
-                NavigationBarItem(selected=tab==Tab.RADAR,onClick={tab=Tab.RADAR},icon={},label={Text("Inicio")})
-                NavigationBarItem(selected=tab==Tab.MAP,onClick={tab=Tab.MAP},icon={},label={Text("On-chain")})
-                NavigationBarItem(selected=tab==Tab.WALLET,onClick={tab=Tab.WALLET},icon={},label={Text("Cartera")})
-                NavigationBarItem(selected=tab==Tab.SETTINGS,onClick={tab=Tab.SETTINGS},icon={},label={Text("Ajustes")})
-            }
-        }) { padding ->
+        Scaffold(
+            containerColor = Navy,
+            bottomBar = {
+                NavigationBar(containerColor = Panel) {
+                    NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Icon(Icons.Default.Home, "Inicio") }, label = { Text("Inicio") })
+                    NavigationBarItem(selected = tab == Tab.RADAR, onClick = { tab = Tab.RADAR }, icon = { Icon(Icons.Default.Search, "Radar") }, label = { Text("Radar") })
+                    NavigationBarItem(selected = tab == Tab.MAP, onClick = { tab = Tab.MAP }, icon = { Icon(Icons.Default.Science, "On-chain") }, label = { Text("On-chain") })
+                    NavigationBarItem(selected = tab == Tab.WALLET, onClick = { tab = Tab.WALLET }, icon = { Icon(Icons.Default.AccountBalanceWallet, "Cartera") }, label = { Text("Cartera") })
+                    NavigationBarItem(selected = tab == Tab.LAB, onClick = { tab = Tab.LAB }, icon = { Icon(Icons.Default.Science, "Lab") }, label = { Text("Lab") })
+                    NavigationBarItem(selected = tab == Tab.SETTINGS, onClick = { tab = Tab.SETTINGS }, icon = { Icon(Icons.Default.Settings, "Ajustes") }, label = { Text("Ajustes") })
+                }
+            },
+        ) { padding ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                Text("PUMPPILOT", style=MaterialTheme.typography.titleLarge, color=Color.White)
-                Text("SOLANA  /  PUMP.FUN  /  PAPER RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
-                when(tab) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("PUMPPILOT", style=MaterialTheme.typography.headlineSmall, color=Color.White)
+                    Surface(color=Cyan.copy(alpha=.12f), shape=RoundedCornerShape(50)) {
+                        Text("PAPER", color=Cyan, modifier=Modifier.padding(horizontal=12.dp, vertical=6.dp), style=MaterialTheme.typography.labelMedium)
+                    }
+                }
+                Text("SOLANA  /  PUMP.FUN  /  RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
+                when (tab) {
+                    Tab.HOME -> DashboardScreen(
+                        running, connected, status, accessToken != null, paperAccount, brainHealth,
+                        brainEntriesFrozen, brainActions,
+                        onOpenRadar={tab=Tab.RADAR}, onOpenSettings={tab=Tab.SETTINGS}, onOpenLab={tab=Tab.LAB},
+                    )
                     Tab.RADAR -> RadarScreen(
                         running, connected, status, pairingCode, authStatus, accessToken != null,
-                        paperAccount = paperAccount,
-                        apiBaseUrl = apiBaseUrl,
-                        endpointStatus = endpointStatus,
-                        onEndpointSave = { saveApiEndpoint(it) },
-                        onEndpointTest = { testApiEndpoint(it) },
-                        onPairCodeChange={ pairingCode = it },
-                        onPair={ pairDevice() },
-                        onRevoke={ revokeDevice() },
-                        onToggle={ toggleFeed() },
-                        showSetupOnly = false,
+                        paperAccount=paperAccount, apiBaseUrl=apiBaseUrl, endpointStatus=endpointStatus,
+                        onEndpointSave={saveApiEndpoint(it)}, onEndpointTest={testApiEndpoint(it)},
+                        onPairCodeChange={pairingCode=it}, onPair={pairDevice()}, onRevoke={revokeDevice()},
+                        onToggle={toggleFeed()}, showSetupOnly=false,
                     )
                     Tab.MAP -> WalletMapScreen(graphEvents, sessionManager, accessToken) { events, cursor ->
-                        graphCursor = cursor
+                        graphCursor=cursor
                         events.forEach { addGraphEvent(it) }
                     }
                     Tab.WALLET -> WalletManagementScreen()
-                    Tab.SETTINGS -> Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Tab.LAB -> BrainConsole(
+                        expanded=true, onExpandedChange={},
+                        status=status, connected=connected, hasSession=accessToken!=null,
+                        messages=chatMessages, input=chatInput, busy=chatBusy, error=chatError,
+                        onInputChange={chatInput=it}, onSend={sendAssistantMessage()},
+                        recentEvents=graphEvents.takeLast(5).reversed(),
+                        healthStatus=brainHealth, healthReason=brainHealthReason,
+                        entriesFrozen=brainEntriesFrozen, candidateSummary=candidateSummary,
+                        calibrationSummary=calibrationSummary, actions=brainActions,
+                        pumpfunReadStatus=pumpfunReadStatus, pumpfunWalletLabel=pumpfunWalletLabel,
+                        pumpfunReadAt=pumpfunReadAt, turnkeyWalletStatus=turnkeyWalletStatus,
+                        turnkeyWalletLabel=turnkeyWalletLabel,
+                    )
+                    Tab.SETTINGS -> Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
                         LocalRuntimePanel()
                         RadarScreen(
-                            running, connected, status, pairingCode, authStatus, accessToken != null,
-                            paperAccount = paperAccount,
-                            apiBaseUrl = apiBaseUrl,
-                            endpointStatus = endpointStatus,
-                            onEndpointSave = { saveApiEndpoint(it) },
-                            onEndpointTest = { testApiEndpoint(it) },
-                            onPairCodeChange = { pairingCode = it },
-                            onPair = { pairDevice() },
-                            onRevoke = { revokeDevice() },
-                            onToggle = { toggleFeed() },
-                            showSetupOnly = true,
+                            running, connected, status, pairingCode, authStatus, accessToken!=null,
+                            paperAccount=paperAccount, apiBaseUrl=apiBaseUrl, endpointStatus=endpointStatus,
+                            onEndpointSave={saveApiEndpoint(it)}, onEndpointTest={testApiEndpoint(it)},
+                            onPairCodeChange={pairingCode=it}, onPair={pairDevice()}, onRevoke={revokeDevice()},
+                            onToggle={toggleFeed()}, showSetupOnly=true,
                         )
                     }
                 }
-                if (tab == Tab.RADAR) BrainConsole(
-                    expanded = brainExpanded,
-                    onExpandedChange = { brainExpanded = it },
-                    status = status,
-                    connected = connected,
-                    hasSession = accessToken != null,
-                    messages = chatMessages,
-                    input = chatInput,
-                    busy = chatBusy,
-                    error = chatError,
-                    onInputChange = { chatInput = it },
-                    onSend = { sendAssistantMessage() },
-                    recentEvents = graphEvents.takeLast(5).reversed(),
-                    healthStatus = brainHealth,
-                    healthReason = brainHealthReason,
-                    entriesFrozen = brainEntriesFrozen,
-                    candidateSummary = candidateSummary,
-                    calibrationSummary = calibrationSummary,
-                    actions = brainActions,
-                    pumpfunReadStatus = pumpfunReadStatus,
-                    pumpfunWalletLabel = pumpfunWalletLabel,
-                    pumpfunReadAt = pumpfunReadAt,
-                    turnkeyWalletStatus = turnkeyWalletStatus,
-                    turnkeyWalletLabel = turnkeyWalletLabel,
-                )
             }
         }
+    }
+
+@Composable
+private fun DashboardScreen(
+    running: Boolean, connected: Boolean, feedStatus: String, hasSession: Boolean,
+    paperAccount: PaperAccountSnapshot?, brainHealth: String, entriesFrozen: Boolean,
+    recentActions: List<String>, onOpenRadar: () -> Unit, onOpenSettings: () -> Unit, onOpenLab: () -> Unit,
+) {
+    val account = paperAccount
+    PanelCard {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+            Text("ESTADO DEL BOT", color=Cyan, style=MaterialTheme.typography.titleMedium)
+            Surface(color=Color(0xFF3B2630), shape=RoundedCornerShape(50)) {
+                Text("NO CONECTADO", color=Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
+            }
+        }
+        Text("Runtime PAPER del VPS", color=Color.White, style=MaterialTheme.typography.headlineSmall)
+        Text("El control remoto start/stop aún no está disponible en la API autenticada. No se simula un estado activo ni se confunde el radar de lectura con el motor PAPER.", color=Muted)
+        Button(onClick=onOpenSettings, modifier=Modifier.fillMaxWidth()) { Text("CONFIGURAR CONEXIÓN VPS") }
+        OutlinedButton(onClick=onOpenRadar, modifier=Modifier.fillMaxWidth()) {
+            Text(if(running) "ABRIR RADAR · ACTIVO" else "ABRIR RADAR DE MERCADO")
+        }
+    }
+    Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+        DashboardMetric("SALDO PAPER", account?.let { PaperAccountSnapshot.formatSol(it.estimatedAvailableCapitalSol)+" SOL" } ?: "—", "Capital estimado")
+        DashboardMetric("PNL NETO", account?.let { PaperAccountSnapshot.formatSol(it.realizedNetPnlTotalSol)+" SOL" } ?: "—", "Realizado")
+    }
+    Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+        DashboardMetric("POSICIONES", account?.openPositionCount?.toString() ?: "—", "Abiertas")
+        DashboardMetric("OPERACIONES", account?.closedPositionCount?.toString() ?: "—", "Cerradas")
+    }
+    PanelCard {
+        Text("ACTIVIDAD DEL BOT", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        if(recentActions.isEmpty()) Text("Aún no hay decisiones recientes verificadas del motor.", color=Muted)
+        else recentActions.take(4).forEach { action ->
+            Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(8.dp)) {
+                Icon(Icons.Default.Science, contentDescription=null, tint=Cyan, modifier=Modifier.size(18.dp))
+                Text(action, color=Color.White, style=MaterialTheme.typography.bodySmall)
+            }
+        }
+        Text("Las decisiones se muestran desde telemetría autenticada; no se generan eventos ficticios.", color=Muted, style=MaterialTheme.typography.bodySmall)
+        TextButton(onClick=onOpenLab, modifier=Modifier.align(androidx.compose.ui.Alignment.End)) { Text("ABRIR LAB") }
+    }
+    PanelCard {
+        Text("SALUD DEL SISTEMA", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        DashboardStatusRow("Sesión del dispositivo", if(hasSession) "VINCULADA" else "SIN VINCULAR", hasSession)
+        DashboardStatusRow("Radar de mercado", when { connected -> "CONECTADO"; running -> "CONECTANDO"; else -> "DETENIDO" }, connected)
+        DashboardStatusRow("Estrategia", brainHealth.uppercase(), brainHealth == "healthy")
+        DashboardStatusRow("Nuevas entradas", if(entriesFrozen || account?.entriesFrozen == true) "BLOQUEADAS" else "SIN CONFIRMAR", false)
+        if(account==null) Text("Saldo y posiciones pendientes del snapshot PAPER autenticado.", color=Muted, style=MaterialTheme.typography.bodySmall)
+        else if(account.paused || account.entriesFrozen) Text("Cuenta PAPER pausada o congelada. No se habilitan entradas.", color=Danger, style=MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun RowScope.DashboardMetric(title: String, value: String, subtitle: String) {
+    Card(modifier=Modifier.weight(1f), colors=CardDefaults.cardColors(containerColor=Panel), shape=RoundedCornerShape(18.dp)) {
+        Column(Modifier.padding(14.dp), verticalArrangement=Arrangement.spacedBy(5.dp)) {
+            Text(title, color=Muted, style=MaterialTheme.typography.labelSmall)
+            Text(value, color=Color.White, style=MaterialTheme.typography.titleLarge)
+            Text(subtitle, color=Muted, style=MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun DashboardStatusRow(label: String, value: String, healthy: Boolean) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+        Text(label, color=Muted, style=MaterialTheme.typography.bodyMedium)
+        Text(value, color=if(healthy) Good else Danger, style=MaterialTheme.typography.labelMedium)
     }
 }
 
