@@ -953,10 +953,11 @@ private fun DashboardScreen(
                 !accountKnown -> "SIN SINCRONIZAR"
                 paused -> "PAUSADO"
                 frozen -> "BLOQUEADO"
-                else -> "PAPER HABILITADO"
+                paperRuntimeAlive == true -> "BOT ACTIVO"
+                else -> "SIN HEARTBEAT"
             }
-            Surface(color=if(accountKnown && !paused && !frozen) Good.copy(alpha=.14f) else Color(0xFF3B2630), shape=RoundedCornerShape(50)) {
-                Text(stateLabel, color=if(accountKnown && !paused && !frozen) Good else Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
+            Surface(color=if(accountKnown && !paused && !frozen && paperRuntimeAlive == true) Good.copy(alpha=.14f) else Color(0xFF3B2630), shape=RoundedCornerShape(50)) {
+                Text(stateLabel, color=if(accountKnown && !paused && !frozen && paperRuntimeAlive == true) Good else Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
             }
         }
         Text(
