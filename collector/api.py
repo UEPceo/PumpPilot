@@ -4803,7 +4803,7 @@ async def paper_runtime_control(request: web.Request) -> web.Response:
         if action not in {"pause", "resume"}:
             raise ValueError("invalid_control_action")
         if (not isinstance(reason, str) or not 8 <= len(reason) <= 160
-                or any(ch in reason for ch in "\\r\\n")):
+                or any(ch in reason for ch in "\r\n")):
             raise ValueError("control_reason_required")
     except (ValueError, TypeError, KeyError):
         raise web.HTTPBadRequest(text="invalid_paper_control_request") from None
