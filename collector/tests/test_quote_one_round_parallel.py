@@ -360,7 +360,7 @@ class AuditFixes20261219Test(unittest.TestCase):
         source = (Path(__file__).resolve().parents[1]
                   / "worker.py").read_text()
         self.assertIn("ACTIVITY_BUYS_M5_SQL", source)
-        self.assertIn('"limit": 50', source)
+        self.assertIn('"limit": 200', source)
         self.assertIn("not isinstance(block_time, (int, float))", source)
         self.assertIn("failed_transaction','decode_error'", source)
         self.assertIn("(30 * HOT_ACTIVITY_POLL_SECONDS) // 60", source)

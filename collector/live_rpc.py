@@ -161,7 +161,9 @@ async def _rpc(
     try:
         await wait_for_rpc_url(
             endpoint.url, priority=priority, caller=caller,
-            method=method, aged=aged)
+            method=method, aged=aged,
+            deadline_seconds=20.0 if priority == EVIDENCE_PRIORITY
+            else 45.0)
     except asyncio.CancelledError:
         raise
     except Exception:
