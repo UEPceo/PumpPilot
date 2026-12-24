@@ -2167,7 +2167,7 @@ async def fetch_strategy_evidence_rows(
             target = now - timedelta(seconds=60)
             fetched["liquidity_then"] = await _q("liquidity_then", "fetchrow",
                 """SELECT liquidity_quote::text AS liquidity_quote, price_native::text AS price_native,
-                          quote_token_address, observed_at
+                          quote_token_address, pair_address, observed_at
                    FROM collector_market_snapshots
                    WHERE token_mint=$1 AND pair_address=$2 AND target_is_base=TRUE
                      AND quote_token_address=$3
@@ -2286,10 +2286,15 @@ def build_evidence_input(
         # the unique-buyers gate on old activity.
         organic = _whole(flow.get("organic_buyers_30s"))
         unique = _whole(flow.get("unique_buyers_5m"))
+    # Batch 21: same pair, not just same quote mint. market_final
+    # can substitute a different pair at assembly; comparing its
+    # liquidity against the phase-1 pair's history mixes markets.
     same_market = bool(
         then and market
         and then.get("quote_token_address") == market.get("quote_token_address")
         and market.get("quote_token_address")
+        and then.get("pair_address")
+        and then.get("pair_address") == market.get("pair_address")
     )
     return {
         "now_ms": now_ms,

@@ -236,18 +236,23 @@ async def fresh_authority_from_store(pool, mint: str, provider_ids,
     background budget shared with slot coverage (2026-12-17). Returns
     the same shape as observe_mint_with_quorum, or None when no fresh
     agreeing pair exists (caller then observes live, fail-closed).
+    Batch 21: latest row per provider; picking an arbitrary row
+    from the window made reuse fail (extra quorum grants) or
+    agree on stale authority fields.
     """
     ids = list(provider_ids)
     if len(ids) != 2 or ids[0] == ids[1]:
         return None
     async with pool.acquire() as conn:
         rows = await conn.fetch(
-            """SELECT provider_id,slot,owner_program,mint_authority,
+            """SELECT DISTINCT ON (provider_id)
+                      provider_id,slot,owner_program,mint_authority,
                       freeze_authority,supply_raw::text AS supply_raw,decimals,
                       initialized,token_2022_extensions_present
                FROM collector_mint_authority_observations
                WHERE mint=$1 AND provider_id=ANY($2::text[])
-                 AND observed_at >= now() - ($3::int * interval '1 second')""",
+                 AND observed_at >= now() - ($3::int * interval '1 second')
+               ORDER BY provider_id,observed_at DESC""",
             mint, ids, max_age_seconds)
     by_provider = {row["provider_id"]: dict(row) for row in rows}
     if set(by_provider) != set(ids):

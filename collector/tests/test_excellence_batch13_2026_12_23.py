@@ -81,7 +81,7 @@ class WiringTests(unittest.TestCase):
 
     def test_empty_hot_cycle_measurable(self):
         source = (ROOT / "worker.py").read_text()
-        for reason in ("no_usable_page", "no_candidates_90s",
+        for reason in ("no_usable_page", "no_candidates_270s",
                        "all_decoded_or_expired"):
             self.assertIn(reason, source)
         self.assertIn("_record_hot_cycle_empty", source)

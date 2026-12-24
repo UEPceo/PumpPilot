@@ -78,7 +78,7 @@ class GeckoProximityTests(unittest.TestCase):
         self.assertIn("q.candles_1m_count>=29", CLAIM_NEXT_PAIR_SQL)
         self.assertIn("COALESCE(q.unique_buyers_5m,0)>=20",
                       CLAIM_NEXT_PAIR_SQL)
-        self.assertIn("c.priority = 1 AND c.tier_rank <= 4",
+        self.assertIn("c.priority = 1 AND c.tier_rank <= 2",
                       CLAIM_NEXT_PAIR_SQL)
 
     def test_sticky_fallback_to_polled_pair(self):
@@ -136,7 +136,7 @@ class DaemonSubstitutionTests(unittest.TestCase):
     def test_substitution_decoupled_from_could_unblock(self):
         source = (ROOT / "engine" / "src" / "bin"
                   / "paper_runtime_daemon.rs").read_text()
-        self.assertIn("organic_buyers_30s.map(|v| v >= 3)", source)
+        self.assertIn("organic_buyers_30s.map(|v| v >= 2)", source)
         self.assertIn("mint_authority={:?}", source)
         self.assertIn("funding_cluster={:?}", source)
 

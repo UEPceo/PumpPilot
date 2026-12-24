@@ -48,12 +48,14 @@ from .provider_pair import (
 from .onchain_flows import MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
 from .pump_trade_events import PUMP_PROGRAM_ID
 from .sell_depth import (
-    LADDER_WAIT_CAP_SECONDS, intended_position_lamports, quote_sell_depth_ladder,
+    LADDER_WAIT_CAP_SECONDS, cached_sell_depth_ratio,
+    intended_position_lamports, quote_sell_depth_ladder,
 )
 from .funding_links_sql import related_membership_sql
 from .gecko_ohlcv import sticky_best_pair_sql
 from .hot_coincidence import (
     HotCoincidenceTracker, component_ledger, format_hot_coincidence,
+    typed_complete_components,
 )
 from .latency_aggregation import aggregate_decision_to_intent, aggregate_latency_traces
 from .strategy_evidence import (
@@ -6186,7 +6188,40 @@ async def _internal_strategy_input_evidence_uncached(
         dict(pumpswap_quote_rows[0]) if pumpswap_quote_rows else None)
     execution_venue = None
     execution_observed_at = None
-    if quote_is_fresh:
+    # Batch 21 complete-tuple venue choice: judge curve/PumpSwap
+    # tuples (with deterministic reserve depth) even when Jupiter
+    # is admissible. Jupiter admissible but with no cached ladder
+    # depth used to mask a complete local tuple, leaving
+    # sell_depth None for the whole envelope. Jupiter still wins
+    # when its ladder depth is already cached (no extra turns) or
+    # when no local tuple is complete.
+    _quorum = execution_quorum_and_costs(
+        feed_rows=feed_rows, provider_ids=provider_ids,
+        authority_rows=authority_rows,
+        graph_coverage_pct=graph_coverage_pct,
+        route_quote=None, quote_fresh=False, now=now)
+    curve_quote, curve_data = select_valid_curve_quote(
+        [dict(row) for row in (curve_quote_rows or [])],
+        now=now, quorum_fields=_quorum)
+    pumpswap_quote, pumpswap_data = select_valid_pumpswap_quote(
+        [dict(row) for row in (pumpswap_quote_rows or [])],
+        now=now, quorum_fields=_quorum)
+    local_venue = local_data = local_quote = None
+    if curve_data is not None and position_lamports is not None \
+            and curve_sell_depth_ratio(
+                dict(curve_quote), position_lamports) is not None:
+        local_venue, local_data, local_quote = (
+            VENUE_PUMP_BONDING_CURVE, curve_data, curve_quote)
+    elif pumpswap_data is not None and position_lamports is not None \
+            and pumpswap_sell_depth_ratio(
+                dict(pumpswap_quote), position_lamports) is not None:
+        local_venue, local_data, local_quote = (
+            VENUE_PUMPSWAP, pumpswap_data, pumpswap_quote)
+    jupiter_depth_cached = (
+        position_lamports is not None
+        and cached_sell_depth_ratio(mint, position_lamports, now_ms)
+        is not None)
+    if quote_is_fresh and (local_data is None or jupiter_depth_cached):
         # Provider quorum and measured all-in round-trip cost (Fix #1):
         # without these the Rust decoder applies fail-closed fallbacks and
         # every candidate fails the execution gates. Gross edge stays None by
@@ -6237,44 +6272,18 @@ async def _internal_strategy_input_evidence_uncached(
         }
         execution_venue = VENUE_JUPITER
         execution_observed_at = route_quote["observed_at"]
-    else:
-        curve_quote, execution_data = select_valid_curve_quote(
-            [dict(row) for row in (curve_quote_rows or [])],
-            now=now,
-            quorum_fields=execution_quorum_and_costs(
-                feed_rows=feed_rows,
-                provider_ids=provider_ids,
-                authority_rows=authority_rows,
-                graph_coverage_pct=graph_coverage_pct,
-                route_quote=None,
-                quote_fresh=False,
-                now=now,
-            ),
-        )
-        if execution_data is not None:
-            execution_venue = VENUE_PUMP_BONDING_CURVE
-            execution_observed_at = curve_quote["observed_at"]
-        else:
-            # Graduated (boost) mints: Jupiter cannot route them and
-            # the curve is complete, so the dual-RPC PumpSwap producer
-            # is the execution venue (2026-12-18). Same thresholds;
-            # component stays partial, execution_ready false.
-            pumpswap_quote, execution_data = select_valid_pumpswap_quote(
-                [dict(row) for row in (pumpswap_quote_rows or [])],
-                now=now,
-                quorum_fields=execution_quorum_and_costs(
-                    feed_rows=feed_rows,
-                    provider_ids=provider_ids,
-                    authority_rows=authority_rows,
-                    graph_coverage_pct=graph_coverage_pct,
-                    route_quote=None,
-                    quote_fresh=False,
-                    now=now,
-                ),
-            )
-            if execution_data is not None:
-                execution_venue = VENUE_PUMPSWAP
-                execution_observed_at = pumpswap_quote["observed_at"]
+    elif curve_data is not None:
+        execution_data = curve_data
+        execution_venue = VENUE_PUMP_BONDING_CURVE
+        execution_observed_at = curve_quote["observed_at"]
+    elif pumpswap_data is not None:
+        # Graduated (boost) mints: Jupiter cannot route them and
+        # the curve is complete, so the dual-RPC PumpSwap producer
+        # is the execution venue (2026-12-18). Same thresholds;
+        # component stays partial, execution_ready false.
+        execution_data = pumpswap_data
+        execution_venue = VENUE_PUMPSWAP
+        execution_observed_at = pumpswap_quote["observed_at"]
     components["execution_readiness"] = {
         "status": "partial" if execution_data is not None else "missing",
         "source": (
@@ -6442,8 +6451,14 @@ async def _internal_strategy_input_evidence_uncached(
                 if sol_metrics["liquidity_sol"] is not None
                 else "displayed_market_liquidity_not_executable_depth"),
         })
+    # Batch 21 single evidence clock: market_final is re-read
+    # after `now` was fixed, so judging the newer snapshot
+    # against the older clock made market_age negative and
+    # nulled liquidity_quote/liquidity_60s_ago/drawdown in
+    # exactly the hot envelopes batch 20 meant to rescue.
+    evidence_now = datetime.now(timezone.utc)
     evidence_fields = compute_strategy_evidence(build_evidence_input(
-        now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
+        now=evidence_now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
         authority_rows=authority_rows, authority_quorum=authority_data is not None,
         holder_data=holder_data_raw, market=market, route_quote=route_quote,
         launch_flow=launch_flow, fetched=evidence_rows,
@@ -6587,6 +6602,13 @@ async def _internal_strategy_input_evidence_uncached(
     # every hot envelope, including a fully fresh one (recovery
     # samples only exist if the fresh cycle is observed).
     if is_hot_candidate:
+        _typed_complete = typed_complete_components(
+            canonical_components, generated_at_ms=generated_at_ms,
+            typed_gaps=rust_completeness_gaps)
+        LOG.info(
+            "hot_typed_complete mint=%s count=%d/6 components=%s",
+            mint[:8], len(_typed_complete),
+            ",".join(_typed_complete) or "-")
         _ledger = component_ledger(
             canonical_components, generated_at_ms=generated_at_ms)
         _recoveries = _HOT_COINCIDENCE_TRACKER.observe(

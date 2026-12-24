@@ -14,6 +14,23 @@ the same way the decision sees it.
 from __future__ import annotations
 
 COMPONENT_FRESHNESS_BUDGET_MS = 120_000
+# Batch 21: OHLCV budget mirrors the Rust adapter (300 s); the
+# flat 120 s labelled fresh candle sets stale in the ledger.
+COMPONENT_FRESHNESS_BUDGETS_MS = {"ohlcv_history": 300_000}
+# The six components of the coincidence objective. Status alone
+# cannot measure it: five are born "partial" by construction, so
+# completeness is typed fields present + freshness (gross edge
+# excluded: None by design until a closed cohort exists).
+TYPED_COMPONENTS = (
+    "token_snapshot", "onchain_graph", "launch_behaviour",
+    "ohlcv_history", "token_control_and_ownership_risk",
+    "execution_readiness",
+)
+_GAP_PREFIX_COMPONENT = {
+    "token_snapshot": "token_snapshot",
+    "launch_behaviour": "launch_behaviour",
+    "token_control": "token_control_and_ownership_risk",
+}
 
 # Component -> producer that refreshes it. Naming the producer is
 # the point: "stale token_control" alone did not say whether the
@@ -26,6 +43,49 @@ COMPONENT_PRODUCERS = {
     "token_control_and_ownership_risk": "token_risk",
     "execution_readiness": "quote_producers",
 }
+
+
+def typed_complete_components(components: dict, *,
+                              generated_at_ms: int,
+                              typed_gaps=()) -> list[str]:
+    """Components complete by typed fields + freshness (batch 21).
+
+    A component counts when it carries data, is inside its Rust
+    freshness budget, has no missing typed field, and -- for
+    OHLCV -- is status available (complete mono-provider history)
+    and -- for graph -- coverage is exactly 100% with a latest
+    event inside 120 s. Observability only; authorizes nothing.
+    """
+    gap_components = {
+        _GAP_PREFIX_COMPONENT.get(str(gap).split(".", 1)[0])
+        for gap in typed_gaps or ()}
+    complete = []
+    for name in TYPED_COMPONENTS:
+        value = (components or {}).get(name)
+        if not isinstance(value, dict):
+            continue
+        if not isinstance(value.get("data"), dict):
+            continue
+        if name in gap_components:
+            continue
+        observed = value.get("observed_at_ms")
+        if not isinstance(observed, int) or observed <= 0:
+            continue
+        budget = COMPONENT_FRESHNESS_BUDGETS_MS.get(
+            name, COMPONENT_FRESHNESS_BUDGET_MS)
+        if not 0 <= generated_at_ms - observed <= budget:
+            continue
+        if name == "ohlcv_history" and value.get("status") != "available":
+            continue
+        if name == "onchain_graph":
+            data = value["data"]
+            if data.get("provider_agreement_coverage_pct") != 100.0:
+                continue
+            latest_age = data.get("latest_event_age_ms")
+            if not isinstance(latest_age, int) or latest_age > 120_000:
+                continue
+        complete.append(name)
+    return complete
 
 
 def component_ledger(components: dict, *, generated_at_ms: int) -> dict:
@@ -45,17 +105,17 @@ def component_ledger(components: dict, *, generated_at_ms: int) -> dict:
         observed = value.get("observed_at_ms")
         age_ms = (max(0, generated_at_ms - observed)
                   if isinstance(observed, int) and observed > 0 else None)
-        stale = age_ms is not None and age_ms > COMPONENT_FRESHNESS_BUDGET_MS
+        budget_ms = COMPONENT_FRESHNESS_BUDGETS_MS.get(
+            name, COMPONENT_FRESHNESS_BUDGET_MS)
+        stale = age_ms is not None and age_ms > budget_ms
         ledger[name] = {
             "status": status,
             "producer": COMPONENT_PRODUCERS.get(name, "unknown"),
             "age_ms": age_ms,
             "stale": stale,
             "missing": status != "available" and age_ms is None,
-            "due_at_ms": (observed + COMPONENT_FRESHNESS_BUDGET_MS
-                          if stale else None),
-            "overdue_ms": (age_ms - COMPONENT_FRESHNESS_BUDGET_MS
-                           if stale else 0),
+            "due_at_ms": (observed + budget_ms if stale else None),
+            "overdue_ms": (age_ms - budget_ms if stale else 0),
             "missing_reason": value.get("missing_reason"),
         }
     return ledger

@@ -388,7 +388,7 @@ async def fetch_ohlcv(session: aiohttp.ClientSession, pair_address: str) -> Any:
 # $5 = error retry due seconds.
 CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      SELECT p.mint AS token_mint, s.pair_address, 0 AS priority,
-                            max(p.opened_at) AS relevance
+                            0 AS subpriority, max(p.opened_at) AS relevance
                      FROM paper_positions p
                      JOIN LATERAL ({sticky_best_pair_sql("p.mint")}) s ON TRUE
                      WHERE p.status='open'
@@ -396,7 +396,7 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      UNION ALL
                      SELECT d.mint,s.pair_address,
                             CASE WHEN d.action IN ('EnterPaper','EnterPaperResearch') THEN 2 ELSE 3 END,
-                            max(d.observed_at) AS relevance
+                            0 AS subpriority, max(d.observed_at) AS relevance
                      FROM paper_decisions d
                      JOIN LATERAL ({sticky_best_pair_sql("d.mint")}) s ON TRUE
                      WHERE d.observed_at >= now()-interval '30 minutes'
@@ -434,6 +434,12 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                                    -- (2026-12-23 batch 3).
                                    OR {contiguous_candle_suffix_sql('q.mint', 's.pair_address')}>=29 THEN 2
                                  ELSE 3 END,
+                            -- Batch 21 sub-tier: real hot (1a)
+                            -- before near-gate (1b); a never-polled
+                            -- near-gate pair used to jump the due
+                            -- refresh of an actual hot mint.
+                            CASE WHEN q.candidate_state='awaiting_engine_input'
+                                 THEN 0 ELSE 1 END AS subpriority,
                             max(q.last_seen_at) AS relevance
                      FROM paper_candidate_queue q
                      JOIN LATERAL ({sticky_best_pair_sql("q.mint")}) s ON TRUE
@@ -445,7 +451,7 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      -- Newly decoded launches/swaps are queued for market history
                      -- even before the strategy has emitted a paper decision.
                      SELECT e.mint,s.pair_address,
-                            3,
+                            3, 0 AS subpriority,
                             max(COALESCE(e.observed_at,e.received_at)) AS relevance
                      FROM collector_decoded_events e
                      JOIN LATERAL ({sticky_best_pair_sql("e.mint")}) s ON TRUE
@@ -453,14 +459,19 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                        AND COALESCE(e.observed_at,e.received_at)>=now()-interval '15 minutes'
                      GROUP BY e.mint,s.pair_address,e.relation
                    ), collapsed AS (
+                     -- (priority,subpriority) encoded so the
+                     -- winning branch keeps its sub-tier.
                      SELECT token_mint,pair_address,
-                            min(priority) AS priority,max(relevance) AS relevance
+                            min(priority*10+subpriority)/10 AS priority,
+                            min(priority*10+subpriority)%10 AS subpriority,
+                            max(relevance) AS relevance
                      FROM prioritized
                      GROUP BY token_mint,pair_address
                    ), ranked AS (
-                     SELECT c.token_mint,c.pair_address,c.priority,c.relevance,
+                     SELECT c.token_mint,c.pair_address,c.priority,
+                            c.subpriority,c.relevance,
                             row_number() OVER (
-                              PARTITION BY c.priority
+                              PARTITION BY c.priority,c.subpriority
                               ORDER BY c.relevance DESC,c.pair_address
                             ) AS tier_rank
                      FROM collapsed c
@@ -469,7 +480,9 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                    FROM ranked c
                    LEFT JOIN collector_ohlcv_poll_state p ON p.pair_address=c.pair_address
                    WHERE (c.priority = 0
-                          OR (c.priority = 1 AND c.tier_rank <= 4)
+                          -- Tier 1 cap stays 4: 2 real hot + 2
+                          -- near-gate (batch 21).
+                          OR (c.priority = 1 AND c.tier_rank <= 2)
                           OR (c.priority = 2 AND c.tier_rank <= $4::int)
                           OR (c.priority = 3 AND c.tier_rank <= $3::int))
                      AND (p.last_polled_at IS NULL
@@ -484,7 +497,8 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                                 THEN ($1::int * interval '1 second')
                                 ELSE ($2::int * interval '1 second') END
                          ))
-                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
+                   ORDER BY c.priority ASC,c.subpriority ASC,
+                            p.last_polled_at ASC NULLS FIRST,
                             c.relevance DESC,c.pair_address
                    LIMIT 1"""
 
