@@ -46,11 +46,11 @@ def _state(**overrides):
     return CurveState(**fields)
 
 
-def _net_quote(state=None, **chain):
+def _net_quote(state=None, token_program=TokenProgram.LEGACY, **chain):
     state = state or _state()
     schedule = FeeScheduleEvidence(
         protocol_fee_bps=100, creator_fee_bps=50, lp_fee_bps=20,
-        block0_fee_bps=0, token_program=TokenProgram.LEGACY,
+        block0_fee_bps=0, token_program=token_program,
         token_transfer_fee_complete=True, fee_epoch=None,
         source_slot=99, observed_slot=100, max_slot_age=32,
     )
@@ -58,6 +58,18 @@ def _net_quote(state=None, **chain):
         buy_network_fee_lamports=5_000, sell_network_fee_lamports=5_000,
         buy_priority_fee_lamports=2_000, sell_priority_fee_lamports=2_000,
         buy_jito_tip_lamports=0, sell_jito_tip_lamports=0,
+        buy_ata_rent_reserve_lamports=2_100_000,
+        sell_ata_rent_reserve_lamports=0,
+        rent_reserve_provenance={
+            "status": "verified_dual_rpc", "provider_values_match": True,
+            "account_data_len": 165, "token_program": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "account_extensions": [], "ata_existence": "unknown_assume_missing",
+            "reserve_semantics": "maximum_required_if_ata_missing",
+            "actual_deposit_lamports": None, "recoverable_rent_lamports": None,
+            "provider_a_host": "rpc-a.example", "provider_b_host": "rpc-b.example",
+            "rent_method": "getMinimumBalanceForRentExemption",
+            "commitment": "confirmed",
+        },
         priority_fee_provenance={"source": "dual_rpc_p90", "common_samples": 10},
     )
     kwargs.update(chain)
@@ -115,6 +127,11 @@ class CurveExecutionDataTests(unittest.TestCase):
         self.assertTrue(data["network_fees_complete"])
         self.assertTrue(data["transfer_fee_complete"])
         self.assertEqual(data["buy_network_fees"]["jito_policy"], "not_routed_in_paper")
+        self.assertIsNone(data["rent_and_ata_cost_lamports"])
+        self.assertEqual(data["rent_and_ata_reserve_lamports"], 2_100_000)
+        self.assertEqual(data["buy_network_fees"]["rent_fee_lamports"], 2_100_000)
+        self.assertEqual(data["sell_network_fees"]["rent_fee_lamports"], 0)
+        self.assertFalse(data["rent_actual_deposit_known"])
         self.assertGreater(data["round_trip_cost_fraction"], 0)
         self.assertLessEqual(data["round_trip_cost_fraction"], 0.20)
         # Only the uncalibrated edge and the >3 s stored-quote age remain
@@ -168,6 +185,41 @@ class CurveExecutionDataTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIsNone(curve_execution_data(
                     _row(**override), now=NOW, quorum_fields=_quorum()))
+
+    def test_token2022_account_extensions_match_rent_size_provenance(self):
+        provenance = {
+            "status": "verified_dual_rpc", "provider_values_match": True,
+            "account_data_len": 182,
+            "token_program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            "account_extensions": [2, 7],
+            "ata_existence": "unknown_assume_missing",
+            "reserve_semantics": "maximum_required_if_ata_missing",
+            "provider_a_host": "rpc-a.example", "provider_b_host": "rpc-b.example",
+            "rent_method": "getMinimumBalanceForRentExemption",
+            "commitment": "confirmed",
+        }
+        net = _net_quote(
+            token_program=TokenProgram.TOKEN_2022,
+            rent_reserve_provenance=provenance,
+        )
+        data = curve_execution_data(
+            _row(net_quote_payload=net), now=NOW, quorum_fields=_quorum())
+        self.assertIsNotNone(data)
+
+    def test_missing_ata_rent_reserve_fails_closed(self):
+        net = _net_quote(
+            buy_ata_rent_reserve_lamports=None,
+            sell_ata_rent_reserve_lamports=None,
+            rent_reserve_provenance=None,
+        )
+        self.assertIsNone(curve_execution_data(
+            _row(net_quote_payload=net), now=NOW, quorum_fields=_quorum()))
+
+    def test_tampered_rent_reserve_provenance_fails_closed(self):
+        net = copy.deepcopy(_net_quote())
+        net["chain_costs"]["rent_reserve_provenance"]["provider_b_host"] = "rpc-a.example"
+        self.assertIsNone(curve_execution_data(
+            _row(net_quote_payload=net), now=NOW, quorum_fields=_quorum()))
 
     def test_incomplete_chain_costs_fail_closed(self):
         # No priority fee observed: costs are unknown, never zero.

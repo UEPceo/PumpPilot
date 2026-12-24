@@ -16,7 +16,21 @@ PumpPilot does not call undocumented pump.fun website endpoints. The official Pu
 
 The collector polls recent Pump launches, derives the bonding-curve PDA, and stores reserve snapshots plus a configured SOL-size gross buy/sell estimate. The current default size is 0.1 SOL and can be changed with `PUMPFUN_CURVE_QUOTE_SIZE_SOL`. Poll interval and batch size are configurable with `PUMPFUN_CURVE_QUOTE_POLL_SECONDS` and `PUMPFUN_CURVE_QUOTE_BATCH`; the default batch is two mints because each fee-aware quote fans out to multiple reads on both RPC providers.
 
-The quote is a constant-product reserve estimate with integer rounding. It is not a signed transaction, transaction simulation or executable fill. Fee-tier decoding is intentionally not approximated: dynamic protocol/creator fees, Token-2022 transfer fees, account initialization/rent, priority fees and tips are not included. Thus the schema hard-codes `fee_schedule_complete=false` and `execution_ready=false`.
+The quote is a constant-product reserve estimate with integer rounding. Its net-evidence payload includes decoded Pump fee tiers, Token-2022 transfer fees, the base network-fee assumption, account-scoped dual-RPC priority-fee estimates, explicit PAPER no-Jito policy and (when available) a dual-RPC ATA rent reserve. It is not a signed transaction, transaction simulation or executable fill: the schema keeps `execution_ready=false` unconditionally.
+
+## ATA rent reserve evidence
+
+The fee-aware Pump curve quote derives a conservative ATA rent reserve instead of assigning a fixed 165-byte rent constant.
+
+- The mint owner and bytes come from the same dual-RPC, byte-identical mint account batch used by the quote.
+- Legacy SPL mints use the fixed 165-byte token-account layout.
+- Token-2022 mints include the ATA program's automatic ImmutableOwner extension and the account extensions required by the supported mint extension set (currently TransferFeeConfig, NonTransferable and TransferHook). Unsupported or malformed extensions fail closed.
+- Both independent RPC providers must return the same positive value for `getMinimumBalanceForRentExemption(account_data_len)`.
+- The quote producer has no trader wallet, so it cannot prove whether that wallet's ATA already exists. The value is therefore an upper-bound reserve assuming a missing ATA, not an observed deposit. Actual deposit and recoverable rent remain null until a wallet-scoped transaction/ledger observation proves them.
+- The same ATA is reused by the sell leg, so the incremental sell-leg reserve is zero. The buy reserve is not deducted from `all_in_net_pnl_lamports` or the curve's measured round-trip cost; it is included in `cash_required_total_lamports`.
+- Compatibility caveat: the current PAPER quote contract also maps this reserve into the legacy `rent_fee_lamports` field. `paper_quote_contract` therefore includes it in its conservative *stressed-return fee drag* and can reject candidates more aggressively than a model that treats rent solely as reserved capital. This is a conservative screening penalty, not an assertion that rent is spent or economically lost. Separating capital reserve from stressed economic fees requires a deliberate PAPER contract change and dedicated regression review; it is not part of this patch.
+
+Provider disagreement, RPC failure, or an unsupported Token-2022 extension leaves rent reserve unknown and `cash_requirements_complete=false`. This does not change `execution_ready=false`, PAPER fill behavior, or LIVE authorization. Exact payer ATA existence, transaction construction, simulation and post-execution lamport deltas remain separate requirements.
 
 ## Connection to the brain and executor
 

@@ -1,9 +1,11 @@
 """Read-only, dual-RPC Pump bonding-curve and graduation quote observer.
 
 Net quote payloads include the observed Pump fee schedule, Token-2022 transfer
-fees, explicitly observed network costs and account-scoped dual-RPC priority-fee
-estimates. ATA/rent cash requirements remain unknown; no transaction is built
-or simulated, so these observations are never executable orders or fills.
+fees, explicitly observed network costs, account-scoped dual-RPC priority-fee
+estimates and a dual-RPC ATA rent reserve derived from the mint's Token-2022
+extensions. The quote is wallet-agnostic, so ATA existence and actual deposits
+remain unknown; the reserve assumes a missing ATA. No transaction is built or
+simulated, so these observations are never executable orders or fills.
 """
 from __future__ import annotations
 
@@ -227,10 +229,13 @@ def quote_curve_net_round_trip(
     sell_priority_fee_lamports: int | None = None,
     buy_jito_tip_lamports: int | None = None,
     sell_jito_tip_lamports: int | None = None,
+    buy_ata_rent_reserve_lamports: int | None = None,
+    sell_ata_rent_reserve_lamports: int | None = None,
+    rent_reserve_provenance: dict[str, Any] | None = None,
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
 ) -> dict[str, Any]:
-    """Fee-aware round trip. Rent is a separate refundable cash requirement."""
+    """Fee-aware round trip with a separate conservative ATA cash reserve."""
     from .pump_account_decoders import TransferFee, calculate_transfer_fee
     schedule, rates, provenance = fee_evidence
     if not schedule.token_transfer_fee_complete:
@@ -309,7 +314,20 @@ def quote_curve_net_round_trip(
         if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
             raise ValueError("pump_net_quote_chain_cost_invalid")
     execution_costs_complete = all(value is not None for value in chain_fee_values)
+    rent_values = (buy_ata_rent_reserve_lamports, sell_ata_rent_reserve_lamports)
+    for value in rent_values:
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise ValueError("pump_net_quote_rent_reserve_invalid")
+    rent_reserve_complete = all(value is not None for value in rent_values)
+    cash_requirements_complete = execution_costs_complete and rent_reserve_complete
+    rent_reserve_total = sum(rent_values) if rent_reserve_complete else None
     chain_fee_total = sum(chain_fee_values) if execution_costs_complete else None
+    cash_required_total = (
+        quote_lamports + chain_fee_total + rent_reserve_total
+        if cash_requirements_complete else None
+    )
     all_in_pnl = pnl - chain_fee_total if chain_fee_total is not None else None
     return {
         "venue": "pump_bonding_curve",
@@ -330,20 +348,27 @@ def quote_curve_net_round_trip(
             "sell_network_fee_lamports": sell_network_fee_lamports,
             "buy_priority_fee_lamports": buy_priority_fee_lamports,
             "sell_priority_fee_lamports": sell_priority_fee_lamports,
-            "buy_ata_rent_deposit_lamports": 2_039_280,
-            "sell_ata_rent_deposit_lamports": 0,
-            "rent_recoverable_if_closed_lamports": 2_039_280,
+            "buy_ata_rent_deposit_lamports": None,
+            "sell_ata_rent_deposit_lamports": None,
+            "buy_ata_rent_reserve_lamports": buy_ata_rent_reserve_lamports,
+            "sell_ata_rent_reserve_lamports": sell_ata_rent_reserve_lamports,
+            "rent_reserve_total_lamports": rent_reserve_total,
+            "cash_required_total_lamports": cash_required_total,
+            "rent_recoverable_if_closed_lamports": None,
             "rent_recovered_actual_lamports": None,
+            "rent_actual_deposit_known": False,
+            "rent_reserve_provenance": rent_reserve_provenance,
             "buy_jito_tip_lamports": buy_jito_tip_lamports,
             "sell_jito_tip_lamports": sell_jito_tip_lamports,
-            "rent_recoverable_lamports": 2_039_280,
+            "rent_recoverable_lamports": None,
             "all_in_net_pnl_lamports": all_in_pnl,
             "all_in_net_return_bps": (
                 (all_in_pnl * 10_000) // quote_lamports
                 if all_in_pnl is not None else None
             ),
             "execution_costs_complete": execution_costs_complete,
-            "cash_requirements_complete": execution_costs_complete,
+            "rent_reserve_complete": rent_reserve_complete,
+            "cash_requirements_complete": cash_requirements_complete,
             "priority_fee_provenance": priority_fee_provenance,
             "priority_fee_error": priority_fee_error,
             "jito_tip_policy": "not_routed_in_paper",
@@ -476,6 +501,8 @@ async def fetch_quorum_curve(session: aiohttp.ClientSession, mint: str,
 async def persist_quote(
     pool: asyncpg.Pool, state: CurveState, quote_size_sol: Decimal,
     fee_evidence: tuple | None = None, fee_evidence_error: str | None = None, *,
+    ata_rent_evidence: dict[str, Any] | None = None,
+    ata_rent_error: str | None = None,
     priority_fee_lamports: int | None = None,
     priority_fee_provenance: dict[str, Any] | None = None,
     priority_fee_error: str | None = None,
@@ -503,12 +530,22 @@ async def persist_quote(
                         # PAPER does not route Jito bundles: explicit zero.
                         buy_jito_tip_lamports=0,
                         sell_jito_tip_lamports=0,
+                        buy_ata_rent_reserve_lamports=(
+                            ata_rent_evidence["rent_reserve_lamports"]
+                            if ata_rent_evidence is not None else None
+                        ),
+                        sell_ata_rent_reserve_lamports=(
+                            0 if ata_rent_evidence is not None else None
+                        ),
+                        rent_reserve_provenance=ata_rent_evidence,
                         priority_fee_provenance=priority_fee_provenance,
                         priority_fee_error=priority_fee_error,
                     )
                 except Exception as net_exc:
                     LOG.warning("pump_curve_net_quote_rejected mint=%s error=%s",
                                 state.mint[:10], type(net_exc).__name__)
+            if net_quote is not None and ata_rent_error is not None:
+                net_quote["chain_costs"]["rent_reserve_error"] = ata_rent_error
             await conn.execute(
                 """INSERT INTO pumpfun_curve_quotes
                    (mint,curve_address,slot,virtual_token_reserves,virtual_quote_reserves,
@@ -981,6 +1018,7 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
     bearer_b = os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip()
     priority_task = None
     epoch_task = None
+    rent_task = None
     try:
         if hot and await _known_pumpswap_venue(pool, mint):
             # Known-venue fast path: no curve batch, no curve-scoped
@@ -1056,7 +1094,21 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                 )
                 fee_evidence = None
                 fee_error = None
+                rent_evidence = None
+                rent_error = None
                 try:
+                    mint_a, mint_b = account_pairs[fee_addresses["mint"]]
+                    if mint_a.owner != mint_b.owner or mint_a.data != mint_b.data:
+                        raise RuntimeError("pump_ata_rent_mint_provider_conflict")
+                    from .pump_ata_rent import fetch_dual_rpc_ata_rent_reserve
+                    rent_task = asyncio.create_task(
+                        fetch_dual_rpc_ata_rent_reserve(
+                            session, mint_owner=mint_a.owner, mint_data=mint_a.data,
+                            rpc_a=rpc_a, rpc_b=rpc_b,
+                            bearer_a=bearer_a, bearer_b=bearer_b,
+                            priority=rpc_priority,
+                        )
+                    )
                     fee_evidence = await build_fee_schedule_from_pairs(
                         session, curve_state=state, addresses=fee_addresses,
                         account_pairs=account_pairs, rpc_a=rpc_a, rpc_b=rpc_b,
@@ -1073,6 +1125,10 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                 priority_fee = None
                 priority_error = None
                 if fee_evidence is None:
+                    if rent_task is not None:
+                        rent_task.cancel()
+                        await asyncio.gather(rent_task, return_exceptions=True)
+                        rent_task = None
                     priority_error = (
                         "priority_fee_skipped_fee_evidence_unavailable"
                     )
@@ -1110,10 +1166,25 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                 if "priority_wait_started" in locals():
                     stage_ms.setdefault("priority_wait", int(
                         (time.monotonic() - priority_wait_started) * 1000))
+                if rent_task is not None:
+                    try:
+                        rent_evidence = await rent_task
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as rent_exc:
+                        rent_error = _safe_fee_error_code(rent_exc)
+                        LOG.warning(
+                            "pump_ata_rent_reserve_unavailable mint=%s reason=%s",
+                            mint[:10], rent_error,
+                        )
+                    finally:
+                        rent_task = None
                 persist_started = time.monotonic()
                 await persist_quote(
                     pool, state, QUOTE_SIZE_SOL, fee_evidence,
                     fee_evidence_error=fee_error,
+                    ata_rent_evidence=rent_evidence,
+                    ata_rent_error=rent_error,
                     priority_fee_lamports=(
                         priority_fee["priority_fee_lamports"] if priority_fee else None
                     ),
@@ -1128,12 +1199,16 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
             priority_task.cancel()
         if epoch_task is not None:
             epoch_task.cancel()
+        if rent_task is not None:
+            rent_task.cancel()
         raise
     except Exception as exc:
         if priority_task is not None:
             priority_task.cancel()
         if epoch_task is not None:
             epoch_task.cancel()
+        if rent_task is not None:
+            rent_task.cancel()
         outcome = _safe_fee_error_code(exc)
         LOG.warning(
             "pump_curve_quote_unavailable mint=%s reason=%s",
