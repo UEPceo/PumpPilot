@@ -6710,15 +6710,36 @@ def hot_decode_deadline_seconds(age_seconds: float,
     with 6 s of organic window left queued FIFO behind fresher
     ones and expired in the limiter. Fresh deficit buys get the
     time left in the 30 s window minus the persist margin
-    (floored at 3 s, capped at the old 10 s); backfill stock
-    (unique-5m only) gets 20 s so EDF always serves fresh first.
+    (floored at 3 s); backfill stock (unique-5m only) gets 20 s
+    so EDF always serves fresh first.
+
+    Batch 24: no 10 s cap on the fresh tranche. At the 1.5 s
+    provider pacing the 8th dual grant cannot land before
+    ~10.5-12 s, so the cap killed exactly the waiters the
+    batch-23 burst (10/cycle) admitted and flattened every
+    fresh deadline to the same absolute instant (EDF -> FIFO).
+    Uncapped, the deadline is block_time+26 s for the whole
+    tranche: true EDF, expiry 4 s before the organic window
+    closes. Caps 30/min hot and 40/min/provider unchanged.
     """
     if not organic_deficit:
         return 10.0
     if age_seconds > HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS:
         return 20.0
-    return max(3.0, min(10.0, 30.0 - age_seconds
-                        - HOT_ACTIVITY_DECODE_MARGIN_SECONDS))
+    return max(3.0, 30.0 - age_seconds
+               - HOT_ACTIVITY_DECODE_MARGIN_SECONDS)
+
+
+# Batch 24: alternate the signature-page provider per mint.
+# Pages are hard-capped at 4/min/provider; fetching both pages
+# every cycle (batch 19) exhausted the cap in two cycles and
+# the 5 s empty-cycle poll then dropped ~2/3 of page attempts
+# at their 6 s deadline (production 2026-12-24: 1,011
+# no_usable_page of 1,737 hot cycles). One page per cycle,
+# alternating provider, halves page grants inside the same
+# cap and keeps both indexes in rotation; the peer page is
+# still fetched when the primary fails. Decode stays dual.
+_HOT_SIGNATURE_PAGE_TURN: dict[str, int] = {}
 
 
 async def _record_hot_cycle_empty(pool, mint, reason, discovered) -> None:
@@ -6757,14 +6778,22 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     cycle_started = time.monotonic()
     resolver = providers[1]
     grant_started = time.monotonic()
-    # Signature pages from both providers in parallel (2026-12-19):
-    # B-only discovery missed signatures B had not indexed yet and
-    # made the secondary mint's activity depend on one feed. Each
-    # page waits on its own provider's limiter grant.
-    pages = await asyncio.gather(
-        *(_hot_signature_page(session, provider, mint)
-          for provider in providers),
-        return_exceptions=True)
+    # Batch 24: one signature page per cycle, alternating
+    # provider (see _HOT_SIGNATURE_PAGE_TURN); peer page only
+    # when the primary fails, so a single-feed outage still
+    # discovers while the 4/min/provider page cap lasts twice
+    # as many cycles.
+    turn = _HOT_SIGNATURE_PAGE_TURN.get(mint, 0)
+    _HOT_SIGNATURE_PAGE_TURN[mint] = turn + 1
+    if len(_HOT_SIGNATURE_PAGE_TURN) > 512:
+        _HOT_SIGNATURE_PAGE_TURN.clear()
+        _HOT_SIGNATURE_PAGE_TURN[mint] = turn + 1
+    primary = providers[turn % len(providers)]
+    page = await _hot_signature_page(session, primary, mint)
+    pages = [page]
+    if not isinstance(page, list) and len(providers) > 1:
+        peer = providers[(turn + 1) % len(providers)]
+        pages.append(await _hot_signature_page(session, peer, mint))
     grant_wait_ms = int((time.monotonic() - grant_started) * 1000)
     http_ms = grant_wait_ms
     usable_pages = [page for page in pages if isinstance(page, list)]

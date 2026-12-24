@@ -85,7 +85,15 @@ async def fetch_mint_account(session, provider, mint: str, *,
     request = {"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
                "params": [mint, config]}
     headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
-    await wait_for_provider_slot(provider.provider_id, priority=priority, caller="mint_authorities", aged=aged, deadline_seconds=20.0 if priority == "evidence" else 45.0)
+    # Batch 24: background deadline 30 s, inside the token-risk
+    # per-mint timeout (35 s). At 45 s the caller cancelled the
+    # waiter before its deadline whenever the background queue
+    # ran long (production 2026-12-24: repeated 35 s token-risk
+    # timeouts on the same mints), so the pair never completed
+    # and the mint was re-selected oldest-due forever. Expiring
+    # cleanly at 30 s consumes no grant and lets the cycle move
+    # on; pacing ceilings unchanged.
+    await wait_for_provider_slot(provider.provider_id, priority=priority, caller="mint_authorities", aged=aged, deadline_seconds=20.0 if priority == "evidence" else 30.0)
     async with session.post(provider.http_url, json=request, headers=headers) as response:
         if response.status == 429:
             record_provider_rate_limit(provider.provider_id, response.headers.get("Retry-After"))
