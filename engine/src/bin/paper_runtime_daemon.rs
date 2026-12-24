@@ -2985,6 +2985,18 @@ fn process_candidate_preselection(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) && decision_quote_tuple_validates {
+                        // Batch 25: the local venue tuple already
+                        // validated; the Jupiter pair below is
+                        // diagnostic only and must not delay
+                        // sizing/intent or burn gateway turns that
+                        // exit quotes need. Gates unchanged.
+                        quote_assessment_json =
+                            "{\"status\":\"skipped_local_tuple_validated\",\"quote_model_eligible\":false,\"live_execution_authorized\":false}".into();
+                    } else if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) {
                         // Only strategy-approved candidates pay for a fresh exact-notional
                         // Jupiter pair. This keeps quote traffic bounded and preserves the
