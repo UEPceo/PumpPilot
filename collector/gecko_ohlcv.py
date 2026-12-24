@@ -26,7 +26,14 @@ TIMEFRAME = "minute"
 AGGREGATE = 1
 TIMEFRAME_SECONDS = 60
 CANDLE_LIMIT = 150
-POLL_INTERVAL_SECONDS = max(60, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "60")))
+# Batch 20: hot due 60 -> 120 s floor. The OHLCV gate allows the
+# newest candle <=240 s and provenance <=300 s, so refreshing both
+# hot mints every 60 s spent ~2 of the ~4.6 free slots/min for 4x
+# the required freshness and starved the tier-2 pipeline that
+# feeds the next hot mint (tier-2 alone needs ~2.67/min). At
+# 120 s hot costs ~1/min and tier-2/3 breathe. The floor binds
+# even if a stale env still says 60.
+POLL_INTERVAL_SECONDS = max(120, int(os.getenv("OHLCV_PAIR_REFRESH_SECONDS", "120")))
 # Cold-tier pairs are refreshed at most once per
 # OHLCV_COLD_PAIR_REFRESH_SECONDS; hot-tier pairs use
 # POLL_INTERVAL_SECONDS. Closed candles are immutable; the Rust gate allows
@@ -116,18 +123,33 @@ def sticky_best_pair_sql(mint_expr: str) -> str:
                         pair_address,liquidity_usd,observed_at
                  FROM recent
                  ORDER BY pair_address,observed_at DESC
+               ), fallback AS (
+                 -- Batch 20: if DexScreener stops returning the pair
+                 -- for 30 min, the mint vanished from the OHLCV claim
+                 -- and the envelope read pair=NULL although 150
+                 -- candles were persisted. The last polled pair with
+                 -- candles is the fallback; the 240/300 s gate still
+                 -- judges freshness, so this authorizes nothing.
+                 SELECT pair_address FROM collector_ohlcv_poll_state
+                 WHERE token_mint={mint_expr} AND candle_count>0
+                 ORDER BY last_polled_at DESC NULLS LAST,pair_address
+                 LIMIT 1
                )
-               SELECT latest_pairs.pair_address FROM latest_pairs
-               LEFT JOIN collector_ohlcv_poll_state sticky
-                 ON sticky.pair_address=latest_pairs.pair_address
-                AND sticky.token_mint={mint_expr}
-                AND sticky.candle_count>0
-               ORDER BY (sticky.pair_address IS NOT NULL) DESC,
-                        sticky.last_polled_at DESC NULLS LAST,
-                        latest_pairs.liquidity_usd DESC NULLS LAST,
-                        latest_pairs.observed_at DESC,
-                        latest_pairs.pair_address
-               LIMIT 1"""
+               SELECT pair_address FROM (
+                 SELECT COALESCE(
+                 (SELECT latest_pairs.pair_address FROM latest_pairs
+                  LEFT JOIN collector_ohlcv_poll_state sticky
+                    ON sticky.pair_address=latest_pairs.pair_address
+                   AND sticky.token_mint={mint_expr}
+                   AND sticky.candle_count>0
+                  ORDER BY (sticky.pair_address IS NOT NULL) DESC,
+                           sticky.last_polled_at DESC NULLS LAST,
+                           latest_pairs.liquidity_usd DESC NULLS LAST,
+                           latest_pairs.observed_at DESC,
+                           latest_pairs.pair_address
+                  LIMIT 1),
+                 (SELECT pair_address FROM fallback)) AS pair_address
+               ) chosen WHERE pair_address IS NOT NULL"""
 
 
 def contiguous_candle_suffix_sql(mint_expr: str, pair_expr: str) -> str:
@@ -391,6 +413,19 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      -- under the ~5/min provider ceiling (2026-12-18).
                      SELECT q.mint,s.pair_address,
                             CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1
+                                 -- Near-gate class (batch 20): a mature
+                                 -- awaiting mint with fresh unique>=20
+                                 -- is one organic spike from hot; its
+                                 -- candles must already be fresh when
+                                 -- the spike lands, so it shares the
+                                 -- hot OHLCV class (capped below)
+                                 -- instead of queueing in tier 2/3
+                                 -- behind dead pairs. Same pacing.
+                                 WHEN q.candles_1m_count>=29
+                                      AND COALESCE(q.unique_buyers_5m,0)>=20
+                                      AND q.unique_buyers_as_of
+                                          >= now()-interval '60 seconds'
+                                   THEN 1
                                  WHEN EXISTS (SELECT 1 FROM token_launches tl
                                               WHERE tl.mint=q.mint
                                                 AND tl.created_at<=now()-interval '29 minutes')
@@ -405,7 +440,7 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
                        AND (q.last_seen_at>=now()-interval '2 hours'
                             OR q.candidate_state='awaiting_engine_input')
-                     GROUP BY q.mint,s.pair_address,q.candidate_state
+                     GROUP BY q.mint,s.pair_address,q.candidate_state,q.candles_1m_count,q.unique_buyers_5m,q.unique_buyers_as_of
                      UNION ALL
                      -- Newly decoded launches/swaps are queued for market history
                      -- even before the strategy has emitted a paper decision.
@@ -433,7 +468,8 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                    SELECT c.token_mint,c.pair_address
                    FROM ranked c
                    LEFT JOIN collector_ohlcv_poll_state p ON p.pair_address=c.pair_address
-                   WHERE (c.priority < 2
+                   WHERE (c.priority = 0
+                          OR (c.priority = 1 AND c.tier_rank <= 4)
                           OR (c.priority = 2 AND c.tier_rank <= $4::int)
                           OR (c.priority = 3 AND c.tier_rank <= $3::int))
                      AND (p.last_polled_at IS NULL
@@ -448,7 +484,13 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                                 THEN ($1::int * interval '1 second')
                                 ELSE ($2::int * interval '1 second') END
                          ))
-                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
+                   -- Refresh-before-first-poll (batch 20): a
+                   -- never-polled pair jumped ahead of a refresh
+                   -- about to expire, so proven pairs aged out
+                   -- while slots spread over first polls.
+                   ORDER BY c.priority ASC,
+                            (p.last_polled_at IS NULL) ASC,
+                            p.last_polled_at ASC,
                             c.relevance DESC,c.pair_address
                    LIMIT 1"""
 

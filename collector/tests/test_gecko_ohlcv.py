@@ -195,7 +195,7 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         module = self._reload_with_env({})
         try:
             self.assertEqual(module.MIN_REQUEST_INTERVAL_SECONDS, 13.0)
-            self.assertEqual(module.POLL_INTERVAL_SECONDS, 60)
+            self.assertEqual(module.POLL_INTERVAL_SECONDS, 120)
             self.assertEqual(module.COLD_POLL_INTERVAL_SECONDS, 180)
         finally:
             importlib.reload(module)
@@ -231,7 +231,7 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("PARTITION BY c.priority", sql)
         self.assertNotIn("PARTITION BY pair_address", sql)
         # Tier-2 rotation capped too (2026-12-23 batch 3).
-        self.assertIn("c.priority < 2", sql)
+        self.assertIn("c.priority = 1 AND c.tier_rank <= 4", sql)
         self.assertIn("c.priority = 2 AND c.tier_rank <= $4::int", sql)
         self.assertIn("c.priority = 3 AND c.tier_rank <= $3::int", sql)
         self.assertIn("$2", sql)

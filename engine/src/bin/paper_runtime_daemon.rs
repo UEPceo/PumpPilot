@@ -1843,8 +1843,18 @@ fn decision_quote_poller_substitution_eligible(
         .map(|age| age >= 45_000).unwrap_or(true);
     // Organic unknown is fail-closed (no substitution), matching
     // demand confirmation; organic >= 8 takes the normal path.
-    relevant && is_hot && spender && rugpull_could_unblock
-        && organic_buyers_30s.is_some()
+    // Batch 20: decoupled from rugpull_could_unblock. Production
+    // 2026-12-24: 96% of hot cycles were cannot_unblock (fields
+    // no quote can supply), so the substitution never fired and
+    // the execution tuple never validated -- when organic finally
+    // crosses, two things would be missing at once. The attempt
+    // still replaces the poller attempt under the shared claim
+    // (zero extra quota), entry still needs organic >= 8, and
+    // organic >= 3 (above the rugpull weak-demand bar) with
+    // unique >= 20 is the near-gate population worth preparing.
+    let _ = rugpull_could_unblock;
+    relevant && is_hot && spender
+        && organic_buyers_30s.map(|v| v >= 3).unwrap_or(false)
         && unique_buyers_5m.map(|v| v >= 20).unwrap_or(false)
         && poller_due
 }
@@ -1983,8 +1993,18 @@ fn rugpull_blocker_log(
     let flags = assessment.flags.iter()
         .map(|flag| format!("{flag:?}")).collect::<Vec<_>>().join(",");
     format!(
-        "paper_runtime_rugpull_blockers mint={} flags=[{}] coverage_pct={}          organic_buyers_30s={:?} related_wallet_supply_pct={:?}          top1={:?} top5={:?} top10={:?} creator_sold_60s={:?}          creator_sold_5m={:?} related_sold_5m={:?}          sell_quote_age_ms={:?} sell_impact_pct={:?} depth_ratio={:?}          liquidity_now={:?} liquidity_60s_ago={:?} drawdown_60s={:?}          wash={:?} feed_gap={}",
+        "paper_runtime_rugpull_blockers mint={} flags=[{}] coverage_pct={}          observed_at_ms={} mint_authority={:?} freeze_authority={:?}          permanent_delegate={:?} transfer_hook={:?} default_frozen={:?}          non_transferable={:?} transfer_fee_pct={:?}          funding_cluster={:?} sell_quote_available={:?}          organic_buyers_30s={:?} related_wallet_supply_pct={:?}          top1={:?} top5={:?} top10={:?} creator_sold_60s={:?}          creator_sold_5m={:?} related_sold_5m={:?}          sell_quote_age_ms={:?} sell_impact_pct={:?} depth_ratio={:?}          liquidity_now={:?} liquidity_60s_ago={:?} drawdown_60s={:?}          wash={:?} feed_gap={}",
         &mint[..mint.len().min(10)], flags, assessment.data_coverage_pct,
+        snapshot.observed_at_ms,
+        snapshot.controls.mint_authority_active,
+        snapshot.controls.freeze_authority_active,
+        snapshot.controls.permanent_delegate,
+        snapshot.controls.transfer_hook_present,
+        snapshot.controls.default_frozen,
+        snapshot.controls.non_transferable,
+        snapshot.controls.transfer_fee_pct,
+        snapshot.ownership.creator_funding_cluster_detected,
+        snapshot.market.sell_quote_available,
         snapshot.market.organic_buyers_30s,
         snapshot.ownership.related_wallet_supply_pct,
         snapshot.ownership.top1_holder_pct,
@@ -4726,13 +4746,18 @@ mod tests {
             &[fresh], true, true, true, Some(4), Some(19), Some(90_000)));
         assert!(!decision_quote_poller_substitution_eligible(
             &[fresh], true, true, true, Some(4), None, Some(90_000)));
-        // Non-hot, non-spender, cannot unblock, no relevant gap.
+        // Non-hot, non-spender, no relevant gap.
         assert!(!decision_quote_poller_substitution_eligible(
             &[fresh], true, false, true, Some(4), Some(64), Some(90_000)));
         assert!(!decision_quote_poller_substitution_eligible(
             &[fresh], true, true, false, Some(4), Some(64), Some(90_000)));
-        assert!(!decision_quote_poller_substitution_eligible(
+        // Batch 20: cannot-unblock (token-control fields no quote
+        // supplies) no longer blocks the zero-quota substitution;
+        // organic below the weak-demand bar still does.
+        assert!(decision_quote_poller_substitution_eligible(
             &[fresh], false, true, true, Some(4), Some(64), Some(90_000)));
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], false, true, true, Some(2), Some(64), Some(90_000)));
         assert!(!decision_quote_poller_substitution_eligible(
             &["closed_trade_strategy_cohort"], true, true, true,
             Some(4), Some(64), Some(90_000)));

@@ -147,6 +147,13 @@ def _selection_sql(*, recheck: bool) -> str:
     # cannot turn terminal without operator action. NULL-safe:
     # COALESCE both sides so a missing coverage row means "never
     # attempted", never "backed off" (the LEFT JOIN NULL trap).
+    # Near-gate proximity (batch 20): an awaiting mature mint with
+    # fresh unique>=20 shares hot priority for slot coverage and
+    # the 5-minute backoff; slot coverage ordered blind to demand,
+    # so a proven-dead hot re-probe consumed the 4-slot batch ahead
+    # of the mint one spike from the gate. Same batch, same grants.
+    near_gate = ("(c.unique_buyers_as_of >= now()-interval '60 seconds'"
+                 " AND COALESCE(c.unique_buyers_5m,0) >= 20)")
     if recheck:
         backoff = """AND NOT (
               COALESCE(cov.gap_reason, '')
@@ -155,7 +162,7 @@ def _selection_sql(*, recheck: bool) -> str:
                            now() - interval '100 years')
                   > now() - interval '30 minutes')"""
     else:
-        backoff = """AND NOT (
+        backoff = f"""AND NOT (
               COALESCE(cov.gap_reason, '') IN
                 ('block_unavailable','provider_block_disagreement',
                  'block_shape_incomplete')
@@ -163,10 +170,13 @@ def _selection_sql(*, recheck: bool) -> str:
                            now() - interval '100 years')
                   > now() - CASE
                     WHEN c.candidate_state='awaiting_engine_input'
+                         OR {near_gate}
                     THEN interval '5 minutes'
                     ELSE interval '30 minutes' END)"""
     return f"""SELECT c.mint, l.created_slot + o.slot_offset AS slot,
           CASE WHEN c.candidate_state='awaiting_engine_input'
+                    OR ({maturity_reachable_sql('c', 'l')}
+                        AND {near_gate})
                THEN 0 ELSE 1 END AS priority,
           CASE WHEN {maturity_reachable_sql('c', 'l')}
                THEN TRUE ELSE FALSE END AS maturity_reachable,

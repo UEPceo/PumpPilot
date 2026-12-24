@@ -382,7 +382,7 @@ services:
       # the code exactly; the code floors Gecko pacing at 12 s
       # (~4.6 req/min measured free-tier ceiling), so lowering the
       # env below that cannot raise the request rate.
-      OHLCV_PAIR_REFRESH_SECONDS: ${OHLCV_PAIR_REFRESH_SECONDS:-60}
+      OHLCV_PAIR_REFRESH_SECONDS: ${OHLCV_PAIR_REFRESH_SECONDS:-120}
       OHLCV_COLD_PAIR_REFRESH_SECONDS: ${OHLCV_COLD_PAIR_REFRESH_SECONDS:-180}
       GECKO_MIN_REQUEST_INTERVAL_SECONDS: ${GECKO_MIN_REQUEST_INTERVAL_SECONDS:-13}
       OHLCV_COLD_ROTATION_MAX_PAIRS: ${OHLCV_COLD_ROTATION_MAX_PAIRS:-12}
