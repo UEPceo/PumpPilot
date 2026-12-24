@@ -575,8 +575,22 @@ def generic_trade_sample_shed(notification: dict, signature: str,
     program_ids = list(program_ids or ())
     if not program_ids:
         return False
-    for program_id in program_ids:
-        scanned = _scan_watched_instructions(notification, program_id)
+    return _trade_sample_shed_from_scans(
+        [_scan_watched_instructions(notification, program_id)
+         for program_id in program_ids], signature)
+
+
+def _trade_sample_shed_from_scans(scans, signature: str) -> bool:
+    """Sample verdict from precomputed scans (batch 17).
+
+    Reception used to scan the same log stack three times per
+    notification (classify, sample, admission in the persist
+    worker); at firehose rates that was collector CPU competing
+    with decode. One scan now feeds all three verdicts.
+    """
+    if GENERIC_TRADE_SAMPLE_DENOMINATOR <= 1 or not scans:
+        return False
+    for scanned in scans:
         if scanned is None:
             return False
         names, _invocations, _nameless_ancillary = scanned
@@ -598,7 +612,11 @@ ADMISSION_CLASS_RANK = {"unknown": 1, "trade": 2, "create": 3}
 
 
 def admission_class(notification: dict, program_id) -> str:
-    scanned = _scan_watched_instructions(notification, program_id)
+    return _admission_class_from_scan(
+        _scan_watched_instructions(notification, program_id))
+
+
+def _admission_class_from_scan(scanned) -> str:
     if scanned is None:
         return "unknown"
     names, _invocations, _nameless = scanned
@@ -947,6 +965,9 @@ class FeedPersistenceHub:
                         "transaction": item["transaction"],
                         "prefilter_status": status,
                         "transaction_index": item["transaction_index"],
+                        "admission": (item.get(
+                            "admission_by_program") or {}).get(
+                                program_id),
                     })
             else:
                 if "prefilter_status" in item:
@@ -964,6 +985,7 @@ class FeedPersistenceHub:
                     "transaction": None,
                     "prefilter_status": status,
                     "transaction_index": None,
+                    "admission": item.get("admission_class"),
                 })
         persist_batch_started = time.monotonic()
         ids = await store_raw_notifications_batch(self.pool, rows)
@@ -999,7 +1021,7 @@ class FeedPersistenceHub:
             dispatch_started = time.monotonic()
             accepted = enqueue_persisted_notification(
                 item["decode_queue"], notification, provider.provider_id,
-                admission=admission_class(
+                admission=row.get("admission") or admission_class(
                     item.get("message") or item.get("notification") or {},
                     row["program_id"]))
             dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
@@ -1099,8 +1121,8 @@ class FeedPersistenceHub:
             (provider, raw_id, item["signature"], item["slot"],
              received_at),
             provider.provider_id,
-            admission=admission_class(item["message"],
-                                      item["program_id"]))
+            admission=item.get("admission_class") or admission_class(
+                item["message"], item["program_id"]))
 
     async def _persist_yellowstone_item(self, item: dict) -> None:
         provider = item["provider"]
@@ -1147,8 +1169,9 @@ class FeedPersistenceHub:
                  received_at, item["stream_received_monotonic"],
                  item["stream_received_monotonic_ns"]),
                 provider.provider_id,
-                admission=admission_class(item["notification"],
-                                          program_id))
+                admission=(item.get("admission_by_program") or {}).get(
+                    program_id) or admission_class(
+                        item["notification"], program_id))
             dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
             queue_dispatch_ms = (queue_dispatch_ms or 0.0) + dispatch_ms
             if accepted:
@@ -1454,6 +1477,13 @@ def classify_notification_before_hydration(
     Instruction names are attributed only to the current invocation stack frame, so a
     nested CPI instruction cannot be mistaken for the watched program's instruction.
     """
+    return _classify_from_scan(
+        notification, program_id, registry,
+        _scan_watched_instructions(notification, program_id))
+
+
+def _classify_from_scan(notification: dict, program_id: str,
+                        registry: dict | None, scanned) -> str | None:
     params = notification.get("params")
     result = params.get("result") if isinstance(params, dict) else None
     value = result.get("value") if isinstance(result, dict) else None
@@ -1461,7 +1491,6 @@ def classify_notification_before_hydration(
         return None
     if value.get("err") is not None:
         return "failed_transaction"
-    scanned = _scan_watched_instructions(notification, program_id)
     if scanned is None:
         return None
     (watched_instruction_names, watched_invocations,
@@ -1552,6 +1581,7 @@ async def mark_raw_notification_classified(
 async def fetch_transaction(
     session: aiohttp.ClientSession, provider: Provider, signature: str,
     slot: int | None = None, caller: str = "decode_get_transaction",
+    deadline_seconds: float | None = None,
 ):
     # Only the configured provider B may hydrate via getBlock, and only when
     # the operator enabled it. Provider A remains getTransaction/Yellowstone
@@ -1595,10 +1625,16 @@ async def fetch_transaction(
             # window expires and then spend grants on them. The
             # limiter drops expired waiters without consuming a
             # grant; the row stays pending for bounded retry.
+            # Batch 17: hot callers pass an age-derived deadline
+            # (EDF in the limiter); the fixed per-caller values
+            # remain the default for every other lane.
             await _wait_for_provider_slot(
                 provider.provider_id, priority="decode", caller=caller,
                 deadline_seconds=(
-                    10.0 if caller == "hot_activity_decode"
+                    deadline_seconds
+                    if deadline_seconds is not None
+                    and deadline_seconds > 0
+                    else 10.0 if caller == "hot_activity_decode"
                     else 45.0 if caller == "launch_repair_decode"
                     else 20.0))
             headers = {"Authorization": f"Bearer {provider.bearer_token}"} if provider.bearer_token else None
@@ -2256,6 +2292,7 @@ async def fetch_transactions_from_providers(
     prehydrated: dict[str, dict] | None = None,
     slot: int | None = None, caller: str = "decode_get_transaction",
     only_provider_ids: set[str] | None = None,
+    deadline_seconds: float | None = None,
 ) -> list[tuple[Provider, dict]]:
     """Hydrate a signature once per burst and short cache window, retaining provenance.
 
@@ -2302,6 +2339,7 @@ async def fetch_transactions_from_providers(
                         return item, None
                     return item, await fetch_transaction(
                         session, item, signature, slot=slot, caller=caller,
+                        deadline_seconds=deadline_seconds,
                     )
 
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
@@ -2566,6 +2604,7 @@ async def decode_and_persist(
     time_namespace_id: str | None = None,
     caller: str = "decode_get_transaction",
     only_provider_ids: set[str] | None = None,
+    deadline_seconds: float | None = None,
 ) -> None:
     attempt_started = time.monotonic()
     if not await acquire_signature_decode_lease(
@@ -2612,6 +2651,7 @@ async def decode_and_persist(
     provider_transactions = await fetch_transactions_from_providers(
         session, provider, providers, signature, prehydrated=prehydrated,
         slot=slot, caller=caller, only_provider_ids=only_provider_ids,
+        deadline_seconds=deadline_seconds,
     )
     hydration_ms = (time.monotonic() - hydration_started) * 1000.0
     hydration_us = max(0, int(hydration_ms * 1000.0))
@@ -3195,7 +3235,9 @@ async def _claim_pending_rows(conn, rows, claimed: list) -> None:
         # A notification can enter the in-memory queue while the
         # SELECT is in flight. Re-check before claiming it here.
         signature = str(row["signature"])
-        if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
+        if (raw_id in _DECODE_QUEUE_ACTIVE_IDS
+                or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES
+                or signature in _HOT_ACTIVE_SIGNATURES):
             continue
         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
@@ -3273,7 +3315,8 @@ async def reprocess_pending(
                         COVERAGE_PAIR_CLAIM_SQL,
                         COVERAGE_PAIR_CLAIM_BATCH, list(providers.keys()),
                         list(_DECODE_QUEUE_ACTIVE_IDS),
-                        list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+                        list(_DECODE_QUEUE_ACTIVE_SIGNATURES
+                             | _HOT_ACTIVE_SIGNATURES),
                     )
                     await _claim_pending_rows(conn, coverage_rows, claimed)
                     coverage_claimed = len(claimed)
@@ -3289,7 +3332,8 @@ async def reprocess_pending(
                             list(providers.keys()),
                             PENDING_MAX_AGE_SECONDS,
                             list(_DECODE_QUEUE_ACTIVE_IDS),
-                            list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+                            list(_DECODE_QUEUE_ACTIVE_SIGNATURES
+                             | _HOT_ACTIVE_SIGNATURES),
                         )
                         await _claim_pending_rows(conn, hot_rows, claimed)
                     if retry_batch_limit > 0:
@@ -3298,7 +3342,8 @@ async def reprocess_pending(
                             retry_batch_limit, list(providers.keys()),
                             DECODER_VERSION, PENDING_MAX_AGE_SECONDS,
                             list(_DECODE_QUEUE_ACTIVE_IDS),
-                            list(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+                            list(_DECODE_QUEUE_ACTIVE_SIGNATURES
+                             | _HOT_ACTIVE_SIGNATURES),
                         )
                         await _claim_pending_rows(conn, rows, claimed)
             if claimed:
@@ -3337,9 +3382,16 @@ async def reprocess_pending(
 # This prevents the DB retry loop from racing the in-memory queue for the same row.
 _DECODE_QUEUE_ACTIVE_IDS: set[int] = set()
 _DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
+# Batch 17: signatures the hot cycle / graph finalization is
+# decoding right now. They were invisible to the pending claim,
+# so reprocess_pending could claim the same signature and burn a
+# second dual decode (CPU + grants) racing the hot one. Separate
+# set: claim cleanup must never unregister a hot signature.
+_HOT_ACTIVE_SIGNATURES: set[str] = set()
 
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_STALE_EVICTION_COUNTS: dict[str, int] = {}
+_DECODE_QUEUE_CLASS_EVICTION_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_DEQUEUE_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_AGE_SECONDS_TOTAL: dict[str, float] = {}
@@ -3562,12 +3614,18 @@ def _evict_stale_decode_queue_head(
     _DECODE_QUEUE_STALE_EVICTION_COUNTS[evicted_provider] = (
         _DECODE_QUEUE_STALE_EVICTION_COUNTS.get(evicted_provider, 0) + 1
     )
-    LOG.warning(
-        "decode_queue_stale_item_evicted provider=%s evicted_provider=%s "
-        "evicted_age_seconds=%.0f recovery=persistent_retry",
-        incoming[0].provider_id, oldest[0].provider_id,
-        (now - oldest_at).total_seconds(),
-    )
+    # Batch 17: one WARNING per eviction was ~9,400 log lines/h
+    # of pure CPU/IO under saturation; count every eviction (the
+    # metrics snapshot keeps the exact total) and log first/500th.
+    evicted_total = _DECODE_QUEUE_STALE_EVICTION_COUNTS[evicted_provider]
+    if evicted_total == 1 or evicted_total % 500 == 0:
+        LOG.warning(
+            "decode_queue_stale_item_evicted provider=%s "
+            "evicted_provider=%s evicted_age_seconds=%.0f "
+            "evicted_total=%s recovery=persistent_retry",
+            incoming[0].provider_id, oldest[0].provider_id,
+            (now - oldest_at).total_seconds(), evicted_total,
+        )
     return True
 
 
@@ -3583,7 +3641,9 @@ def enqueue_persisted_notification(
     """
     raw_id = int(notification[1])
     signature = str(notification[2])
-    if raw_id in _DECODE_QUEUE_ACTIVE_IDS or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES:
+    if (raw_id in _DECODE_QUEUE_ACTIVE_IDS
+            or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES
+            or signature in _HOT_ACTIVE_SIGNATURES):
         return True
     # Preserve tuple slots: index 5 is stream receipt monotonic seconds,
     # index 6 is its absolute monotonic nanosecond anchor, index 7 is enqueue time.
@@ -3615,10 +3675,17 @@ def enqueue_persisted_notification(
             if evicted is not None:
                 _DECODE_QUEUE_ACTIVE_IDS.discard(int(evicted[1]))
                 _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(evicted[2]))
-                LOG.info(
-                    "decode_queue_class_eviction provider=%s "
-                    "incoming_class=%s recovery=persistent_retry",
-                    provider_id, dispatch_trace["admission_class"])
+                class_total = _DECODE_QUEUE_CLASS_EVICTION_COUNTS.get(
+                    provider_id, 0) + 1
+                _DECODE_QUEUE_CLASS_EVICTION_COUNTS[provider_id] = (
+                    class_total)
+                if class_total == 1 or class_total % 500 == 0:
+                    LOG.info(
+                        "decode_queue_class_eviction provider=%s "
+                        "incoming_class=%s evicted_total=%s "
+                        "recovery=persistent_retry",
+                        provider_id, dispatch_trace["admission_class"],
+                        class_total)
         if evicted is not None or _evict_stale_decode_queue_head(
                 decode_queue, queued_notification):
             decode_queue.put_nowait(queued_notification)
@@ -3828,9 +3895,17 @@ async def consume_publicnode_yellowstone(
                 # Classify at reception, before enqueueing: a
                 # conclusively terminal transaction is sheddable
                 # under saturation instead of disconnecting the feed.
+                # Batch 17: one scan per matched program feeds
+                # classify, sample and admission.
+                scans_by_program = {
+                    program_id: _scan_watched_instructions(
+                        notification, program_id)
+                    for program_id in matched_programs
+                }
                 prefilter_by_program = {
-                    program_id: classify_notification_before_hydration(
-                        notification, program_id, registry)
+                    program_id: _classify_from_scan(
+                        notification, program_id, registry,
+                        scans_by_program[program_id])
                     for program_id in matched_programs
                 }
                 sheddable = bool(prefilter_by_program) and all(
@@ -3864,9 +3939,17 @@ async def consume_publicnode_yellowstone(
                         "dedup_key": (provider.provider_id, signature,
                                       "yellowstone"),
                         "prefilter_by_program": prefilter_by_program,
+                        "admission_by_program": {
+                            program_id: _admission_class_from_scan(
+                                scans_by_program[program_id])
+                            for program_id in matched_programs
+                        },
                 }, sheddable=sheddable,
-                   sample_shed=(not sheddable and generic_trade_sample_shed(
-                       notification, signature, matched_programs))):
+                   sample_shed=(not sheddable
+                                and _trade_sample_shed_from_scans(
+                                    [scans_by_program[pid]
+                                     for pid in matched_programs],
+                                    signature))):
                     # Saturation: feed is not healthy; disconnect
                     # and reconnect instead of dropping evidence.
                     raise RuntimeError("feed_log_persist_saturated")
@@ -4013,9 +4096,12 @@ async def consume_provider(
                     # so conclusively terminal items are sheddable
                     # under saturation; the durable INSERT still
                     # happens in the hub workers, never on reception.
-                    prefilter_status = (
-                        classify_notification_before_hydration(
-                            message, program_id, registry))
+                    # Batch 17: one log-stack scan feeds classify,
+                    # sample and admission (was three scans).
+                    scanned = _scan_watched_instructions(
+                        message, program_id)
+                    prefilter_status = _classify_from_scan(
+                        message, program_id, registry, scanned)
                     if not hub.enqueue_log({
                             "kind": "websocket",
                             "provider": provider,
@@ -4029,10 +4115,12 @@ async def consume_provider(
                             "dedup_key": (provider.provider_id,
                                           signature, program_id),
                             "prefilter_status": prefilter_status,
+                            "admission_class":
+                                _admission_class_from_scan(scanned),
                     }, sheddable=prefilter_status is not None,
                        sample_shed=(prefilter_status is None
-                                    and generic_trade_sample_shed(
-                                        message, signature, (program_id,)))):
+                                    and _trade_sample_shed_from_scans(
+                                        [scanned], signature))):
                         raise RuntimeError("feed_log_persist_saturated")
         except asyncio.CancelledError:
             raise
@@ -5824,6 +5912,18 @@ async def _hot_graph_finalize_one(pool, session, provider_map, registry,
         return False
     missing_id = candidate["missing_provider_id"]
     missing = provider_map[missing_id]
+    _HOT_ACTIVE_SIGNATURES.add(str(candidate["signature"]))
+    try:
+        return await _hot_graph_finalize_registered(
+            pool, session, provider_map, registry, candidate)
+    finally:
+        _HOT_ACTIVE_SIGNATURES.discard(str(candidate["signature"]))
+
+
+async def _hot_graph_finalize_registered(pool, session, provider_map,
+                                         registry, candidate) -> bool:
+    missing_id = candidate["missing_provider_id"]
+    missing = provider_map[missing_id]
     async with pool.acquire() as conn:
         raw_id = await conn.fetchval(
             """INSERT INTO collector_raw_notifications
@@ -6048,6 +6148,39 @@ def hot_deficit_admits(age_seconds: float, position: int) -> bool:
             + HOT_ACTIVITY_DECODE_MARGIN_SECONDS) < 30.0
 
 
+# Batch 17: in organic deficit the fresh tranche only spends
+# grants on signatures that can move the counts (rank 0 new-actor
+# buy, rank 1 unknown). Known duplicate buys (2) and sells (3)
+# move neither organic nor unique; ordering alone still admitted
+# them whenever rank 0/1 did not fill the cycle, burning the
+# 30/min cap and stretching the cycle past the 15 s poll. They
+# stay eligible via capped backfill once older than 25 s and in
+# the non-deficit branch. Backfill in deficit is capped at 2:
+# filling to 7 with 25-270 s signatures cannot raise organic and
+# only delays the next fresh cycle. Gates 8/20 unchanged.
+HOT_ACTIVITY_DEFICIT_FRESH_MAX_YIELD_RANK = 1
+HOT_ACTIVITY_DEFICIT_BACKFILL_MAX = 2
+
+
+def hot_decode_deadline_seconds(age_seconds: float,
+                                organic_deficit: bool) -> float:
+    """Age-derived grant-wait deadline for a hot signature.
+
+    Batch 17 EDF: the fixed 10 s deadline ignored age, so a buy
+    with 6 s of organic window left queued FIFO behind fresher
+    ones and expired in the limiter. Fresh deficit buys get the
+    time left in the 30 s window minus the persist margin
+    (floored at 3 s, capped at the old 10 s); backfill stock
+    (unique-5m only) gets 20 s so EDF always serves fresh first.
+    """
+    if not organic_deficit:
+        return 10.0
+    if age_seconds > HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS:
+        return 20.0
+    return max(3.0, min(10.0, 30.0 - age_seconds
+                        - HOT_ACTIVITY_DECODE_MARGIN_SECONDS))
+
+
 async def _record_hot_cycle_empty(pool, mint, reason, discovered) -> None:
     """Measurable empty hot cycle (batch 13).
 
@@ -6171,7 +6304,11 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
              for sig, slot, block_time in candidates
              if sig not in decoded
              and now_epoch - block_time
-             <= HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS),
+             <= HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS
+             # Batch 17: fresh tranche rank 0/1 only (see
+             # HOT_ACTIVITY_DEFICIT_FRESH_MAX_YIELD_RANK).
+             and hot_decode_yield_rank(known.get(sig))
+             <= HOT_ACTIVITY_DEFICIT_FRESH_MAX_YIELD_RANK),
             key=lambda item: (hot_decode_yield_rank(known.get(item[0])),
                               item[2]))
         todo = []
@@ -6179,7 +6316,8 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
             age = now_epoch - block_time
             if not hot_deficit_admits(age, len(todo)):
                 continue
-            todo.append((sig, slot))
+            todo.append((sig, slot,
+                         hot_decode_deadline_seconds(age, True)))
             if len(todo) >= signatures_per_cycle:
                 break
         fresh_admitted = len(todo)
@@ -6189,8 +6327,14 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         # unique_5m (generic decode samples 1/200, it does not
         # cover the stock). Fill only unused slots, yield then
         # expiry-first; fresh tranche is never displaced.
-        if len(todo) < signatures_per_cycle:
-            chosen = {sig for sig, _slot in todo}
+        # Batch 17 backfill cap: at most
+        # HOT_ACTIVITY_DEFICIT_BACKFILL_MAX old signatures per
+        # deficit cycle, never past the cycle budget.
+        backfill_budget = min(
+            signatures_per_cycle,
+            fresh_admitted + HOT_ACTIVITY_DEFICIT_BACKFILL_MAX)
+        if len(todo) < backfill_budget:
+            chosen = {sig for sig, _slot, _dl in todo}
             backfill = sorted(
                 ((sig, slot, block_time)
                  for sig, slot, block_time in candidates
@@ -6200,13 +6344,16 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                 key=lambda item: (
                     hot_decode_yield_rank(known.get(item[0])),
                     item[2]))
-            for sig, slot, _bt in backfill:
-                todo.append((sig, slot))
-                if len(todo) >= signatures_per_cycle:
+            for sig, slot, block_time in backfill:
+                todo.append((sig, slot, hot_decode_deadline_seconds(
+                    now_epoch - block_time, True)))
+                if len(todo) >= backfill_budget:
                     break
     else:
         fresh_admitted = 0
-        todo = [(sig, slot) for sig, slot, _bt in sorted(
+        todo = [(sig, slot, hot_decode_deadline_seconds(
+                    now_epoch - block_time, False))
+                for sig, slot, block_time in sorted(
             ((sig, slot, block_time)
              for sig, slot, block_time in candidates
              if sig not in decoded),
@@ -6220,7 +6367,19 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         return
     semaphore = asyncio.Semaphore(max(6, len(todo)))
 
-    async def decode_one(signature: str, slot: int) -> None:
+    async def decode_one(signature: str, slot: int,
+                         deadline_seconds: float) -> None:
+        # Batch 17 registry: claim/enqueue must see this signature
+        # as active for the whole hot decode.
+        _HOT_ACTIVE_SIGNATURES.add(signature)
+        try:
+            await _decode_one_registered(signature, slot,
+                                         deadline_seconds)
+        finally:
+            _HOT_ACTIVE_SIGNATURES.discard(signature)
+
+    async def _decode_one_registered(signature: str, slot: int,
+                                     deadline_seconds: float) -> None:
         async with semaphore:
             async with pool.acquire() as conn:
                 raw_id = await conn.fetchval(
@@ -6236,11 +6395,13 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
             await decode_and_persist(
                 pool, session, resolver, int(raw_id), signature, slot,
                 datetime.now(timezone.utc), registry, provider_map,
-                caller="hot_activity_decode")
+                caller="hot_activity_decode",
+                deadline_seconds=deadline_seconds)
 
     decode_started = time.monotonic()
     results = await asyncio.gather(
-        *(decode_one(sig, slot) for sig, slot in todo),
+        *(decode_one(sig, slot, deadline)
+          for sig, slot, deadline in todo),
         return_exceptions=True)
     decode_ms = int((time.monotonic() - decode_started) * 1000)
     failed = sum(1 for r in results if isinstance(r, BaseException)

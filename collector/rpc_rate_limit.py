@@ -318,12 +318,15 @@ WITH reaped AS (
     -- synthetically (dedupe keeps the persisted row on retries).
     SELECT ticket_id FROM (
         SELECT ticket_id, MIN(priority_rank) AS priority_rank,
-               MIN(enqueued_at) AS enqueued_at
+               MIN(enqueued_at) AS enqueued_at,
+               MIN(deadline_at) AS deadline_at
         FROM (
-            SELECT ticket_id, priority_rank, enqueued_at
+            SELECT ticket_id, priority_rank, enqueued_at, deadline_at
             FROM rpc_slot_tickets WHERE provider_id = $1
             UNION ALL
-            SELECT $3, $4, now()
+            SELECT $3, $4, now(),
+                   now() + make_interval(secs => LEAST(120.0,
+                       COALESCE($6::double precision, 120.0)))
         ) queued
         GROUP BY ticket_id
     ) deduped
@@ -333,6 +336,12 @@ WITH reaped AS (
     -- FIFO, undoing the local scheduler's class protection.
     ORDER BY GREATEST(priority_rank - 0.5, priority_rank
                  - FLOOR(EXTRACT(EPOCH FROM (now() - enqueued_at)) / 10.0)),
+             -- Batch 17 EDF: inside the hot/evidence class the
+             -- earliest deadline claims first; FIFO alone let a
+             -- fresh 10 s ticket head-block a hot buy with 3 s of
+             -- organic window left from the other process.
+             (CASE WHEN priority_rank = 0 THEN deadline_at END)
+                 ASC NULLS LAST,
              enqueued_at, ticket_id
     LIMIT 1
 ), claim AS (
@@ -763,9 +772,17 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
     while state.hot_decode_grant_history and \
             state.hot_decode_grant_history[0] < now - 60:
         state.hot_decode_grant_history.popleft()
-    hot_decode = next(
-        (w for w in decode_waiters if w.caller in HOT_DECODE_CALLERS),
-        None)
+    # Batch 17 EDF: earliest deadline first among hot decode
+    # waiters (age-derived deadlines, worker.hot_decode_deadline_
+    # seconds); FIFO served a fresh signature while an older buy
+    # expired in queue. No deadline sorts last, FIFO tiebreak.
+    hot_waiters = [w for w in decode_waiters
+                   if w.caller in HOT_DECODE_CALLERS]
+    hot_decode = min(
+        hot_waiters,
+        key=lambda w: (w.deadline_at is None,
+                       w.deadline_at or 0.0, w.requested_at),
+        default=None)
     hot_within_cap = (
         hot_decode is not None
         and len(state.hot_decode_grant_history)
