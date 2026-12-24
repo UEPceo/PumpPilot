@@ -873,7 +873,7 @@ fun PumpPilotScreen() {
 
 @Composable
 private fun DashboardScreen(
-    running: Boolean, connected: Boolean, feedStatus: String, hasSession: Boolean,
+    running: Boolean, connected: Boolean, hasSession: Boolean,
     paperAccount: PaperAccountSnapshot?, brainHealth: String, entriesFrozen: Boolean,
     recentActions: List<String>, onOpenRadar: () -> Unit, onOpenSettings: () -> Unit, onOpenLab: () -> Unit,
 ) {
@@ -882,11 +882,11 @@ private fun DashboardScreen(
         Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
             Text("ESTADO DEL BOT", color=Cyan, style=MaterialTheme.typography.titleMedium)
             Surface(color=Color(0xFF3B2630), shape=RoundedCornerShape(50)) {
-                Text("NO CONECTADO", color=Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
+                Text("CONTROL NO DISPONIBLE", color=Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
             }
         }
         Text("Runtime PAPER del VPS", color=Color.White, style=MaterialTheme.typography.headlineSmall)
-        Text("El control remoto start/stop aún no está disponible en la API autenticada. No se simula un estado activo ni se confunde el radar de lectura con el motor PAPER.", color=Muted)
+        Text("El control remoto start/stop aún no está disponible en la API autenticada. El estado del runtime VPS es desconocido; el radar de lectura no es el motor PAPER.", color=Muted)
         Button(onClick=onOpenSettings, modifier=Modifier.fillMaxWidth()) { Text("CONFIGURAR CONEXIÓN VPS") }
         OutlinedButton(onClick=onOpenRadar, modifier=Modifier.fillMaxWidth()) {
             Text(if(running) "ABRIR RADAR · ACTIVO" else "ABRIR RADAR DE MERCADO")
