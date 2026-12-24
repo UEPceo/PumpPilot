@@ -66,12 +66,25 @@ No single query was slow; everything contended for one QEMU disk.
   notification JSON — stubbed at insert when the prefilter classifies
   terminal, pruned in the same UPDATE on decode/expiry transitions.
   `raw_transaction` is kept for `decoded` (offline re-decode) and dropped
-  for failed/no-matching/expired. `pending`/`transaction_unavailable` keep
-  everything; `decode_error` keeps everything (decoder-bug evidence). Lost:
-  verbatim notification logs of terminal rows and hydrated bodies of
-  failed/no-matching rows — no live path reads either. A no-matching row
-  re-claimed after a decoder upgrade re-fetches by signature and fails
-  closed to `transaction_unavailable` if the RPC no longer serves it.
+  for failed/no-matching/expired. `transaction_unavailable` keeps
+  everything; `decode_error` keeps `raw_transaction` (decoder-bug
+  evidence). Lost: verbatim notification logs of terminal rows and
+  hydrated bodies of failed/no-matching rows — no live path reads
+  either. A no-matching row re-claimed after a decoder upgrade
+  re-fetches by signature and fails closed to
+  `transaction_unavailable` if the RPC no longer serves it.
+- **Pending light stub** (2026-12-24 batch 18): production held 5.3M
+  `pending` rows / ~10 GB of payload nobody reads back (decode fetches
+  by signature or reuses `raw_transaction`; hot/graph/slot-coverage
+  pending rows already carry only small synthetic payloads). Pending
+  rows admitted as `trade`/`unknown` now store a light stub at insert
+  (`_pruned` + `prune_reason='pending_at_insert:admission=...'`, no
+  canonical JSON/MD5/size — that per-row work was itself CPU). Pending
+  `create` rows and rows with no/unknown admission class fail closed
+  to the full payload; on an intra-batch duplicate merge the highest
+  admission class wins, so a create sighting keeps the full payload.
+  Existing fat pending rows are not rewritten in bulk; retention
+  expires them inside their window.
 - **Indexes** (migration 097): the table carried 11 indexes, each maintained
   per insert. Dropped concurrently: `collector_raw_pending_idx` (partial
   subset of 083) and the pre-052 retry indexes
@@ -94,7 +107,8 @@ the new steady state within ~48 h of deploying.
 ## Steady state with deployment defaults
 
 Upper-bound stock at the measured inflow. Terminal rows are stub-sized
-(metadata + stub + indexes, ~0.5 KB); only pending rows carry full payloads,
+(metadata + stub + indexes, ~0.5 KB); only pending create/
+unknown-admission rows carry full payloads (batch 18),
 so the old rows x ~2.1 KB bound no longer applies:
 
 | status | window | stock |

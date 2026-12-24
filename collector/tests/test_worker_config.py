@@ -894,6 +894,9 @@ class CoveragePairClaimSaturationTests(unittest.IsolatedAsyncioTestCase):
                         "signature": "pair-sig", "slot": 100,
                         "received_at": None,
                     }]
+                if "RETURNING r.id" in query:
+                    # Batch 18 claim seal: one UPDATE ... RETURNING id.
+                    return [{"id": 7}]
                 return []
             async def execute(self, *args):
                 return None
@@ -927,11 +930,14 @@ class CoveragePairClaimSaturationTests(unittest.IsolatedAsyncioTestCase):
                 await reprocess_pending(
                     pool, providers, object(), {}, asyncio.Semaphore(1),
                     decode_queue=queue)
-        # Coverage + hot-sibling phases fetched (both yield-exempt,
-        # batch 11); the general claim yielded.
-        self.assertEqual(len(pool.connection.queries), 2)
+        # Coverage + claim seal + hot-sibling phases fetched (both
+        # yield-exempt, batch 11; seal batch 18); general yielded.
+        self.assertEqual(len(pool.connection.queries), 3)
         self.assertIn("collector_mint_slot_pairs",
                       pool.connection.queries[0][0])
+        self.assertIn("RETURNING r.id",
+                      pool.connection.queries[1][0])
+        self.assertEqual(pool.connection.queries[1][1][0], [7])
         claimed = processed.await_args.args[-1]
         self.assertEqual([row["id"] for row in claimed], [7])
 
@@ -1007,8 +1013,11 @@ class DecodeQueueFreshnessTests(unittest.IsolatedAsyncioTestCase):
         worker._DECODE_QUEUE_ACTIVE_IDS.add(1)
         worker._DECODE_QUEUE_ACTIVE_SIGNATURES.add("old-signature")
 
+        # Trade admission: unknown on a full queue is
+        # saturation-shed (batch 18), trade stale-evicts.
         accepted = enqueue_persisted_notification(
             queue, (provider, 2, "new-signature", 200, new_at), "alpha",
+            admission="trade",
         )
         self.assertTrue(accepted)
         self.assertEqual(queue.qsize(), 1)

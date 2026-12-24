@@ -89,17 +89,20 @@ class HotDeadlineEdfTests(unittest.TestCase):
 
 class HotRegistryTests(unittest.TestCase):
     def test_registry_checked_by_claim_and_enqueue(self):
+        # Batch 18: refcounted _ACTIVE_DECODE_SIGNATURES replaces
+        # the plain hot set; same producers, same claim/enqueue
+        # checks, plus launch-repair registration.
         claim = inspect.getsource(worker._claim_pending_rows)
-        self.assertIn("_HOT_ACTIVE_SIGNATURES", claim)
+        self.assertIn("_ACTIVE_DECODE_SIGNATURES", claim)
         enqueue = inspect.getsource(
             worker.enqueue_persisted_notification)
-        self.assertIn("_HOT_ACTIVE_SIGNATURES", enqueue)
+        self.assertIn("_ACTIVE_DECODE_SIGNATURES", enqueue)
         cycle = inspect.getsource(worker._hot_activity_cycle)
-        self.assertIn("_HOT_ACTIVE_SIGNATURES.add(signature)", cycle)
-        self.assertIn(
-            "_HOT_ACTIVE_SIGNATURES.discard(signature)", cycle)
+        self.assertIn("_active_decode_signature(signature)", cycle)
         graph = inspect.getsource(worker._hot_graph_finalize_one)
-        self.assertIn("_HOT_ACTIVE_SIGNATURES.add", graph)
+        self.assertIn("_active_decode_signature", graph)
+        repair = inspect.getsource(worker._launch_repair_attempt)
+        self.assertIn("_active_decode_signature(signature)", repair)
 
 
 class CpuScanTests(unittest.TestCase):

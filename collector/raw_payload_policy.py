@@ -14,10 +14,20 @@ to serve PAPER evidence reads (iowait 30-41%, evidence endpoint >30 s).
 
 Policy, fail-closed:
 
-- ``pending`` / ``transaction_unavailable`` rows keep the full payload. They
-  may still be retried, and pruning them is never allowed here.
-- ``decode_error`` rows keep everything: they are decoder-bug evidence for
-  operator review and are never expired or deleted by retention either.
+- ``pending`` rows admitted as ``trade``/``unknown`` (batch 18) store a
+  light stub at insert (``_pruned`` + ``prune_reason`` only: no canonical
+  JSON, no MD5, no size -- that work per row was itself CPU). Production
+  2026-12-24 held 5.3M pending rows / ~10 GB of payload nobody reads
+  back; pending rows without logs are already the normal state for the
+  hot/graph/slot-coverage producers, which insert small synthetic
+  payloads. Decode fetches by signature or reuses ``raw_transaction``,
+  so the stub changes no decode path. ``pending`` rows admitted as
+  ``create`` -- or with no/unknown admission class, fail-closed -- keep
+  the full payload, as do ``transaction_unavailable`` rows.
+- ``decode_error`` rows keep ``raw_transaction``: they are decoder-bug
+  evidence for operator review and are never expired or deleted by
+  retention either. Their ``raw_payload`` is whatever insert stored
+  (full for create/unknown-admission, light stub for trade/unknown).
 - Terminal rows (``decoded``, ``no_matching_instruction``,
   ``failed_transaction``, ``expired``) keep metadata (provider, signature,
   slot, program, status, decoder version, timestamps, transaction index)
@@ -45,8 +55,10 @@ from __future__ import annotations
 import hashlib
 import json
 
-# Statuses whose raw_payload may be pruned to a stub. Deliberately excludes
-# 'pending', 'transaction_unavailable' and 'decode_error'.
+# Statuses whose raw_payload may be pruned to a stub at a terminal
+# transition. Deliberately excludes 'pending' (its insert-time light
+# stub is admission-scoped, see stored_payload),
+# 'transaction_unavailable' and 'decode_error'.
 PRUNABLE_PAYLOAD_STATUSES = frozenset({
     "decoded",
     "no_matching_instruction",
@@ -88,13 +100,39 @@ def payload_stub(payload: dict, reason: str) -> dict:
     }
 
 
-def stored_payload(payload: dict, decode_status: str | None) -> dict:
+# Admission classes whose pending rows store the light stub at insert.
+# 'create' is deliberately absent (launch evidence keeps the full
+# payload) and a missing/unrecognised admission fails closed to full.
+PENDING_STUB_ADMISSIONS = frozenset({"trade", "unknown"})
+
+
+def pending_payload_stub(admission: str) -> dict:
+    """Light stub for a pending trade/unknown row (batch 18).
+
+    No canonical JSON / MD5 / size: computing those per insert was
+    measurable collector CPU, and nothing reads the payload back, so
+    the audit value is the prune reason alone.
+    """
+    return {
+        "_pruned": True,
+        "prune_reason": f"pending_at_insert:admission={admission}",
+    }
+
+
+def stored_payload(payload: dict, decode_status: str | None,
+                   admission: str | None = None) -> dict:
     """Payload to persist for a row inserted with ``decode_status``.
 
-    Terminal-on-arrival rows (prefilter classification) store only the stub;
-    anything still retryable stores the full payload. Unknown statuses fail
+    Terminal-on-arrival rows (prefilter classification) store only the
+    fingerprinted stub. Pending rows (``decode_status`` None or
+    'pending') admitted as trade/unknown store the light stub; create
+    admission, a missing/unrecognised admission, and every other
+    status (transaction_unavailable, decode_error, unknown) fail
     closed by keeping the full payload.
     """
     if decode_status in PRUNABLE_PAYLOAD_STATUSES:
         return payload_stub(payload, f"terminal_at_insert:{decode_status}")
+    if (decode_status is None or decode_status == "pending") \
+            and admission in PENDING_STUB_ADMISSIONS:
+        return pending_payload_stub(admission)
     return payload

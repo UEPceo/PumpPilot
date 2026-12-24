@@ -16,6 +16,7 @@ import signal
 import uuid
 import time
 from collections.abc import Callable, Coroutine
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -610,6 +611,36 @@ def _trade_sample_shed_from_scans(scans, signature: str) -> bool:
 # queued item (its DB row stays pending for persistent retry).
 ADMISSION_CLASS_RANK = {"unknown": 1, "trade": 2, "create": 3}
 
+# Batch 18 anti-drift: create instructions are exactly the decoder's
+# 'created' relations. The hardcoded ("create", "create_pool") pair
+# missed create_v2 (the current Pump launch instruction), so every
+# create_v2 fell to unknown rank 1 and was evictable by anything.
+_CREATE_INSTRUCTIONS = frozenset(
+    name for name, relation in SUPPORTED_RELATIONS.items()
+    if relation == "created")
+
+# Unknown-admission saturation shed (batch 18): production deferred
+# ~455/min and stale-evicted ~354/min while dequeuing ~6.5/min; the
+# churn was unknown rows evicting stale unknown rows. Only when the
+# decode queue is full, an unknown arrival is deterministically
+# sampled by signature hash (same decision on both providers): 1-in-N
+# may still queue/stale-evict, the rest are shed from the in-memory
+# queue only -- their DB rows stay pending, so pending-retry,
+# coverage-pair and hot paths can still claim a create hiding inside
+# an inconclusive scan. Create/trade are never shed; an arrival with
+# create evidence on either provider carries admission='create' on
+# that row and is never shed. Denominator 1 disables the shed.
+UNKNOWN_SATURATION_SHED_DENOMINATOR = max(1, min(1024, int(os.getenv(
+    "COLLECTOR_UNKNOWN_SATURATION_SHED_DENOMINATOR", "16"))))
+
+
+def _unknown_saturation_shed(signature: str) -> bool:
+    if UNKNOWN_SATURATION_SHED_DENOMINATOR <= 1:
+        return False
+    digest = hashlib.sha256(signature.encode()).digest()
+    return (int.from_bytes(digest[:8], "big")
+            % UNKNOWN_SATURATION_SHED_DENOMINATOR != 0)
+
 
 def admission_class(notification: dict, program_id) -> str:
     return _admission_class_from_scan(
@@ -620,7 +651,7 @@ def _admission_class_from_scan(scanned) -> str:
     if scanned is None:
         return "unknown"
     names, _invocations, _nameless = scanned
-    if any(name in ("create", "create_pool") for name in names):
+    if any(name in _CREATE_INSTRUCTIONS for name in names):
         return "create"
     if names and all(name in _TRADE_ONLY_INSTRUCTIONS
                      for name in names):
@@ -1110,10 +1141,12 @@ class FeedPersistenceHub:
         else:
             prefilter_status = classify_notification_before_hydration(
                 item["message"], item["program_id"], registry)
+        admission = item.get("admission_class") or admission_class(
+            item["message"], item["program_id"])
         raw_id = await store_raw_notification(
             self.pool, provider.provider_id, item["signature"],
             item["slot"], item["program_id"], item["message"],
-            prefilter_status)
+            prefilter_status, admission=admission)
         if raw_id is None or prefilter_status is not None:
             return
         enqueue_persisted_notification(
@@ -1121,8 +1154,7 @@ class FeedPersistenceHub:
             (provider, raw_id, item["signature"], item["slot"],
              received_at),
             provider.provider_id,
-            admission=item.get("admission_class") or admission_class(
-                item["message"], item["program_id"]))
+            admission=admission)
 
     async def _persist_yellowstone_item(self, item: dict) -> None:
         provider = item["provider"]
@@ -1140,19 +1172,24 @@ class FeedPersistenceHub:
             else:
                 prefilter_status = classify_notification_before_hydration(
                     item["notification"], program_id, registry)
+            admission = (item.get("admission_by_program") or {}).get(
+                program_id) or admission_class(
+                    item["notification"], program_id)
             raw_store_started_ns = time.monotonic_ns()
             if item["transaction"] is not None:
                 raw_id = await store_raw_yellowstone_notification(
                     self.pool, provider.provider_id, item["signature"],
                     item["slot"], program_id, item["notification"],
                     item["transaction"], prefilter_status,
-                    transaction_index=item["transaction_index"])
+                    transaction_index=item["transaction_index"],
+                    admission=admission)
             else:
                 raw_id = await store_raw_notification(
                     self.pool, provider.provider_id, item["signature"],
                     item["slot"], program_id, item["notification"],
                     prefilter_status,
-                    transaction_index=item["transaction_index"])
+                    transaction_index=item["transaction_index"],
+                    admission=admission)
             raw_persist_batch_us += max(
                 0, (time.monotonic_ns() - raw_store_started_ns) // 1000)
             if raw_id is None:
@@ -1169,9 +1206,7 @@ class FeedPersistenceHub:
                  received_at, item["stream_received_monotonic"],
                  item["stream_received_monotonic_ns"]),
                 provider.provider_id,
-                admission=(item.get("admission_by_program") or {}).get(
-                    program_id) or admission_class(
-                        item["notification"], program_id))
+                admission=admission)
             dispatch_ms = (time.monotonic() - dispatch_started) * 1000.0
             queue_dispatch_ms = (queue_dispatch_ms or 0.0) + dispatch_ms
             if accepted:
@@ -1220,8 +1255,10 @@ async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
 
     Semantics mirror store_raw_notification /
     store_raw_yellowstone_notification exactly: terminal prefilter
-    rows store only the payload stub, pending rows keep the full
-    payload, a conflict only enriches a missing raw_transaction /
+    rows store only the payload stub, pending trade/unknown rows
+    store the light stub while create/unknown-admission rows keep
+    the full payload (batch 18), a conflict only enriches a
+    missing raw_transaction /
     transaction_index (never downgrades status or payload), and a
     conflict that enriches nothing returns no id (the row was
     already persisted and queued/decoded by its first arrival;
@@ -1257,6 +1294,14 @@ async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
             existing["transaction_index"] = index
         if status is None:
             existing["prefilter_status"] = None
+        # Batch 18: on duplicate merge the highest admission class
+        # wins, so a create sighting keeps the full payload even if
+        # the sibling scan was trade/unknown.
+        existing_rank = ADMISSION_CLASS_RANK.get(
+            existing.get("admission"), 0)
+        row_rank = ADMISSION_CLASS_RANK.get(row.get("admission"), 0)
+        if row_rank > existing_rank:
+            existing["admission"] = row.get("admission")
     unique = list(merged.values())
     if not unique:
         return {}
@@ -1308,7 +1353,8 @@ async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
             [int(row["slot"]) for row in unique],
             [row["program_id"] for row in unique],
             [json.dumps(stored_payload(
-                row["payload"], row.get("prefilter_status")))
+                row["payload"], row.get("prefilter_status"),
+                admission=row.get("admission")))
              for row in unique],
             [json.dumps(row["transaction"])
              if row.get("transaction") is not None else None
@@ -1329,6 +1375,7 @@ async def store_raw_notification(
     program_id: str, payload: dict, prefilter_status: str | None = None,
     transaction_index: int | None = None,
     return_existing: bool = False,
+    admission: str | None = None,
 ) -> int | None:
     """Persist raw evidence and any conclusive log-only classification in one write."""
     if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
@@ -1374,7 +1421,8 @@ async def store_raw_notification(
                WHERE EXCLUDED.transaction_index IS NOT NULL OR $9::boolean
                RETURNING id""",
             provider_id, signature, slot, program_id,
-            json.dumps(stored_payload(payload, prefilter_status)),
+            json.dumps(stored_payload(
+                payload, prefilter_status, admission=admission)),
             prefilter_status, DECODER_VERSION, transaction_index,
             return_existing,
         )
@@ -1519,6 +1567,7 @@ async def store_raw_yellowstone_notification(
     program_id: str, payload: dict, transaction: dict,
     prefilter_status: str | None = None,
     transaction_index: int | None = None,
+    admission: str | None = None,
 ) -> int | None:
     """Persist raw gRPC evidence, block order and any conclusive log classification."""
     if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
@@ -1546,7 +1595,8 @@ async def store_raw_yellowstone_notification(
                                              EXCLUDED.transaction_index)
                RETURNING id""",
             provider_id, signature, slot, program_id,
-            json.dumps(stored_payload(payload, prefilter_status)),
+            json.dumps(stored_payload(
+                payload, prefilter_status, admission=admission)),
             json.dumps(transaction), prefilter_status, DECODER_VERSION,
             transaction_index,
         )
@@ -2529,37 +2579,70 @@ def decode_pending_reason(provider_transactions, expected_provider_ids) -> str:
     return "ab_incomplete:missing=" + ",".join(missing)
 
 
-_DECODE_LEASE_OWNER = uuid.uuid4().hex
-DECODE_LEASE_SECONDS = 45
+# Batch 18 lease: one in-flight decode per signature across
+# processes, on the sentinel row (signature, '', '*') -- no
+# migration needed. The old per-(signature, provider) row with a
+# per-process owner let the same process reacquire instantly and
+# only leased the primary while the fetch spends grants on both
+# providers, so duplicate dual decodes still raced. Owner is now
+# per attempt (uuid4), released in a finally on completion; the
+# 120 s expiry only bounds a crashed holder (fetch deadlines are
+# <=45 s, so no renewal loop is needed).
+DECODE_LEASE_SECONDS = 120
+_DECODE_LEASE_HELD_COUNT = 0
+_DECODE_LEASE_UNAVAILABLE_COUNT = 0
+_DECODE_LEASE_RELEASE_FAILURE_COUNT = 0
 
 
-async def acquire_signature_decode_lease(pool, signature, provider_id):
-    """One in-flight decode per (signature, provider) across processes.
+async def acquire_signature_decode_lease(pool, signature):
+    """Owner token if this attempt holds the lease, else None.
 
-    In-memory active sets only dedupe inside one process; a second
-    collector/research process could spend the same free grants on
-    the same signature. Lease expiry bounds a crashed holder.
-    Fail-soft on DB error: decode proceeds (pacing still global).
+    Fail-soft on DB error: returns a token with no row behind it
+    (release is then a no-op) so decode proceeds -- pacing is still
+    global -- and the failure is logged and counted.
     """
+    global _DECODE_LEASE_HELD_COUNT, _DECODE_LEASE_UNAVAILABLE_COUNT
+    owner = uuid.uuid4().hex
     try:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 """INSERT INTO collector_signature_decode_leases
                    (signature,program_id,provider_id,lease_owner,leased_until)
-                   VALUES($1,'',$2,$3,now()+make_interval(secs=>$4::double precision))
+                   VALUES($1,'','*',$2,now()+make_interval(secs=>$3::double precision))
                    ON CONFLICT(signature,program_id,provider_id) DO UPDATE
                      SET lease_owner=EXCLUDED.lease_owner,
                          leased_until=EXCLUDED.leased_until
                      WHERE collector_signature_decode_leases.leased_until<=now()
-                        OR collector_signature_decode_leases.lease_owner=EXCLUDED.lease_owner
                    RETURNING lease_owner""",
-                signature, provider_id, _DECODE_LEASE_OWNER,
-                float(DECODE_LEASE_SECONDS))
-        return row is not None
+                signature, owner, float(DECODE_LEASE_SECONDS))
     except Exception as exc:
-        LOG.warning("decode_lease_unavailable error_type=%s",
-                    type(exc).__name__)
-        return True
+        _DECODE_LEASE_UNAVAILABLE_COUNT += 1
+        LOG.warning("decode_lease_unavailable error_type=%s total=%s",
+                    type(exc).__name__, _DECODE_LEASE_UNAVAILABLE_COUNT)
+        return owner
+    if row is None:
+        _DECODE_LEASE_HELD_COUNT += 1
+        return None
+    return owner
+
+
+async def release_signature_decode_lease(pool, signature, owner):
+    """Release only our own sentinel row; fail-soft, logged/counted."""
+    global _DECODE_LEASE_RELEASE_FAILURE_COUNT
+    if owner is None:
+        return
+    try:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """DELETE FROM collector_signature_decode_leases
+                   WHERE signature=$1 AND program_id=''
+                     AND provider_id='*' AND lease_owner=$2""",
+                signature, owner)
+    except Exception as exc:
+        _DECODE_LEASE_RELEASE_FAILURE_COUNT += 1
+        LOG.warning("decode_lease_release_failed error_type=%s total=%s",
+                    type(exc).__name__,
+                    _DECODE_LEASE_RELEASE_FAILURE_COUNT)
 
 
 async def persist_provider_decode_view(pool, signature, slot, provider_id,
@@ -2605,13 +2688,55 @@ async def decode_and_persist(
     caller: str = "decode_get_transaction",
     only_provider_ids: set[str] | None = None,
     deadline_seconds: float | None = None,
+) -> str:
+    """Decode under the per-signature lease (batch 18).
+
+    Returns 'lease_held' without spending grants or counting an
+    attempt when another attempt (any producer, any process) holds
+    the sentinel lease; otherwise runs the attempt and releases the
+    lease in a finally. Callers that must not treat lease_held as
+    success/failure (launch-repair defer, graph finalize) check it.
+    """
+    owner = await acquire_signature_decode_lease(pool, signature)
+    if owner is None:
+        LOG.debug("decode_lease_held signature=%s provider=%s total=%s",
+                  signature[:10], provider.provider_id,
+                  _DECODE_LEASE_HELD_COUNT)
+        return "lease_held"
+    try:
+        await _decode_and_persist_attempt(
+            pool, session, provider, raw_id, signature, slot,
+            received_at, registry, providers=providers,
+            received_monotonic=received_monotonic,
+            queue_dispatch_us=queue_dispatch_us,
+            queue_wait_us=queue_wait_us,
+            decode_semaphore_wait_us=decode_semaphore_wait_us,
+            received_monotonic_ns=received_monotonic_ns,
+            host_boot_id=host_boot_id,
+            time_namespace_id=time_namespace_id,
+            caller=caller, only_provider_ids=only_provider_ids,
+            deadline_seconds=deadline_seconds)
+        return "attempted"
+    finally:
+        await release_signature_decode_lease(pool, signature, owner)
+
+
+async def _decode_and_persist_attempt(
+    pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
+    raw_id: int, signature: str, slot: int, received_at: datetime,
+    registry: dict, providers: dict[str, Provider] | None = None,
+    received_monotonic: float | None = None,
+    queue_dispatch_us: int | None = None,
+    queue_wait_us: int | None = None,
+    decode_semaphore_wait_us: int | None = None,
+    received_monotonic_ns: int | None = None,
+    host_boot_id: str | None = None,
+    time_namespace_id: str | None = None,
+    caller: str = "decode_get_transaction",
+    only_provider_ids: set[str] | None = None,
+    deadline_seconds: float | None = None,
 ) -> None:
     attempt_started = time.monotonic()
-    if not await acquire_signature_decode_lease(
-            pool, signature, provider.provider_id):
-        LOG.debug("decode_lease_held signature=%s provider=%s",
-                  signature[:10], provider.provider_id)
-        return
     attempt_result = await mark_decode_attempt_started(
         pool, raw_id,
         queue_dispatch_us=queue_dispatch_us,
@@ -3229,7 +3354,80 @@ HOT_SIBLING_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.receiv
    LIMIT $1"""
 
 
+# Raw notification IDs stay registered while queued or being
+# decoded/retried. This prevents the DB retry loop from racing the
+# in-memory queue for the same row.
+_DECODE_QUEUE_ACTIVE_IDS: set[int] = set()
+_DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
+# Batch 17/18: signatures a directed producer (hot decode, graph
+# finalization, launch-repair origin decode) is decoding right now.
+# They were invisible to the pending claim, so reprocess_pending
+# could claim the same signature and burn a second dual decode
+# (CPU + grants) racing the directed one. Batch 18 refcounts: the
+# old plain set let the first finisher unregister a signature while
+# another producer still decoded it. Helpers are synchronous (no
+# await between check and register in single-threaded asyncio).
+_ACTIVE_DECODE_SIGNATURES: dict[str, int] = {}
+
+
+def _register_active_decode_signature(signature: str) -> None:
+    _ACTIVE_DECODE_SIGNATURES[signature] = (
+        _ACTIVE_DECODE_SIGNATURES.get(signature, 0) + 1)
+
+
+def _unregister_active_decode_signature(signature: str) -> None:
+    remaining = _ACTIVE_DECODE_SIGNATURES.get(signature, 0) - 1
+    if remaining > 0:
+        _ACTIVE_DECODE_SIGNATURES[signature] = remaining
+    else:
+        _ACTIVE_DECODE_SIGNATURES.pop(signature, None)
+
+
+@contextmanager
+def _active_decode_signature(signature: str):
+    _register_active_decode_signature(signature)
+    try:
+        yield
+    finally:
+        _unregister_active_decode_signature(signature)
+
+
+# Batch 18 claim seal: one UPDATE for the whole batch (was up to 36
+# single-row UPDATEs per cycle, each a Postgres round trip under
+# saturation) revalidating every gate at seal time, so a row whose
+# state moved since the claim SELECT is never processed on stale
+# evidence. Only sealed ids are claimed; unsealed candidates are
+# unregistered again.
+_CLAIM_SEAL_SQL = """WITH cand AS MATERIALIZED (
+     SELECT r.id
+     FROM collector_raw_notifications r
+     JOIN unnest($1::bigint[]) AS c(id) ON c.id = r.id
+     WHERE r.retry_exhausted=FALSE AND r.decode_attempts < 20
+       AND (
+         r.decode_status IN ('pending','transaction_unavailable')
+         OR (
+           r.decode_status IN ('decoded','no_matching_instruction')
+           AND r.decoder_version IS DISTINCT FROM $2
+         )
+       )
+       AND (
+         r.last_decode_attempt_at IS NULL
+         OR r.last_decode_attempt_at < now() - make_interval(
+              secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+            )
+       )
+     ORDER BY r.id
+     FOR UPDATE OF r SKIP LOCKED
+   )
+   UPDATE collector_raw_notifications r
+   SET last_decode_attempt_at=now()
+   FROM cand
+   WHERE r.id = cand.id
+   RETURNING r.id"""
+
+
 async def _claim_pending_rows(conn, rows, claimed: list) -> None:
+    candidates = []
     for row in rows:
         raw_id = int(row["id"])
         # A notification can enter the in-memory queue while the
@@ -3237,15 +3435,29 @@ async def _claim_pending_rows(conn, rows, claimed: list) -> None:
         signature = str(row["signature"])
         if (raw_id in _DECODE_QUEUE_ACTIVE_IDS
                 or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES
-                or signature in _HOT_ACTIVE_SIGNATURES):
+                or signature in _ACTIVE_DECODE_SIGNATURES):
             continue
         _DECODE_QUEUE_ACTIVE_IDS.add(raw_id)
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
-        claimed.append(dict(row))
-        await conn.execute(
-            "UPDATE collector_raw_notifications SET last_decode_attempt_at=now() WHERE id=$1",
-            raw_id,
-        )
+        candidates.append(dict(row))
+    if not candidates:
+        return
+    try:
+        sealed_rows = await conn.fetch(
+            _CLAIM_SEAL_SQL,
+            [int(row["id"]) for row in candidates], DECODER_VERSION)
+    except Exception:
+        for row in candidates:
+            _DECODE_QUEUE_ACTIVE_IDS.discard(int(row["id"]))
+            _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(row["signature"]))
+        raise
+    sealed = {int(row["id"]) for row in sealed_rows}
+    for row in candidates:
+        if int(row["id"]) in sealed:
+            claimed.append(row)
+        else:
+            _DECODE_QUEUE_ACTIVE_IDS.discard(int(row["id"]))
+            _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(row["signature"]))
 
 
 async def reprocess_pending(
@@ -3316,7 +3528,7 @@ async def reprocess_pending(
                         COVERAGE_PAIR_CLAIM_BATCH, list(providers.keys()),
                         list(_DECODE_QUEUE_ACTIVE_IDS),
                         list(_DECODE_QUEUE_ACTIVE_SIGNATURES
-                             | _HOT_ACTIVE_SIGNATURES),
+                             | set(_ACTIVE_DECODE_SIGNATURES)),
                     )
                     await _claim_pending_rows(conn, coverage_rows, claimed)
                     coverage_claimed = len(claimed)
@@ -3333,7 +3545,7 @@ async def reprocess_pending(
                             PENDING_MAX_AGE_SECONDS,
                             list(_DECODE_QUEUE_ACTIVE_IDS),
                             list(_DECODE_QUEUE_ACTIVE_SIGNATURES
-                             | _HOT_ACTIVE_SIGNATURES),
+                             | set(_ACTIVE_DECODE_SIGNATURES)),
                         )
                         await _claim_pending_rows(conn, hot_rows, claimed)
                     if retry_batch_limit > 0:
@@ -3343,7 +3555,7 @@ async def reprocess_pending(
                             DECODER_VERSION, PENDING_MAX_AGE_SECONDS,
                             list(_DECODE_QUEUE_ACTIVE_IDS),
                             list(_DECODE_QUEUE_ACTIVE_SIGNATURES
-                             | _HOT_ACTIVE_SIGNATURES),
+                             | set(_ACTIVE_DECODE_SIGNATURES)),
                         )
                         await _claim_pending_rows(conn, rows, claimed)
             if claimed:
@@ -3378,20 +3590,10 @@ async def reprocess_pending(
         await asyncio.sleep(PENDING_RETRY_INTERVAL_SECONDS)
 
 
-# Raw notification IDs stay registered while queued or being decoded/retried.
-# This prevents the DB retry loop from racing the in-memory queue for the same row.
-_DECODE_QUEUE_ACTIVE_IDS: set[int] = set()
-_DECODE_QUEUE_ACTIVE_SIGNATURES: set[str] = set()
-# Batch 17: signatures the hot cycle / graph finalization is
-# decoding right now. They were invisible to the pending claim,
-# so reprocess_pending could claim the same signature and burn a
-# second dual decode (CPU + grants) racing the hot one. Separate
-# set: claim cleanup must never unregister a hot signature.
-_HOT_ACTIVE_SIGNATURES: set[str] = set()
-
 _DECODE_QUEUE_FULL_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_STALE_EVICTION_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_CLASS_EVICTION_COUNTS: dict[str, int] = {}
+_DECODE_QUEUE_UNKNOWN_SHED_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_DEQUEUE_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS: dict[str, int] = {}
 _DECODE_QUEUE_AGE_SECONDS_TOTAL: dict[str, float] = {}
@@ -3519,19 +3721,31 @@ class FreshnessDecodeQueue(asyncio.Queue):
         return item
 
 
+def _queued_admission_class(item) -> str:
+    trace = item[8] if len(item) > 8 else None
+    cls = trace.get("admission_class") if isinstance(trace, dict) else None
+    return cls if cls in ADMISSION_CLASS_RANK else "unknown"
+
+
 def decode_queue_metrics_snapshot(reset: bool = False) -> list[dict]:
     """Bounded observational counters for decode-queue pressure.
 
     ``deferred_queue_full`` counts persisted notifications that did not fit
     the in-memory queue (their DB rows stay pending for the retry loop);
     ``stale_head_evictions`` counts queued items evicted by age in favour of
-    newer work (also still durable). Counting only: enqueue/eviction
-    behaviour is unchanged. Emitted periodically by the diagnostics loop so
-    queue/freshness tuning is based on observed discards, not guesses.
+    newer work (also still durable); ``class_evictions`` counts items
+    evicted by a higher admission class, keyed by the evicted item's
+    provider (batch 18: it was counted but never exposed or reset);
+    ``unknown_shed_saturation`` counts unknown arrivals sampled out
+    of a full queue (batch 18). Emitted periodically by the
+    diagnostics loop so queue/freshness tuning is based on observed
+    discards, not guesses.
     """
     providers = sorted(
         set(_DECODE_QUEUE_FULL_COUNTS)
         | set(_DECODE_QUEUE_STALE_EVICTION_COUNTS)
+        | set(_DECODE_QUEUE_CLASS_EVICTION_COUNTS)
+        | set(_DECODE_QUEUE_UNKNOWN_SHED_COUNTS)
         | set(_DECODE_QUEUE_DEQUEUE_COUNTS)
     )
     result = [
@@ -3541,6 +3755,11 @@ def decode_queue_metrics_snapshot(reset: bool = False) -> list[dict]:
             "stale_head_evictions": _DECODE_QUEUE_STALE_EVICTION_COUNTS.get(
                 provider_id, 0
             ),
+            "class_evictions": _DECODE_QUEUE_CLASS_EVICTION_COUNTS.get(
+                provider_id, 0
+            ),
+            "unknown_shed_saturation":
+                _DECODE_QUEUE_UNKNOWN_SHED_COUNTS.get(provider_id, 0),
             "dequeued": _DECODE_QUEUE_DEQUEUE_COUNTS.get(provider_id, 0),
             "stale_at_dequeue": _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS.get(
                 provider_id, 0
@@ -3557,6 +3776,8 @@ def decode_queue_metrics_snapshot(reset: bool = False) -> list[dict]:
     if reset:
         _DECODE_QUEUE_FULL_COUNTS.clear()
         _DECODE_QUEUE_STALE_EVICTION_COUNTS.clear()
+        _DECODE_QUEUE_CLASS_EVICTION_COUNTS.clear()
+        _DECODE_QUEUE_UNKNOWN_SHED_COUNTS.clear()
         _DECODE_QUEUE_DEQUEUE_COUNTS.clear()
         _DECODE_QUEUE_STALE_AT_DEQUEUE_COUNTS.clear()
         _DECODE_QUEUE_AGE_SECONDS_TOTAL.clear()
@@ -3568,7 +3789,12 @@ def _evict_stale_decode_queue_head(
     decode_queue: asyncio.Queue, incoming: tuple,
     *, max_age_seconds: int = DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS,
 ) -> bool:
-    """Replace only the oldest stale queued item; never delete its DB row."""
+    """Replace only the oldest stale queued item; never delete its DB row.
+
+    Batch 18 class guard: a lower-class arrival never stale-evicts a
+    higher-class queued item (an unknown arrival could evict a stale
+    create, the exact evidence the queue exists to protect).
+    """
     if max_age_seconds < 1:
         return False
     incoming_at = incoming[4] if len(incoming) > 4 else None
@@ -3594,6 +3820,9 @@ def _evict_stale_decode_queue_head(
         and incoming_at > oldest_at
     )
     if not stale:
+        return False
+    if (ADMISSION_CLASS_RANK[_queued_admission_class(incoming)]
+            < ADMISSION_CLASS_RANK[_queued_admission_class(oldest)]):
         return False
     if isinstance(decode_queue, FreshnessDecodeQueue):
         removed = decode_queue.pop_oldest_nowait()
@@ -3621,9 +3850,12 @@ def _evict_stale_decode_queue_head(
     if evicted_total == 1 or evicted_total % 500 == 0:
         LOG.warning(
             "decode_queue_stale_item_evicted provider=%s "
-            "evicted_provider=%s evicted_age_seconds=%.0f "
+            "evicted_provider=%s evicted_class=%s incoming_class=%s "
+            "evicted_age_seconds=%.0f "
             "evicted_total=%s recovery=persistent_retry",
             incoming[0].provider_id, oldest[0].provider_id,
+            _queued_admission_class(oldest),
+            _queued_admission_class(incoming),
             (now - oldest_at).total_seconds(), evicted_total,
         )
     return True
@@ -3643,7 +3875,7 @@ def enqueue_persisted_notification(
     signature = str(notification[2])
     if (raw_id in _DECODE_QUEUE_ACTIVE_IDS
             or signature in _DECODE_QUEUE_ACTIVE_SIGNATURES
-            or signature in _HOT_ACTIVE_SIGNATURES):
+            or signature in _ACTIVE_DECODE_SIGNATURES):
         return True
     # Preserve tuple slots: index 5 is stream receipt monotonic seconds,
     # index 6 is its absolute monotonic nanosecond anchor, index 7 is enqueue time.
@@ -3668,6 +3900,25 @@ def enqueue_persisted_notification(
         _DECODE_QUEUE_ACTIVE_SIGNATURES.add(signature)
         return True
     except asyncio.QueueFull:
+        # Batch 18 unknown saturation shed (see
+        # UNKNOWN_SATURATION_SHED_DENOMINATOR): only on a full
+        # queue, only unknown, deterministic by signature. The DB
+        # row stays pending for persistent recovery; returning
+        # False keeps the not-queued contract, counted separately
+        # from deferred so the effect is measurable.
+        if (dispatch_trace["admission_class"] == "unknown"
+                and _unknown_saturation_shed(signature)):
+            shed_total = _DECODE_QUEUE_UNKNOWN_SHED_COUNTS.get(
+                provider_id, 0) + 1
+            _DECODE_QUEUE_UNKNOWN_SHED_COUNTS[provider_id] = shed_total
+            if shed_total == 1 or shed_total % 500 == 0:
+                LOG.info(
+                    "decode_queue_unknown_shed_saturation provider=%s "
+                    "shed_total=%s denominator=%s "
+                    "recovery=persistent_retry",
+                    provider_id, shed_total,
+                    UNKNOWN_SATURATION_SHED_DENOMINATOR)
+            return False
         evicted = None
         if isinstance(decode_queue, FreshnessDecodeQueue):
             evicted = decode_queue.pop_lowest_class_oldest_nowait(
@@ -3675,16 +3926,22 @@ def enqueue_persisted_notification(
             if evicted is not None:
                 _DECODE_QUEUE_ACTIVE_IDS.discard(int(evicted[1]))
                 _DECODE_QUEUE_ACTIVE_SIGNATURES.discard(str(evicted[2]))
+                # Keyed by the evicted item's provider (batch 18),
+                # matching stale evictions.
+                evicted_provider = str(evicted[0].provider_id)
                 class_total = _DECODE_QUEUE_CLASS_EVICTION_COUNTS.get(
-                    provider_id, 0) + 1
-                _DECODE_QUEUE_CLASS_EVICTION_COUNTS[provider_id] = (
+                    evicted_provider, 0) + 1
+                _DECODE_QUEUE_CLASS_EVICTION_COUNTS[evicted_provider] = (
                     class_total)
                 if class_total == 1 or class_total % 500 == 0:
                     LOG.info(
                         "decode_queue_class_eviction provider=%s "
+                        "evicted_provider=%s evicted_class=%s "
                         "incoming_class=%s evicted_total=%s "
                         "recovery=persistent_retry",
-                        provider_id, dispatch_trace["admission_class"],
+                        provider_id, evicted_provider,
+                        _queued_admission_class(evicted),
+                        dispatch_trace["admission_class"],
                         class_total)
         if evicted is not None or _evict_stale_decode_queue_head(
                 decode_queue, queued_notification):
@@ -5318,25 +5575,39 @@ async def _launch_repair_attempt(
         return
     signature, slot = new_oldest
     try:
-        raw_id = await store_raw_notification(
-            pool, resolver.provider_id, signature, slot,
-            PUMP_PROGRAM_ID,
-            {"launch_repair": True, "mint": mint},
-            return_existing=True,
-        )
-        if raw_id is None:
+        # Batch 18: register before storing so the pending claim
+        # cannot reclaim the origin row the instant it exists and
+        # race this decode with a second dual fetch.
+        with _active_decode_signature(signature):
+            raw_id = await store_raw_notification(
+                pool, resolver.provider_id, signature, slot,
+                PUMP_PROGRAM_ID,
+                {"launch_repair": True, "mint": mint},
+                return_existing=True, admission="create",
+            )
+            if raw_id is None:
+                LOG.info(
+                    "launch_repair_unresolved mint=%s "
+                    "reason=raw_notification_not_stored", mint[:8])
+                await _record_launch_repair_outcome(
+                    pool, mint, reason="raw_notification_not_stored",
+                    failure=True)
+                return
+            result = await decode_and_persist(
+                pool, session, resolver, raw_id, signature, slot,
+                datetime.now(timezone.utc), registry,
+                providers=provider_map, caller="launch_repair_decode",
+            )
+        if result == "lease_held":
+            # Another producer holds the signature lease: defer
+            # 30 s without counting a failure against the mint.
             LOG.info(
                 "launch_repair_unresolved mint=%s "
-                "reason=raw_notification_not_stored", mint[:8])
+                "reason=origin_decode_lease_held", mint[:8])
             await _record_launch_repair_outcome(
-                pool, mint, reason="raw_notification_not_stored",
-                failure=True)
+                pool, mint, reason="origin_decode_lease_held",
+                failure=False, defer_seconds=30)
             return
-        await decode_and_persist(
-            pool, session, resolver, raw_id, signature, slot,
-            datetime.now(timezone.utc), registry,
-            providers=provider_map, caller="launch_repair_decode",
-        )
     except Exception as exc:
         # Origin reached but the decode itself failed (DB timeout,
         # hydration error). This is transient evidence, not proof
@@ -5910,14 +6181,9 @@ async def _hot_graph_finalize_one(pool, session, provider_map, registry,
     """
     if candidate is None:
         return False
-    missing_id = candidate["missing_provider_id"]
-    missing = provider_map[missing_id]
-    _HOT_ACTIVE_SIGNATURES.add(str(candidate["signature"]))
-    try:
+    with _active_decode_signature(str(candidate["signature"])):
         return await _hot_graph_finalize_registered(
             pool, session, provider_map, registry, candidate)
-    finally:
-        _HOT_ACTIVE_SIGNATURES.discard(str(candidate["signature"]))
 
 
 async def _hot_graph_finalize_registered(pool, session, provider_map,
@@ -5937,11 +6203,18 @@ async def _hot_graph_finalize_registered(pool, session, provider_map,
             candidate["program_id"],
             json.dumps({"source": "hot_graph_finalization",
                         "mint": candidate["mint"]}))
-    await decode_and_persist(
+    result = await decode_and_persist(
         pool, session, missing, int(raw_id), candidate["signature"],
         int(candidate["slot"]), datetime.now(timezone.utc), registry,
         provider_map, caller="hot_activity_decode",
         only_provider_ids={missing_id})
+    if result == "lease_held":
+        # Another producer is decoding this signature; that decode
+        # is the finalization, this attempt spent nothing.
+        LOG.info("hot_graph_finalization_lease_held mint=%s "
+                 "missing_provider=%s",
+                 candidate["mint"][:8], missing_id)
+        return False
     LOG.info("hot_graph_finalization mint=%s missing_provider=%s",
              candidate["mint"][:8], missing_id)
     return True
@@ -6369,14 +6642,12 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
 
     async def decode_one(signature: str, slot: int,
                          deadline_seconds: float) -> None:
-        # Batch 17 registry: claim/enqueue must see this signature
-        # as active for the whole hot decode.
-        _HOT_ACTIVE_SIGNATURES.add(signature)
-        try:
+        # Batch 17/18 registry: claim/enqueue must see this
+        # signature as active for the whole hot decode (refcounted:
+        # a peer producer finishing first must not unregister it).
+        with _active_decode_signature(signature):
             await _decode_one_registered(signature, slot,
                                          deadline_seconds)
-        finally:
-            _HOT_ACTIVE_SIGNATURES.discard(signature)
 
     async def _decode_one_registered(signature: str, slot: int,
                                      deadline_seconds: float) -> None:
@@ -6564,7 +6835,11 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 item.get("global_pacing_failures"),
             )
         for item in decode_queue_metrics_snapshot(reset=True):
-            if item["deferred_queue_full"] == 0 and item["stale_head_evictions"] == 0 and item["dequeued"] == 0:
+            if (item["deferred_queue_full"] == 0
+                    and item["stale_head_evictions"] == 0
+                    and item["class_evictions"] == 0
+                    and item["unknown_shed_saturation"] == 0
+                    and item["dequeued"] == 0):
                 continue
             avg_age = (
                 item["dequeue_age_seconds_total"] / item["dequeued"]
@@ -6572,11 +6847,13 @@ async def rpc_capacity_diagnostics_loop() -> None:
             )
             LOG.info(
                 "decode_queue_pressure provider=%s deferred_queue_full=%s "
-                "stale_head_evictions=%s dequeued=%s stale_at_dequeue=%s "
+                "stale_head_evictions=%s class_evictions=%s "
+                "unknown_shed_saturation=%s dequeued=%s stale_at_dequeue=%s "
                 "avg_dequeue_age_seconds=%.3f max_dequeue_age_seconds=%.3f "
                 "queue_capacity=%s freshness_max_age_seconds=%s fresh_per_oldest=%s",
                 item["provider_id"], item["deferred_queue_full"],
-                item["stale_head_evictions"], item["dequeued"],
+                item["stale_head_evictions"], item["class_evictions"],
+                item["unknown_shed_saturation"], item["dequeued"],
                 item["stale_at_dequeue"], avg_age,
                 item["dequeue_age_seconds_max"], MAX_PENDING_DECODE,
                 DECODE_QUEUE_FRESHNESS_MAX_AGE_SECONDS,
