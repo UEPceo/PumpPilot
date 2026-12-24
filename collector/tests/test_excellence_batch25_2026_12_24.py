@@ -80,3 +80,5 @@ if __name__ == "__main__":
 
 # Second CI rerun: Android job failed only on Maven Central HTTP 429
 # after three Gradle attempts; other 6 jobs success.
+# Third CI rerun: collector job alternating failure, local 2084 OK x3;
+# Android success this run, other 5 success.
