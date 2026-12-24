@@ -28,6 +28,7 @@ import websockets
 
 from .decoder import DECODER_VERSION, SUPPORTED_RELATIONS, b58encode, decode_transaction, load_registry
 from .publicnode_yellowstone import (
+    ConfirmedSignatureConflictTracker,
     fallback_notification_from_yellowstone,
     ProcessedSignalCache,
     load_publicnode_yellowstone_config,
@@ -97,7 +98,8 @@ from .jito_tip_policy import (
 )
 from .tiebreaker_cu_usage import make_db_cu_recorder
 from .alchemy_tiebreak import resolve_decode_dispute, set_cu_recorder
-from .decode_config import load_decode_throughput_config
+from .decode_config import (
+    load_decode_throughput_config, validate_collector_commitment)
 from .provider_b_block_hydration import (
     block_hydration_metrics_snapshot as _block_hydration_metrics_snapshot,
     fetch_block_transaction as _fetch_block_transaction,
@@ -131,7 +133,8 @@ HOST_BOOT_ID = _read_host_boot_id()
 HOST_TIME_NAMESPACE_ID = _read_time_namespace_id()
 
 LOG = logging.getLogger("pumppilot.collector")
-COMMITMENT = os.getenv("COLLECTOR_COMMITMENT", "confirmed")
+COMMITMENT = validate_collector_commitment(
+    os.getenv("COLLECTOR_COMMITMENT", "confirmed"))
 # Decode throughput levers, range-validated fail-closed (defaults 2/200/120
 # unchanged; see collector/decode_config.py and docs/COLLECTOR_RPC_CAPACITY.md).
 _DECODE_THROUGHPUT = load_decode_throughput_config()
@@ -4033,12 +4036,41 @@ async def consume_publicnode_yellowstone(
     program_ids = sorted({entry["program_id"] for entry in registry.values()})
     metrics = YELLOWSTONE_STREAM_METRICS
     delay = 1.0
+    # Gap recovery (batch 26): the last confirmed slot/transaction
+    # observed survives reconnects so the resubscribe can ask the
+    # provider to replay from the next slot. Replay never bypasses
+    # durable dedupe or dual-RPC quorum; it only avoids silently
+    # losing the disconnect window. If the provider rejects replay
+    # (INVALID_ARGUMENT/UNIMPLEMENTED), resume is dropped once and
+    # the next attempt is a plain live subscription.
+    resume_after_slot = 0
+    resume_rejected = False
+    confirmed_conflicts = ConfirmedSignatureConflictTracker()
+    replay_attempted_slot = 0
+    last_stream_progress_at = 0.0
     while True:
-        latest_observed_slot = 0
+        latest_observed_slot = resume_after_slot
         last_slot_at = time.monotonic()
+        # Replay the last observed slot itself, not the next one: a
+        # slot update can arrive before its transactions are persisted,
+        # and durable dedupe absorbs the duplicates. Bounded hard:
+        # only after a short disconnect (<=30 s, so the replay window
+        # is at most ~75 slots), one attempt per resume slot, and a
+        # provider rejection drops replay for the life of the process.
+        # Replay is recovery_attempted_not_proven: completeness still
+        # comes from slot coverage and dual-RPC quorum, never replay.
+        from_slot = (
+            resume_after_slot
+            if resume_after_slot > 0 and not resume_rejected
+            and replay_attempted_slot != resume_after_slot
+            and time.monotonic() - last_stream_progress_at <= 30.0
+            else None)
+        if from_slot is not None:
+            replay_attempted_slot = resume_after_slot
         try:
             first_update = True
-            async for update in publicnode_yellowstone_updates(config, program_ids):
+            async for update in publicnode_yellowstone_updates(
+                    config, program_ids, from_slot=from_slot):
                 stream_received_monotonic_ns = time.monotonic_ns()
                 stream_received_monotonic = stream_received_monotonic_ns / 1_000_000_000.0
                 stream_received_at = datetime.now(timezone.utc)
@@ -4076,8 +4108,14 @@ async def consume_publicnode_yellowstone(
                     if slot > 0:
                         slot_status = int(update.slot.status)
                         metrics.record_slot_update(
-                            slot, slot_status, stream_received_monotonic)
+                            slot, slot_status, stream_received_monotonic,
+                            parent=int(getattr(update.slot, "parent", 0) or 0)
+                            or None,
+                            dead=bool(getattr(
+                                update.slot, "dead_error", "")))
                         latest_observed_slot = max(latest_observed_slot, slot)
+                        resume_after_slot = max(resume_after_slot, slot)
+                        last_stream_progress_at = stream_received_monotonic
                         hub.offer_heartbeat(
                             provider.provider_id, slot, stream_received_at)
                         capacity = metrics.snapshot_if_due(
@@ -4138,6 +4176,24 @@ async def consume_publicnode_yellowstone(
                         "yellowstone_transaction_incomplete provider=%s slot=%s reason=%s http_fallback=true",
                         provider.provider_id, slot, str(exc),
                     )
+
+                conflict_state = confirmed_conflicts.observe(
+                    signature, slot, transaction_index,
+                    now=stream_received_monotonic)
+                if conflict_state == "conflict":
+                    # Same signature, different slot/index: a fork
+                    # re-emission. Durable dedupe would keep the first
+                    # slot and swallow this silently; drop the
+                    # conflicting duplicate and make it visible.
+                    metrics.record_confirmed_signature_conflict()
+                    LOG.warning(
+                        "yellowstone_confirmed_signature_conflict "
+                        "provider=%s slot=%s transaction_index=%s "
+                        "conflicts_total=%s",
+                        provider.provider_id, slot, transaction_index,
+                        confirmed_conflicts.conflicts,
+                    )
+                    continue
 
                 if processed_cache is not None:
                     lead_ms = processed_cache.match_confirmed(signature, slot, transaction_index)
@@ -4210,6 +4266,9 @@ async def consume_publicnode_yellowstone(
                     # Saturation: feed is not healthy; disconnect
                     # and reconnect instead of dropping evidence.
                     raise RuntimeError("feed_log_persist_saturated")
+                if slot > 0:
+                    resume_after_slot = max(resume_after_slot, slot)
+                    last_stream_progress_at = stream_received_monotonic
             raise ConnectionError("publicnode_yellowstone_stream_ended")
         except asyncio.CancelledError:
             raise
@@ -4222,7 +4281,15 @@ async def consume_publicnode_yellowstone(
                     status = code()
                     status_name = getattr(status, "name", "error")
                     reason = f"grpc_{status_name}"
-                    if status_name in {"UNAUTHENTICATED", "PERMISSION_DENIED", "INVALID_ARGUMENT", "UNIMPLEMENTED"}:
+                    if from_slot is not None and status_name in {
+                            "INVALID_ARGUMENT", "UNIMPLEMENTED"}:
+                        # Provider does not support replay: drop it
+                        # and retry live promptly instead of backing
+                        # off to the maximum delay.
+                        resume_rejected = True
+                        delay = 1.0
+                        reason = "yellowstone_replay_rejected"
+                    elif status_name in {"UNAUTHENTICATED", "PERMISSION_DENIED", "INVALID_ARGUMENT", "UNIMPLEMENTED"}:
                         delay = config.reconnect_max_seconds
                 except Exception:
                     pass

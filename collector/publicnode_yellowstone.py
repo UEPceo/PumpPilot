@@ -356,15 +356,28 @@ def matching_program_ids(transaction: dict, program_ids: list[str]) -> list[str]
     return [program_id for program_id in program_ids if program_id in keys]
 
 
-def build_subscribe_request(program_ids: list[str], commitment: str = "confirmed"):
+def build_subscribe_request(
+    program_ids: list[str], commitment: str = "confirmed",
+    *, from_slot: int | None = None,
+):
     geyser_pb2, _ = _proto_modules()
     if not program_ids or any(not isinstance(item, str) or not item for item in program_ids):
         raise ValueError("yellowstone_program_ids_required")
+    if from_slot is not None and (
+        isinstance(from_slot, bool) or not isinstance(from_slot, int)
+        or from_slot <= 0
+    ):
+        raise ValueError("yellowstone_from_slot_invalid")
     normalized = str(commitment).strip().lower()
     commitment_value = {"confirmed": geyser_pb2.CONFIRMED, "processed": geyser_pb2.PROCESSED}.get(normalized)
     if commitment_value is None:
         raise ValueError("yellowstone_commitment_unsupported")
     request = geyser_pb2.SubscribeRequest(commitment=commitment_value)
+    if from_slot is not None:
+        # Replay is a gap-recovery request, never evidence by itself:
+        # replayed transactions still pass durable dedupe, dual-RPC
+        # quorum and every existing decoder gate before they can count.
+        request.from_slot = from_slot
     transaction_filter = request.transactions["pump-programs"]
     transaction_filter.vote = False
     transaction_filter.failed = False
@@ -405,7 +418,8 @@ async def ping_publicnode_yellowstone(
 
 
 async def publicnode_yellowstone_updates(
-    config: PublicNodeYellowstoneConfig, program_ids: list[str], commitment: str = "confirmed",
+    config: PublicNodeYellowstoneConfig, program_ids: list[str],
+    commitment: str = "confirmed", *, from_slot: int | None = None,
 ):
     """Yield one stream's updates; caller owns reconnect/backoff and health persistence.
 
@@ -425,7 +439,8 @@ async def publicnode_yellowstone_updates(
     requests: asyncio.Queue = asyncio.Queue(maxsize=1)
 
     async def request_stream():
-        yield build_subscribe_request(program_ids, commitment=commitment)
+        yield build_subscribe_request(
+            program_ids, commitment=commitment, from_slot=from_slot)
         while True:
             request = await requests.get()
             if request is None:
@@ -536,3 +551,92 @@ class ProcessedSignalCache:
 
     def __len__(self) -> int:
         return len(self._items)
+
+
+class ConfirmedSignatureConflictTracker:
+    """Bounded reorg diagnostic for the confirmed stream (batch 26).
+
+    A signature identifies exactly one (slot, transaction_index). A
+    re-emission with a different slot/index after a fork was previously
+    swallowed silently by durable dedupe (first slot wins). This
+    tracker only reports the conflict so the caller can drop the
+    conflicting duplicate -- which the database would ignore anyway --
+    and count it. Identical duplicates (e.g. bounded replay) are
+    harmless and reported as such. When the poison tombstone fills,
+    tracking disables itself for one TTL instead of evicting markers.
+    """
+
+    def __init__(self, capacity: int = 16384, ttl_seconds: float = 120.0):
+        if isinstance(capacity, bool) or not isinstance(capacity, int) \
+                or capacity < 1:
+            raise ValueError("yellowstone_confirmed_tracker_capacity_invalid")
+        if isinstance(ttl_seconds, bool) \
+                or not isinstance(ttl_seconds, (int, float)) \
+                or not 1 <= ttl_seconds <= 600:
+            raise ValueError("yellowstone_confirmed_tracker_ttl_invalid")
+        self.capacity = capacity
+        self.ttl_seconds = float(ttl_seconds)
+        self._items: OrderedDict[str, tuple[int, int, float]] = OrderedDict()
+        self._conflicts: OrderedDict[str, float] = OrderedDict()
+        self._disabled_until = 0.0
+        self.conflicts = 0
+        self.duplicates = 0
+
+    def _expire(self, now: float) -> None:
+        if self._disabled_until:
+            if now <= self._disabled_until:
+                self._items.clear()
+                self._conflicts.clear()
+                return
+            self._disabled_until = 0.0
+        while self._items:
+            _sig, (_slot, _index, received) = next(iter(self._items.items()))
+            if now - received <= self.ttl_seconds:
+                break
+            self._items.popitem(last=False)
+        while self._conflicts:
+            _sig, received = next(iter(self._conflicts.items()))
+            if now - received <= self.ttl_seconds:
+                break
+            self._conflicts.popitem(last=False)
+
+    def observe(
+        self, signature: str, slot: int, transaction_index: int,
+        now: float | None = None,
+    ) -> str:
+        if not isinstance(signature, str) or not signature \
+                or len(signature) > 128:
+            return "invalid"
+        if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
+            return "invalid"
+        if isinstance(transaction_index, bool) \
+                or not isinstance(transaction_index, int) \
+                or transaction_index < 0:
+            return "invalid"
+        received = time.monotonic() if now is None else float(now)
+        if not math.isfinite(received) or received < 0:
+            return "invalid"
+        self._expire(received)
+        if self._disabled_until:
+            return "disabled"
+        if signature in self._conflicts:
+            self.conflicts += 1
+            return "conflict"
+        existing = self._items.get(signature)
+        if existing is not None:
+            if existing[0] != slot or existing[1] != transaction_index:
+                self._items.pop(signature, None)
+                self.conflicts += 1
+                if len(self._conflicts) >= self.capacity:
+                    self._items.clear()
+                    self._conflicts.clear()
+                    self._disabled_until = received + self.ttl_seconds
+                    return "disabled"
+                self._conflicts[signature] = received
+                return "conflict"
+            self.duplicates += 1
+            return "duplicate"
+        self._items[signature] = (slot, transaction_index, received)
+        while len(self._items) > self.capacity:
+            self._items.popitem(last=False)
+        return "new"

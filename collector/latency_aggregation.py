@@ -29,6 +29,42 @@ STAGES = {
     "candidate_compute": ("candidate_compute_us", "us"),
 }
 
+# Canonical T0-T10 anchor registry (batch 26). Anchors are instants;
+# persisted fields are mostly durations between anchors. An anchor
+# with no persisted instant is reported unavailable/missing, never
+# as zero. Submit/landing/confirmation do not exist until execution
+# is connected; they are not T-anchors yet.
+SPAN_REGISTRY = {
+    "T0": {"meaning": "processed_advisory_received",
+           "persisted": None, "status": "unavailable_no_anchor"},
+    "T1": {"meaning": "confirmed_stream_received",
+           "persisted": "event_receive_to_decision",
+           "status": "duration_only"},
+    "T2": {"meaning": "raw_durable_and_queued",
+           "persisted": None, "status": "missing_instant"},
+    "T3": {"meaning": "decode_worker_started",
+           "persisted": None, "status": "missing_instant"},
+    "T4": {"meaning": "dual_rpc_hydration_ready",
+           "persisted": None, "status": "missing_instant"},
+    "T5": {"meaning": "decoded_evidence_committed_quorum",
+           "persisted": None, "status": "missing_canonical_commit"},
+    "T6": {"meaning": "strategy_input_request_received",
+           "persisted": "collector_server_duration_ms",
+           "status": "duration_only"},
+    "T7": {"meaning": "envelope_generated",
+           "persisted": "collector_server_duration_ms",
+           "status": "duration_only"},
+    "T8": {"meaning": "rust_inputs_ready",
+           "persisted": "rust_strategy_input_fetch_us",
+           "status": "duration_only"},
+    "T9": {"meaning": "decision_ready",
+           "persisted": "collector_request_to_decision_us",
+           "status": "duration_only"},
+    "T10": {"meaning": "observation_or_intent_persisted",
+            "persisted": "decision_to_intent_ms",
+            "status": "separate_aggregation"},
+}
+
 EVENT_CLOCK_STATUS = {
     "same_boot_and_time_namespace": "eligible",
     "boot_id_mismatch": "boot_id_mismatch",
@@ -174,6 +210,7 @@ def aggregate_latency_traces(
         coverage[f"offset_{offset}_mint"] = Counter()
         coverage[f"offset_{offset}_global"] = Counter()
         coverage[f"offset_{offset}_all"] = Counter()
+    anchor_present: Counter = Counter()
     trace_count = 0
     eligible_trace_count = 0
     excluded_trace_count = 0
@@ -226,6 +263,13 @@ def aggregate_latency_traces(
             eligible_trace_count += 1
         else:
             excluded_trace_count += 1
+        for anchor, spec in SPAN_REGISTRY.items():
+            field = spec["persisted"]
+            if field and _number(trace.get(field)) is not None:
+                anchor_present[anchor] += 1
+        if isinstance(trace.get("event_receive_to_decision"), list) \
+                and trace["event_receive_to_decision"]:
+            anchor_present["T1"] += 1
         _coverage(trace, coverage)
 
     stages = {}
@@ -264,6 +308,19 @@ def aggregate_latency_traces(
         "exclusions": dict(sorted(exclusions.items())),
         "slot_coverage": slot_coverage,
         "coverage_diagnostics": dict(sorted(coverage["status"].items())),
+        "span_registry": SPAN_REGISTRY,
+        "span_completeness": {
+            anchor: {
+                "present": anchor_present[anchor],
+                "denominator": trace_count,
+                "status": (
+                    spec["status"] if spec["persisted"] is None
+                    or anchor == "T10"
+                    else "present" if anchor_present[anchor]
+                    else "missing"),
+            }
+            for anchor, spec in SPAN_REGISTRY.items()
+        },
         "clock_policy": "cross_process_monotonic_only_same_boot_and_time_namespace",
         "percentile_method": "nearest_rank_no_interpolation",
     }
@@ -355,4 +412,116 @@ def aggregate_decision_to_intent(
         },
         "exclusions": dict(sorted(exclusions.items())),
         "percentile_method": "nearest_rank_no_interpolation",
+    }
+
+
+
+def aggregate_curve_mirror_shadow(
+    rows: Iterable[dict[str, Any]], *, max_rows: int = MAX_TRACE_ROWS,
+) -> dict[str, Any]:
+    """CurveMirror shadow metrics vs the dual-RPC curve quote (batch 26).
+
+    Measurement only: the mirror stays indicative, never a signal.
+    Comparable rows need provider quorum + complete fee schedule on
+    the venue quote, the same input size, and |slot delta| <= 2.
+    The mirror excludes Block0/Token-2022 transfer fees/network
+    costs, so the error mixes definition differences with mirror
+    inexactness and must not be read as pure quote error.
+    """
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) \
+            or not 1 <= max_rows <= MAX_TRACE_ROWS:
+        raise ValueError("max_rows_out_of_range")
+    status_counts: Counter = Counter()
+    exclusions: Counter = Counter()
+    ages: list[float] = []
+    age_buckets: Counter = Counter()
+    token_error_bps: list[float] = []
+    sell_error_bps: list[float] = []
+    row_count = 0
+    comparable = 0
+    truncated = False
+    for row in rows:
+        if row_count >= max_rows:
+            truncated = True
+            break
+        row_count += 1
+        if not isinstance(row, dict):
+            exclusions["row_malformed"] += 1
+            continue
+        mirror = row.get("curve_mirror_round_trip")
+        if not isinstance(mirror, dict):
+            status_counts["null"] += 1
+            continue
+        status = mirror.get("status")
+        status_counts[status if isinstance(status, str) else "unknown"] += 1
+        age = _number(mirror.get("age_slots"))
+        if age is not None:
+            ages.append(age)
+            bucket = ("0" if age == 0 else "1-2" if age <= 2
+                      else "3-8" if age <= 8 else "9-32" if age <= 32
+                      else ">32")
+            age_buckets[bucket] += 1
+        if status != "indicative":
+            continue
+        quote = row.get("pumpfun_curve_quote")
+        if not isinstance(quote, dict):
+            exclusions["venue_quote_missing"] += 1
+            continue
+        if quote.get("provider_quorum") is not True:
+            exclusions["venue_quote_no_quorum"] += 1
+            continue
+        if quote.get("fee_schedule_complete") is not True:
+            exclusions["venue_quote_fee_incomplete"] += 1
+            continue
+        net = quote.get("net_quote")
+        if not isinstance(net, dict):
+            exclusions["venue_net_quote_missing"] += 1
+            continue
+        mirror_slot = _number(mirror.get("slot"))
+        quote_slot = _number(quote.get("slot"))
+        if mirror_slot is None or quote_slot is None \
+                or abs(mirror_slot - quote_slot) > 2:
+            exclusions["slot_delta_too_large"] += 1
+            continue
+        if _number(mirror.get("input_lamports")) is None \
+                or _number(mirror.get("input_lamports")) \
+                != _number(quote.get("quote_size_lamports")):
+            exclusions["input_size_mismatch"] += 1
+            continue
+        mirror_tokens = _number(mirror.get("tokens_out_raw"))
+        venue_tokens = _number(net.get("tokens_received_raw"))
+        mirror_sell = _number(mirror.get("net_sell_lamports"))
+        venue_sell = _number(net.get("sell_quote_net_lamports"))
+        if not mirror_tokens or not venue_tokens \
+                or mirror_sell is None or not venue_sell:
+            exclusions["amounts_missing"] += 1
+            continue
+        comparable += 1
+        token_error_bps.append(
+            (mirror_tokens - venue_tokens) / venue_tokens * 10_000)
+        sell_error_bps.append(
+            (mirror_sell - venue_sell) / venue_sell * 10_000)
+
+    def signed_report(values: list[float]) -> dict[str, Any]:
+        absolute = [abs(v) for v in values]
+        return {
+            "sample_count": len(values),
+            "signed_bps": nearest_rank(values),
+            "abs_bps": nearest_rank(absolute),
+        }
+
+    return {
+        "row_count": row_count,
+        "truncated": truncated,
+        "status_counts": dict(sorted(status_counts.items())),
+        "age_slots": nearest_rank(ages),
+        "age_buckets": dict(sorted(age_buckets.items())),
+        "comparable_count": comparable,
+        "exclusions": dict(sorted(exclusions.items())),
+        "tokens_out_error": signed_report(token_error_bps),
+        "net_sell_error": signed_report(sell_error_bps),
+        "semantics": (
+            "shadow_only_indicative; mirror excludes block0, "
+            "token_2022 transfer fees and network costs"),
+        "execution_ready": False,
     }

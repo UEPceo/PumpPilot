@@ -64,6 +64,20 @@ def _validated_int(env: Mapping[str, str], name: str) -> int:
     return value
 
 
+def validate_collector_commitment(raw: str | None) -> str:
+    """Evidence commitment is confirmed-only, fail-closed (batch 26).
+
+    A ``processed`` value in the environment would silently degrade
+    logsSubscribe/getTransaction evidence while slot coverage keeps
+    asking for confirmed; refuse it at startup instead.
+    """
+    value = "confirmed" if raw is None or not str(raw).strip() \
+        else str(raw).strip().lower()
+    if value != "confirmed":
+        raise ValueError("collector_commitment_must_be_confirmed")
+    return value
+
+
 def load_decode_throughput_config(
     env: Mapping[str, str] | None = None,
 ) -> DecodeThroughputConfig:

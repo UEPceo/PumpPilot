@@ -33,6 +33,8 @@ from .candidate_discovery import (
 )
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 from .pumpswap_quotes import BASE_FEE_LAMPORTS_PER_SIGNATURE
+from .economic_contract import (
+    economic_contract, post_buy_sell_proof, rent_assessment)
 
 LOG = logging.getLogger("pumppilot.pumpfun_curve_quotes")
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
@@ -311,6 +313,32 @@ def quote_curve_net_round_trip(
     execution_costs_complete = all(value is not None for value in chain_fee_values)
     chain_fee_total = sum(chain_fee_values) if execution_costs_complete else None
     all_in_pnl = pnl - chain_fee_total if chain_fee_total is not None else None
+    # Batch 26 economic contract: Token-2022 ATA rent is a labelled
+    # conservative reserve, not the legacy exact figure; the sell
+    # leg's post-buy state transition is stated and checked.
+    rent = rent_assessment(schedule.token_program)
+    contract = economic_contract(
+        {
+            "buy_network_fee_lamports": buy_network_fee_lamports,
+            "sell_network_fee_lamports": sell_network_fee_lamports,
+            "buy_priority_fee_lamports": buy_priority_fee_lamports,
+            "sell_priority_fee_lamports": sell_priority_fee_lamports,
+            "buy_jito_tip_lamports": buy_jito_tip_lamports,
+            "sell_jito_tip_lamports": sell_jito_tip_lamports,
+        },
+        token_program=schedule.token_program,
+    )
+    proof = post_buy_sell_proof(
+        pre_buy_quote_reserve=state.virtual_quote_reserves,
+        pre_buy_token_reserve=state.virtual_token_reserves,
+        post_buy_quote_reserve=post_buy_quote,
+        post_buy_token_reserve=post_buy_token,
+        tokens_received_raw=received,
+        sell_token_input_raw=pool_token_in,
+        sell_quote_gross_lamports=gross_sell,
+        real_quote_reserve_after_buy=(
+            state.real_quote_reserves + pool_quote_in),
+    )
     return {
         "venue": "pump_bonding_curve",
         "quote_input_lamports": quote_lamports,
@@ -330,26 +358,37 @@ def quote_curve_net_round_trip(
             "sell_network_fee_lamports": sell_network_fee_lamports,
             "buy_priority_fee_lamports": buy_priority_fee_lamports,
             "sell_priority_fee_lamports": sell_priority_fee_lamports,
-            "buy_ata_rent_deposit_lamports": 2_039_280,
+            "buy_ata_rent_deposit_lamports":
+                rent["ata_rent_deposit_lamports"],
             "sell_ata_rent_deposit_lamports": 0,
-            "rent_recoverable_if_closed_lamports": 2_039_280,
+            "rent_recoverable_if_closed_lamports":
+                rent["rent_recoverable_if_closed_lamports"],
             "rent_recovered_actual_lamports": None,
             "buy_jito_tip_lamports": buy_jito_tip_lamports,
             "sell_jito_tip_lamports": sell_jito_tip_lamports,
-            "rent_recoverable_lamports": 2_039_280,
+            "rent_recoverable_lamports":
+                rent["rent_recoverable_if_closed_lamports"],
+            "rent_exact": rent["rent_exact"],
+            "rent_complete": rent["rent_complete"],
+            "rent_basis": rent["rent_basis"],
+            "ata_rent_lower_bound_lamports":
+                rent["ata_rent_lower_bound_lamports"],
             "all_in_net_pnl_lamports": all_in_pnl,
             "all_in_net_return_bps": (
                 (all_in_pnl * 10_000) // quote_lamports
                 if all_in_pnl is not None else None
             ),
             "execution_costs_complete": execution_costs_complete,
-            "cash_requirements_complete": execution_costs_complete,
+            "cash_requirements_complete":
+                contract["cash_requirements_complete"],
             "priority_fee_provenance": priority_fee_provenance,
             "priority_fee_error": priority_fee_error,
             "jito_tip_policy": "not_routed_in_paper",
             "network_fee_assumption": "not_observed_transaction_not_built",
             "complete": False,
         },
+        "economic_contract": contract,
+        "post_buy_sell_proof": proof,
         "execution_ready": False,
     }
 

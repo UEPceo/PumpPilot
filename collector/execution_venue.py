@@ -120,6 +120,34 @@ def curve_quote_age_ms(row, *, now: datetime) -> int | None:
     return age if age >= 0 else None
 
 
+def _contract_proof_ok(payload: dict) -> bool:
+    """Batch 26: when present, the economic contract must state
+    quote-estimate (never observed) costs and the post-buy sell
+    proof must verify state continuity. Legacy payloads without
+    the fields keep previous behaviour."""
+    contract = payload.get("economic_contract")
+    if contract is not None:
+        if not isinstance(contract, dict):
+            return False
+        if contract.get("cost_basis") != "quote_estimate_not_observed":
+            return False
+        if contract.get("observed_complete") is not False:
+            return False
+        if contract.get("execution_ready") is not False:
+            return False
+    proof = payload.get("post_buy_sell_proof")
+    if proof is not None:
+        if not isinstance(proof, dict):
+            return False
+        if proof.get("sell_priced_on") != "post_buy_state":
+            return False
+        if proof.get("state_continuity_verified") is not True:
+            return False
+        if proof.get("execution_ready") is not False:
+            return False
+    return True
+
+
 def _validated_net_quote(record: dict) -> dict | None:
     """The persisted net round trip, only if every fee leg is proven.
 
@@ -140,6 +168,8 @@ def _validated_net_quote(record: dict) -> dict | None:
     # Producer invariant: a quote is never execution_ready. A payload
     # claiming otherwise is not from this producer; fail closed.
     if net.get("execution_ready") is not False:
+        return None
+    if not _contract_proof_ok(net):
         return None
     quote_input = _whole(net.get("quote_input_lamports"))
     row_size = _whole(record.get("quote_size_lamports"))
@@ -538,6 +568,8 @@ def _validated_pumpswap_quote(record: dict) -> dict | None:
     if payload is None:
         return None
     if payload.get("execution_ready") is not False:
+        return None
+    if not _contract_proof_ok(payload):
         return None
     if payload.get("costs_complete") is not True:
         return None

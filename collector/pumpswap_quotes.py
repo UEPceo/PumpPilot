@@ -34,7 +34,7 @@ import logging
 import os
 import time
 from decimal import Decimal, ROUND_CEILING
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -58,6 +58,8 @@ from .candidate_discovery import (
     activity_buys_m5_sql, is_terminal_quote_outcome,
     maturity_reachable_sql,
 )
+from .economic_contract import (
+    economic_contract, post_buy_sell_proof, rent_assessment)
 
 LOG = logging.getLogger("pumppilot.pumpswap_quotes")
 PUMPSWAP_QUOTE_SIZE_SOL = Decimal(os.getenv("PUMPSWAP_QUOTE_SIZE_SOL", "0.03"))
@@ -208,6 +210,12 @@ class PumpSwapRoundTripQuote:
     sell_impact_pct_gross: str = "0"
     transfer_fee_bps: int | None = None
     transfer_fee_maximum_raw: int | None = None
+    # Batch 26 economic contract (quote estimate, rent reserve
+    # semantics, post-buy sell state transition).
+    rent_exact: bool = True
+    rent_basis: str = "legacy_ata_fixed_size"
+    economic_contract: dict = field(default_factory=dict)
+    post_buy_sell_proof: dict = field(default_factory=dict)
 
 
 def _digest(owner: str, data: bytes) -> str:
@@ -887,6 +895,13 @@ def quote_pumpswap_round_trip(
     trading_return = (pnl * 10_000) // quote_input_raw
     execution_costs = (buy_network_fee_raw, sell_network_fee_raw, buy_priority_fee_raw,
                        sell_priority_fee_raw, buy_jito_tip_raw, sell_jito_tip_raw)
+    # Batch 26: a Token-2022 base mint cannot assert the legacy ATA
+    # rent as exact; reserve conservatively and label it.
+    rent = rent_assessment(getattr(snapshot, "base_mint_owner", None))
+    if buy_rent_raw is not None \
+            and rent["rent_basis"].startswith("token_2022"):
+        buy_rent_raw = max(
+            buy_rent_raw, rent["ata_rent_deposit_lamports"])
     rent_values = (buy_rent_raw, sell_rent_raw)
     costs_complete = all(v is not None for v in execution_costs)
     if costs_complete and any(isinstance(v, bool) or not isinstance(v, int) or v < 0
@@ -917,7 +932,8 @@ def quote_pumpswap_round_trip(
         buy_priority_fee_raw, sell_priority_fee_raw,
         buy_jito_tip_raw, sell_jito_tip_raw,
         buy_rent_raw, sell_rent_raw,
-        costs_complete, all_in_pnl, rent_deposit, rent_deposit, None, cash_required,
+        costs_complete, all_in_pnl, rent_deposit,
+        rent_deposit if rent["rent_exact"] else None, None, cash_required,
         None, PUMPSWAP_PRIORITY_FEE_CU_LIMIT, 0, None, None,
         PUMPSWAP_JITO_TIP_POLICY, False,
         cash_complete, all_in_cash_pnl,
@@ -928,6 +944,29 @@ def quote_pumpswap_round_trip(
          if snapshot.base_transfer_fee is not None else None),
         (snapshot.base_transfer_fee.for_epoch(snapshot.fee_epoch).maximum_fee
          if snapshot.base_transfer_fee is not None else None),
+        rent_exact=rent["rent_exact"],
+        rent_basis=rent["rent_basis"],
+        economic_contract=economic_contract(
+            {
+                "buy_network_fee_lamports": buy_network_fee_raw,
+                "sell_network_fee_lamports": sell_network_fee_raw,
+                "buy_priority_fee_lamports": buy_priority_fee_raw,
+                "sell_priority_fee_lamports": sell_priority_fee_raw,
+                "buy_jito_tip_lamports": buy_jito_tip_raw,
+                "sell_jito_tip_lamports": sell_jito_tip_raw,
+            },
+            token_program=getattr(snapshot, "base_mint_owner", None),
+        ),
+        post_buy_sell_proof=post_buy_sell_proof(
+            pre_buy_quote_reserve=quote_reserve,
+            pre_buy_token_reserve=base_reserve,
+            post_buy_quote_reserve=post_buy_quote_reserve,
+            post_buy_token_reserve=post_buy_base_reserve,
+            tokens_received_raw=base_received,
+            sell_token_input_raw=pool_base_in,
+            sell_quote_gross_lamports=sell_quote_gross,
+            real_quote_reserve_after_buy=real_quote_reserve + pool_quote_in,
+        ),
     )
 
 
