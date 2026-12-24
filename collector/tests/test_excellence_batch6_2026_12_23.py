@@ -235,20 +235,20 @@ class HotCoincidenceTests(unittest.TestCase):
         stale = component_ledger(
             {"ohlcv_history": {"status": "partial",
                                "observed_at_ms": 0 + 1}},
-            generated_at_ms=200_000)
+            generated_at_ms=400_000)
         self.assertEqual(tracker.observe(
-            "MintA", stale, generated_at_ms=200_000), [])
+            "MintA", stale, generated_at_ms=400_000), [])
         fresh = component_ledger(
             {"ohlcv_history": {"status": "available",
-                               "observed_at_ms": 260_000}},
-            generated_at_ms=260_000)
+                               "observed_at_ms": 460_000}},
+            generated_at_ms=460_000)
         recoveries = tracker.observe(
-            "MintA", fresh, generated_at_ms=260_000)
+            "MintA", fresh, generated_at_ms=460_000)
         self.assertEqual(len(recoveries), 1)
         self.assertEqual(recoveries[0]["producer"], "gecko_ohlcv")
         self.assertEqual(recoveries[0]["basis"], "due_at")
         self.assertEqual(recoveries[0]["due_to_fresh_ms"],
-                         260_000 - (1 + 120_000))
+                         460_000 - (1 + 300_000))
 
 
 class RetentionSecondWaveTests(unittest.TestCase):

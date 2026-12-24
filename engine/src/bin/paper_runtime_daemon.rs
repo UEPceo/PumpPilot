@@ -1849,12 +1849,15 @@ fn decision_quote_poller_substitution_eligible(
     // the execution tuple never validated -- when organic finally
     // crosses, two things would be missing at once. The attempt
     // still replaces the poller attempt under the shared claim
-    // (zero extra quota), entry still needs organic >= 8, and
-    // organic >= 3 (above the rugpull weak-demand bar) with
-    // unique >= 20 is the near-gate population worth preparing.
+    // (zero extra quota), entry still needs organic >= 8.
+    // Batch 21: preparation bar organic >= 2 with unique >= 20
+    // (21 observed cycles vs 2 at >= 3): the quote fetch takes
+    // ~12 s against a 3 s freshness gate, so preparation must
+    // start before the spike, not during it. Preparation only;
+    // entry bars and claim cadence unchanged.
     let _ = rugpull_could_unblock;
     relevant && is_hot && spender
-        && organic_buyers_30s.map(|v| v >= 3).unwrap_or(false)
+        && organic_buyers_30s.map(|v| v >= 2).unwrap_or(false)
         && unique_buyers_5m.map(|v| v >= 20).unwrap_or(false)
         && poller_due
 }
@@ -1867,21 +1870,25 @@ fn decision_quote_no_spend_reason(
     spender: bool, is_hot: bool, rugpull_could_unblock: bool,
     organic_buyers_30s: Option<u32>, unique_buyers_5m: Option<u32>,
 ) -> Option<&'static str> {
+    // Batch 21: name the binding preparation gate. The old
+    // rugpull_cannot_unblock label survived the batch-20
+    // decoupling and hid that organic was the real blocker in
+    // 95/96 production cycles.
+    let _ = rugpull_could_unblock;
     if !spender {
         return Some("decision_quote_no_spend_not_spender");
     }
     if !is_hot {
         return Some("decision_quote_no_spend_not_hot");
     }
-    if !rugpull_could_unblock {
-        return Some("decision_quote_no_spend_rugpull_cannot_unblock");
-    }
     match (organic_buyers_30s, unique_buyers_5m) {
         (Some(organic), Some(unique)) if organic >= 8 && unique >= 20 => None,
         (Some(_), Some(unique)) if unique < 20 =>
             Some("decision_quote_no_spend_unique_below_20"),
+        (Some(organic), Some(_)) if organic < 2 =>
+            Some("decision_quote_no_spend_organic_below_2_preparation"),
         (Some(_), Some(_)) =>
-            Some("decision_quote_no_spend_organic_below_8"),
+            Some("decision_quote_no_spend_not_due_or_no_relevant_gap"),
         _ => Some("decision_quote_no_spend_demand_unknown"),
     }
 }
@@ -4752,12 +4759,15 @@ mod tests {
         assert!(!decision_quote_poller_substitution_eligible(
             &[fresh], true, true, false, Some(4), Some(64), Some(90_000)));
         // Batch 20: cannot-unblock (token-control fields no quote
-        // supplies) no longer blocks the zero-quota substitution;
-        // organic below the weak-demand bar still does.
+        // supplies) no longer blocks the zero-quota substitution.
+        // Batch 21: preparation starts at organic >= 2 (entry
+        // still >= 8); organic 0-1 still does not prepare.
         assert!(decision_quote_poller_substitution_eligible(
             &[fresh], false, true, true, Some(4), Some(64), Some(90_000)));
-        assert!(!decision_quote_poller_substitution_eligible(
+        assert!(decision_quote_poller_substitution_eligible(
             &[fresh], false, true, true, Some(2), Some(64), Some(90_000)));
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh], false, true, true, Some(1), Some(64), Some(90_000)));
         assert!(!decision_quote_poller_substitution_eligible(
             &["closed_trade_strategy_cohort"], true, true, true,
             Some(4), Some(64), Some(90_000)));
@@ -4775,12 +4785,17 @@ mod tests {
         assert_eq!(decision_quote_no_spend_reason(
             true, false, true, Some(9), Some(30)),
             Some("decision_quote_no_spend_not_hot"));
+        // Batch 21: cannot-unblock no longer labels the cycle;
+        // demand-confirmed is spendable, preparation-eligible
+        // names due/relevance, organic < 2 names preparation.
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, false, Some(9), Some(30)),
-            Some("decision_quote_no_spend_rugpull_cannot_unblock"));
+            true, true, false, Some(9), Some(30)), None);
         assert_eq!(decision_quote_no_spend_reason(
             true, true, true, Some(4), Some(64)),
-            Some("decision_quote_no_spend_organic_below_8"));
+            Some("decision_quote_no_spend_not_due_or_no_relevant_gap"));
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, true, Some(1), Some(64)),
+            Some("decision_quote_no_spend_organic_below_2_preparation"));
         assert_eq!(decision_quote_no_spend_reason(
             true, true, true, Some(9), Some(19)),
             Some("decision_quote_no_spend_unique_below_20"));

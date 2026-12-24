@@ -228,10 +228,10 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("ORDER BY pair_address,observed_at DESC", sql)
         # Bounded cold rotation: rank over the collapsed candidate
         # set (not over snapshot rows), cold tier capped by $3.
-        self.assertIn("PARTITION BY c.priority", sql)
+        self.assertIn("PARTITION BY c.priority,c.subpriority", sql)
         self.assertNotIn("PARTITION BY pair_address", sql)
         # Tier-2 rotation capped too (2026-12-23 batch 3).
-        self.assertIn("c.priority = 1 AND c.tier_rank <= 4", sql)
+        self.assertIn("c.priority = 1 AND c.tier_rank <= 2", sql)
         self.assertIn("c.priority = 2 AND c.tier_rank <= $4::int", sql)
         self.assertIn("c.priority = 3 AND c.tier_rank <= $3::int", sql)
         self.assertIn("$2", sql)

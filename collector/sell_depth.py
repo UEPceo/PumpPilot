@@ -128,6 +128,20 @@ def clear_depth_cache() -> None:
     _stats.clear()
 
 
+def cached_sell_depth_ratio(mint: str, position_lamports: int,
+                            now_ms: int) -> float | None:
+    """Fresh cached ladder ratio without spending a turn (batch 21).
+
+    Venue selection judges the complete tuple: Jupiter with no
+    cached ladder depth must not mask a curve/PumpSwap tuple
+    whose depth is deterministic from quorum reserves.
+    """
+    hit, aged = _cached_ladder((mint, position_lamports), now_ms)
+    if not hit or not aged:
+        return None
+    return executable_sell_depth_ratio(aged)
+
+
 def intended_position_lamports(risk: dict | None) -> int | None:
     """Paper size from account risk, before the unknown round-trip cost haircut.
 
