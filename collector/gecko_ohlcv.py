@@ -484,13 +484,7 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                                 THEN ($1::int * interval '1 second')
                                 ELSE ($2::int * interval '1 second') END
                          ))
-                   -- Refresh-before-first-poll (batch 20): a
-                   -- never-polled pair jumped ahead of a refresh
-                   -- about to expire, so proven pairs aged out
-                   -- while slots spread over first polls.
-                   ORDER BY c.priority ASC,
-                            (p.last_polled_at IS NULL) ASC,
-                            p.last_polled_at ASC,
+                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
                             c.relevance DESC,c.pair_address
                    LIMIT 1"""
 

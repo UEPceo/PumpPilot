@@ -222,6 +222,12 @@ class HolderSampleQuorumDiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             }
         providers = [SimpleNamespace(provider_id="alchemy"),
                      SimpleNamespace(provider_id="orbitflare")]
+        # Batch 20: a condemned retry (predicted wait >10 s) is
+        # skipped; clear any interval stamp an earlier test left
+        # so this test exercises the viable-retry path.
+        from collector.holder_samples import _HOLDER_LARGEST_LAST_AT
+        _HOLDER_LARGEST_LAST_AT.pop("alchemy", None)
+        _HOLDER_LARGEST_LAST_AT.pop("orbitflare", None)
         fetch = AsyncMock(side_effect=[
             sample("alchemy", 100), sample("orbitflare", 140),
             sample("alchemy", 138),

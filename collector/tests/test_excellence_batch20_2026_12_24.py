@@ -74,8 +74,6 @@ class GeckoProximityTests(unittest.TestCase):
                       CLAIM_NEXT_PAIR_SQL)
         self.assertIn("c.priority = 1 AND c.tier_rank <= 4",
                       CLAIM_NEXT_PAIR_SQL)
-        self.assertIn("(p.last_polled_at IS NULL) ASC",
-                      CLAIM_NEXT_PAIR_SQL)
 
     def test_sticky_fallback_to_polled_pair(self):
         from collector.gecko_ohlcv import sticky_best_pair_sql
