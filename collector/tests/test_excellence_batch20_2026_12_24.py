@@ -1,4 +1,4 @@
-"""Batch 20 (2026-12-24): hot completeness coincidence.
+"""Batch 20 (2026-12-24): hot completeness coincidence (CI rerun).
 
 Production diagnosis: 100% of hot evidence lines lacked 5
 components at once; OHLCV failed on mixed provider provenance
