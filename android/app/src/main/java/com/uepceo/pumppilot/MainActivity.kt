@@ -342,6 +342,9 @@ fun PumpPilotScreen() {
     var paperControlBusy by remember { mutableStateOf(false) }
     var paperControlMessage by remember { mutableStateOf<String?>(null) }
     var paperControlError by remember { mutableStateOf<String?>(null) }
+    var paperRuntimeAlive by remember { mutableStateOf<Boolean?>(null) }
+    var paperRuntimeCycle by remember { mutableIntStateOf(0) }
+    var paperRuntimeAgeSeconds by remember { mutableStateOf<Int?>(null) }
     var candidateSummary by remember { mutableStateOf("Candidatos: sin datos") }
     var calibrationSummary by remember { mutableStateOf("Calibración: esperando primer arranque") }
     var brainActions by remember { mutableStateOf(emptyList<String>()) }
@@ -372,6 +375,10 @@ fun PumpPilotScreen() {
                 try {
                     val telemetry = withContext(Dispatchers.IO) { assistantClient.telemetry(token) }
                     paperAccount = PaperAccountSnapshot.fromTelemetry(telemetry)
+                    val runtime = telemetry.optJSONObject("paper_runtime")
+                    paperRuntimeAlive = runtime?.optBoolean("alive", false)
+                    paperRuntimeCycle = runtime?.optInt("cycle", 0) ?: 0
+                    paperRuntimeAgeSeconds = if (runtime != null && !runtime.isNull("heartbeat_age_seconds")) runtime.optInt("heartbeat_age_seconds") else null
                     brainHealth = telemetry.optString("strategy_health_status", "Sin informe")
                     brainHealthReason = telemetry.optString("strategy_health_reason", "")
                     brainEntriesFrozen = telemetry.optBoolean("entries_frozen", true)
@@ -854,7 +861,7 @@ fun PumpPilotScreen() {
                 when (tab) {
                     Tab.HOME -> DashboardScreen(
                         running, connected, accessToken != null, paperAccount, brainHealth,
-                        brainEntriesFrozen, brainActions,
+                        brainEntriesFrozen, brainActions, paperRuntimeAlive, paperRuntimeCycle, paperRuntimeAgeSeconds,
                         paperControlBusy, paperControlMessage, paperControlError,
                         onPaperControl = { action ->
                             val token = accessToken
@@ -931,7 +938,8 @@ fun PumpPilotScreen() {
 private fun DashboardScreen(
     running: Boolean, connected: Boolean, hasSession: Boolean,
     paperAccount: PaperAccountSnapshot?, brainHealth: String, entriesFrozen: Boolean,
-    recentActions: List<String>, paperControlBusy: Boolean, paperControlMessage: String?, paperControlError: String?,
+    recentActions: List<String>, paperRuntimeAlive: Boolean?, paperRuntimeCycle: Int, paperRuntimeAgeSeconds: Int?,
+    paperControlBusy: Boolean, paperControlMessage: String?, paperControlError: String?,
     onPaperControl: (String) -> Unit, onOpenRadar: () -> Unit, onOpenSettings: () -> Unit, onOpenLab: () -> Unit,
 ) {
     val account = paperAccount
@@ -951,13 +959,21 @@ private fun DashboardScreen(
                 Text(stateLabel, color=if(accountKnown && !paused && !frozen) Good else Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
             }
         }
-        Text("Cuenta PAPER · control remoto VPS", color=Color.White, style=MaterialTheme.typography.headlineSmall)
+        Text(
+            when {
+                paused -> "Bot PAPER pausado"
+                paperRuntimeAlive == true -> "Bot trabajando · ciclo $paperRuntimeCycle"
+                else -> "Cuenta PAPER · runtime no confirmado"
+            },
+            color=Color.White, style=MaterialTheme.typography.headlineSmall
+        )
         Text(
             when {
                 !accountKnown -> "Sin snapshot autenticado. No se puede controlar una cuenta cuyo estado no está confirmado."
                 paused -> "La cuenta está pausada. Reanudar solo se permite si la revisión de integridad y el quorum dual-RPC lo autorizan."
                 frozen -> "Las entradas están bloqueadas por: ${account?.entryFreezeCause ?: "protección del sistema"}. El control no puede retirar este bloqueo."
-                else -> "La cuenta PAPER admite nuevas decisiones, sujetas a los filtros, cuotas y bloqueos del motor. Esto no confirma por sí solo que el proceso VPS esté vivo."
+                paperRuntimeAlive == true -> "Heartbeat del runtime recibido hace ${paperRuntimeAgeSeconds ?: 0}s. Las entradas siguen sujetas a filtros, cuotas y bloqueos del motor."
+                else -> "La cuenta PAPER está habilitada, pero no hay un heartbeat reciente del runtime. El proceso VPS no se considera activo hasta confirmarlo."
             },
             color=Muted,
         )
