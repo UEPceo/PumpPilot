@@ -360,7 +360,7 @@ class HotActivityTests(unittest.TestCase):
                                 focus_primary=focus)
                         self.assertEqual(primary + secondary, total)
                         self.assertIn(0, (primary, secondary))
-        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 7)
+        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 10)
         self.assertEqual(worker.HOT_ACTIVITY_POLL_SECONDS, 15)
 
     def test_near_miss_sticky_focus(self):

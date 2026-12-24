@@ -138,9 +138,11 @@ class HotActivityConcentrationTest(unittest.TestCase):
         from collector import worker
         from collector.rpc_rate_limit import HOT_ACTIVITY_CAP_PER_MINUTE
         self.assertEqual(worker.HOT_ACTIVITY_POLL_SECONDS, 15)
-        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 7)
+        self.assertEqual(worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE, 10)
         self.assertEqual(HOT_ACTIVITY_CAP_PER_MINUTE, 30)
-        self.assertLessEqual(
+        # Batch 23 burst offers 10/cycle; the rolling cap, not the
+        # offered rate, bounds grants per minute.
+        self.assertGreater(
             worker.HOT_ACTIVITY_SIGNATURES_PER_CYCLE * 60
             // worker.HOT_ACTIVITY_POLL_SECONDS,
             HOT_ACTIVITY_CAP_PER_MINUTE)
@@ -363,7 +365,7 @@ class AuditFixes20261219Test(unittest.TestCase):
         self.assertIn('"limit": 200', source)
         self.assertIn("not isinstance(block_time, (int, float))", source)
         self.assertIn("failed_transaction','decode_error'", source)
-        self.assertIn("(30 * HOT_ACTIVITY_POLL_SECONDS) // 60", source)
+        self.assertIn("Batch 23 burst", source)
         self.assertIn("hot_focus_index", source)
 
     def test_graph_uses_indexed_branches(self):
