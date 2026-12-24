@@ -577,24 +577,43 @@ async def persist_quote(
 
 async def claim_quote_fetch(pool, mint: str, *, source: str,
                             ttl_seconds: int = QUOTE_CLAIM_TTL_SECONDS,
-                            min_attempt_age_seconds: int = 0):
+                            min_attempt_age_seconds: int = 0,
+                            substitution_period_seconds: int = 0,
+                            substitution_advance_seconds: int = 0):
     """Atomically claim one mint's quote fetch; token or None.
 
     Single upsert guarded by claim expiry: exactly one producer
     (curve poller, PumpSwap loop, decision endpoint) wins, across
     processes. The claim stamps last_attempt_at/last_attempt_source
-    immediately, so the endpoint's >=75 s shared-attempt gate and
-    the source-aware due-override see the in-flight attempt, not
-    only completed ones. Losers must spend zero RPC.
+    immediately, so the source-aware due-override sees the
+    in-flight attempt, not only completed ones. Losers spend
+    zero RPC.
+
+    Batch 22 anchored substitution: with a period (105 curve /
+    60 PumpSwap) and advance window (55 / 15), a decision
+    substitution may claim the poller's next slot up to
+    ``advance`` seconds early -- exactly when the daemon's
+    stored-age>=45 s trigger fires -- and the claim anchors
+    ``next_attempt_at`` to the poller grid
+    (``GREATEST(old_next, now) + period``). One attempt per
+    anchored period: the phase advances, the rate does not.
+    Before, the daemon fired at 45 s against a 60/100 s
+    min-attempt-age claim, losing 40/48 attempts as false
+    unavailable with zero RPC. ``min_attempt_age_seconds``
+    remains the legacy gate when no period is given.
     """
     token = uuid.uuid4().hex
+    period = max(0, int(substitution_period_seconds))
+    advance = max(0, min(period, int(substitution_advance_seconds)))
     async with pool.acquire() as conn:
         won = await conn.fetchval(
             """INSERT INTO pump_quote_poll_state
                (mint,last_attempt_at,next_attempt_at,consecutive_failures,
                 last_result,claim_token,claim_source,claim_expires_at,
                 last_attempt_source)
-               VALUES($1,now(),now()+$4::int*interval '1 second',0,
+               VALUES($1,now(),
+                      now()+CASE WHEN $6::int>0 THEN $6::int
+                                 ELSE $4::int END*interval '1 second',0,
                       'quote_claimed',$2,$3,
                       now()+$4::int*interval '1 second',$3)
                ON CONFLICT(mint) DO UPDATE SET
@@ -603,19 +622,32 @@ async def claim_quote_fetch(pool, mint: str, *, source: str,
                  claim_expires_at=EXCLUDED.claim_expires_at,
                  last_attempt_at=now(),
                  last_attempt_source=EXCLUDED.last_attempt_source,
+                 next_attempt_at=CASE
+                   WHEN $6::int>0 THEN
+                     GREATEST(pump_quote_poll_state.next_attempt_at,
+                              now())
+                     + $6::int*interval '1 second'
+                   ELSE pump_quote_poll_state.next_attempt_at END,
                  updated_at=now()
                WHERE (pump_quote_poll_state.claim_expires_at IS NULL
                       OR pump_quote_poll_state.claim_expires_at<=now())
-                 -- Batch 19 substitution claim: atomically require
-                 -- the shared last attempt to be at least
-                 -- min_attempt_age old (poller-due), so a decision
-                 -- substitution can never add spend on top of the
-                 -- poller cadence. 0 keeps the legacy claim.
-                 AND pump_quote_poll_state.last_attempt_at
+                 AND CASE
+                   WHEN $6::int>0 THEN
+                     pump_quote_poll_state.last_attempt_at
+                       <= now()-$6::int*interval '1 second'
+                     OR (pump_quote_poll_state.next_attempt_at
+                           > now()
+                         AND pump_quote_poll_state.next_attempt_at
+                           <= now()+$7::int*interval '1 second'
+                         AND pump_quote_poll_state.last_attempt_at
+                           <= now()-($6::int-$7::int)
+                                *interval '1 second')
+                   ELSE pump_quote_poll_state.last_attempt_at
                      <= now()-$5::int*interval '1 second'
+                 END
                RETURNING claim_token""",
             mint, token, source, int(ttl_seconds),
-            max(0, int(min_attempt_age_seconds)))
+            max(0, int(min_attempt_age_seconds)), period, advance)
     return token if won == token else None
 
 
@@ -684,12 +716,28 @@ async def record_quote_poll_result(
                  last_attempt_at=now(),
                  consecutive_failures=CASE WHEN $2='ok' THEN 0
                    ELSE LEAST(pump_quote_poll_state.consecutive_failures+1,8) END,
-                 next_attempt_at=now()+CASE
-                   WHEN $2='ok' THEN $3::int
-                   WHEN $6='decision_endpoint' AND NOT $8 THEN $3::int
-                   ELSE LEAST($4::int * (1 << LEAST(
-                     pump_quote_poll_state.consecutive_failures,3)), $5::int)
-                 END*interval '1 second',
+                 next_attempt_at=CASE
+                   -- Batch 22 anchored substitution: success keeps
+                   -- the claim's grid anchor (old_next+period);
+                   -- failure retries at old_next+backoff, the same
+                   -- sequence the poller would have had. $3 is
+                   -- the substitution period when $8.
+                   WHEN $8 AND $2='ok' THEN
+                     pump_quote_poll_state.next_attempt_at
+                   WHEN $8 THEN
+                     pump_quote_poll_state.next_attempt_at
+                     - $3::int*interval '1 second'
+                     + LEAST($4::int * (1 << LEAST(
+                         pump_quote_poll_state.consecutive_failures,3)),
+                         $5::int)*interval '1 second'
+                   ELSE now()+CASE
+                     WHEN $2='ok' THEN $3::int
+                     WHEN $6='decision_endpoint' THEN $3::int
+                     ELSE LEAST($4::int * (1 << LEAST(
+                       pump_quote_poll_state.consecutive_failures,3)),
+                       $5::int)
+                   END*interval '1 second'
+                 END,
                  last_result=$2,last_attempt_source=$6,
                  claim_token=CASE WHEN $7::text IS NOT NULL
                                    AND pump_quote_poll_state.claim_token=$7
@@ -869,7 +917,9 @@ async def _observe_pumpswap_mint(pool, session, mint: str, *, hot: bool,
 
 async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
                              *, hot: bool = False, source: str = "poller",
-                             min_attempt_age_seconds: int = 0) -> str:
+                             min_attempt_age_seconds: int = 0,
+                             substitution_period_seconds: int = 0,
+                             substitution_advance_seconds: int = 0) -> str:
     """Claim, then fetch and persist one quorum curve/PumpSwap quote.
 
     The shared atomic claim is taken before any RPC (2026-12-19):
@@ -882,7 +932,9 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     try:
         token = await claim_quote_fetch(
             pool, mint, source=source,
-            min_attempt_age_seconds=min_attempt_age_seconds)
+            min_attempt_age_seconds=min_attempt_age_seconds,
+            substitution_period_seconds=substitution_period_seconds,
+            substitution_advance_seconds=substitution_advance_seconds)
     except asyncio.CancelledError:
         raise
     except Exception:

@@ -54,8 +54,8 @@ from .sell_depth import (
 from .funding_links_sql import related_membership_sql
 from .gecko_ohlcv import sticky_best_pair_sql
 from .hot_coincidence import (
-    HotCoincidenceTracker, component_ledger, format_hot_coincidence,
-    typed_complete_components,
+    HotCoincidenceTracker, TYPED_COMPONENTS, TypedCompleteLogGate,
+    component_ledger, typed_complete_components,
 )
 from .latency_aggregation import aggregate_decision_to_intent, aggregate_latency_traces
 from .strategy_evidence import (
@@ -137,6 +137,8 @@ LOG = logging.getLogger(__name__)
 
 # Batch 6 hot coincidence ledger state (observability only).
 _HOT_COINCIDENCE_TRACKER = HotCoincidenceTracker()
+# Batch 22: WARNING gate for hot_typed_complete count>=5.
+_TYPED_COMPLETE_LOG_GATE = TypedCompleteLogGate()
 
 
 def _json_time(value):
@@ -3571,23 +3573,24 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
         # old 75 s gate made fresh exit quote coincide with the
         # 30 s organic window only ~25% of cycles.
         substitution = request.query.get("substitution") == "1"
-        substitution_min_age = 0
         substitution_next = None
+        substitution_advance = 0
         if substitution:
-            # Owner poller cadence (batch 19): PumpSwap-known mints
-            # refresh hot at 60 s, curve mints due-override at
-            # 100 s / refresh 105 s. The claim enforces min age
-            # atomically; record keeps the same next cadence and
-            # poller failure backoff, so substitution occupies
-            # exactly the poller slot it replaces.
+            # Owner poller cadence (batch 19) with anchored phase
+            # advance (batch 22): PumpSwap period 60 s, advance
+            # 15 s; curve period 105 s, advance 55 s. Both align
+            # with the daemon's stored-age>=45 s trigger. The
+            # claim anchors next_attempt_at to the poller grid,
+            # so substitution occupies exactly the poller slot
+            # it replaces, only earlier in phase.
             async with pool.acquire() as conn:
                 pumpswap_known = await conn.fetchval(
                     "SELECT EXISTS (SELECT 1 FROM "
                     "pumpfun_pumpswap_quotes WHERE mint=$1)", mint)
             if pumpswap_known:
-                substitution_min_age, substitution_next = 60, 60
+                substitution_next, substitution_advance = 60, 15
             else:
-                substitution_min_age, substitution_next = 100, 105
+                substitution_next, substitution_advance = 105, 55
         timeout = ClientTimeout(total=30)
         fetch_started_at = datetime.now(timezone.utc)
         fetch_started_mono = time.monotonic()
@@ -3596,10 +3599,9 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                 outcome = await observe_curve_mint(
                     pool, session, mint, hot=True,
                     source="decision_endpoint",
-                    # Batch 19: substitution requests only claim
-                    # when the shared last attempt is poller-due
-                    # (>=45 s), enforced atomically in the claim.
-                    min_attempt_age_seconds=substitution_min_age)
+                    substitution_period_seconds=(
+                        substitution_next or 0),
+                    substitution_advance_seconds=substitution_advance)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -3632,9 +3634,17 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             await record_acceptance_event(
                 pool, kind="quote_attempt", mint=mint,
                 venue="curve_or_pumpswap", source="decision_endpoint",
-                outcome=QUOTE_CLAIM_HELD, fetch_ms=fetch_ms,
-                lock_wait_ms=lock_wait_ms, reused=False, duplicate=True)
-            raise web.HTTPConflict(text=QUOTE_CLAIM_HELD)
+                # Batch 22: a substitution that loses the anchored
+                # claim spent zero RPC and is not a duplicate; it
+                # is simply not due in the advance window yet.
+                outcome=("quote_not_due" if substitution
+                         else QUOTE_CLAIM_HELD),
+                fetch_ms=fetch_ms,
+                lock_wait_ms=lock_wait_ms, reused=False,
+                duplicate=not substitution)
+            raise web.HTTPConflict(
+                text="quote_not_due" if substitution
+                else QUOTE_CLAIM_HELD)
 
         async def fetch_latest_curve_row():
             async with pool.acquire() as conn:
@@ -3717,7 +3727,8 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                 raise web.HTTPConflict(
                     text=f"pumpswap_quote_tuple_incomplete:outcome={outcome}")
             age_ms = _honest_age_ms(pool_row)
-            _arm_decision_quote_throttle(mint, age_ms)
+            if not substitution:
+                _arm_decision_quote_throttle(mint, age_ms)
             await _record_served_quote(
                 pool, mint, VENUE_PUMPSWAP, pool_row["quote_id"],
                 age_ms, fetch_ms, lock_wait_ms, fetch_started_at)
@@ -3771,7 +3782,12 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             raise web.HTTPConflict(
                 text=f"curve_quote_tuple_incomplete:outcome={outcome}")
         age_ms = _honest_age_ms(row)
-        _arm_decision_quote_throttle(mint, age_ms)
+        # Batch 22: preparation must not burn the 45 s decision
+        # throttle; the anchored claim is its quota guard, and a
+        # demand-confirmed spend seconds later is the decision
+        # spend already authorized.
+        if not substitution:
+            _arm_decision_quote_throttle(mint, age_ms)
         await _record_served_quote(
             pool, mint, VENUE_PUMP_BONDING_CURVE, row["quote_id"],
             age_ms, fetch_ms, lock_wait_ms, fetch_started_at)
@@ -5175,7 +5191,12 @@ async def _internal_strategy_input_evidence_uncached(
                ORDER BY latest.provider_id""", mint, list(holder_provider_ids),
         )
     async def _sec_route_quote(conn):
-        return await conn.fetchrow(
+        # Batch 22: LIMIT 8 like curve/PumpSwap. LIMIT 1 took the
+        # newest row even when incomplete, masking an admissible
+        # quote seconds older inside the 120 s window (trio null
+        # with a valid quote in DB). Selection below picks the
+        # first admissible row, else the newest.
+        return await conn.fetch(
             """SELECT quote_provider,observed_at,quote_size_lamports,
                       buy_out_amount_raw::text,buy_router,buy_route_labels,
                       buy_price_impact_pct::text,buy_fee_bps::text,buy_fee_mint,
@@ -5187,7 +5208,7 @@ async def _internal_strategy_input_evidence_uncached(
                       network_fees_complete,buy_network_fees,sell_network_fees,
                       transfer_fee_complete,execution_ready,missing
                FROM collector_jupiter_route_quotes
-               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 1""", mint,
+               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
         )
     async def _sec_curve_quote(conn):
         # Latest dual-RPC bonding-curve quote: the execution producer
@@ -5661,7 +5682,7 @@ async def _internal_strategy_input_evidence_uncached(
 
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
-     holder_rows, cohort_result, route_quote, curve_quote_rows, feed_rows,
+     holder_rows, cohort_result, route_quote_rows, curve_quote_rows, feed_rows,
      account_risk, vault_identity_rows, pumpswap_quote_rows,
      hot_candidate) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
@@ -5701,6 +5722,17 @@ async def _internal_strategy_input_evidence_uncached(
                           else fresh_rows[0] if fresh_rows
                           else dict(vault_identity_rows[0]))
     account_risk_data, account_risk_missing_reason = account_risk
+    # Batch 22 route-quote selection: first admissible row wins;
+    # newest row is the fallback so age/no-spend telemetry still
+    # names the latest observation. Same admissibility bars.
+    route_quote = None
+    _route_now = datetime.now(timezone.utc)
+    for _row in route_quote_rows or []:
+        if _jupiter_quote_admissible(_row, _route_now)[0]:
+            route_quote = _row
+            break
+    if route_quote is None and route_quote_rows:
+        route_quote = route_quote_rows[0]
     is_hot_candidate = bool(hot_candidate)
     position_lamports = intended_position_lamports(account_risk_data)
     # Sell-depth ladder prewarm intention (2026-12-22 batch 2): for a
@@ -6469,6 +6501,10 @@ async def _internal_strategy_input_evidence_uncached(
         sell_depth_ratio=curve_depth_ratio,
         sell_depth_source=venue_depth_source,
         mint=mint, vault_identity=vault_identity,
+        # Batch 22: checkpoint sell-quote trio from the same venue
+        # tuple as execution/depth, never a fresher-looking other
+        # venue with a staler quote.
+        preferred_venue=execution_venue,
     ))
     apply_strategy_evidence(components, evidence_fields)
     # Unified execution assessment (layer 5): per-component origin so
@@ -6605,19 +6641,32 @@ async def _internal_strategy_input_evidence_uncached(
         _typed_complete = typed_complete_components(
             canonical_components, generated_at_ms=generated_at_ms,
             typed_gaps=rust_completeness_gaps)
-        LOG.info(
-            "hot_typed_complete mint=%s count=%d/6 components=%s",
-            mint[:8], len(_typed_complete),
-            ",".join(_typed_complete) or "-")
         _ledger = component_ledger(
             canonical_components, generated_at_ms=generated_at_ms)
         _recoveries = _HOT_COINCIDENCE_TRACKER.observe(
             mint, _ledger, generated_at_ms=generated_at_ms)
-        LOG.info("%s", format_hot_coincidence(
-            mint, _ledger,
-            blockers=sorted(set(missing_components)
-                            | set(rust_completeness_gaps)),
-            recoveries=_recoveries))
+        # Batch 22: api logs at WARNING, so the INFO line never
+        # appeared in production. WARNING only count>=5, gated
+        # against per-cycle spam, with the missing component,
+        # demand and recoveries folded in.
+        _emit, _suppressed = _TYPED_COMPLETE_LOG_GATE.observe(
+            mint, _typed_complete, generated_at_ms=generated_at_ms)
+        if _emit:
+            LOG.warning(
+                "hot_typed_complete mint=%s count=%d/6 components=%s "
+                "missing=%s organic=%s unique=%s gaps=%d "
+                "suppressed=%d recovered=%s",
+                mint[:8], len(_typed_complete),
+                ",".join(_typed_complete) or "-",
+                ",".join(name for name in TYPED_COMPONENTS
+                         if name not in _typed_complete) or "-",
+                evidence_fields.get("organic_buyers_30s"),
+                evidence_fields.get("unique_buyers_5m"),
+                len(rust_completeness_gaps), _suppressed,
+                ",".join(
+                    f"{r['component']}:due_to_fresh_ms="
+                    f"{r['due_to_fresh_ms']}"
+                    for r in _recoveries) or "-")
 
     # Hot-set field-level attribution: the daemon funnel only counts
     # component blockers, so production could not name which typed
