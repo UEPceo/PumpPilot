@@ -6073,28 +6073,65 @@ def hot_decode_yield_rank(known) -> int:
 def hot_known_yield(rows, counted_actors, excluded_actors) -> dict:
     """Best known event per signature, judged against counted actors.
 
-    Batch 21: actor_is_new used to mean first appearance among the
-    page candidates, so a re-buy by an actor already counted in
-    the 5 m unique window (or the creator) ranked 0 and burned a
-    fresh grant without moving either demand count. Rank 0 now
-    requires an actor absent from the counted/excluded sets and
-    not already seen on an earlier candidate signature; a
-    multi-event signature is judged by its best event (buy beats
-    sell), not its first row. Ordering only, zero extra RPC.
+    Batch 21: rank 0 requires an actor absent from the
+    counted/excluded sets. Batch 22 fixes three ways that burned
+    or withheld fresh grants: (1) ``counted_actors`` now means
+    counted inside the 30 s organic window only -- a re-buy by
+    an actor counted 31 s-5 m ago moves organic and must stay
+    fresh-eligible; (2) among an actor's candidate buys the
+    latest (rows arrive received_at ascending) carries the
+    new-actor rank, not the oldest; (3) an actor with >1 swap
+    or both relations in one signature is intra-tx quarantined
+    by the gate, so their buy ranks 3, without penalizing a
+    different new buyer in the same signature. Provider
+    duplicate rows of one event are deduplicated by event
+    identity when present. Ordering only, zero extra RPC.
     """
     counted = set(counted_actors or ())
     excluded = set(excluded_actors or ())
-    seen_actors = set()
+    rows = list(rows or ())
+    # Dedupe provider copies of the same event.
+    deduped = []
+    seen_events = set()
+    for row in rows:
+        try:
+            event_index = row["event_index"]
+            program_id = row["program_id"]
+        except (KeyError, IndexError, TypeError):
+            event_index = program_id = None
+        if event_index is not None and program_id is not None:
+            key = (row["signature"], event_index, program_id,
+                   row["actor_wallet"], row["relation"])
+            if key in seen_events:
+                continue
+            seen_events.add(key)
+        deduped.append(row)
+    # Intra-tx quarantine per (signature, actor).
+    swaps = {}
+    for row in deduped:
+        if row["relation"] in ("bought", "sold"):
+            swaps.setdefault(
+                (row["signature"], row["actor_wallet"]), []).append(
+                    row["relation"])
+    quarantined = {
+        key for key, relations in swaps.items()
+        if len(relations) > 1 or len(set(relations)) > 1}
+    # Latest candidate buy per actor carries the new rank.
+    last_buy_index = {}
+    for index, row in enumerate(deduped):
+        if row["relation"] == "bought":
+            last_buy_index[row["actor_wallet"]] = index
     best = {}
-    for row in rows or ():
+    for index, row in enumerate(deduped):
         signature = row["signature"]
         relation = row["relation"]
         actor = row["actor_wallet"]
-        is_new = (actor not in counted and actor not in excluded
-                  and actor not in seen_actors)
-        if relation == "bought":
-            seen_actors.add(actor)
-        candidate = (relation, is_new)
+        if (signature, actor) in quarantined:
+            candidate = ("sold", False)
+        else:
+            is_new = (actor not in counted and actor not in excluded
+                      and last_buy_index.get(actor) == index)
+            candidate = (relation, is_new)
         previous = best.get(signature)
         if (previous is None or hot_decode_yield_rank(candidate)
                 < hot_decode_yield_rank(previous)):
@@ -6781,11 +6818,17 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         # new: re-decoding their buy moves neither count. Zero
         # extra RPC; ordering only.
         known_rows = await conn.fetch(
-            """SELECT signature,relation,actor_wallet
+            """SELECT signature,relation,actor_wallet,
+                      event_index,program_id
                FROM collector_decoded_event_sources
                WHERE signature = ANY($1::text[]) AND mint=$2
                ORDER BY received_at""",
             [sig for sig, _slot, _bt in candidates], mint)
+        # Batch 22: counted means counted in the 30 s organic
+        # window. An actor counted 31 s-5 m ago re-buying moves
+        # organic; degrading them to rank 2 excluded exactly
+        # the buyer who could close organic>=8 from the fresh
+        # tranche. Unique is already proven for them either way.
         counted_actors = {
             row["actor_wallet"] for row in await conn.fetch(
                 """SELECT actor_wallet
@@ -6793,7 +6836,7 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                    WHERE mint=$1 AND relation='bought'
                      AND provider_id = ANY($2::text[])
                      AND COALESCE(observed_at,received_at)
-                         >= now()-interval '5 minutes'
+                         >= now()-interval '30 seconds'
                    GROUP BY signature,event_index,program_id,
                             actor_wallet
                    HAVING count(DISTINCT provider_id) >= 2""",

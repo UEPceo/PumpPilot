@@ -46,8 +46,10 @@ class FocusTests(unittest.TestCase):
         ]
         known = hot_known_yield(rows, {"counted"}, {"creator"})
         self.assertEqual(hot_decode_yield_rank(known["s1"]), 2)
-        self.assertEqual(hot_decode_yield_rank(known["s2"]), 0)
-        self.assertEqual(hot_decode_yield_rank(known["s3"]), 2)
+        # Batch 22: buy+sell same actor/signature is intra-tx
+        # quarantined (rank 3); the later clean buy carries rank 0.
+        self.assertEqual(hot_decode_yield_rank(known["s2"]), 3)
+        self.assertEqual(hot_decode_yield_rank(known["s3"]), 0)
         self.assertEqual(hot_decode_yield_rank(known["s4"]), 2)
 
     def test_failover_and_empty_period_source(self):
@@ -78,7 +80,8 @@ class TypedCompletenessTests(unittest.TestCase):
             "launch_behaviour": comp(1_000),
             "ohlcv_history": comp(200_000, status="available"),
             "token_control_and_ownership_risk": comp(30_000),
-            "execution_readiness": comp(40_000),
+            "execution_readiness": comp(40_000, data={
+                "sell_depth_to_position_ratio": 3.0}),
         }
 
     def test_six_typed_complete_despite_partial_status(self):

@@ -84,8 +84,75 @@ def typed_complete_components(components: dict, *,
             latest_age = data.get("latest_event_age_ms")
             if not isinstance(latest_age, int) or latest_age > 120_000:
                 continue
+        if name == "execution_readiness":
+            # Batch 22: execution has no typed gaps of its own (the
+            # depth gap is filed under launch_behaviour.checkpoint),
+            # so it counted complete with depth None and a quote up
+            # to 120 s old. Require the proven depth tuple; the
+            # <=3 s quote gate stays out (a 60-105 s poller could
+            # almost never show 6/6, defeating the objective).
+            depth = value["data"].get("sell_depth_to_position_ratio")
+            if not isinstance(depth, (int, float)) \
+                    or isinstance(depth, bool) or depth != depth:
+                continue
         complete.append(name)
     return complete
+
+
+class TypedCompleteLogGate:
+    """Rate-limit the hot_typed_complete WARNING (batch 22).
+
+    The api process logs at WARNING, so the batch-21 INFO line
+    never appeared in production. Emitting WARNING per envelope
+    would be up to ~16 lines/min sustained (4 hot mints, 15 s
+    cycle) duplicating hot_evidence_gaps. Emit on transition to
+    count>=5, on component-set change or rise to 6/6, and as a
+    300 s reminder, with a hard 60 s per-mint cooldown so 4<->5
+    flapping cannot emit per cycle. Bounded state, oldest mint
+    evicted. Observability only.
+    """
+
+    def __init__(self, *, max_mints: int = 64,
+                 cooldown_ms: int = 60_000,
+                 reminder_ms: int = 300_000):
+        self._max_mints = max_mints
+        self._cooldown_ms = cooldown_ms
+        self._reminder_ms = reminder_ms
+        # mint -> {components, last_emit_ms, suppressed}
+        self._state: dict[str, dict] = {}
+
+    def observe(self, mint: str, complete_components, *,
+                generated_at_ms: int) -> tuple[bool, int]:
+        components = tuple(sorted(complete_components or ()))
+        state = self._state.get(mint)
+        if state is None:
+            state = {"components": None, "emitted": None,
+                     "last_emit_ms": None, "suppressed": 0}
+            self._state[mint] = state
+            if len(self._state) > self._max_mints:
+                for other in list(self._state):
+                    if other != mint:
+                        del self._state[other]
+                        break
+        if len(components) < 5:
+            state["components"] = components
+            return False, state["suppressed"]
+        last = state["last_emit_ms"]
+        changed = state["emitted"] != components
+        due = (
+            last is None
+            or (changed
+                and generated_at_ms - last >= self._cooldown_ms)
+            or generated_at_ms - last >= self._reminder_ms)
+        state["components"] = components
+        if not due:
+            state["suppressed"] += 1
+            return False, state["suppressed"]
+        suppressed = state["suppressed"]
+        state["suppressed"] = 0
+        state["emitted"] = components
+        state["last_emit_ms"] = generated_at_ms
+        return True, suppressed
 
 
 def component_ledger(components: dict, *, generated_at_ms: int) -> dict:

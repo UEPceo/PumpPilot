@@ -2191,7 +2191,7 @@ def build_evidence_input(
     authority_rows, authority_quorum: bool, holder_data, market, route_quote,
     launch_flow, fetched: dict, sell_depth_quotes=None,
     curve_quote=None, sell_depth_ratio=None, mint=None, vault_identity=None,
-    pumpswap_quote=None, sell_depth_source=None,
+    pumpswap_quote=None, sell_depth_source=None, preferred_venue=None,
 ) -> dict:
     """Normalize DB rows into the dict compute_strategy_evidence accepts."""
     launch = _record(launch) if launch is not None else {}
@@ -2375,7 +2375,8 @@ def build_evidence_input(
         "liquidity_then_same_market": same_market,
         "price_now": market.get("price_native"),
         "price_then": None if then is None else then.get("price_native"),
-        **_venue_sell_quote(quote, curve_quote, now_ms, pumpswap_quote),
+        **_venue_sell_quote(quote, curve_quote, now_ms, pumpswap_quote,
+                            preferred_venue=preferred_venue),
         "organic_buyers_30s": organic,
         "unique_buyers_5m": unique,
         "sell_depth_quotes": sell_depth_quotes,
@@ -2384,22 +2385,35 @@ def build_evidence_input(
     }
 
 
-def _venue_sell_quote(route_quote, curve_quote, now_ms, pumpswap_quote=None) -> dict:
+def _venue_sell_quote(route_quote, curve_quote, now_ms, pumpswap_quote=None,
+                      preferred_venue=None) -> dict:
     """Checkpoint sell quote from the venue that proves executability.
 
-    Same precedence as the execution component: a fresh (<=120 s)
-    Jupiter route quote wins; otherwise the bonding-curve net sell
-    quote (dual-RPC quorum, fee-schedule complete, not graduated) is
-    the size-specific sell quote. Jupiter does not route bonding-curve
-    mints before graduation, so without this the checkpoint sell-quote
-    fields were missing by construction for curve candidates. Anything
-    stale or incomplete stays missing (fail-closed in ``_sell_quote``).
+    Batch 22: when the envelope already chose an execution venue,
+    the trio comes from that same tuple. Before, Jupiter always
+    won precedence here even when execution/depth were a fresh
+    local tuple, so rugpull judged a 60 s Jupiter age while a 2 s
+    curve tuple sat in the same envelope, and the daemon's
+    poller-due age described a different venue than the claim.
+    Without a preferred venue the legacy precedence applies:
+    fresh Jupiter, then bonding curve, then PumpSwap. Anything
+    stale or incomplete stays missing (fail-closed in
+    ``_sell_quote``); a preferred venue that cannot prove its
+    trio does not fall back to another venue's quote.
     """
     missing = {
         "sell_quote_out_raw": None,
         "sell_quote_impact_pct": None,
         "sell_quote_observed_at_ms": None,
     }
+    if preferred_venue == "pumpswap":
+        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
+    if preferred_venue == "pump_bonding_curve":
+        route_quote = None
+    def _fallback():
+        if preferred_venue is not None:
+            return missing
+        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
     if route_quote is not None:
         observed_ms = _ms(route_quote.get("observed_at"))
         sell_out = _whole(route_quote.get("sell_out_amount_raw"))
@@ -2417,12 +2431,12 @@ def _venue_sell_quote(route_quote, curve_quote, now_ms, pumpswap_quote=None) -> 
             }
     curve = _record(curve_quote) if curve_quote is not None else None
     if not curve:
-        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
+        return _fallback()
     if (curve.get("provider_quorum") is not True
             or curve.get("fee_schedule_complete") is not True
             or curve.get("curve_complete") is not False
             or curve.get("quote_mint") is not None):
-        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
+        return _fallback()
     net = curve.get("net_quote_payload")
     if isinstance(net, str):
         try:
@@ -2430,16 +2444,16 @@ def _venue_sell_quote(route_quote, curve_quote, now_ms, pumpswap_quote=None) -> 
         except ValueError:
             return missing
     if not isinstance(net, dict) or net.get("venue") != "pump_bonding_curve":
-        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
+        return _fallback()
     sell_net = _whole(net.get("sell_quote_net_lamports"))
     if sell_net is None or sell_net <= 0:
-        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
+        return _fallback()
     curve_observed_ms = _ms(curve.get("observed_at"))
     if (not isinstance(now_ms, int)
             or not isinstance(curve_observed_ms, int)
             or not 0 <= now_ms - curve_observed_ms <= QUOTE_FRESH_MS):
         # Stale curve must not mask a fresh PumpSwap quote.
-        return _pumpswap_sell_quote(pumpswap_quote, now_ms, missing)
+        return _fallback()
     return {
         "sell_quote_out_raw": sell_net,
         "sell_quote_impact_pct": curve.get("sell_impact_pct_gross"),
