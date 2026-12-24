@@ -44,7 +44,8 @@ class HotDeficitTrancheTests(unittest.TestCase):
 class HotDeadlineEdfTests(unittest.TestCase):
     def test_age_derived_deadline(self):
         deadline = worker.hot_decode_deadline_seconds
-        self.assertEqual(deadline(0.0, True), 10.0)
+        # Batch 24: fresh deadline uncapped (block_time+26 s).
+        self.assertEqual(deadline(0.0, True), 26.0)
         self.assertEqual(deadline(16.0, True), 10.0)
         self.assertEqual(deadline(20.0, True), 6.0)
         self.assertEqual(deadline(23.0, True), 3.0)

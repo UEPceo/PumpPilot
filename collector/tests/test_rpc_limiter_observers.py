@@ -42,7 +42,7 @@ class SharedRpcLimiterObserverTests(unittest.IsolatedAsyncioTestCase):
              patch("collector.mint_authorities.record_provider_rate_limit") as record:
             with self.assertRaises(RuntimeError):
                 await fetch_mint_account(_Session(), self.provider, "mint")
-        wait.assert_awaited_once_with("helius", priority="background", caller="mint_authorities", aged=False, deadline_seconds=45.0)
+        wait.assert_awaited_once_with("helius", priority="background", caller="mint_authorities", aged=False, deadline_seconds=30.0)
         record.assert_called_once_with("helius", "4")
 
     async def test_holder_sample_rpc_429_backs_off_method_not_provider(self):
