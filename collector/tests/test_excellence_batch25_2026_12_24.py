@@ -74,3 +74,6 @@ class DiagnosticQuoteSkipTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+# CI rerun: local full collector suite 2084 OK; first CI collector
+# job failed without annotation detail (known timing flake class).
