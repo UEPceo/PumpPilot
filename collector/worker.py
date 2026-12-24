@@ -47,7 +47,7 @@ from .candidate_discovery import (
     ACTIVITY_BUYS_M5_SQL, KNOWN_NONQUOTABLE_EXISTS_SQL,
     MATURITY_CANDLES_1M, MATURITY_NEAR_CANDLES_1M,
     QUOTABLE_EXISTS_SQL, demand_flow_lateral_sql, discovery_loop,
-    emit_trade_event_wakeup, maturity_reachable_sql,
+    emit_candidate_wakeup, emit_trade_event_wakeup, maturity_reachable_sql,
 )
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
@@ -5947,16 +5947,18 @@ def _hot_activity_env_int(name: str, default: int) -> int:
 HOT_ACTIVITY_POLL_SECONDS = max(
     10, min(60, _hot_activity_env_int(
         "COLLECTOR_HOT_ACTIVITY_POLL_SECONDS", 15)))
-# Combined offered rate is clamped to the 30/min hot cap whatever
-# the env says (audit 2026-12-19: 10 s/8 offered 48/min, and a
-# non-integer env crashed import). Aggressive coincidence
-# (2026-12-20): 7 signatures/15 s offered inside the same
-# 40/min/provider ceiling; the rolling 30/min cap in
-# rpc_rate_limit binds. Gates unchanged.
+# Batch 23 burst: production cycles last ~20 s and offered only
+# 7 attempts, so persisting 8 distinct buyers inside one 30 s
+# organic window was mathematically near-impossible (24 h shadow
+# organic max 6, retrospective buyers 9-13 at the same peaks).
+# Offer 10 signatures in the focus cycle; the rolling 30/min hot
+# cap in rpc_rate_limit still binds over the minute and the
+# 40/min/provider ceiling is unchanged -- this concentrates the
+# same budget into the window the gate judges, then the cap
+# throttles the following cycle. Gates unchanged.
 HOT_ACTIVITY_SIGNATURES_PER_CYCLE = max(1, min(
-    8, _hot_activity_env_int(
-        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", 7),
-    max(1, (30 * HOT_ACTIVITY_POLL_SECONDS) // 60)))
+    10, _hot_activity_env_int(
+        "COLLECTOR_HOT_ACTIVITY_SIGNATURES_PER_CYCLE", 10)))
 
 
 # Activity gates the allocation judges (unchanged thresholds):
@@ -6542,6 +6544,11 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     if isinstance(focus_result, dict) else 0)
                 total_attempts = focus_attempts
                 unused = activity_total - focus_attempts
+                # A reserved graph slot that finalized nothing
+                # (lease_held) returns to the other mint.
+                if graph_reserved and len(results) > 1 \
+                        and results[1] is False:
+                    unused += 1
                 if len(rows) > 1 and unused > 0:
                     other_index = 1 - focus_index
                     other_row = rows[other_index]
@@ -6829,18 +6836,47 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         # organic; degrading them to rank 2 excluded exactly
         # the buyer who could close organic>=8 from the fresh
         # tranche. Unique is already proven for them either way.
+        # Batch 23: counted must mean gate-counted. Raw dual sources
+        # marked direction-mismatch / delta-incomplete buys as counted,
+        # degrading the fresh re-buy that could close organic to rank 2.
         counted_actors = {
             row["actor_wallet"] for row in await conn.fetch(
-                """SELECT actor_wallet
-                   FROM collector_decoded_event_sources
-                   WHERE mint=$1 AND relation='bought'
-                     AND provider_id = ANY($2::text[])
-                     AND COALESCE(observed_at,received_at)
+                """SELECT e.actor_wallet
+                   FROM collector_decoded_events e
+                   JOIN collector_event_balance_deltas d
+                     ON d.signature=e.signature
+                    AND d.event_index=e.event_index
+                    AND d.program_id=e.program_id AND d.mint=e.mint
+                    AND d.actor_wallet=e.actor_wallet
+                    AND d.relation=e.relation
+                    AND d.direction_consistent=TRUE
+                    AND d.balance_status IN ('complete','quote_delta_missing')
+                    AND d.token_delta_raw>0
+                   WHERE e.mint=$1 AND e.relation='bought'
+                     AND COALESCE(e.observed_at,e.received_at)
                          >= now()-interval '30 seconds'
-                   GROUP BY signature,event_index,program_id,
-                            actor_wallet
-                   HAVING count(DISTINCT provider_id) >= 2""",
-                mint, list(provider_map))}
+                     AND EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                       WHERE s.signature=e.signature
+                         AND s.event_index=e.event_index
+                         AND s.program_id=e.program_id AND s.mint=e.mint
+                         AND s.actor_wallet=e.actor_wallet
+                         AND s.relation=e.relation
+                         AND s.provider_id=$2)
+                     AND EXISTS (SELECT 1 FROM collector_decoded_event_sources s
+                       WHERE s.signature=e.signature
+                         AND s.event_index=e.event_index
+                         AND s.program_id=e.program_id AND s.mint=e.mint
+                         AND s.actor_wallet=e.actor_wallet
+                         AND s.relation=e.relation
+                         AND s.provider_id=$3)
+                     AND NOT EXISTS (SELECT 1 FROM collector_decoded_events q
+                       WHERE q.mint=e.mint AND q.signature=e.signature
+                         AND q.actor_wallet=e.actor_wallet
+                         AND q.relation IN ('bought','sold')
+                       GROUP BY q.signature,q.actor_wallet
+                       HAVING count(*) > 1 OR count(DISTINCT q.relation) > 1)
+                   GROUP BY e.actor_wallet""",
+                mint, list(provider_map)[0], list(provider_map)[1])}
         creator = await conn.fetchval(
             "SELECT creator FROM token_launches WHERE mint=$1", mint)
         known = hot_known_yield(
@@ -6960,16 +6996,16 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     semaphore = asyncio.Semaphore(max(6, len(todo)))
 
     async def decode_one(signature: str, slot: int,
-                         deadline_seconds: float) -> None:
+                         deadline_seconds: float) -> str:
         # Batch 17/18 registry: claim/enqueue must see this
         # signature as active for the whole hot decode (refcounted:
         # a peer producer finishing first must not unregister it).
         with _active_decode_signature(signature):
-            await _decode_one_registered(signature, slot,
-                                         deadline_seconds)
+            return await _decode_one_registered(signature, slot,
+                                                deadline_seconds)
 
     async def _decode_one_registered(signature: str, slot: int,
-                                     deadline_seconds: float) -> None:
+                                     deadline_seconds: float) -> str:
         async with semaphore:
             async with pool.acquire() as conn:
                 raw_id = await conn.fetchval(
@@ -6982,7 +7018,7 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                        RETURNING id""",
                     resolver.provider_id, signature, slot, PUMP_PROGRAM_ID,
                     json.dumps({"source": "hot_activity", "mint": mint}))
-            await decode_and_persist(
+            return await decode_and_persist(
                 pool, session, resolver, int(raw_id), signature, slot,
                 datetime.now(timezone.utc), registry, provider_map,
                 caller="hot_activity_decode",
@@ -6996,6 +7032,24 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     decode_ms = int((time.monotonic() - decode_started) * 1000)
     failed = sum(1 for r in results if isinstance(r, BaseException)
                  and not isinstance(r, asyncio.CancelledError))
+    # Batch 23 failover: budget is consumed by signatures that actually
+    # reached dual decode, not by attempts that expired in the limiter
+    # or lost the lease (those spend no grant). Counting attempts let
+    # a dead focus burn the other mint's whole cycle.
+    async with pool.acquire() as conn:
+        completed = int(await conn.fetchval(
+            """SELECT count(*) FROM (
+                 SELECT signature FROM collector_decoded_event_sources
+                 WHERE signature = ANY($1::text[]) AND mint=$2
+                   AND provider_id = ANY($3::text[])
+                 GROUP BY signature
+                 HAVING count(DISTINCT provider_id) >= 2) done""",
+            [sig for sig, _slot, _dl in todo], mint,
+            list(provider_map)) or 0)
+    if completed:
+        # Organic evidence just changed; wake the spender now instead
+        # of letting the 30 s window decay until its 15 s poll.
+        emit_candidate_wakeup(completed)
     cycle_ms = int((time.monotonic() - cycle_started) * 1000)
     LOG.info(
         "hot_activity mint=%s discovered=%d decoded_attempts=%d failed=%d "
@@ -7016,8 +7070,10 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                 "backfill_admitted": (
                     len(todo) - fresh_admitted
                     if organic_deficit else 0),
-                "decoded_attempts": len(todo), "failed": failed})
-    return {"decoded_attempts": len(todo),
+                "decoded_attempts": len(todo), "failed": failed,
+                "completed": completed})
+    return {"decoded_attempts": completed,
+            "attempted": len(todo), "completed": completed,
             "discovered": len(candidates),
             "fresh_admitted": fresh_admitted, "failed": failed}
 

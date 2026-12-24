@@ -1038,6 +1038,25 @@ fn preflight_strategy_input(
     Ok(())
 }
 
+
+/// Batch 23: a prefetched hot envelope older than this at evaluation
+/// time is re-fetched just-in-time. Both hot envelopes were prefetched
+/// in parallel, then evaluated sequentially; a decision-quote spend
+/// on the first (up to 25 s) left the second with a stale envelope
+/// (adapter rejects >10 s) or organic decayed by a third of its
+/// 30 s window before it was judged.
+const HOT_ENVELOPE_REFETCH_AGE_MS: u64 = 3_000;
+
+fn hot_envelope_needs_refetch(
+    candidate_is_hot: bool, generated_at_ms: Option<u64>, now_ms: u64,
+) -> bool {
+    candidate_is_hot
+        && generated_at_ms
+            .map(|generated| now_ms.saturating_sub(generated)
+                > HOT_ENVELOPE_REFETCH_AGE_MS)
+            .unwrap_or(false)
+}
+
 fn process_local_validator_roundtrips(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -1086,8 +1105,16 @@ fn process_local_validator_roundtrips(
             let impact = json_field(attestation, "sell_price_impact_pct")
                 .and_then(|v| v.parse::<f64>().ok());
             if let (Some(sell_output), Some(age_ms), Some(impact)) = (sell_output, age_ms, impact) {
-                build.refresh_rugpull_sell_quote(sell_output, age_ms, impact);
-                build.refresh_execution_sell_quote(age_ms);
+                let depth = json_field(attestation, "sell_depth_to_position_ratio")
+                    .and_then(|v| v.parse::<f64>().ok());
+                let cost = json_field(attestation, "round_trip_cost_fraction")
+                    .and_then(|v| v.parse::<f64>().ok());
+                let buy_impact = json_field(attestation, "buy_price_impact_pct")
+                    .and_then(|v| v.parse::<f64>().ok());
+                build.refresh_rugpull_sell_quote_tuple(
+                    sell_output, age_ms, impact, depth);
+                build.refresh_execution_fresh_quote(
+                    age_ms, depth, cost, buy_impact, Some(impact));
             }
         }
         let regime = analyze_indicators(&build.input.candles)
@@ -2514,6 +2541,23 @@ fn process_candidate_preselection(
             strategy_input_fetch_us = fetch_result.elapsed_us;
             let mut source_envelope = fetch_result.result
                 .map_err(|error| format!("strategy_input_evidence_fetch:{error}"))?;
+            if hot_envelope_needs_refetch(
+                candidate_is_hot,
+                json_field(&source_envelope, "generated_at_ms")
+                    .and_then(|value| value.parse::<u64>().ok()),
+                now_ms(),
+            ) {
+                let refetch_started = Instant::now();
+                if let Ok(fresh_envelope) =
+                    client.strategy_input_evidence(mint, account_id)
+                {
+                    source_envelope = fresh_envelope;
+                    strategy_input_fetch_us = Some(
+                        strategy_input_fetch_us.unwrap_or(0).saturating_add(
+                            refetch_started.elapsed().as_micros()
+                                .min(u64::MAX as u128) as u64));
+                }
+            }
             trace_id = json_field(&source_envelope, "trace_id")
                 .filter(|value| value.len() == 32 && value.bytes().all(|b| b.is_ascii_hexdigit()))
                 .unwrap_or("trace_unavailable")
@@ -2817,9 +2861,21 @@ fn process_candidate_preselection(
                                 // audit: import was unreachable).
                                 if source_envelope.ends_with('}') {
                                     source_envelope.pop();
+                                    // Batch 23: attest the complete tuple.
+                                    // Depth/cost/buy-impact used to be
+                                    // refreshed only in memory, so import
+                                    // replay saw missing evidence and
+                                    // discarded the executed roundtrip.
+                                    let opt_f64 = |v: Option<f64>| v
+                                        .filter(|x| x.is_finite())
+                                        .map(|x| x.to_string())
+                                        .unwrap_or_else(|| "null".to_string());
                                     source_envelope.push_str(&format!(
-                                        ",\"fresh_quote_attestation\":{{\"sell_output_lamports\":{},\"age_ms\":{},\"sell_price_impact_pct\":{}}}}}", 
-                                        sell_output_lamports, age_ms, sell_price_impact_pct));
+                                        ",\"fresh_quote_attestation\":{{\"sell_output_lamports\":{},\"age_ms\":{},\"sell_price_impact_pct\":{},\"sell_depth_to_position_ratio\":{},\"round_trip_cost_fraction\":{},\"buy_price_impact_pct\":{}}}}}", 
+                                        sell_output_lamports, age_ms, sell_price_impact_pct,
+                                        opt_f64(fresh.sell_depth_to_position_ratio),
+                                        opt_f64(fresh.round_trip_cost_fraction),
+                                        opt_f64(fresh.buy_price_impact_pct)));
                                 }
                             }
                             None => {
