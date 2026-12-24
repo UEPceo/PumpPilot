@@ -568,7 +568,7 @@ class GraphFinalizationFetchTests(unittest.IsolatedAsyncioTestCase):
         calls = []
 
         async def fake_fetch(session, provider, signature, slot=None,
-                             caller=None):
+                             caller=None, deadline_seconds=None):
             calls.append(provider.provider_id)
             return {"slot": slot}
 
