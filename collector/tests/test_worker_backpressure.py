@@ -77,14 +77,19 @@ class DecodeQueueBackpressureTests(unittest.TestCase):
         self.assertTrue(
             enqueue_persisted_notification(queue, notification(21), "provider-c")
         )
+        # Trade admission: unknown arrivals on a full queue are
+        # saturation-shed instead of deferred (batch 18).
         self.assertFalse(
-            enqueue_persisted_notification(queue, notification(22), "provider-c")
+            enqueue_persisted_notification(
+                queue, notification(22), "provider-c", admission="trade")
         )
         snapshot = decode_queue_metrics_snapshot(reset=True)
         self.assertEqual(snapshot, [{
             "provider_id": "provider-c",
             "deferred_queue_full": 1,
             "stale_head_evictions": 0,
+            "class_evictions": 0,
+            "unknown_shed_saturation": 0,
             "dequeued": 0,
             "stale_at_dequeue": 0,
             "dequeue_age_seconds_total": 0.0,
@@ -120,14 +125,16 @@ class FreshnessDecodeQueueTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(enqueue_persisted_notification(
                 queue, self._item(raw_id, age), "provider-a",
             ))
+        # Trade arrival class-evicts the oldest unknown (batch 18:
+        # an unknown arrival would be saturation-shed instead).
         self.assertTrue(enqueue_persisted_notification(
-            queue, self._item(4, 1), "provider-a",
+            queue, self._item(4, 1), "provider-a", admission="trade",
         ))
         remaining = {item[1] for item in queue._queue}
         self.assertEqual(remaining, {2, 3, 4})
         self.assertNotIn(1, worker._DECODE_QUEUE_ACTIVE_IDS)
         snapshot = decode_queue_metrics_snapshot(reset=True)
-        self.assertEqual(snapshot[0]["stale_head_evictions"], 1)
+        self.assertEqual(snapshot[0]["class_evictions"], 1)
 
     async def test_invalid_ratio_fails_closed(self):
         with self.assertRaises(ValueError):

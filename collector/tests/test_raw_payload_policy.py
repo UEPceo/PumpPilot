@@ -34,11 +34,31 @@ class PayloadStubTests(unittest.TestCase):
         for status in ("decoded", "no_matching_instruction",
                        "failed_transaction", "expired"):
             self.assertTrue(stored_payload(payload, status)["_pruned"], status)
-        # Fail-closed: anything still retryable, quarantined or unknown
-        # keeps the full payload.
+        # Fail-closed: quarantined, unknown, or pending without a
+        # trade/unknown admission keeps the full payload.
         for status in (None, "pending", "transaction_unavailable",
                        "decode_error", "something_new"):
             self.assertEqual(stored_payload(payload, status), payload, status)
+        for admission in ("create", None, "bogus"):
+            self.assertEqual(
+                stored_payload(payload, None, admission=admission),
+                payload, admission)
+        for status in ("transaction_unavailable", "decode_error"):
+            self.assertEqual(
+                stored_payload(payload, status, admission="trade"),
+                payload, status)
+
+    def test_pending_trade_unknown_store_light_stub(self):
+        # Batch 18: light stub only -- no canonical JSON/MD5/size.
+        payload = {"logs": ["x" * 2000]}
+        for admission in ("trade", "unknown"):
+            for status in (None, "pending"):
+                stub = stored_payload(payload, status, admission=admission)
+                self.assertEqual(stub, {
+                    "_pruned": True,
+                    "prune_reason":
+                        f"pending_at_insert:admission={admission}",
+                })
 
     def test_policy_sets_never_include_retryable_or_quarantine(self):
         for status in ("pending", "transaction_unavailable", "decode_error"):
@@ -98,6 +118,7 @@ class WorkerPruningTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_pending_insert_keeps_full_payload(self):
+        # No admission class: fail-closed to the full payload.
         from collector.worker import store_raw_notification
 
         pool = _Pool()
@@ -107,6 +128,28 @@ class WorkerPruningTests(unittest.IsolatedAsyncioTestCase):
         )
         _sql, args = pool.connection.calls[0]
         self.assertEqual(json.loads(args[4]), payload)
+
+    async def test_pending_trade_insert_stores_light_stub_create_full(self):
+        from collector.worker import store_raw_notification
+
+        payload = {"logs": ["maybe supported"]}
+        pool = _Pool()
+        await store_raw_notification(
+            pool, "provider-a", "signature-t", 124, "program-a", payload,
+            admission="trade",
+        )
+        stored = json.loads(pool.connection.calls[0][1][4])
+        self.assertEqual(stored, {
+            "_pruned": True,
+            "prune_reason": "pending_at_insert:admission=trade",
+        })
+        pool = _Pool()
+        await store_raw_notification(
+            pool, "provider-a", "signature-c2", 124, "program-a", payload,
+            admission="create",
+        )
+        self.assertEqual(
+            json.loads(pool.connection.calls[0][1][4]), payload)
 
     async def test_yellowstone_terminal_insert_stubs_payload_keeps_transaction(self):
         from collector.worker import store_raw_yellowstone_notification
