@@ -16,10 +16,15 @@ The default build URL remains deliberately `https://api-not-configured.invalid`.
 ## Pairing
 1. Deploy the collector API behind TLS and set a random server-only `PUMPPILOT_JWT_SECRET`.
 2. Issue a one-time code from the server/operator environment:
-   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write,assistant:chat,strategy:read --ttl-minutes 10`
+   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write,assistant:chat,strategy:read,strategy:control --ttl-minutes 10`
 3. Enter the code in Radar > Vinculación > Vincular. The code is used once and is not stored.
 4. The access token stays in process memory for 15 minutes. The rotating refresh token is encrypted using AES-GCM with a non-exportable Android Keystore key. App backup is disabled.
 5. Use Revocar to invalidate the server session and clear local refresh-token storage.
+
+## PAPER dashboard controls
+The Android dashboard reads the latest `paper_runtime` heartbeat from `/v1/strategy/telemetry`. It only reports the runtime as alive when a `ready` or `healthy` heartbeat is no older than 30 seconds; account eligibility alone is never shown as a live process.
+
+`POST /v1/paper/control` requires the dedicated `strategy:control` device scope and accepts only `pause` or `resume` for an explicit PAPER account ID. Pause writes the account pause/freeze and an `operator_pause` integrity event transactionally. Resume delegates to the existing audited unpause path: configured dual-provider quorum must be healthy, LIVE must be disabled, integrity freezes require an operator reason, and risk-limit freezes require the separate reconciled risk-review workflow. It never starts/stops a container, signs a transaction, broadcasts, or enables LIVE. If the heartbeat is absent/stale, the app reports runtime state as unconfirmed.
 
 ## Wallet graph
 - In Radar, connect the authenticated feed.
