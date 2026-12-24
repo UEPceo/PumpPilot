@@ -5345,6 +5345,51 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                 AS created_anchor_signature,
                               created_anchor.slot AS created_anchor_slot,
                               {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
+                              -- Expected-yield rank (batch 16):
+                              -- production 2026-12-23/24 spent over
+                              -- half the repair budget paging mints
+                              -- with no pump suffix and no curve
+                              -- evidence to a terminal
+                              -- origin_no_matching_instruction
+                              -- verdict (58 of 61 failures; 33
+                              -- completes). Ordering only, never
+                              -- exclusion: rank 3 stays eligible
+                              -- and runs once no higher-yield
+                              -- candidate is ahead in its class.
+                              -- 0: create already decoded (zero-page
+                              -- shortcut when no oldest persisted);
+                              -- 1: Pump origin proven on-chain
+                              -- (launch program, curve quote ever,
+                              -- or decoded Pump-program trade);
+                              -- 2: PumpSwap quote (a foreign mint
+                              -- can have a pool, so weaker) or the
+                              -- conventional pump suffix;
+                              -- 3: no evidence either way.
+                              CASE
+                                  WHEN created_anchor.signature
+                                         IS NOT NULL
+                                       AND p.oldest_signature IS NULL
+                                       THEN 0
+                                  WHEN l.program_id =
+                                         '{PUMP_PROGRAM_ID}'
+                                       OR EXISTS (
+                                           SELECT 1
+                                           FROM pumpfun_curve_quotes cq2
+                                           WHERE cq2.mint=q.mint)
+                                       OR EXISTS (
+                                           SELECT 1
+                                           FROM collector_decoded_events e2
+                                           WHERE e2.mint=q.mint
+                                             AND e2.program_id=
+                                                 '{PUMP_PROGRAM_ID}')
+                                       THEN 1
+                                  WHEN EXISTS (
+                                           SELECT 1
+                                           FROM pumpfun_pumpswap_quotes pq2
+                                           WHERE pq2.mint=q.mint)
+                                       OR right(q.mint,4) = 'pump'
+                                       THEN 2
+                                  ELSE 3 END AS yield_rank,
                               CASE
                                   WHEN q.candles_1m_count>={MATURITY_CANDLES_1M}
                                        AND {QUOTABLE_EXISTS_SQL} THEN 0
@@ -5386,7 +5431,7 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                               signatures_scanned, progress_status,
                               anchor_signature, anchor_slot,
                               created_anchor_signature,
-                              created_anchor_slot, buys_m5
+                              created_anchor_slot, buys_m5, yield_rank
                        FROM candidates
                        ORDER BY
                                 -- Activity jump (batch 14): production
@@ -5413,6 +5458,15 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                                AND buys_m5 >= 40)
                                       THEN 0 ELSE 1 END) ASC,
                                 repair_tier ASC,
+                                -- Expected yield inside the
+                                -- activity/tier class (batch 16):
+                                -- proven Pump origin before
+                                -- no-evidence mints, so the scarce
+                                -- pages complete launches instead
+                                -- of proving foreign origins.
+                                -- Never crosses the jump or tier
+                                -- classes and never excludes.
+                                yield_rank ASC,
                                 -- Inside the jump class hottest
                                 -- first (batch 14): started-first
                                 -- alone let 246-page buys_m5=193
@@ -5974,6 +6028,25 @@ async def _hot_signature_page(session, provider, mint):
 # wasted on the 5 m count generic decode already samples.
 HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS = 25
 
+# Realistic hot-decode latency model (batch 16): production cycles
+# decoded 7 signatures in 14-27 s, so the batch-9 admission model
+# (1.5 s/grant + 2 s margin) admitted buys that persisted after
+# the 30 s organic window had already expired, displacing fresher
+# signatures that could still have counted. Admit a deficit buy
+# only if it can persist inside the window at 2.5 s per queued
+# grant plus a 4 s margin. Allocation only: organic >=8 /
+# unique >=20 and the 30/min hot cap are unchanged, and slots the
+# fresh tranche cannot use still backfill unique-5m stock.
+HOT_ACTIVITY_DECODE_SECONDS_PER_GRANT = 2.5
+HOT_ACTIVITY_DECODE_MARGIN_SECONDS = 4.0
+
+
+def hot_deficit_admits(age_seconds: float, position: int) -> bool:
+    """Can the buy at queue ``position`` persist inside 30 s?"""
+    return (age_seconds
+            + (position + 1) * HOT_ACTIVITY_DECODE_SECONDS_PER_GRANT
+            + HOT_ACTIVITY_DECODE_MARGIN_SECONDS) < 30.0
+
 
 async def _record_hot_cycle_empty(pool, mint, reason, discovered) -> None:
     """Measurable empty hot cycle (batch 13).
@@ -6086,9 +6159,12 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     # EDF (batch 9): in organic deficit the oldest viable buy has
     # the least slack in the 30 s window, so it gets the first
     # grant; newest-first spent the last grant on the signature
-    # closest to expiry. Admit only what can persist inside the
-    # window at 1.5 s pacing + 2 s margin. Outside deficit keep
-    # recency-first for the 5 m unique feed.
+    # closest to expiry. Batch 16: admit only what can persist
+    # inside the window under the realistic latency model
+    # (2.5 s/grant + 4 s margin); a skipped old buy does not
+    # consume a position, so a fresher one behind it can still
+    # be admitted. Outside deficit keep recency-first for the
+    # 5 m unique feed.
     if organic_deficit:
         viable = sorted(
             ((sig, slot, block_time)
@@ -6101,11 +6177,12 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         todo = []
         for sig, slot, block_time in viable:
             age = now_epoch - block_time
-            if age + (len(todo) + 1) * 1.5 + 2.0 >= 30.0:
+            if not hot_deficit_admits(age, len(todo)):
                 continue
             todo.append((sig, slot))
             if len(todo) >= signatures_per_cycle:
                 break
+        fresh_admitted = len(todo)
         # Batch 15 backfill fill: EDF admission often left cycle
         # budget idle (age 20-25 s admits 2-5 of 7), and >25 s
         # signatures were abandoned though they still raise
@@ -6128,6 +6205,7 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                 if len(todo) >= signatures_per_cycle:
                     break
     else:
+        fresh_admitted = 0
         todo = [(sig, slot) for sig, slot, _bt in sorted(
             ((sig, slot, block_time)
              for sig, slot, block_time in candidates
@@ -6170,8 +6248,11 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     cycle_ms = int((time.monotonic() - cycle_started) * 1000)
     LOG.info(
         "hot_activity mint=%s discovered=%d decoded_attempts=%d failed=%d "
+        "fresh_admitted=%d backfill_admitted=%d "
         "cycle_ms=%d grant_wait_ms=%d http_ms=%d decode_ms=%d",
         mint[:8], len(candidates), len(todo), failed,
+        fresh_admitted,
+        len(todo) - fresh_admitted if organic_deficit else 0,
         cycle_ms, grant_wait_ms, http_ms, decode_ms)
     from .acceptance import record_acceptance_event
     await record_acceptance_event(
@@ -6180,6 +6261,10 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         detail={"cycle_ms": cycle_ms, "grant_wait_ms": grant_wait_ms,
                 "http_ms": http_ms, "decode_ms": decode_ms,
                 "discovered": len(candidates),
+                "fresh_admitted": fresh_admitted,
+                "backfill_admitted": (
+                    len(todo) - fresh_admitted
+                    if organic_deficit else 0),
                 "decoded_attempts": len(todo), "failed": failed})
 
 
@@ -6220,9 +6305,10 @@ async def launch_repair_loop(
                 # is what fills repair slots in production.
                 LOG.info(
                     "launch_repair_selected mint=%s buys_m5=%s "
-                    "candles=%s pages_scanned=%s",
+                    "candles=%s pages_scanned=%s yield_rank=%s",
                     row["mint"][:8], row["buys_m5"],
-                    row["candles_1m_count"], row["pages_scanned"])
+                    row["candles_1m_count"], row["pages_scanned"],
+                    row["yield_rank"])
 
             async def attempt(row, paging_provider) -> None:
                 mint = row["mint"]
