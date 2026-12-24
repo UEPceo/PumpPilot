@@ -240,6 +240,29 @@ private class AssistantChatClient(
         }
     }
 
+    fun controlPaper(token: String, accountId: String, action: String, reason: String): JSONObject {
+        if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
+            throw IllegalStateException("Backend HTTPS no configurado.")
+        require(action == "pause" || action == "resume") { "Acción PAPER no válida." }
+        val payload = JSONObject()
+            .put("account_id", accountId)
+            .put("action", action)
+            .put("reason", reason.take(160))
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/paper/control")
+            .header("Authorization", "Bearer " + token)
+            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(request).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val detail = runCatching { JSONObject(raw).optString("message").ifBlank { raw } }.getOrNull()
+                throw IllegalStateException(detail?.take(180) ?: "Control PAPER no disponible (" + response.code + ").")
+            }
+            return JSONObject(raw)
+        }
+    }
+
     fun ask(token: String, message: String, history: List<ChatMessage>): String {
         if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid"))
             throw IllegalStateException("Backend HTTPS no configurado.")
@@ -316,6 +339,9 @@ fun PumpPilotScreen() {
     var brainHealthReason by remember { mutableStateOf("") }
     var brainEntriesFrozen by remember { mutableStateOf(false) }
     var paperAccount by remember { mutableStateOf<PaperAccountSnapshot?>(null) }
+    var paperControlBusy by remember { mutableStateOf(false) }
+    var paperControlMessage by remember { mutableStateOf<String?>(null) }
+    var paperControlError by remember { mutableStateOf<String?>(null) }
     var candidateSummary by remember { mutableStateOf("Candidatos: sin datos") }
     var calibrationSummary by remember { mutableStateOf("Calibración: esperando primer arranque") }
     var brainActions by remember { mutableStateOf(emptyList<String>()) }
@@ -827,8 +853,38 @@ fun PumpPilotScreen() {
                 Text("SOLANA  /  PUMP.FUN  /  RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
                 when (tab) {
                     Tab.HOME -> DashboardScreen(
-                        running, connected, status, accessToken != null, paperAccount, brainHealth,
+                        running, connected, accessToken != null, paperAccount, brainHealth,
                         brainEntriesFrozen, brainActions,
+                        paperControlBusy, paperControlMessage, paperControlError,
+                        onPaperControl = { action ->
+                            val token = accessToken
+                            val accountId = paperAccount?.accountId
+                            if (token.isNullOrBlank() || accountId.isNullOrBlank()) {
+                                paperControlError = "Vincula el dispositivo y sincroniza una cuenta PAPER."
+                            } else {
+                                scope.launch {
+                                    paperControlBusy = true
+                                    paperControlMessage = null
+                                    paperControlError = null
+                                    try {
+                                        val result = withContext(Dispatchers.IO) {
+                                            assistantClient.controlPaper(token, accountId, action, "operator mobile $action")
+                                        }
+                                        paperAccount = PaperAccountSnapshot.fromTelemetry(
+                                            JSONObject().put("paper_account", result.optJSONObject("paper_account"))
+                                        )
+                                        paperControlMessage = when (action) {
+                                            "pause" -> "Pausa PAPER confirmada por el VPS."
+                                            else -> "Solicitud de reanudación aceptada por el VPS."
+                                        }
+                                    } catch (error: Exception) {
+                                        paperControlError = error.message ?: "No se pudo confirmar el control remoto."
+                                    } finally {
+                                        paperControlBusy = false
+                                    }
+                                }
+                            }
+                        },
                         onOpenRadar={tab=Tab.RADAR}, onOpenSettings={tab=Tab.SETTINGS}, onOpenLab={tab=Tab.LAB},
                     )
                     Tab.RADAR -> RadarScreen(
@@ -875,22 +931,47 @@ fun PumpPilotScreen() {
 private fun DashboardScreen(
     running: Boolean, connected: Boolean, hasSession: Boolean,
     paperAccount: PaperAccountSnapshot?, brainHealth: String, entriesFrozen: Boolean,
-    recentActions: List<String>, onOpenRadar: () -> Unit, onOpenSettings: () -> Unit, onOpenLab: () -> Unit,
+    recentActions: List<String>, paperControlBusy: Boolean, paperControlMessage: String?, paperControlError: String?,
+    onPaperControl: (String) -> Unit, onOpenRadar: () -> Unit, onOpenSettings: () -> Unit, onOpenLab: () -> Unit,
 ) {
     val account = paperAccount
     PanelCard {
+        val accountKnown = account != null
+        val paused = account?.paused == true
+        val frozen = account?.entriesFrozen == true
         Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
             Text("ESTADO DEL BOT", color=Cyan, style=MaterialTheme.typography.titleMedium)
-            Surface(color=Color(0xFF3B2630), shape=RoundedCornerShape(50)) {
-                Text("CONTROL NO DISPONIBLE", color=Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
+            val stateLabel = when {
+                !accountKnown -> "SIN SINCRONIZAR"
+                paused -> "PAUSADO"
+                frozen -> "BLOQUEADO"
+                else -> "PAPER HABILITADO"
+            }
+            Surface(color=if(accountKnown && !paused && !frozen) Good.copy(alpha=.14f) else Color(0xFF3B2630), shape=RoundedCornerShape(50)) {
+                Text(stateLabel, color=if(accountKnown && !paused && !frozen) Good else Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
             }
         }
-        Text("Runtime PAPER del VPS", color=Color.White, style=MaterialTheme.typography.headlineSmall)
-        Text("El control remoto start/stop aún no está disponible en la API autenticada. El estado del runtime VPS es desconocido; el radar de lectura no es el motor PAPER.", color=Muted)
-        Button(onClick=onOpenSettings, modifier=Modifier.fillMaxWidth()) { Text("CONFIGURAR CONEXIÓN VPS") }
-        OutlinedButton(onClick=onOpenRadar, modifier=Modifier.fillMaxWidth()) {
-            Text(if(running) "ABRIR RADAR · ACTIVO" else "ABRIR RADAR DE MERCADO")
+        Text("Cuenta PAPER · control remoto VPS", color=Color.White, style=MaterialTheme.typography.headlineSmall)
+        Text(
+            when {
+                !accountKnown -> "Sin snapshot autenticado. No se puede controlar una cuenta cuyo estado no está confirmado."
+                paused -> "La cuenta está pausada. Reanudar solo se permite si la revisión de integridad y el quorum dual-RPC lo autorizan."
+                frozen -> "Las entradas están bloqueadas por: ${account?.entryFreezeCause ?: "protección del sistema"}. El control no puede retirar este bloqueo."
+                else -> "La cuenta PAPER admite nuevas decisiones, sujetas a los filtros, cuotas y bloqueos del motor. Esto no confirma por sí solo que el proceso VPS esté vivo."
+            },
+            color=Muted,
+        )
+        Button(
+            onClick={onPaperControl(if(paused) "resume" else "pause")},
+            enabled=accountKnown && !paperControlBusy && (paused || !frozen),
+            modifier=Modifier.fillMaxWidth(),
+            colors=ButtonDefaults.buttonColors(containerColor=if(paused) Good else Color(0xFF9A3448)),
+        ) {
+            Text(if(paperControlBusy) "SINCRONIZANDO…" else if(paused) "ENCENDER BOT · REANUDAR PAPER" else if(frozen) "ENTRADAS BLOQUEADAS" else "APAGAR BOT · PAUSAR PAPER")
         }
+        if(paperControlMessage != null) Text(paperControlMessage, color=Good, style=MaterialTheme.typography.bodySmall)
+        if(paperControlError != null) Text(paperControlError, color=Danger, style=MaterialTheme.typography.bodySmall)
+        TextButton(onClick=onOpenSettings, modifier=Modifier.align(androidx.compose.ui.Alignment.End)) { Text("CONFIGURAR VPS") }
     }
     Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
         DashboardMetric("SALDO PAPER", account?.let { PaperAccountSnapshot.formatSol(it.estimatedAvailableCapitalSol)+" SOL" } ?: "—", "Capital estimado")
