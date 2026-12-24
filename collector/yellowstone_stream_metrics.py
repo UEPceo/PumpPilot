@@ -43,6 +43,15 @@ class YellowstoneStreamWindow:
     slot_update_interarrival_ms: list[float] = field(default_factory=list)
     reconnect_slot_jumps: int = 0
     reconnect_skipped_slots: int = 0
+    # Batch 26 lineage diagnostics: parent/dead from the slot update
+    # and per-status high-water marks (a finalized update trailing
+    # confirmed is normal, not a regression).
+    slot_parent_regressions: int = 0
+    slot_dead_updates: int = 0
+    slot_parent_missing: int = 0
+    confirmed_signature_conflicts: int = 0
+    last_reconnect_gap: dict | None = None
+    _last_slot_by_status: dict[int, int] = field(default_factory=dict, repr=False)
     _last_slot: int | None = field(default=None, repr=False)
     _last_slot_status: int | None = field(default=None, repr=False)
     _last_slot_epoch: int = field(default=0, repr=False)
@@ -158,11 +167,18 @@ class YellowstoneStreamWindow:
             self._connected = False
             self._disconnected_at = float(current)
 
-    def record_slot_update(self, slot: int, status: int, now: float | None = None) -> None:
+    def record_slot_update(
+        self, slot: int, status: int, now: float | None = None,
+        *, parent: int | None = None, dead: bool = False,
+    ) -> None:
         if isinstance(slot, bool) or not isinstance(slot, int) or slot <= 0:
             raise ValueError("yellowstone_slot_invalid")
         if isinstance(status, bool) or not isinstance(status, int) or status < 0 or status > 6:
             raise ValueError("yellowstone_slot_status_invalid")
+        if parent is not None and (
+                isinstance(parent, bool) or not isinstance(parent, int)
+                or parent < 0):
+            raise ValueError("yellowstone_slot_parent_invalid")
         current = time.monotonic() if now is None else now
         if isinstance(current, bool) or not isinstance(current, (int, float)) or not math.isfinite(current):
             raise ValueError("yellowstone_slot_clock_invalid")
@@ -180,6 +196,17 @@ class YellowstoneStreamWindow:
             5: "created_bank", 6: "dead",
         }[status]
         self.slot_status_counts[status_name] = self.slot_status_counts.get(status_name, 0) + 1
+        if dead or status == 6:
+            self.slot_dead_updates += 1
+        if parent is None or parent == 0:
+            self.slot_parent_missing += 1
+        elif parent >= slot:
+            # A parent at or after its own slot breaks lineage; count
+            # it as a reorg/fork diagnostic, never as progression.
+            self.slot_parent_regressions += 1
+        previous_for_status = self._last_slot_by_status.get(status)
+        if previous_for_status is None or slot > previous_for_status:
+            self._last_slot_by_status[status] = slot
         self._last_slot_update_at = float(current)
         self._last_slot_update_epoch = self._stream_epoch
         self._slot_min = slot if self._slot_min is None else min(self._slot_min, slot)
@@ -190,6 +217,14 @@ class YellowstoneStreamWindow:
                 if delta > 1:
                     self.reconnect_slot_jumps += 1
                     self.reconnect_skipped_slots += delta - 1
+                self.last_reconnect_gap = {
+                    "from_slot": self._last_slot,
+                    "to_slot": slot,
+                    "skipped_slots": max(0, delta - 1),
+                    "recovery_status": (
+                        "unrecovered_stream_gap" if delta > 1
+                        else "regression" if delta < 0 else "no_gap"),
+                }
             self._last_slot = slot
             self._last_slot_status = status
             self._last_slot_epoch = self._stream_epoch
@@ -202,7 +237,11 @@ class YellowstoneStreamWindow:
                     # Multiple status transitions for one slot are not duplicates.
                     self._last_slot_status = status
             elif delta < 0:
-                self.slot_regressions += 1
+                # Only a same-status step backwards is a regression;
+                # finalized trailing confirmed is normal ordering.
+                if (previous_for_status is not None
+                        and slot < previous_for_status):
+                    self.slot_regressions += 1
                 # Keep the high-water slot so an out-of-order update cannot
                 # manufacture a later gap in the progression counter.
             else:
@@ -211,6 +250,9 @@ class YellowstoneStreamWindow:
                     self.slot_skipped_slots += delta - 1
                 self._last_slot = slot
                 self._last_slot_status = status
+
+    def record_confirmed_signature_conflict(self) -> None:
+        self.confirmed_signature_conflicts += 1
 
     def record_processed_lead(self, lead_ms: float) -> None:
         if isinstance(lead_ms, bool) or not isinstance(lead_ms, (int, float)) or not math.isfinite(lead_ms) or lead_ms < 0:
@@ -295,6 +337,12 @@ class YellowstoneStreamWindow:
             "reconnect_downtime_latency": self._latency_summary(self.reconnect_downtime_ms),
             "reconnect_slot_jumps": self.reconnect_slot_jumps,
             "reconnect_skipped_slots": self.reconnect_skipped_slots,
+            "slot_parent_regressions": self.slot_parent_regressions,
+            "slot_dead_updates": self.slot_dead_updates,
+            "slot_parent_missing": self.slot_parent_missing,
+            "confirmed_signature_conflicts":
+                self.confirmed_signature_conflicts,
+            "last_reconnect_gap": self.last_reconnect_gap,
             "slot_update_age_ms": round(max(0.0, (current - self._last_slot_update_at) * 1000.0), 3)
                 if self._last_slot_update_at is not None else None,
             "slot_update_interarrival_latency": self._latency_summary(self.slot_update_interarrival_ms),
@@ -358,6 +406,11 @@ class YellowstoneStreamWindow:
         self.slot_update_interarrival_ms.clear()
         self.reconnect_slot_jumps = 0
         self.reconnect_skipped_slots = 0
+        self.slot_parent_regressions = 0
+        self.slot_dead_updates = 0
+        self.slot_parent_missing = 0
+        self.confirmed_signature_conflicts = 0
+        self.last_reconnect_gap = None
         self._slot_min = None
         self._slot_max = None
         return snapshot

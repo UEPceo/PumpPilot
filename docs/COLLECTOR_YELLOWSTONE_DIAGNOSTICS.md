@@ -158,3 +158,20 @@ El instante final de decisión se captura después de los gates y del risk-budge
 antes de construir y persistir la observación. La persistencia posterior tiene su propio
 span correlacionado. Las duraciones por firma incluyen desde la recepción Yellowstone
 hasta la decisión; no deben sumarse de nuevo a los spans parciales, que son su desglose.
+
+
+## Integridad temporal y replay acotado (batch 26, 25 dic 2026)
+
+- `COLLECTOR_COMMITMENT` se valida fail-closed: solo `confirmed`.
+- Las métricas de slot registran `parent`/`dead_error`, high-water
+  por estado (finalized atrasado no es regresión), hueco de
+  reconexión con `recovery_status` y conflictos de firma confirmada
+  (misma firma, otro slot/índice: duplicado conflictivo descartado
+  y contado, en vez de tragado por el dedupe durable).
+- Replay `from_slot` acotado duro: solo tras desconexión ≤30 s, un
+  intento por slot de reanudación, desde el último slot observado
+  (duplicados absorbidos por dedupe), y si el proveedor responde
+  INVALID_ARGUMENT/UNIMPLEMENTED se abandona el replay y se
+  reintenta en vivo sin backoff máximo. Es
+  `recovery_attempted_not_proven`: la completitud sigue viniendo de
+  slot coverage y quorum dual, nunca del replay.

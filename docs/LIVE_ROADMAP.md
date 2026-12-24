@@ -1,15 +1,42 @@
 # PumpPilot — Ruta hacia LIVE funcional y óptimo
 
 > Documento de trabajo para que otro agente pueda seguir la tarea paso a paso.
-> Fecha de redacción: 10 dic 2026; última actualización: 14 dic 2026. HEAD de
-> `main` antes de esta actualización documental: `5afff9a013f696d2c3acf4b1f8b037071fceea8a`.
-> Baseline de código incorporado: merge de PR #498 `ca9722247566ed982f5309bddc3ac1706e3733d5`.
-> La VPS no está verificada en este commit.
-> Último HEAD comunicado para la VPS:
-> `bf017f514becd47a98aad429f0e1e2137a023132`; no se ha verificado despliegue.
-> Los cambios de GitHub posteriores a ese checkout no implican despliegue.
+> Fecha de redacción: 10 dic 2026; última actualización: 25 dic 2026
+> (batch 26). HEAD de `main` antes de batch 26: `c6ab7ec` (PR #728,
+> fase 25), desplegado y verificado en la VPS con `ready=True`,
+> calibración PAPER 0/30, sin posiciones ni intents, LIVE desactivado
+> ×4 y kill switch engaged. El historial anterior se conserva abajo;
+> esta cabecera y el addendum siguiente mandan sobre el estado.
 > Actualizar este documento en cada cambio de fase: cambiar el Estado, la fecha
 > y el commit de `main`, nunca borrar el historial de lo ya hecho.
+
+## Addendum 25 dic 2026 — estado real y bloqueantes
+
+- Fases de excelencia 1–25 (#704–#728) fusionadas solo con merge
+  commit y desplegadas; guía vigente en `docs/GUIA_HASTA_LIVE.md`
+  (fases A–F) y estándar en `docs/LIVE_EXCELLENCE_STANDARD.md`.
+- **Bloqueante inmediato (fase A/B):** coincidencia simultánea
+  organic ≥8/30 s + unique ≥20/5 min + componentes frescos + quote
+  válida en el mismo mint y momento. Calibración PAPER 0/30: aún no
+  hay primera operativa PAPER cerrada ni cohorte; el edge sigue en
+  `None` (issue #500) y el aprendizaje solo entrena por replay.
+- **Batch 26** cierra en un solo PR las deficiencias ciertas de la
+  auditoría externa del 25 dic que son seguras y comprobables:
+  contrato económico quote-vs-observado con reserva de rent
+  Token-2022 etiquetada (no exacta), prueba sell post-buy con
+  continuidad de estado, productor de evidencia stateful en seco
+  (nunca autoriza; falta productor autenticado real), integridad
+  temporal (commitment confirmed fail-closed, parent/dead de slot,
+  conflicto de firma confirmada, replay Yellowstone acotado),
+  registro de latencia T0–T10 con completitud, y métricas sombra
+  de CurveMirror contra la quote dual-RPC.
+- **Fuera de batch 26, decisión/validación separada:** rent dinámico
+  dual-RPC exacto (draft #690), ejecutor y muestra pareada Jito
+  (draft #698), productor stateful autenticado Mainnet (#490/#414),
+  bootstrap de época #688 (issue #696), cohorte y walk-forward.
+  PRs protegidas sin tocar: #698/#690/#501/#499/#496/#490/#414.
+- LIVE sigue sin activar: armar, firmar o mover fondos exige el sí
+  explícito del usuario tras evidencia PAPER.
 
 ## 0. Meta y criterio de éxito
 

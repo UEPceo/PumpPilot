@@ -21,3 +21,11 @@ A checkpoint is usable only when the safe prefix has been established by dual-pr
 The daemon currently attaches CurveMirror state and indicative round-trip diagnostics as provenance only. It does not use this mirror as an entry gate, executable quote, sizing authority, PAPER fill or LIVE authorization. A future strategy use requires replay against exact on-chain reserves, measured quote error versus venue execution quotes, point-in-time signal validation and leakage-safe OOS evidence. More candidates or a faster local benchmark are not proof of alpha.
 
 No event is a fill. No mirror state can weaken risk, sellability, fee-completeness or freshness gates.
+
+
+Batch 26 adds shadow measurement only (`aggregate_curve_mirror_shadow`
+in the latency diagnostics): status/age distribution and signed/abs
+error in bps versus the dual-RPC curve quote on comparable rows.
+Shadow metrics are not authorization, not a gate and not alpha
+evidence; the mirror still excludes Block0, Token-2022 transfer
+fees and network costs, so the error mixes definitions.

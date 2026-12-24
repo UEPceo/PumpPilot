@@ -57,7 +57,9 @@ from .hot_coincidence import (
     HotCoincidenceTracker, TYPED_COMPONENTS, TypedCompleteLogGate,
     component_ledger, typed_complete_components,
 )
-from .latency_aggregation import aggregate_decision_to_intent, aggregate_latency_traces
+from .latency_aggregation import (
+    aggregate_curve_mirror_shadow, aggregate_decision_to_intent,
+    aggregate_latency_traces)
 from .strategy_evidence import (
     apply_strategy_evidence, build_evidence_input, build_launch_slot_coverage,
     compute_strategy_evidence, execution_quorum_and_costs, fetch_strategy_evidence_rows,
@@ -2870,7 +2872,9 @@ async def internal_paper_latency_diagnostics(request: web.Request) -> web.Respon
 
     async with request.app[POOL_KEY].acquire() as conn:
         rows = await conn.fetch(
-            """SELECT observation_id,observed_at_ms,evidence->'latency_trace' AS latency_trace
+            """SELECT observation_id,observed_at_ms,evidence->'latency_trace' AS latency_trace,
+                      evidence->'curve_mirror_round_trip' AS curve_mirror_round_trip,
+                      evidence->'pumpfun_curve_quote' AS pumpfun_curve_quote
                FROM paper_strategy_observations
                WHERE account_id=$1 AND observed_at_ms >= $2 AND observed_at_ms <= $3
                ORDER BY observed_at_ms DESC,observation_id DESC
@@ -2898,6 +2902,7 @@ async def internal_paper_latency_diagnostics(request: web.Request) -> web.Respon
             account_id, start_ms, end_ms, limit + 1,
         )
     traces = []
+    shadow_rows = []
     for row in rows[:limit + 1]:
         trace = row["latency_trace"]
         if isinstance(trace, str):
@@ -2906,6 +2911,19 @@ async def internal_paper_latency_diagnostics(request: web.Request) -> web.Respon
             except (ValueError, TypeError):
                 trace = None
         traces.append(trace)
+        shadow = {}
+        for key in ("curve_mirror_round_trip", "pumpfun_curve_quote"):
+            try:
+                value = row[key]
+            except (KeyError, IndexError, TypeError):
+                value = None
+            if isinstance(value, str):
+                try:
+                    value = json.loads(value)
+                except (ValueError, TypeError):
+                    value = None
+            shadow[key] = value
+        shadow_rows.append(shadow)
     result = aggregate_latency_traces(
         traces, generated_at_ms=int(datetime.now(timezone.utc).timestamp() * 1000),
         window_start_ms=start_ms, window_end_ms=end_ms, max_rows=limit,
@@ -2922,6 +2940,8 @@ async def internal_paper_latency_diagnostics(request: web.Request) -> web.Respon
     )
     result["decision_to_intent"]["has_more"] = bool(
         len(entry_intent_rows) > limit or len(exit_intent_rows) > limit)
+    result["curve_mirror_shadow"] = aggregate_curve_mirror_shadow(
+        shadow_rows, max_rows=limit)
     result["account_id"] = str(account_id)
     result["rows_scanned"] = min(len(rows), limit + 1)
     result["partial"] = bool(result["truncated"])
