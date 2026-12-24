@@ -934,6 +934,8 @@ fun PumpPilotScreen() {
         }
     }
 
+}
+
 @Composable
 private fun DashboardScreen(
     running: Boolean, connected: Boolean, hasSession: Boolean,
