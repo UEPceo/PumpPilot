@@ -568,8 +568,27 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
         )
         paper_account = None
+        paper_runtime = None
         if account is not None:
             paper_account = await _paper_account_summary(conn, account["account_id"])
+            heartbeat = await conn.fetchrow(
+                """SELECT instance_id,status,cycle,last_error,
+                          GREATEST(0,EXTRACT(EPOCH FROM (now()-last_seen_at))::INTEGER) AS heartbeat_age_seconds
+                   FROM paper_runtime_heartbeats
+                   WHERE account_id=$1
+                   ORDER BY last_seen_at DESC,instance_id LIMIT 1""",
+                account["account_id"],
+            )
+            if heartbeat is not None:
+                age = heartbeat["heartbeat_age_seconds"]
+                paper_runtime = {
+                    "instance_id": heartbeat["instance_id"],
+                    "reported_status": heartbeat["status"],
+                    "cycle": int(heartbeat["cycle"]),
+                    "heartbeat_age_seconds": age,
+                    "alive": age is not None and age <= 30 and heartbeat["status"] in {"ready", "healthy"},
+                    "last_error": heartbeat["last_error"],
+                }
         health = None
         decisions = []
         if account is not None:
@@ -685,6 +704,7 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
         "paper_account": paper_account,
+        "paper_runtime": paper_runtime,
         "learning_calibration": learning_calibration,
         "audit_observability": audit_observability,
         "health_report": dict(health) if health else None,
