@@ -45,6 +45,12 @@ class MonoProviderSuffixTests(unittest.TestCase):
         self.assertLess(len(suffix), 50)
         self.assertGreaterEqual(len(suffix), 35)
 
+    def test_gap_suffix_below_gate_changes_nothing(self):
+        from collector.api import _mono_provider_candle_suffix
+        rows = _candles(["gecko"] * 40)
+        del rows[20]
+        self.assertEqual(len(_mono_provider_candle_suffix(rows)), 39)
+
     def test_missing_provider_never_trims(self):
         from collector.api import _mono_provider_candle_suffix
         rows = _candles([None] * 50)

@@ -1386,16 +1386,18 @@ def _mono_provider_candle_suffix(rows, minimum: int = 35):
     if len(rows) < minimum:
         return rows
     # Contiguous suffix first: one historical gap must not poison
-    # an otherwise complete recent window.
+    # an otherwise complete recent window. A suffix below the
+    # gate changes nothing: return the original rows so the
+    # caller still names the gap instead of insufficient candles.
     start = len(rows) - 1
     for i in range(len(rows) - 1, 0, -1):
         if int((rows[i]["candle_opened_at"]
                 - rows[i - 1]["candle_opened_at"]).total_seconds()) != 60:
             break
         start = i - 1
-    rows = rows[start:]
-    if len(rows) < minimum:
+    if len(rows) - start < minimum:
         return rows
+    rows = rows[start:]
     provider = rows[-1]["provider"]
     if not isinstance(provider, str) or not provider.strip():
         return rows
