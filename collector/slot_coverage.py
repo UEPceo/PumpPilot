@@ -27,7 +27,13 @@ POLL_SECONDS = max(30, int(os.getenv("COLLECTOR_SLOT_COVERAGE_POLL_SECONDS", "60
 # launch-behaviour fields could never complete for the whole set.
 # 4/min covers it in 3 min; getBlock is background-class RPC and the
 # scheduler still bounds total provider rate.
-BATCH_SIZE = max(1, min(8, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "4"))))
+# Batch 25 aggressive allocation: slot coverage completed_db=0
+# in 7/7 production cycles while spending 4 getBlock/min/provider
+# (10% of the shared 40/min ceiling) and evidence/quote waits
+# accumulated 80-100 s/min. Halve the default batch; the freed
+# grants stay inside the same ceiling for hot decode/evidence.
+# Coverage still progresses every minute, hot/near-gate first.
+BATCH_SIZE = max(1, min(8, int(os.getenv("COLLECTOR_SLOT_COVERAGE_BATCH_SIZE", "2"))))
 LOOKBACK_MINUTES = max(5, min(1440, int(os.getenv("COLLECTOR_SLOT_COVERAGE_LOOKBACK_MINUTES", "240"))))
 MAX_RESPONSE_BYTES = max(1, min(32, int(os.getenv("COLLECTOR_SLOT_COVERAGE_MAX_RESPONSE_MB", "8")))) * 1024 * 1024
 TERMINAL_STATUSES = ("decoded", "no_matching_instruction", "failed_transaction")

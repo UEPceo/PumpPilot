@@ -28,8 +28,8 @@ class HotDeficitTrancheTests(unittest.TestCase):
         self.assertIn(
             "<= HOT_ACTIVITY_DEFICIT_FRESH_MAX_YIELD_RANK", source)
         self.assertIn(
-            "fresh_admitted + HOT_ACTIVITY_DEFICIT_BACKFILL_MAX",
-            source)
+            "HOT_ACTIVITY_DEFICIT_BACKFILL_MAX",
+            source)  # batch25: only when unique in deficit
         # Non-deficit branch keeps rank 2/3 eligible.
         self.assertIn("fresh_admitted = 0", source)
 

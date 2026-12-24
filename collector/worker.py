@@ -6392,6 +6392,54 @@ async def _hot_graph_finalize_registered(pool, session, provider_map,
     return True
 
 
+async def _hot_shadow_candidate(pool, exclude_mints):
+    """Near-gate mint outside the hot set for unused budget only.
+
+    Batch 25: the two hot slots are quotability-ranked, so a
+    mature/complete mint with proven demand (unique>=12 or
+    buys_m5>=120) can wait outside while both hot mints are dead
+    and the whole 30/min hot budget idles. The shadow candidate
+    never displaces a hot mint: the caller only spends budget
+    both hot mints left unused. Allocation only; entry gates,
+    quorum and quotas unchanged.
+    """
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT q.mint,q.unique_buyers_5m,
+                      (SELECT MAX(ms.buys_m5)
+                       FROM collector_market_snapshots ms
+                       WHERE ms.token_mint=q.mint
+                         AND ms.target_is_base=TRUE
+                         AND ms.observed_at
+                             >= now()-interval '10 minutes'
+                         AND ms.observed_at <= now()) AS buys_m5_raw
+               FROM paper_candidate_queue q
+               JOIN token_launches l ON l.mint=q.mint
+                 AND l.completeness='complete'
+                 AND l.created_slot IS NOT NULL
+                 AND l.created_at IS NOT NULL
+               WHERE q.candidate_state='awaiting_evidence'
+                 AND NOT (q.mint = ANY($1::text[]))
+                 AND q.last_seen_at >= now()-interval '10 minutes'
+                 AND (q.candles_1m_count >= 29
+                      OR l.created_at
+                         <= now()-interval '35 minutes')
+                 AND (q.unique_buyers_5m >= 12
+                      OR COALESCE((SELECT MAX(ms.buys_m5)
+                       FROM collector_market_snapshots ms
+                       WHERE ms.token_mint=q.mint
+                         AND ms.target_is_base=TRUE
+                         AND ms.observed_at
+                             >= now()-interval '10 minutes'
+                         AND ms.observed_at <= now()),0) >= 120)
+               ORDER BY (q.unique_buyers_5m >= 20) DESC,
+                        buys_m5_raw DESC NULLS LAST,
+                        q.unique_buyers_5m DESC,
+                        q.last_seen_at DESC, q.mint
+               LIMIT 1""",
+            list(exclude_mints or []))
+
+
 async def hot_activity_loop(pool, session, providers, registry) -> None:
     """Decode recent trades of both hot mints, directed by signature.
 
@@ -6421,6 +6469,7 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     while True:
         cycle_started = time.monotonic()
         cycle_attempts = 0
+        cycle_unused = 0
         try:
             async with pool.acquire() as conn:
                 # Same proven-activity definition as the router
@@ -6524,7 +6573,15 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     signatures_per_cycle=allocation[focus_index],
                     organic_deficit=(
                         int(focus_row["organic_buyers_30s"] or 0)
-                        < HOT_ACTIVITY_ORGANIC_MIN))]
+                        < HOT_ACTIVITY_ORGANIC_MIN),
+                    unique_deficit=(
+                        int(focus_row["unique_buyers_5m"] or 0)
+                        < HOT_ACTIVITY_UNIQUE_MIN),
+                    activity_buys_m5=focus_row["buys_m5_raw"],
+                    organic_buyers_30s=int(
+                        focus_row["organic_buyers_30s"] or 0),
+                    unique_buyers_5m=int(
+                        focus_row["unique_buyers_5m"] or 0))]
                 if graph_reserved:
                     jobs.append(_hot_graph_finalize_one(
                         pool, session, provider_map, registry,
@@ -6560,7 +6617,16 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                             organic_deficit=(
                                 int(other_row["organic_buyers_30s"]
                                     or 0)
-                                < HOT_ACTIVITY_ORGANIC_MIN))
+                                < HOT_ACTIVITY_ORGANIC_MIN),
+                            unique_deficit=(
+                                int(other_row["unique_buyers_5m"]
+                                    or 0)
+                                < HOT_ACTIVITY_UNIQUE_MIN),
+                            activity_buys_m5=other_row["buys_m5_raw"],
+                            organic_buyers_30s=int(
+                                other_row["organic_buyers_30s"] or 0),
+                            unique_buyers_5m=int(
+                                other_row["unique_buyers_5m"] or 0))
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -6594,7 +6660,49 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                         LOG.warning(
                             "hot_activity_job_failed error_type=%s",
                             type(exc).__name__)
+                # Batch 25 shadow near-gate: budget both hot
+                # mints left unused goes to a mature/complete
+                # demand-proven mint outside the hot set instead
+                # of idling while quotable-but-dead mints hold
+                # the slots. Same total/cap; never displaces hot.
+                if unused > 0:
+                    try:
+                        shadow = await _hot_shadow_candidate(
+                            pool, mints)
+                        if shadow is not None:
+                            shadow_result = await _hot_activity_cycle(
+                                pool, session, providers, provider_map,
+                                registry, shadow["mint"],
+                                signatures_per_cycle=unused,
+                                organic_deficit=True,
+                                unique_deficit=(
+                                    int(shadow["unique_buyers_5m"]
+                                        or 0)
+                                    < HOT_ACTIVITY_UNIQUE_MIN),
+                                activity_buys_m5=shadow["buys_m5_raw"],
+                                organic_buyers_30s=0,
+                                unique_buyers_5m=int(
+                                    shadow["unique_buyers_5m"] or 0))
+                            shadow_attempts = int(
+                                shadow_result.get("decoded_attempts")
+                                or 0) if isinstance(
+                                    shadow_result, dict) else 0
+                            if shadow_attempts:
+                                LOG.info(
+                                    "hot_activity_shadow mint=%s "
+                                    "budget=%d attempts=%d",
+                                    shadow["mint"][:8], unused,
+                                    shadow_attempts)
+                            total_attempts += shadow_attempts
+                            unused -= shadow_attempts
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOG.warning(
+                            "hot_activity_job_failed error_type=%s",
+                            type(exc).__name__)
                 cycle_attempts = total_attempts
+                cycle_unused = max(0, unused)
                 # Dwell two productive cycles before rotating
                 # (batch 10; batch 21: empty cycles do not count
                 # as dwell and hand focus to the other mint at
@@ -6612,6 +6720,28 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     focus_mint = (mints[1] if focus_row["mint"] == mints[0]
                                   else mints[0])
                     focus_cycles = 0
+            else:
+                shadow = await _hot_shadow_candidate(pool, [])
+                if shadow is not None:
+                    shadow_result = await _hot_activity_cycle(
+                        pool, session, providers, provider_map,
+                        registry, shadow["mint"],
+                        signatures_per_cycle=(
+                            HOT_ACTIVITY_SIGNATURES_PER_CYCLE),
+                        organic_deficit=True,
+                        unique_deficit=(
+                            int(shadow["unique_buyers_5m"] or 0)
+                            < HOT_ACTIVITY_UNIQUE_MIN),
+                        activity_buys_m5=shadow["buys_m5_raw"],
+                        organic_buyers_30s=0,
+                        unique_buyers_5m=int(
+                            shadow["unique_buyers_5m"] or 0))
+                    cycle_attempts = int(
+                        shadow_result.get("decoded_attempts") or 0
+                    ) if isinstance(shadow_result, dict) else 0
+                    cycle_unused = max(
+                        0, HOT_ACTIVITY_SIGNATURES_PER_CYCLE
+                        - cycle_attempts)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -6621,9 +6751,17 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
         # poll (that decayed the live mint's organic window);
         # a 5 s floor still bounds page/RPC pressure and the
         # limiter caps bind regardless.
-        period = (HOT_ACTIVITY_POLL_SECONDS
-                  if cycle_attempts > 0 else min(
-                      5.0, HOT_ACTIVITY_POLL_SECONDS))
+        # Batch 25: a productive cycle that left budget unused
+        # (fresh admission/backfill caps) retries in 10 s instead
+        # of sleeping the full 15 s poll: ~3 pages/min/provider,
+        # still under the 4/min cap, and the limiter binds the
+        # 30/min hot cap regardless.
+        if cycle_attempts <= 0:
+            period = min(5.0, HOT_ACTIVITY_POLL_SECONDS)
+        elif cycle_unused > 0:
+            period = min(10.0, HOT_ACTIVITY_POLL_SECONDS)
+        else:
+            period = HOT_ACTIVITY_POLL_SECONDS
         await asyncio.sleep(max(
             0.0, period - (time.monotonic() - cycle_started)))
 
@@ -6681,10 +6819,23 @@ HOT_ACTIVITY_DECODE_SECONDS_PER_GRANT = 2.5
 HOT_ACTIVITY_DECODE_MARGIN_SECONDS = 4.0
 
 
-def hot_deficit_admits(age_seconds: float, position: int) -> bool:
-    """Can the buy at queue ``position`` persist inside 30 s?"""
+def hot_deficit_admits(age_seconds: float, position: int,
+                       candidate_grant_cost: int = 2) -> bool:
+    """Can the buy persist inside 30 s?
+
+    Batch 25: ``position`` counts effective grant slots already
+    queued, not signatures. A dual-prehydrated signature costs
+    no provider grant and must not be rejected behind a full
+    tranche; a one-provider prehydration still occupies one
+    pacing slot on the missing provider. Allocation only.
+    """
+    if candidate_grant_cost <= 0:
+        # No provider grant: queued grants do not pace it.
+        return (age_seconds
+                + HOT_ACTIVITY_DECODE_MARGIN_SECONDS) < 30.0
     return (age_seconds
-            + (position + 1) * HOT_ACTIVITY_DECODE_SECONDS_PER_GRANT
+            + (position + 1)
+            * HOT_ACTIVITY_DECODE_SECONDS_PER_GRANT
             + HOT_ACTIVITY_DECODE_MARGIN_SECONDS) < 30.0
 
 
@@ -6740,6 +6891,15 @@ def hot_decode_deadline_seconds(age_seconds: float,
 # cap and keeps both indexes in rotation; the peer page is
 # still fetched when the primary fails. Decode stays dual.
 _HOT_SIGNATURE_PAGE_TURN: dict[str, int] = {}
+# Batch 25 dead-mint page economy: production hot set was held by
+# quotable-but-dead mints; 91% of cycles were no_candidates_270s
+# and the 5 s empty poll burned the 4/min/provider page cap on
+# mints with no activity, starving the live mint's page. After a
+# proven-dead page (no candidates, buys<40, organic/unique 0)
+# the mint's next page waits 60 s; a snapshot surge (buys>=40 or
+# any proven demand) rearms immediately. Allocation only.
+_HOT_PAGE_COOLDOWN_UNTIL: dict[str, float] = {}
+HOT_PAGE_DEAD_COOLDOWN_SECONDS = 60.0
 
 
 async def _record_hot_cycle_empty(pool, mint, reason, discovered) -> None:
@@ -6764,7 +6924,11 @@ async def _record_hot_cycle_empty(pool, mint, reason, discovered) -> None:
 async def _hot_activity_cycle(pool, session, providers, provider_map,
                               registry, mint,
                               signatures_per_cycle=None,
-                              organic_deficit: bool = False) -> dict:
+                              organic_deficit: bool = False,
+                              unique_deficit: bool = True,
+                              activity_buys_m5=None,
+                              organic_buyers_30s: int = 0,
+                              unique_buyers_5m: int = 0) -> dict:
     """One focused decode cycle; returns attempts for failover.
 
     Batch 21: the loop needs decoded_attempts to hand unused
@@ -6788,12 +6952,39 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
     if len(_HOT_SIGNATURE_PAGE_TURN) > 512:
         _HOT_SIGNATURE_PAGE_TURN.clear()
         _HOT_SIGNATURE_PAGE_TURN[mint] = turn + 1
+    # Batch 25 dead-mint page cooldown (see
+    # _HOT_PAGE_COOLDOWN_UNTIL): proven-dead pages stop burning
+    # the 4/min/provider cap; any demand surge rearms at once.
+    surge = ((activity_buys_m5 is not None
+              and int(activity_buys_m5) >= 40)
+             or organic_buyers_30s > 0 or unique_buyers_5m > 0)
+    if (not surge
+            and _HOT_PAGE_COOLDOWN_UNTIL.get(mint, 0.0)
+            > time.monotonic()):
+        await _record_hot_cycle_empty(
+            pool, mint, "page_cooldown_dead", 0)
+        return {"decoded_attempts": 0, "discovered": 0,
+                "reason": "page_cooldown_dead"}
     primary = providers[turn % len(providers)]
-    page = await _hot_signature_page(session, primary, mint)
+    # Batch 25: a page deadline expiry (TimeoutError from the
+    # limiter) previously propagated as job_failed and never
+    # tried the peer provider, whose page cap is separate.
+    try:
+        page = await _hot_signature_page(session, primary, mint)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        page = None
     pages = [page]
     if not isinstance(page, list) and len(providers) > 1:
         peer = providers[(turn + 1) % len(providers)]
-        pages.append(await _hot_signature_page(session, peer, mint))
+        try:
+            pages.append(
+                await _hot_signature_page(session, peer, mint))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pages.append(None)
     grant_wait_ms = int((time.monotonic() - grant_started) * 1000)
     http_ms = grant_wait_ms
     usable_pages = [page for page in pages if isinstance(page, list)]
@@ -6813,6 +7004,12 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         # of old signatures is not a dead mint) and name the
         # actual 270 s cutoff.
         page_items = sum(len(page) for page in usable_pages)
+        if (not surge and (activity_buys_m5 is None
+                           or int(activity_buys_m5) < 40)):
+            if len(_HOT_PAGE_COOLDOWN_UNTIL) > 512:
+                _HOT_PAGE_COOLDOWN_UNTIL.clear()
+            _HOT_PAGE_COOLDOWN_UNTIL[mint] = (
+                time.monotonic() + HOT_PAGE_DEAD_COOLDOWN_SECONDS)
         await _record_hot_cycle_empty(
             pool, mint, "no_candidates_270s", page_items)
         return {"decoded_attempts": 0, "discovered": page_items,
@@ -6967,10 +7164,14 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
             key=lambda item: (hot_decode_yield_rank(known.get(item[0])),
                               grant_cost(item[0]), -item[2]))
         todo = []
+        queued_grant_slots = 0
         for sig, slot, block_time in viable:
             age = now_epoch - block_time
-            if not hot_deficit_admits(age, len(todo)):
+            if not hot_deficit_admits(
+                    age, queued_grant_slots, grant_cost(sig)):
                 continue
+            if grant_cost(sig) > 0:
+                queued_grant_slots += 1
             todo.append((sig, slot,
                          hot_decode_deadline_seconds(age, True)))
             if len(todo) >= signatures_per_cycle:
@@ -6985,9 +7186,16 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
         # Batch 17 backfill cap: at most
         # HOT_ACTIVITY_DEFICIT_BACKFILL_MAX old signatures per
         # deficit cycle, never past the cycle budget.
+        # Batch 25: backfill only moves unique; when unique is
+        # already proven it only lengthens the cycle and delays
+        # the next fresh tranche (production: 15% of grants).
+        # Known duplicate/sell backfill moves neither count and
+        # is excluded in deficit, like the fresh tranche.
         backfill_budget = min(
             signatures_per_cycle,
-            fresh_admitted + HOT_ACTIVITY_DEFICIT_BACKFILL_MAX)
+            fresh_admitted + (
+                HOT_ACTIVITY_DEFICIT_BACKFILL_MAX
+                if unique_deficit else 0))
         if len(todo) < backfill_budget:
             chosen = {sig for sig, _slot, _dl in todo}
             backfill = sorted(
@@ -6995,7 +7203,9 @@ async def _hot_activity_cycle(pool, session, providers, provider_map,
                  for sig, slot, block_time in candidates
                  if sig not in decoded and sig not in chosen
                  and HOT_ACTIVITY_DEFICIT_MAX_AGE_SECONDS
-                 < now_epoch - block_time <= 270),
+                 < now_epoch - block_time <= 270
+                 and hot_decode_yield_rank(known.get(sig))
+                 <= HOT_ACTIVITY_DEFICIT_FRESH_MAX_YIELD_RANK),
                 key=lambda item: (
                     hot_decode_yield_rank(known.get(item[0])),
                     grant_cost(item[0]), item[2]))

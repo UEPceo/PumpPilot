@@ -75,7 +75,7 @@ class HotDecodeTimingTests(unittest.TestCase):
         cycle = inspect.getsource(worker._hot_activity_cycle)
         self.assertIn("hot_decode_yield_rank(known.get(item[0]))", cycle)
         # Batch 16 realistic latency model replaces 1.5 s + 2 s.
-        self.assertIn("hot_deficit_admits(age, len(todo))", cycle)
+        self.assertIn("hot_deficit_admits(", cycle)  # batch25 grant-cost aware
         fetch = inspect.getsource(worker.fetch_transaction)
         self.assertIn("deadline_seconds=(", fetch)
         self.assertIn('"hot_activity_decode"', fetch)
