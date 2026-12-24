@@ -4798,6 +4798,12 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
                               OR hs.census_provider_id IS NULL)
                AS census_invalid_count,
            COUNT(DISTINCT hs.census_provider_id) AS census_witness_count,
+           COUNT(*) FILTER (
+               WHERE hs.census_status='failed'
+                 AND hs.census_reason='census_account_cap_exceeded'
+                 AND hs.census_observed_at
+                     > now()-interval '120 seconds')
+               AS census_deterministic_fresh_count,
            BOOL_AND(hs.supply_raw > 0
                     AND jsonb_typeof(hs.accounts)='array'
                     AND top20.top20_raw * 4 <= hs.supply_raw * 3)
@@ -4840,7 +4846,13 @@ WHERE (
         AND (c.census_invalid_count>0
              OR c.census_witness_count<2
              OR c.census_oldest_at <= now()-interval '{TOKEN_RISK_CENSUS_DUE_AGE_SECONDS} seconds'
-             OR c.census_newest_at > now()))
+             OR c.census_newest_at > now())
+        -- Batch 20: a deterministic census failure (account cap)
+        -- re-bought the holder pair every cycle to re-enqueue a
+        -- census that cannot succeed; suppress census-due while
+        -- that verdict is fresh. Holder/authority due above still
+        -- refreshes on its own cadence.
+        AND COALESCE(c.census_deterministic_fresh_count,0)=0)
 )
 -- Oldest-due-first within each state priority, judged on whichever of
 -- authority/holders is staler: ordering by authority alone starved a
@@ -4891,7 +4903,18 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     [provider.provider_id for provider in providers],
                     list(configured_holder_provider_ids()),
                 )
-            async def refresh(mint: str, hot: bool) -> None:
+            async def refresh(mint: str, hot: bool,
+                              delay_seconds: float = 0.0) -> None:
+                # Batch 20 stagger: both hot mints launched token
+                # risk at t0, but the second mint's holder scan
+                # waits the 20 s largest-accounts interval and its
+                # census queues behind the first, so its authority/
+                # holder/census ages were born desynchronized and
+                # the <=120 s coincidence window narrowed. Starting
+                # the second hot mint at +20 s aligns its evidence
+                # ages; same calls, same cycle.
+                if delay_seconds > 0:
+                    await asyncio.sleep(delay_seconds)
                 async with semaphore:
                     try:
                         result = await asyncio.wait_for(
@@ -4913,9 +4936,14 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     except Exception as exc:
                         LOG.warning("token risk refresh incomplete mint=%s error_type=%s",
                                     mint[:10], type(exc).__name__)
-            await asyncio.gather(*(
-                refresh(row["mint"], int(row["priority"]) == 0)
-                for row in rows))
+            hot_seen = 0
+            refresh_jobs = []
+            for row in rows:
+                hot = int(row["priority"]) == 0
+                delay = 20.0 if hot and hot_seen >= 1 else 0.0
+                hot_seen += 1 if hot else 0
+                refresh_jobs.append(refresh(row["mint"], hot, delay))
+            await asyncio.gather(*refresh_jobs)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -5705,6 +5733,10 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                 AS created_anchor_signature,
                               created_anchor.slot AS created_anchor_slot,
                               {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
+                              (q.unique_buyers_as_of
+                                   >= now()-interval '60 seconds'
+                               AND COALESCE(q.unique_buyers_5m,0) >= 20)
+                                  AS fresh_unique_ge20,
                               -- Expected-yield rank (batch 16):
                               -- production 2026-12-23/24 spent over
                               -- half the repair budget paging mints
@@ -5814,11 +5846,9 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                AND yield_rank >= 2
                                AND pumpswap_stub
                                AND COALESCE(buys_m5,0) < 120
-                               AND NOT (unique_buyers_as_of
-                                            >= now()-interval '60 seconds'
-                                        AND COALESCE(unique_buyers_5m,0)
-                                            >= 20))
-                                  AS stub_no_activity
+                               AND NOT fresh_unique_ge20)
+                                  AS stub_no_activity,
+                              fresh_unique_ge20
                        FROM candidates
                        ORDER BY
                                 -- Activity jump (batch 14): production
@@ -5840,7 +5870,13 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                 -- lesson). Ranking only: batch,
                                 -- pages and the 4 pages/min ceiling
                                 -- are unchanged.
+                                -- Batch 20: fresh unique>=20 jumps
+                                -- like buys_m5>=120; unique is the
+                                -- scarce coincidence input and a
+                                -- near-gate partial waited behind
+                                -- mature dead tiers.
                                 (CASE WHEN buys_m5 >= 120
+                                           OR fresh_unique_ge20
                                            OR (COALESCE(pages_scanned,0) > 0
                                                AND buys_m5 >= 40)
                                       THEN 0 ELSE 1 END) ASC,
@@ -5866,6 +5902,7 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                 -- hysteresis band; non-jump ordering
                                 -- below is unchanged.
                                 (CASE WHEN buys_m5 >= 120
+                                           OR fresh_unique_ge20
                                            OR (COALESCE(pages_scanned,0) > 0
                                                AND buys_m5 >= 40)
                                       THEN buys_m5 END)

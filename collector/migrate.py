@@ -56,6 +56,9 @@ CONCURRENT_INDEX_MIGRATIONS = {
     # Journal-backed latest-per-mint checkpoint verification (migration 141).
     "141_trade_event_journal_mint_latest_index.sql":
         "collector_runtime_trade_event_journal_mint_latest_idx",
+    # Batch 20 sticky-pair fallback by mint.
+    "154_batch20_ohlcv_poll_state_mint_index.sql":
+        "idx_ohlcv_poll_state_mint_polled",
 }
 # DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
 # holding several drops cannot run as one multi-statement string either

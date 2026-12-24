@@ -359,7 +359,7 @@ class Batch3GeckoAndDeployTests(unittest.TestCase):
         start = compose.index("  collector:\n")
         block = compose[start:compose.index("\n  paper-runtime:\n", start)]
         for setting in (
-            "OHLCV_PAIR_REFRESH_SECONDS: ${OHLCV_PAIR_REFRESH_SECONDS:-60}",
+            "OHLCV_PAIR_REFRESH_SECONDS: ${OHLCV_PAIR_REFRESH_SECONDS:-120}",
             "OHLCV_COLD_PAIR_REFRESH_SECONDS: ${OHLCV_COLD_PAIR_REFRESH_SECONDS:-180}",
             "GECKO_MIN_REQUEST_INTERVAL_SECONDS: ${GECKO_MIN_REQUEST_INTERVAL_SECONDS:-13}",
             "OHLCV_COLD_ROTATION_MAX_PAIRS: ${OHLCV_COLD_ROTATION_MAX_PAIRS:-12}",
@@ -369,7 +369,7 @@ class Batch3GeckoAndDeployTests(unittest.TestCase):
         root = Path(__file__).resolve().parents[2]
         env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
         for setting in (
-            "OHLCV_PAIR_REFRESH_SECONDS=60",
+            "OHLCV_PAIR_REFRESH_SECONDS=120",
             "OHLCV_COLD_PAIR_REFRESH_SECONDS=180",
             "GECKO_MIN_REQUEST_INTERVAL_SECONDS=13",
             "OHLCV_COLD_ROTATION_MAX_PAIRS=12",

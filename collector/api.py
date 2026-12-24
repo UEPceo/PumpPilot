@@ -1369,6 +1369,46 @@ async def wallet_balance_ledger(request: web.Request) -> web.Response:
 
 
 
+def _mono_provider_candle_suffix(rows, minimum: int = 35):
+    """Newest contiguous mono-provider candle suffix, if it alone
+    reaches the 35-candle gate (batch 20).
+
+    Production 2026-12-24: 238/314 hot evidence lines failed OHLCV
+    only on mixed provider provenance -- an older provider's candles
+    prefixed a complete recent window from one provider, and the
+    whole component was invalidated. Trimming to the newest
+    mono-provider suffix (like the stale-fetch prefix trim) keeps
+    provenance honest: every delivered candle still carries its
+    provider and fetch time, gaps/staleness still fail closed, and
+    a suffix below the gate changes nothing.
+    """
+    rows = list(rows)
+    if len(rows) < minimum:
+        return rows
+    # Contiguous suffix first: one historical gap must not poison
+    # an otherwise complete recent window. A suffix below the
+    # gate changes nothing: return the original rows so the
+    # caller still names the gap instead of insufficient candles.
+    start = len(rows) - 1
+    for i in range(len(rows) - 1, 0, -1):
+        if int((rows[i]["candle_opened_at"]
+                - rows[i - 1]["candle_opened_at"]).total_seconds()) != 60:
+            break
+        start = i - 1
+    if len(rows) - start < minimum:
+        return rows
+    rows = rows[start:]
+    provider = rows[-1]["provider"]
+    if not isinstance(provider, str) or not provider.strip():
+        return rows
+    start = len(rows) - 1
+    while start > 0 and rows[start - 1]["provider"] == provider:
+        start -= 1
+    if len(rows) - start >= minimum:
+        return rows[start:]
+    return rows
+
+
 async def internal_ohlcv_candles(request: web.Request) -> web.Response:
     """HMAC-authenticated OHLCV history for the private paper supervisor."""
     raw = await request.read()
@@ -1406,7 +1446,7 @@ async def internal_ohlcv_candles(request: web.Request) -> web.Response:
                ORDER BY candle_opened_at DESC LIMIT $3""",
             mint, pair["pair_address"], limit,
         )
-    ordered = list(reversed(rows))
+    ordered = _mono_provider_candle_suffix(list(reversed(rows)))
     gaps = [
         (b["candle_opened_at"]-a["candle_opened_at"]).total_seconds()
         for a,b in zip(ordered, ordered[1:])
@@ -4990,7 +5030,18 @@ async def _internal_strategy_input_evidence_uncached(
                       volume_m5_usd,volume_h1_usd,
                       buys_m5,sells_m5,observed_at,source
                FROM (SELECT * FROM fresh UNION ALL SELECT * FROM latest) ranked
-               ORDER BY branch LIMIT 1""", mint,
+               -- Batch 20: a SOL-quoted snapshot up to 75 s old masked
+               -- a 1 s snapshot of another pair; no gate calls 75 s
+               -- fresh (2 s strategy lag, 120 s component). The SOL
+               -- branch only wins when it is within 2 s of the latest
+               -- snapshot overall; otherwise the newest wins.
+               ORDER BY (CASE WHEN branch=0 AND NOT EXISTS (
+                           SELECT 1 FROM latest
+                           WHERE latest.observed_at
+                                 > ranked.observed_at
+                                   + interval '2 seconds')
+                         THEN 0 ELSE 1 END),
+                        branch DESC LIMIT 1""", mint,
         )
     async def _sec_checkpoint(conn):
         return await conn.fetchrow(
@@ -6012,16 +6063,12 @@ async def _internal_strategy_input_evidence_uncached(
     # The Rust StrategyInput decoder accepts at most 300 contiguous one-minute candles.
     # Keep the newest bounded window; never let a long-lived token history invalidate
     # the entire evidence envelope merely because the collector retains more history.
-    ordered_candles = list(reversed(candles))[-300:]
-    # Trim to the newest contiguous suffix: one historical gap must not
-    # invalidate an otherwise complete recent window.
-    suffix_start = max(len(ordered_candles) - 1, 0)
-    for i in range(len(ordered_candles) - 1, 0, -1):
-        if int((ordered_candles[i]["candle_opened_at"] - ordered_candles[i-1]["candle_opened_at"]).total_seconds()) != 60:
-            break
-        suffix_start = i - 1
-    if ordered_candles:
-        ordered_candles = ordered_candles[suffix_start:]
+    # Newest contiguous mono-provider suffix (batch 20): mixed
+    # provenance from an older provider prefix invalidated 238/314
+    # hot OHLCV components in production while a complete recent
+    # single-provider window sat behind it.
+    ordered_candles = _mono_provider_candle_suffix(
+        list(reversed(candles))[-300:])
     # Trim a stale-fetched prefix: one old fetch must not poison an
     # otherwise fresh >=35 window (Rust rejects per-row fetch >900 s).
     while len(ordered_candles) > 35 and (now - ordered_candles[0]["fetched_at"]).total_seconds() > 900:
@@ -6342,6 +6389,59 @@ async def _internal_strategy_input_evidence_uncached(
         except Exception:
             sell_depth_quotes = None
     timings["sell_depth"] = round((time.monotonic() - sell_depth_started) * 1000)
+    # Final market re-read (batch 20): the snapshot was read in
+    # phase 1, then phase 2 + ladder + assembly consumed the
+    # strategy's 2 s source-lag window, so hot snapshots were born
+    # stale although the DexScreener poller refreshes hot mints
+    # every ~2 s (snapshot stale was the #1 funnel blocker,
+    # 1065/2100). One bounded DB re-read at the end; a newer row
+    # replaces the market-derived fields and feeds evidence
+    # computation. A failed re-read keeps the phase-1 row:
+    # fail-closed, never fresher than observed.
+    try:
+        market_final = await _evidence_section(
+            pool, slots, timings, "market_final", _sec_market)
+    except Exception:
+        market_final = None
+    if (market_final is not None and market_final["observed_at"] is not None
+            and (market is None or market["observed_at"] is None
+                 or market_final["observed_at"] > market["observed_at"])):
+        market = market_final
+        observed_ms = int(market["observed_at"].timestamp() * 1000)
+        sol_metrics = _sol_market_metrics(dict(market), authority_data)
+        buy_sell_ratio = None
+        if market["sells_m5"] is not None and int(market["sells_m5"]) > 0:
+            buy_sell_ratio = str(Decimal(int(market["buys_m5"] or 0))
+                                 / Decimal(int(market["sells_m5"])))
+        snapshot_component = components.get("token_snapshot") or {}
+        snapshot_data = snapshot_component.get("data")
+        if not isinstance(snapshot_data, dict):
+            snapshot_data = {}
+            snapshot_component["data"] = snapshot_data
+            snapshot_component["field_path"] = "token_snapshot"
+            components["token_snapshot"] = snapshot_component
+        snapshot_component["status"] = "partial"
+        snapshot_component["source"] = market["source"]
+        snapshot_component["observed_at_ms"] = observed_ms
+        snapshot_component.pop("missing_reason", None)
+        snapshot_data.update({
+            "price_usd": market["price_usd"],
+            "liquidity_usd": market["liquidity_usd"],
+            "volume_m5_usd": market["volume_m5_usd"],
+            "volume_h1_usd": market["volume_h1_usd"],
+            "price_sol": sol_metrics["price_sol"],
+            "liquidity_sol": sol_metrics["liquidity_sol"],
+            "market_cap_sol": sol_metrics["market_cap_sol"],
+            "market_quote_mint": market["quote_token_address"],
+            "buy_sell_ratio": buy_sell_ratio,
+            "buys_m5": market["buys_m5"],
+            "sells_m5": market["sells_m5"],
+            "pair_address": market["pair_address"],
+            "liquidity_semantics": (
+                "wrapped_sol_quote_side_reserve_not_executable_depth"
+                if sol_metrics["liquidity_sol"] is not None
+                else "displayed_market_liquidity_not_executable_depth"),
+        })
     evidence_fields = compute_strategy_evidence(build_evidence_input(
         now=now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
         authority_rows=authority_rows, authority_quorum=authority_data is not None,

@@ -416,6 +416,26 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
     return result
 
 
+def holder_retry_wait_seconds(provider_id: str,
+                              now: float | None = None) -> float:
+    """Predicted wait for the largest-accounts min interval.
+
+    Batch 20: the slot-spread/overlap retry re-read the lagging
+    provider, but fetch_holder_sample sleeps out the 20 s minimum
+    interval first, so the retry landed ~50 slots after its
+    sibling sample, violated spread <=32 again, burned monthly
+    charge and triggered backoff. Callers skip a retry whose
+    predicted wait makes agreement arithmetically impossible.
+    """
+    min_interval = max(
+        0.0, float(os.getenv("HOLDERS_LARGEST_MIN_INTERVAL_SECONDS", "20")))
+    last = _HOLDER_LARGEST_LAST_AT.get(provider_id)
+    if last is None or min_interval <= 0:
+        return 0.0
+    current = time.monotonic() if now is None else now
+    return max(0.0, min_interval - (current - last))
+
+
 async def fetch_holder_sample(session, provider, mint: str, owner_program: str, supply_raw: str) -> dict:
     # One scan in flight per provider: pacing grants are consumed before
     # the HTTP connector is acquired, so two mints' scans could otherwise
@@ -604,7 +624,17 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
         # judge the new pair by the unchanged agreement bar.
         older = (0 if int(a["slot"]) <= int(b["slot"]) else 1) \
             if verdict["reason"].endswith("slot_spread") else 1
-        if await charge_retry(providers[older]):
+        retry_wait = holder_retry_wait_seconds(providers[older].provider_id)
+        if retry_wait > 10.0:
+            # Condemned retry (batch 20): do not charge or re-read;
+            # persist the disagreement and let backoff re-buy the
+            # aligned pair.
+            LOG.info(
+                "holders_retry_skipped_condemned mint=%s provider=%s "
+                "wait_seconds=%.1f reason=%s",
+                mint[:10], providers[older].provider_id, retry_wait,
+                verdict["reason"])
+        elif await charge_retry(providers[older]):
             try:
                 retry = await fetch_holder_sample(
                     session, providers[older], mint, owner_program, supply_raw)
@@ -1220,7 +1250,12 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
 # bound, so it is dropped named and the token-risk census-due
 # SQL re-triggers from persisted state. 60 s matches the census
 # refresh age the due SQL uses.
-CENSUS_TOTAL_DEADLINE_SECONDS = 60.0
+# Batch 20: 60 -> 90 s. One serial census worker with a 60 s
+# total deadline made the second hot mint's census expire behind
+# the first, and census-due SQL then re-bought the holder pair
+# only to re-enqueue. Freshness/digest are still judged in the
+# API at <=120 s; the deadline is self-imposed, not the gate's.
+CENSUS_TOTAL_DEADLINE_SECONDS = 90.0
 _CENSUS_QUEUE: asyncio.Queue | None = None
 _CENSUS_PENDING: dict[str, tuple] = {}
 _CENSUS_WORKER: asyncio.Task | None = None
