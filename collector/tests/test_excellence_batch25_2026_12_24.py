@@ -77,3 +77,6 @@ if __name__ == "__main__":
 
 # CI rerun: local full collector suite 2084 OK; first CI collector
 # job failed without annotation detail (known timing flake class).
+
+# Second CI rerun: Android job failed only on Maven Central HTTP 429
+# after three Gradle attempts; other 6 jobs success.
