@@ -844,7 +844,7 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("raw.decode_attempts < 20", coverage_query)
         # Hot/mature/mint/slot first, then sibling-terminal, then
         # provider/received inside the mint/slot.
-        self.assertLess(coverage_query.index("ORDER BY best.hot_tier"),
+        self.assertLess(coverage_query.index("ORDER BY best.near_gate_tier"),
                         coverage_query.index("best.pair_slot"))
         self.assertLess(coverage_query.index("best.pair_slot"),
                         coverage_query.index("r.provider_id, r.received_at ASC"))
