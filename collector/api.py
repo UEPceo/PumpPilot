@@ -6651,6 +6651,32 @@ async def _internal_strategy_input_evidence_uncached(
                 if sol_metrics["liquidity_sol"] is not None
                 else "displayed_market_liquidity_not_executable_depth"),
         })
+        # Batch 31: a snapshot rescued by this re-read (phase 1 had
+        # no market row) was created with market fields only, so
+        # authority/top10/holder fields stayed absent and the
+        # builder blocked on complete_token_snapshot_controls_and_
+        # market in exactly the cycle the re-read rescued. Fill
+        # them from the same authority/holder evidence phase 1
+        # uses; never overwrite a present value, never invent one.
+        for _key, _value in (
+            ("mint_authority_active",
+             authority_data["mint_authority_active"] if authority_data else None),
+            ("freeze_authority_active",
+             authority_data["freeze_authority_active"] if authority_data else None),
+            ("top10_holder_pct",
+             float(holder_data["top10_account_balance_pct"])
+             if holder_data and holder_data.get("top10_account_balance_pct") is not None
+             else None),
+            ("top10_account_balance_pct",
+             authority_data["top10_account_balance_pct"] if authority_data else None),
+            ("holder_sample_scope",
+             authority_data["ownership_distribution_status"] if authority_data else "missing"),
+            ("holder_gap_reason",
+             authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason),
+            ("creator_rug_rate", None),
+        ):
+            if snapshot_data.get(_key) is None:
+                snapshot_data[_key] = _value
     # Batch 21 single evidence clock: market_final is re-read
     # after `now` was fixed, so judging the newer snapshot
     # against the older clock made market_age negative and
