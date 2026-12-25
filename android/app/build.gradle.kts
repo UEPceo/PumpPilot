@@ -45,20 +45,26 @@ android {
             }
         }
     }
-    flavorDimensions += "distribution"
-    productFlavors {
-        create("standard") {
-            dimension = "distribution"
+    buildTypes {
+        debug {
+            resValue("string", "app_name", "PumpPilot")
+        }
+        release {
             resValue("string", "app_name", "PumpPilot")
         }
         // Side-by-side install next to the standard app: distinct
         // applicationId, so installing/updating it never touches the
-        // already-installed app or its data.
+        // already-installed app or its data. A build type (not a flavor)
+        // keeps the existing debug/test task names and CI unchanged.
+        // Permanently signed when the PUMPPILOT_PARALLEL_* environment
+        // variables are present (CI secrets); unsigned otherwise, never
+        // ephemeral-signed.
         create("parallel") {
-            dimension = "distribution"
+            initWith(getByName("release"))
             applicationIdSuffix = ".parallel"
             versionNameSuffix = "-parallel"
             resValue("string", "app_name", "PumpPilot Parallel")
+            matchingFallbacks += listOf("release")
             if (parallelSigningConfigured) {
                 signingConfig = signingConfigs.getByName("parallel")
             }

@@ -4,7 +4,7 @@
 The API base URL can be supplied as a Gradle property for a controlled release build:
 
 ```bash
-./gradlew :app:assembleStandardDebug -PPUMPPILOT_API_URL=https://collector.example.com
+./gradlew :app:assembleDebug -PPUMPPILOT_API_URL=https://collector.example.com
 ```
 
 It can also be configured on the device in Inicio > Conexión con VPS. The app accepts HTTPS only, rejects embedded credentials/query strings/fragments and the placeholder `.invalid` host, persists the public endpoint, and provides a `/health` check before pairing. Changing backend is disabled while a device session or feed is active; revoke the current session first. Refresh tokens are encrypted separately per endpoint so a token for one server is never sent to another.
@@ -33,7 +33,7 @@ The Android dashboard reads the latest `paper_runtime` heartbeat from `/v1/strat
 - The map does not infer beneficial ownership or realized PnL; cluster candidates stay dashed hypotheses.
 
 ## Parallel side-by-side app
-The `parallel` flavor (`com.uepceo.pumppilot.parallel`, "PumpPilot Parallel") installs next to the standard app without replacing it and is permanently signed from GitHub Actions secrets. See `docs/ANDROID_PARALLEL_APP.md`.
+The `parallel` build type (`com.uepceo.pumppilot.parallel`, "PumpPilot Parallel") installs next to the standard app without replacing it and is permanently signed from GitHub Actions secrets. See `docs/ANDROID_PARALLEL_APP.md`.
 
 ## Virtual lab relay
 Sharing is disabled by default. In Laboratorio the user must tick the consent checkbox and press Iniciar compartición. Only allowlisted synthetic scenario events, sequence numbers and timestamps are sent. The user can stop the session; a WSS disconnect also closes the server session. Local scenario selection does not execute the Rust engine; authoritative engine tests remain in headless CI.
