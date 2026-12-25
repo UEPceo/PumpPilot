@@ -746,6 +746,7 @@ impl PaperLedgerClient {
     /// age_ms, not on fetch duration). Quote evidence only.
     pub fn paper_curve_round_trip_quote(
         &self, mint: &str, size_lamports: u64, substitution: bool,
+        demand_confirmed: bool,
     ) -> Result<CurveRoundTripQuote, PaperLedgerClientError> {
         let valid_mint = (32..=44).contains(&mint.len()) && mint.bytes().all(
             |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
@@ -754,9 +755,10 @@ impl PaperLedgerClient {
             return Err(PaperLedgerClientError("invalid curve quote request".into()));
         }
         let path = format!(
-            "/internal/v1/market/{}/paper-curve-round-trip-quote?size_lamports={}{}",
+            "/internal/v1/market/{}/paper-curve-round-trip-quote?size_lamports={}{}{}",
             mint, size_lamports,
-            if substitution { "&substitution=1" } else { "" }
+            if substitution { "&substitution=1" } else { "" },
+            if demand_confirmed { "&demand=1" } else { "" }
         );
         let body = self.send_with_timeout("GET", &path, b"", Duration::from_secs(25))?;
         parse_curve_round_trip_quote(&body).map_err(PaperLedgerClientError)

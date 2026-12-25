@@ -41,6 +41,9 @@ SUPPORTED_QUOTE_DECIMALS = {
 MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL = (
     "native_sol_curve_sell_unattributable_by_construction"
 )
+MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY = (
+    "native_sol_curve_buy_unattributable_by_construction"
+)
 MISSING_QUOTE_KIND_UNATTRIBUTED = "unattributed_missing_quote"
 
 
@@ -54,13 +57,18 @@ def _positive_int(value: Any) -> int | None:
     return number if number > 0 else None
 
 
-def _is_native_sol_curve_sell_missing_quote(
+def _is_native_sol_curve_missing_quote(
     relation: str,
     balance_delta: dict[str, Any] | None,
     same_actor_token_swap_count: int,
     instruction_quote: dict[str, Any] | None,
 ) -> bool:
-    """True only for a sell whose quote is unattributable by construction.
+    """True only for a native-SOL curve swap unattributable by construction.
+
+    Batch 28: the buy side is symmetric to the sell (legacy curve
+    ``buy``/``buy_v2`` settles in native SOL with no quote-token
+    delta); excluding only sells meant every dual-decoded regular
+    buy lowered the flow coverage that later blocked Enter.
 
     All of the following must hold; anything else is a real attribution
     failure and stays in the coverage denominator:
@@ -72,13 +80,14 @@ def _is_native_sol_curve_sell_missing_quote(
       mint, so their missing quote is indistinguishable from a real failure
       at this layer and is never excluded;
     - balance extraction ran on present meta and reconciled the token leg
-      (``quote_delta_missing`` with a direction-consistent negative token
-      delta), found zero nonzero quote candidates among the considered
+      (``quote_delta_missing`` with a direction-consistent token
+      delta: negative for a sell, positive for a buy), found zero
+      nonzero quote candidates among the considered
       quote mints, and did not treat native SOL as quote. ``meta_missing``,
       ``invalid_balances``, ``token_delta_missing``, direction mismatches
       and ``quote_delta_ambiguous`` therefore never qualify.
     """
-    if relation != "sold" or same_actor_token_swap_count != 1:
+    if relation not in {"bought", "sold"} or same_actor_token_swap_count != 1:
         return False
     if not isinstance(instruction_quote, dict):
         return False
@@ -101,7 +110,7 @@ def _is_native_sol_curve_sell_missing_quote(
         and balance_delta.get("quote_delta_raw") is None
         and isinstance(token_delta, int)
         and not isinstance(token_delta, bool)
-        and token_delta < 0
+        and (token_delta < 0 if relation == "sold" else token_delta > 0)
         and isinstance(details, dict)
         and details.get("quote_candidates_with_nonzero_delta") == 0
         and not isinstance(details.get("quote_candidates_with_nonzero_delta"), bool)
@@ -135,6 +144,10 @@ def classify_capital_flow_event(
                 and source in {
                     "pump_idl_buy_exact_quote_in_v2",
                     "pumpswap_idl_buy_exact_quote_in_v2",
+                    # Batch 28: decoder emits the non-v2 PumpSwap
+                    # exact-quote-in source too; rejecting it made
+                    # those buys missing_quote coverage blockers.
+                    "pumpswap_idl_buy_exact_quote_in",
                 }):
             return {
                 "attribution_status": "single_swap_instruction_quote_exact",
@@ -196,13 +209,15 @@ def classify_capital_flow_event(
         # by the DB CHECK constraint. Consumers may drop the former from a
         # coverage denominator (still counting/exposing it); the latter, and
         # ambiguous/single-source events, keep blocking.
-        by_construction = _is_native_sol_curve_sell_missing_quote(
+        by_construction = _is_native_sol_curve_missing_quote(
             relation, balance_delta, same_actor_token_swap_count, instruction_quote,
         )
         details = {
             **details,
             "missing_quote_kind": (
-                MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
+                (MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
+                 if relation == "sold"
+                 else MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY)
                 if by_construction else MISSING_QUOTE_KIND_UNATTRIBUTED
             ),
             "coverage_denominator_excluded": by_construction,
@@ -213,7 +228,7 @@ def classify_capital_flow_event(
         }
         if by_construction:
             details["coverage_exclusion_reason"] = (
-                "legacy_curve_sell_settles_in_native_sol_without_quote_token_"
+                "legacy_curve_swap_settles_in_native_sol_without_quote_token_"
                 "account_delta;wallet_lamport_delta_is_not_swap_notional"
             )
     return {

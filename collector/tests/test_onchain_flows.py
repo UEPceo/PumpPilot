@@ -129,11 +129,8 @@ class OnchainFlowsTests(unittest.TestCase):
         legacy_instruction = {"quote_mint": None, "quote_amount_raw": None,
                               "quote_decimals": None, "source": None}
         cases = {}
-        # Legacy buy: scope is sells only; a missing buy quote still blocks.
-        buy_balance = self._native_sol_curve_sell_balance()
-        buy_balance["token_delta_raw"] = 1_000_000
-        cases["legacy_buy"] = classify_capital_flow_event(
-            "bought", buy_balance, 1, legacy_instruction)
+        # Batch 28: legacy buy is symmetric by-construction
+        # (covered in test_excellence_batch28_2026_12_25).
         # sell_v2/PumpSwap resolve a quote mint: missing quote there is
         # indistinguishable from a real failure, so it stays blocking.
         cases["resolved_quote_mint_sell"] = classify_capital_flow_event(

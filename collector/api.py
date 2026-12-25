@@ -570,27 +570,8 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                FROM paper_accounts ORDER BY created_at DESC LIMIT 1"""
         )
         paper_account = None
-        paper_runtime = None
         if account is not None:
             paper_account = await _paper_account_summary(conn, account["account_id"])
-            heartbeat = await conn.fetchrow(
-                """SELECT instance_id,status,cycle,last_error,
-                          GREATEST(0,EXTRACT(EPOCH FROM (now()-last_seen_at))::INTEGER) AS heartbeat_age_seconds
-                   FROM paper_runtime_heartbeats
-                   WHERE account_id=$1
-                   ORDER BY last_seen_at DESC,instance_id LIMIT 1""",
-                account["account_id"],
-            )
-            if heartbeat is not None:
-                age = heartbeat["heartbeat_age_seconds"]
-                paper_runtime = {
-                    "instance_id": heartbeat["instance_id"],
-                    "reported_status": heartbeat["status"],
-                    "cycle": int(heartbeat["cycle"]),
-                    "heartbeat_age_seconds": age,
-                    "alive": age is not None and age <= 30 and heartbeat["status"] in {"ready", "healthy"},
-                    "last_error": heartbeat["last_error"],
-                }
         health = None
         decisions = []
         if account is not None:
@@ -706,7 +687,6 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
         "strategy_health_updated_at": _json_time(account["strategy_health_updated_at"]) if account else None,
         "entries_frozen": bool(account["entries_frozen"]) if account else True,
         "paper_account": paper_account,
-        "paper_runtime": paper_runtime,
         "learning_calibration": learning_calibration,
         "audit_observability": audit_observability,
         "health_report": dict(health) if health else None,
@@ -2734,7 +2714,10 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                    ORDER BY observed_at_ms DESC,created_at DESC,observation_id DESC LIMIT 1""",
                 account_id, mint,
             )
-            if latest is None or latest["observation_id"] != observation_id or latest["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+            # Batch 28: a newer Enter observation confirms the
+            # verdict and must not supersede this intent; only a
+            # latest Watch/Reject does. Bounds above unchanged.
+            if latest is None or latest["action"] not in {"EnterPaper", "EnterPaperResearch"}:
                 raise web.HTTPConflict(text="strategy_observation_superseded")
             evidence = observation["evidence"]
             if isinstance(evidence, str):
@@ -3597,7 +3580,13 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             return web.json_response(persisted)
         now_mono = time.monotonic()
         throttle_age = _decision_quote_throttle_age(mint, now_mono)
-        if throttle_age is not None:
+        # Batch 28: a demand-confirmed ask (daemon gates organic>=8
+        # + unique>=20 before setting demand=1) must not be locked
+        # out by the 45 s preparation throttle -- the spike the
+        # preparation anticipated would lose its only fresh quote.
+        # Claim/pacing downstream still bound the fetch.
+        demand_confirmed = request.query.get("demand") == "1"
+        if throttle_age is not None and not demand_confirmed:
             LOG.info(
                 "curve_decision_quote_throttled mint=%s throttle_age_s=%.1f "
                 "lock_wait_ms=%s", mint[:10], throttle_age, lock_wait_ms)
@@ -4808,87 +4797,6 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
         "checks": checks, "blocking_reasons": reasons,
         "healthy_solana_providers": healthy_feeds,
     }
-
-
-async def paper_runtime_control(request: web.Request) -> web.Response:
-    """Authenticated, audited PAPER account pause/resume; never controls LIVE or process lifecycle."""
-    await authenticate(request, "strategy:control")
-    try:
-        body = await request.json()
-        if not isinstance(body, dict) or set(body) != {"account_id", "action", "reason"}:
-            raise ValueError("invalid_control_fields")
-        account_id = uuid.UUID(body["account_id"])
-        action = body["action"]
-        reason = body["reason"]
-        if action not in {"pause", "resume"}:
-            raise ValueError("invalid_control_action")
-        if (not isinstance(reason, str) or not 8 <= len(reason) <= 160
-                or any(ch in reason for ch in "\r\n")):
-            raise ValueError("control_reason_required")
-    except (ValueError, TypeError, KeyError):
-        raise web.HTTPBadRequest(text="invalid_paper_control_request") from None
-
-    pool = request.app[POOL_KEY]
-    if action == "pause":
-        async with pool.acquire() as conn:
-            async with conn.transaction():
-                row = await conn.fetchrow(
-                    """SELECT account_mode,paused,entries_frozen,entry_freeze_cause
-                       FROM paper_accounts WHERE account_id=$1 FOR UPDATE""",
-                    account_id,
-                )
-                if row is None:
-                    raise web.HTTPNotFound(text="paper_account_not_found")
-                if row["account_mode"] not in {"research", "validated"}:
-                    raise web.HTTPConflict(text="paper_account_mode_required")
-                if row["paused"]:
-                    status = "already_paused"
-                else:
-                    await conn.execute(
-                        """UPDATE paper_accounts
-                           SET paused=TRUE,entries_frozen=TRUE,
-                               entry_freeze_cause=CASE
-                                 WHEN entry_freeze_cause='risk_limit' THEN 'risk_limit'
-                                 ELSE 'integrity' END
-                           WHERE account_id=$1""",
-                        account_id,
-                    )
-                    await conn.execute(
-                        """INSERT INTO paper_integrity_events(account_id,event_type,reason)
-                           VALUES($1,'operator_pause',$2)""",
-                        account_id, reason,
-                    )
-                    status = "paused"
-    else:
-        # Resume is deliberately delegated to the existing audited recovery
-        # path: configured dual-provider quorum must be healthy, LIVE must be
-        # disabled, integrity freezes need an explicit reason, and risk-limit
-        # freezes require the separate reconciled risk-review workflow.
-        from .paper_account_unpause import unpause_account
-        try:
-            result = await unpause_account(pool, account_id, reason)
-        except ValueError as exc:
-            code = str(exc)
-            raise web.HTTPConflict(text=code[:160]) from None
-        status = result["status"]
-
-    async with pool.acquire() as conn:
-        account = await conn.fetchrow(
-            "SELECT account_mode,paused,entries_frozen,entry_freeze_cause FROM paper_accounts WHERE account_id=$1",
-            account_id,
-        )
-        snapshot = await _paper_account_summary(conn, account_id)
-    return web.json_response({
-        "status": status,
-        "account_id": str(account_id),
-        "account_mode": account["account_mode"],
-        "paused": bool(account["paused"]),
-        "entries_frozen": bool(account["entries_frozen"]),
-        "entry_freeze_cause": account["entry_freeze_cause"],
-        "paper_account": snapshot,
-        "execution_mode": "paper_only",
-        "live_enabled": False,
-    })
 
 
 async def runtime_first_open(request: web.Request) -> web.Response:
@@ -8496,7 +8404,6 @@ def create_app(
     app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
-    app.router.add_post("/v1/paper/control", paper_runtime_control)
     app.router.add_post("/v1/runtime/first-open", runtime_first_open)
     app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
     app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)

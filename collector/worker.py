@@ -3163,7 +3163,12 @@ def validate_startup_config() -> None:
 # gates still bound the work. Bounded batch per cycle.
 COVERAGE_PAIR_CLAIM_BATCH = 12
 HOT_SIBLING_CLAIM_BATCH = 4
-# Ordered hot, then maturity-reachable, then mint/slot (2026-12-18):
+# Ordered hot, near-gate demand, maturity-reachable, then the
+# longest-starved attempt (batch 28): production 2026-12-25 the
+# only mint over both demand bars had 6 non-terminal coverage
+# rows unattempted for hours behind mint-ASC ordering, so its
+# launch/token-control fields stayed None and no quote could
+# unblock it. Same batch/caps/gates -- only claim order.
 # provider/received ordering interleaved pair rows from several
 # mints, so the bounded batch finished no mint's three launch slots
 # inside one lease. The LATERAL picks each raw row's best matching
@@ -3175,8 +3180,13 @@ COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
             pair.mint AS pair_mint, pair.slot AS pair_slot,
             CASE WHEN q.candidate_state='awaiting_engine_input'
                  THEN 0 ELSE 1 END AS hot_tier,
+            CASE WHEN COALESCE(q.unique_buyers_5m,0)>=20
+                      AND q.unique_buyers_as_of IS NOT NULL
+                      AND q.unique_buyers_as_of >= now()-interval '60 seconds'
+                 THEN 0 ELSE 1 END AS near_gate_tier,
             CASE WHEN {maturity_reachable_sql('q', 'l')}
-                 THEN 0 ELSE 1 END AS maturity_tier
+                 THEN 0 ELSE 1 END AS maturity_tier,
+            raw.last_decode_attempt_at AS last_decode_attempt_at
      FROM collector_mint_slot_pairs pair
      JOIN collector_mint_slot_coverage cov
        ON cov.mint=pair.mint AND cov.slot=pair.slot
@@ -3201,11 +3211,13 @@ COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
               secs => LEAST(300.0, 30.0 * power(2.0, LEAST(raw.decode_attempts, 4)))
             )
        )
-     ORDER BY raw.id, hot_tier ASC, maturity_tier ASC,
-              pair.mint ASC, pair.slot ASC
+     ORDER BY raw.id, hot_tier ASC, near_gate_tier ASC,
+              maturity_tier ASC, pair.mint ASC, pair.slot ASC
    ) best
    JOIN collector_raw_notifications r ON r.id=best.raw_id
-   ORDER BY best.hot_tier ASC, best.maturity_tier ASC,
+   ORDER BY best.hot_tier ASC, best.near_gate_tier ASC,
+            best.maturity_tier ASC,
+            best.last_decode_attempt_at ASC NULLS FIRST,
             best.pair_mint ASC, best.pair_slot ASC,
             CASE WHEN EXISTS (
                       SELECT 1 FROM collector_raw_notifications s

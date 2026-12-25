@@ -1882,8 +1882,18 @@ fn decision_quote_poller_substitution_eligible(
     // ~12 s against a 3 s freshness gate, so preparation must
     // start before the spike, not during it. Preparation only;
     // entry bars and claim cadence unchanged.
-    let _ = rugpull_could_unblock;
-    relevant && is_hot && spender
+    // Batch 28: measured waste -- the only mint over both bars
+    // spent 309 preparation attempts (283 unavailable) while
+    // launch/token-control fields were None from incomplete
+    // slot coverage, so no quote could unblock it. Skip the
+    // substitution until coverage completes those fields;
+    // coverage claim priority (worker) is the root fix.
+    let coverage_blocked = !rugpull_could_unblock
+        && missing_evidence.iter().any(|entry|
+            *entry == "incomplete_launch_behaviour_fields"
+            || *entry
+                == "incomplete_token_control_ownership_or_exit_risk_fields");
+    relevant && !coverage_blocked && is_hot && spender
         && organic_buyers_30s.map(|v| v >= 2).unwrap_or(false)
         && unique_buyers_5m.map(|v| v >= 20).unwrap_or(false)
         && poller_due
@@ -1896,12 +1906,21 @@ fn decision_quote_poller_substitution_eligible(
 fn decision_quote_no_spend_reason(
     spender: bool, is_hot: bool, rugpull_could_unblock: bool,
     organic_buyers_30s: Option<u32>, unique_buyers_5m: Option<u32>,
+    missing_evidence: &[&str],
 ) -> Option<&'static str> {
-    // Batch 21: name the binding preparation gate. The old
-    // rugpull_cannot_unblock label survived the batch-20
-    // decoupling and hid that organic was the real blocker in
-    // 95/96 production cycles.
-    let _ = rugpull_could_unblock;
+    // Batch 21: name the binding preparation gate. Batch 28:
+    // when launch/token-control fields are incomplete from slot
+    // coverage and no quote can unblock, name that instead of
+    // pretending the cycle was spendable.
+    if spender && is_hot && !rugpull_could_unblock
+        && missing_evidence.iter().any(|entry|
+            *entry == "incomplete_launch_behaviour_fields"
+            || *entry
+                == "incomplete_token_control_ownership_or_exit_risk_fields")
+    {
+        return Some(
+            "decision_quote_no_spend_coverage_cannot_unblock");
+    }
     if !spender {
         return Some("decision_quote_no_spend_not_spender");
     }
@@ -1958,13 +1977,39 @@ fn decision_quote_adapt_retry_eligible(
 /// venue: curve producer only (Jupiter cannot route it). Otherwise
 /// Jupiter first, curve fallback. Mint/size contract and honest
 /// age are enforced; a mismatched or future-dated quote is None.
+/// Batch 28 two-stage evidence slimming: digesting only the
+/// collector envelope still left 18 persist failures
+/// (candidate_evidence_too_large) in the richest cycles, exactly
+/// when quote_validated fired. Digest sections in order until
+/// under the API cap; audit-only sections, gates already judged
+/// on the full values before this point.
+fn slim_evidence_json(mut evidence_json: String, sections: &[&str]) -> String {
+    for section in sections {
+        if evidence_json.len() <= 44 * 1024 {
+            break;
+        }
+        if section.len() < 128 || !evidence_json.contains(section) {
+            continue;
+        }
+        let digest = section.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(0x100000001b3)
+        });
+        let slim = format!(
+            "{{\"status\":\"digest_only\",\"bytes\":{},\"fnv1a64\":\"{:016x}\"}}",
+            section.len(), digest
+        );
+        evidence_json = evidence_json.replace(section, &slim);
+    }
+    evidence_json
+}
+
 fn fetch_fresh_decision_quote(
     client: &PaperLedgerClient, mint: &str, quote_size_lamports: u64,
-    venue_quote_first: bool, substitution: bool,
+    venue_quote_first: bool, substitution: bool, demand_confirmed: bool,
 ) -> Option<FreshDecisionQuote> {
     let curve_quote = |client: &PaperLedgerClient| client
         .paper_curve_round_trip_quote(
-            mint, quote_size_lamports, substitution)
+            mint, quote_size_lamports, substitution, demand_confirmed)
         .ok()
         .filter(|quote| quote.mint == mint
             && quote.quote_size_lamports == quote_size_lamports)
@@ -2657,7 +2702,8 @@ fn process_candidate_preselection(
                         decoded.parts.behaviour.as_ref()
                             .and_then(|b| b.organic_buyers_30s),
                         decoded.parts.behaviour.as_ref()
-                            .and_then(|b| b.unique_buyers_5m))
+                            .and_then(|b| b.unique_buyers_5m),
+                        missing)
                     {
                         decision_funnel.record_blocker(reason);
                     }
@@ -2674,7 +2720,8 @@ fn process_candidate_preselection(
                     let adapt_retry_quote = fetch_fresh_decision_quote(
                         client, mint, quote_size_lamports,
                         venue_quote_first,
-                        adapt_substitution && !demand_confirmed);
+                        adapt_substitution && !demand_confirmed,
+                        demand_confirmed);
                     let elapsed_us = quote_fetch_started.elapsed().as_micros()
                         .min(u64::MAX as u128) as u64;
                     decision_quote_fetch_us = Some(
@@ -2782,7 +2829,8 @@ fn process_candidate_preselection(
                                 decision_quote_spender, candidate_is_hot,
                                 rugpull_could_unblock,
                                 build.input.behaviour.organic_buyers_30s,
-                                build.input.behaviour.unique_buyers_5m)
+                                build.input.behaviour.unique_buyers_5m,
+                                &build.missing_evidence)
                         {
                             decision_funnel.record_blocker(reason);
                         }
@@ -2817,7 +2865,12 @@ fn process_candidate_preselection(
                                         build.input.behaviour
                                             .organic_buyers_30s,
                                         build.input.behaviour
-                                            .unique_buyers_5m)),
+                                            .unique_buyers_5m),
+                                decision_quote_demand_confirmed(
+                                    build.input.behaviour
+                                        .organic_buyers_30s,
+                                    build.input.behaviour
+                                        .unique_buyers_5m)),
                         };
                         let elapsed_us = quote_fetch_started.elapsed().as_micros()
                             .min(u64::MAX as u128) as u64;
@@ -3603,16 +3656,16 @@ fn process_candidate_preselection(
         // (census/holders/quotes) can exceed it and decision persistence
         // fails exactly when evidence is richest. Slim to a digest of
         // the envelope instead of losing the observation.
-        if evidence_json.len() > 44 * 1024 {
-            let digest = audit_source_envelope.bytes().fold(0xcbf29ce484222325u64, |h, b| {
-                (h ^ b as u64).wrapping_mul(0x100000001b3)
-            });
-            let slim_envelope = format!(
-                "{{\"status\":\"digest_only\",\"bytes\":{},\"fnv1a64\":\"{:016x}\"}}",
-                audit_source_envelope.len(), digest
-            );
-            evidence_json = evidence_json.replace(&audit_source_envelope, &slim_envelope);
-        }
+        evidence_json = slim_evidence_json(evidence_json, &[
+            &audit_source_envelope,
+            &latency_trace_json,
+            &readiness_evidence,
+            &adapter_status,
+            &curve_mirror_observation_json,
+            &curve_mirror_round_trip_json,
+            &quote_assessment_json,
+            &pumpswap_assessment_json,
+        ]);
         // The strategy observation is durable before the independent localnet
         // intent is created. Neither row is a fill or a PAPER position.
         let intent_creation_enabled = std::env::var("PAPER_LOCALNET_INTENT_CREATION_ENABLED").map(|v| v=="true"||v=="1").unwrap_or(false);
@@ -4858,35 +4911,61 @@ mod tests {
         assert!(decision_quote_poller_substitution_eligible(
             &["execution_readiness"], true, true, true,
             Some(4), Some(20), Some(60_000)));
+        // Batch 28: incomplete launch/token-control fields from
+        // slot coverage + cannot-unblock: no preparation spend.
+        assert!(!decision_quote_poller_substitution_eligible(
+            &[fresh, "incomplete_launch_behaviour_fields"],
+            false, true, true, Some(9), Some(64), Some(90_000)));
+        assert!(decision_quote_poller_substitution_eligible(
+            &[fresh, "incomplete_launch_behaviour_fields"],
+            true, true, true, Some(9), Some(64), Some(90_000)));
     }
 
     #[test]
     fn decision_quote_no_spend_reason_batch19() {
         assert_eq!(decision_quote_no_spend_reason(
-            false, true, true, Some(9), Some(30)),
+            false, true, true, Some(9), Some(30), &[]),
             Some("decision_quote_no_spend_not_spender"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, false, true, Some(9), Some(30)),
+            true, false, true, Some(9), Some(30), &[]),
             Some("decision_quote_no_spend_not_hot"));
         // Batch 21: cannot-unblock no longer labels the cycle;
         // demand-confirmed is spendable, preparation-eligible
         // names due/relevance, organic < 2 names preparation.
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, false, Some(9), Some(30)), None);
+            true, true, false, Some(9), Some(30), &[]), None);
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(4), Some(64)),
+            true, true, true, Some(4), Some(64), &[]),
             Some("decision_quote_no_spend_not_due_or_no_relevant_gap"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(1), Some(64)),
+            true, true, true, Some(1), Some(64), &[]),
             Some("decision_quote_no_spend_organic_below_2_preparation"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(9), Some(19)),
+            true, true, true, Some(9), Some(19), &[]),
             Some("decision_quote_no_spend_unique_below_20"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, None, Some(64)),
+            true, true, true, None, Some(64), &[]),
             Some("decision_quote_no_spend_demand_unknown"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(8), Some(20)), None);
+            true, true, true, Some(8), Some(20), &[]), None);
+        // Batch 28 coverage label.
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, false, Some(9), Some(64),
+            &["incomplete_launch_behaviour_fields"]),
+            Some("decision_quote_no_spend_coverage_cannot_unblock"));
+    }
+
+    #[test]
+    fn slim_evidence_two_stage_batch28() {
+        let big = "x".repeat(30_000);
+        let other = "y".repeat(30_000);
+        let evidence = format!(
+            "{{\"a\":\"{}\",\"b\":\"{}\"}}", big, other);
+        let slimmed = slim_evidence_json(evidence, &[&big, &other]);
+        assert!(slimmed.len() <= 44 * 1024);
+        assert!(slimmed.contains("digest_only"));
+        let small = "{\"a\":1}".to_string();
+        assert_eq!(slim_evidence_json(small.clone(), &[&big]), small);
     }
 
     #[test]
