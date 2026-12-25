@@ -299,12 +299,14 @@ class ClaimSqlTests(unittest.TestCase):
     def test_terminal_claim_ordered_hot_mature_mint_slot(self):
         order = COVERAGE_PAIR_CLAIM_SQL[
             COVERAGE_PAIR_CLAIM_SQL.rindex("ORDER BY"):]
-        self.assertLess(order.index("best.hot_tier"),
-                        order.index("best.maturity_tier"))
-        self.assertLess(order.index("best.maturity_tier"),
-                        order.index("best.pair_mint"))
-        self.assertLess(order.index("best.pair_mint"),
-                        order.index("best.pair_slot"))
+        # Batch 31 bounded-pool claim: near-gate, hot, starved
+        # attempt, then mint/slot (maturity ranks in the pool).
+        self.assertLess(order.index("pairs.near_gate_tier"),
+                        order.index("pairs.hot_tier"))
+        self.assertLess(order.index("pairs.hot_tier"),
+                        order.index("pairs.mint"))
+        self.assertLess(order.index("pairs.mint"),
+                        order.index("pairs.slot"))
         self.assertIn("FOR UPDATE OF r SKIP LOCKED",
                       COVERAGE_PAIR_CLAIM_SQL)
         self.assertIn("retry_exhausted=FALSE", COVERAGE_PAIR_CLAIM_SQL)
