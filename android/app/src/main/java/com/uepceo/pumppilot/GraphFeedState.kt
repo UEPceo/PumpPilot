@@ -229,9 +229,12 @@ class GraphEventBuffer(
                 byIdentity.remove(byIdentity.keys.first())
             }
         }
-        return byIdentity.values
-            .sortedWith(GraphFeedState.eventOrder)
+        // Display window = most recently seen/updated identities (so a
+        // late second-provider view or a neighborhood snapshot is
+        // visible), rendered in deterministic timeline order.
+        return byIdentity.values.toList()
             .takeLast(displayLimit.coerceAtLeast(1))
+            .sortedWith(GraphFeedState.eventOrder)
     }
 
     fun clear() = byIdentity.clear()
