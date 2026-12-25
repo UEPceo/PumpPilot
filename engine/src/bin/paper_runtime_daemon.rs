@@ -1855,11 +1855,64 @@ fn decision_quote_worth_spending(
 /// throttle, zero extra free-tier quota. Entry gates unchanged:
 /// organic >= 8 is still required to enter; this only lets the
 /// quote tuple validate and persist for the coherent cycle.
+/// Batch 32: are critical fields a quote cannot supply actually
+/// missing (None), as opposed to present-but-blocking gate values?
+/// The batch-28 coverage guard keyed on the incomplete_* labels,
+/// but those labels fire whenever behaviour/rugpull blocks for
+/// any reason -- WeakOrganicDemand and SellQuoteStale included --
+/// so production 2026-12-25 named coverage_cannot_unblock in
+/// ~854 hot cycles/hour and the preparation substitution batch
+/// 20/21 built never fired again, even on coverage-complete
+/// mints whose only missing fields were the sell-quote trio the
+/// spend itself supplies. Judging the typed fields directly
+/// keeps the batch-28 waste guard (None launch/token-control
+/// fields from incomplete slot coverage still skip the spend)
+/// without re-blocking preparation on gate values. Absent
+/// behaviour/rugpull is missing, fail-closed. Demand counts and
+/// the sell-quote trio/depth are excluded: demand is judged by
+/// the preparation bars and the quote supplies the trio.
+fn quote_preparation_coverage_fields_missing(
+    behaviour: Option<&pumppilot_engine::behavior::LaunchBehaviour>,
+    rugpull: Option<&pumppilot_engine::rugpull::RugpullSnapshot>,
+) -> bool {
+    let (Some(b), Some(r)) = (behaviour, rugpull) else {
+        return true;
+    };
+    b.creator_prior_launches_60m.is_none()
+        || b.creator_sold_within_60s.is_none()
+        || b.creator_bundle_supply_pct.is_none()
+        || b.first_block_external_buyers.is_none()
+        || b.sniper_wallets_first_3_blocks.is_none()
+        || b.top10_holder_pct.is_none()
+        || b.wash_trade_suspected.is_none()
+        || r.controls.mint_authority_active.is_none()
+        || r.controls.freeze_authority_active.is_none()
+        || r.controls.permanent_delegate.is_none()
+        || r.controls.transfer_hook_present.is_none()
+        || r.controls.default_frozen.is_none()
+        || r.controls.non_transferable.is_none()
+        || r.controls.transfer_fee_pct.is_none()
+        || r.controls.metadata_mutable.is_none()
+        || r.ownership.creator_sold_supply_pct_60s.is_none()
+        || r.ownership.creator_sold_supply_pct_5m.is_none()
+        || r.ownership.related_wallet_supply_pct.is_none()
+        || r.ownership.related_wallet_sold_supply_pct_5m.is_none()
+        || r.ownership.top1_holder_pct.is_none()
+        || r.ownership.top5_holder_pct.is_none()
+        || r.ownership.top10_holder_pct.is_none()
+        || r.ownership.creator_funding_cluster_detected.is_none()
+        || r.market.liquidity_now_quote.is_none()
+        || r.market.liquidity_60s_ago_quote.is_none()
+        || r.market.price_drawdown_60s_pct.is_none()
+        || r.market.wash_trading_suspected.is_none()
+}
+
 fn decision_quote_poller_substitution_eligible(
     missing_evidence: &[&str], rugpull_could_unblock: bool,
     is_hot: bool, spender: bool, organic_buyers_30s: Option<u32>,
     unique_buyers_5m: Option<u32>,
     stored_sell_quote_age_ms: Option<u64>,
+    coverage_fields_missing: bool,
 ) -> bool {
     let relevant = missing_evidence.iter().any(|entry|
         *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"
@@ -1888,11 +1941,12 @@ fn decision_quote_poller_substitution_eligible(
     // slot coverage, so no quote could unblock it. Skip the
     // substitution until coverage completes those fields;
     // coverage claim priority (worker) is the root fix.
-    let coverage_blocked = !rugpull_could_unblock
-        && missing_evidence.iter().any(|entry|
-            *entry == "incomplete_launch_behaviour_fields"
-            || *entry
-                == "incomplete_token_control_ownership_or_exit_risk_fields");
+    // Batch 32: judged on the typed fields (see
+    // quote_preparation_coverage_fields_missing), not the
+    // incomplete_* labels, which also fire on present-but-
+    // blocking gate values and re-blocked every preparation.
+    let coverage_blocked =
+        !rugpull_could_unblock && coverage_fields_missing;
     relevant && !coverage_blocked && is_hot && spender
         && organic_buyers_30s.map(|v| v >= 2).unwrap_or(false)
         && unique_buyers_5m.map(|v| v >= 20).unwrap_or(false)
@@ -1906,17 +1960,17 @@ fn decision_quote_poller_substitution_eligible(
 fn decision_quote_no_spend_reason(
     spender: bool, is_hot: bool, rugpull_could_unblock: bool,
     organic_buyers_30s: Option<u32>, unique_buyers_5m: Option<u32>,
-    missing_evidence: &[&str],
+    missing_evidence: &[&str], coverage_fields_missing: bool,
 ) -> Option<&'static str> {
     // Batch 21: name the binding preparation gate. Batch 28:
     // when launch/token-control fields are incomplete from slot
     // coverage and no quote can unblock, name that instead of
-    // pretending the cycle was spendable.
+    // pretending the cycle was spendable. Batch 32: typed-field
+    // judgement, same as the substitution guard; the label no
+    // longer masks preparation-eligible cycles.
+    let _ = missing_evidence;
     if spender && is_hot && !rugpull_could_unblock
-        && missing_evidence.iter().any(|entry|
-            *entry == "incomplete_launch_behaviour_fields"
-            || *entry
-                == "incomplete_token_control_ownership_or_exit_risk_fields")
+        && coverage_fields_missing
     {
         return Some(
             "decision_quote_no_spend_coverage_cannot_unblock");
@@ -2681,6 +2735,10 @@ fn process_candidate_preselection(
                         behaviour.organic_buyers_30s,
                         behaviour.unique_buyers_5m))
                     .unwrap_or(false);
+                let coverage_fields_missing =
+                    quote_preparation_coverage_fields_missing(
+                        decoded.parts.behaviour.as_ref(),
+                        decoded.parts.rugpull.as_ref());
                 let adapt_substitution =
                     decision_quote_poller_substitution_eligible(
                         missing, could_unblock, candidate_is_hot,
@@ -2690,7 +2748,8 @@ fn process_candidate_preselection(
                         decoded.parts.behaviour.as_ref()
                             .and_then(|b| b.unique_buyers_5m),
                         decoded.parts.rugpull.as_ref()
-                            .and_then(|r| r.market.sell_quote_age_ms));
+                            .and_then(|r| r.market.sell_quote_age_ms),
+                        coverage_fields_missing);
                 if !decision_quote_adapt_retry_eligible(
                     missing, candidate_is_hot, could_unblock,
                     decision_quote_spender, demand_confirmed)
@@ -2703,7 +2762,7 @@ fn process_candidate_preselection(
                             .and_then(|b| b.organic_buyers_30s),
                         decoded.parts.behaviour.as_ref()
                             .and_then(|b| b.unique_buyers_5m),
-                        missing)
+                        missing, coverage_fields_missing)
                     {
                         decision_funnel.record_blocker(reason);
                     }
@@ -2805,13 +2864,18 @@ fn process_candidate_preselection(
                         eprintln!("{}", rugpull_blocker_log(
                             mint, &build.input.rugpull));
                     }
+                    let coverage_fields_missing =
+                        quote_preparation_coverage_fields_missing(
+                            Some(&build.input.behaviour),
+                            Some(&build.input.rugpull));
                     let ok_substitution =
                         decision_quote_poller_substitution_eligible(
                             &build.missing_evidence, rugpull_could_unblock,
                             candidate_is_hot, decision_quote_spender,
                             build.input.behaviour.organic_buyers_30s,
                             build.input.behaviour.unique_buyers_5m,
-                            build.input.rugpull.market.sell_quote_age_ms);
+                            build.input.rugpull.market.sell_quote_age_ms,
+                            coverage_fields_missing);
                     let ok_worth_spending = decision_quote_spender
                         && !decision_quote_already_spent
                         && (decision_quote_worth_spending(
@@ -2830,7 +2894,8 @@ fn process_candidate_preselection(
                                 rugpull_could_unblock,
                                 build.input.behaviour.organic_buyers_30s,
                                 build.input.behaviour.unique_buyers_5m,
-                                &build.missing_evidence)
+                                &build.missing_evidence,
+                                coverage_fields_missing)
                         {
                             decision_funnel.record_blocker(reason);
                         }
@@ -4902,84 +4967,165 @@ mod tests {
         // Unique>=20 + poller-due stored quote: substitution spends
         // even though organic<8 keeps entry closed.
         assert!(decision_quote_poller_substitution_eligible(
-            &[fresh], true, true, true, Some(4), Some(20), Some(45_000)));
+            &[fresh], true, true, true, Some(4), Some(20), Some(45_000), false));
         assert!(decision_quote_poller_substitution_eligible(
-            &[fresh], true, true, true, Some(4), Some(64), None));
+            &[fresh], true, true, true, Some(4), Some(64), None, false));
         // Organic unknown: fail-closed, no substitution.
         assert!(!decision_quote_poller_substitution_eligible(
-            &[fresh], true, true, true, None, Some(64), Some(90_000)));
+            &[fresh], true, true, true, None, Some(64), Some(90_000), false));
         // Not poller-due yet: no addition on top of the poller.
         assert!(!decision_quote_poller_substitution_eligible(
-            &[fresh], true, true, true, Some(4), Some(64), Some(44_999)));
+            &[fresh], true, true, true, Some(4), Some(64), Some(44_999), false));
         // Unique below bar / unknown: never substitute.
         assert!(!decision_quote_poller_substitution_eligible(
-            &[fresh], true, true, true, Some(4), Some(19), Some(90_000)));
+            &[fresh], true, true, true, Some(4), Some(19), Some(90_000), false));
         assert!(!decision_quote_poller_substitution_eligible(
-            &[fresh], true, true, true, Some(4), None, Some(90_000)));
+            &[fresh], true, true, true, Some(4), None, Some(90_000), false));
         // Non-hot, non-spender, no relevant gap.
         assert!(!decision_quote_poller_substitution_eligible(
-            &[fresh], true, false, true, Some(4), Some(64), Some(90_000)));
+            &[fresh], true, false, true, Some(4), Some(64), Some(90_000), false));
         assert!(!decision_quote_poller_substitution_eligible(
-            &[fresh], true, true, false, Some(4), Some(64), Some(90_000)));
+            &[fresh], true, true, false, Some(4), Some(64), Some(90_000), false));
         // Batch 20: cannot-unblock (token-control fields no quote
         // supplies) no longer blocks the zero-quota substitution.
         // Batch 21: preparation starts at organic >= 2 (entry
         // still >= 8); organic 0-1 still does not prepare.
         assert!(decision_quote_poller_substitution_eligible(
-            &[fresh], false, true, true, Some(4), Some(64), Some(90_000)));
+            &[fresh], false, true, true, Some(4), Some(64), Some(90_000), false));
         assert!(decision_quote_poller_substitution_eligible(
-            &[fresh], false, true, true, Some(2), Some(64), Some(90_000)));
+            &[fresh], false, true, true, Some(2), Some(64), Some(90_000), false));
         assert!(!decision_quote_poller_substitution_eligible(
-            &[fresh], false, true, true, Some(1), Some(64), Some(90_000)));
+            &[fresh], false, true, true, Some(1), Some(64), Some(90_000), false));
         assert!(!decision_quote_poller_substitution_eligible(
             &["closed_trade_strategy_cohort"], true, true, true,
-            Some(4), Some(64), Some(90_000)));
+            Some(4), Some(64), Some(90_000), false));
         // Adapt-Err execution gap is a relevant substitution gap.
         assert!(decision_quote_poller_substitution_eligible(
             &["execution_readiness"], true, true, true,
-            Some(4), Some(20), Some(60_000)));
+            Some(4), Some(20), Some(60_000), false));
         // Batch 28: incomplete launch/token-control fields from
         // slot coverage + cannot-unblock: no preparation spend.
         assert!(!decision_quote_poller_substitution_eligible(
             &[fresh, "incomplete_launch_behaviour_fields"],
-            false, true, true, Some(9), Some(64), Some(90_000)));
+            false, true, true, Some(9), Some(64), Some(90_000), true));
+        // Batch 32: same incomplete_* label but every critical
+        // field present (gate values block, not coverage): the
+        // preparation substitution fires again.
+        assert!(decision_quote_poller_substitution_eligible(
+            &[fresh, "incomplete_launch_behaviour_fields",
+              "incomplete_token_control_ownership_or_exit_risk_fields"],
+            false, true, true, Some(4), Some(64), Some(90_000), false));
         assert!(decision_quote_poller_substitution_eligible(
             &[fresh, "incomplete_launch_behaviour_fields"],
-            true, true, true, Some(9), Some(64), Some(90_000)));
+            true, true, true, Some(9), Some(64), Some(90_000), false));
     }
 
     #[test]
     fn decision_quote_no_spend_reason_batch19() {
         assert_eq!(decision_quote_no_spend_reason(
-            false, true, true, Some(9), Some(30), &[]),
+            false, true, true, Some(9), Some(30), &[], false),
             Some("decision_quote_no_spend_not_spender"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, false, true, Some(9), Some(30), &[]),
+            true, false, true, Some(9), Some(30), &[], false),
             Some("decision_quote_no_spend_not_hot"));
         // Batch 21: cannot-unblock no longer labels the cycle;
         // demand-confirmed is spendable, preparation-eligible
         // names due/relevance, organic < 2 names preparation.
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, false, Some(9), Some(30), &[]), None);
+            true, true, false, Some(9), Some(30), &[], false), None);
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(4), Some(64), &[]),
+            true, true, true, Some(4), Some(64), &[], false),
             Some("decision_quote_no_spend_not_due_or_no_relevant_gap"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(1), Some(64), &[]),
+            true, true, true, Some(1), Some(64), &[], false),
             Some("decision_quote_no_spend_organic_below_2_preparation"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(9), Some(19), &[]),
+            true, true, true, Some(9), Some(19), &[], false),
             Some("decision_quote_no_spend_unique_below_20"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, None, Some(64), &[]),
+            true, true, true, None, Some(64), &[], false),
             Some("decision_quote_no_spend_demand_unknown"));
         assert_eq!(decision_quote_no_spend_reason(
-            true, true, true, Some(8), Some(20), &[]), None);
+            true, true, true, Some(8), Some(20), &[], false), None);
         // Batch 28 coverage label.
         assert_eq!(decision_quote_no_spend_reason(
             true, true, false, Some(9), Some(64),
-            &["incomplete_launch_behaviour_fields"]),
+            &["incomplete_launch_behaviour_fields"], true),
             Some("decision_quote_no_spend_coverage_cannot_unblock"));
+        // Batch 32: incomplete_* label with all critical fields
+        // present names the preparation gate, not coverage.
+        assert_eq!(decision_quote_no_spend_reason(
+            true, true, false, Some(4), Some(64),
+            &["incomplete_launch_behaviour_fields"], false),
+            Some("decision_quote_no_spend_not_due_or_no_relevant_gap"));
+    }
+
+    #[test]
+    fn quote_preparation_coverage_fields_missing_batch32() {
+        use pumppilot_engine::behavior::LaunchBehaviour;
+        use pumppilot_engine::rugpull::{
+            MarketExitRisk, OwnershipRisk, RugpullSnapshot,
+            TokenControlRisk,
+        };
+        let behaviour = LaunchBehaviour {
+            age_seconds: 600, feed_gap_detected: false,
+            creator_prior_launches_60m: Some(0),
+            creator_sold_within_60s: Some(false),
+            creator_bundle_supply_pct: Some(0.0),
+            first_block_external_buyers: Some(3),
+            sniper_wallets_first_3_blocks: Some(1),
+            organic_buyers_30s: Some(4), unique_buyers_5m: Some(64),
+            top10_holder_pct: Some(10.0),
+            // Sell depth/quote trio missing is suppliable by the
+            // spend itself, never coverage-blocked.
+            sell_depth_to_position_ratio: None,
+            wash_trade_suspected: Some(false), metadata_host: None,
+        };
+        let rugpull = RugpullSnapshot {
+            observed_at_ms: 1,
+            controls: TokenControlRisk {
+                mint_authority_active: Some(false),
+                freeze_authority_active: Some(false),
+                permanent_delegate: Some(false),
+                transfer_hook_present: Some(false),
+                default_frozen: Some(false),
+                non_transferable: Some(false),
+                transfer_fee_pct: Some(0.0),
+                metadata_mutable: Some(false),
+            },
+            ownership: OwnershipRisk {
+                creator_sold_supply_pct_60s: Some(0.0),
+                creator_sold_supply_pct_5m: Some(0.0),
+                related_wallet_supply_pct: Some(0.0),
+                related_wallet_sold_supply_pct_5m: Some(0.0),
+                top1_holder_pct: Some(2.0), top5_holder_pct: Some(5.0),
+                top10_holder_pct: Some(10.0),
+                creator_funding_cluster_detected: Some(false),
+            },
+            market: MarketExitRisk {
+                liquidity_now_quote: Some(100.0),
+                liquidity_60s_ago_quote: Some(100.0),
+                price_drawdown_60s_pct: Some(0.0),
+                organic_buyers_30s: Some(4),
+                wash_trading_suspected: Some(false),
+                sell_quote_available: None, sell_quote_age_ms: None,
+                sell_price_impact_pct: None,
+                sell_depth_to_position_ratio: None,
+                feed_gap_detected: false,
+            },
+        };
+        assert!(!quote_preparation_coverage_fields_missing(
+            Some(&behaviour), Some(&rugpull)));
+        // One None launch field (slot-coverage gap) re-arms the
+        // batch-28 waste guard; absent components fail closed.
+        let mut gapped = behaviour.clone();
+        gapped.first_block_external_buyers = None;
+        assert!(quote_preparation_coverage_fields_missing(
+            Some(&gapped), Some(&rugpull)));
+        assert!(quote_preparation_coverage_fields_missing(
+            None, Some(&rugpull)));
+        assert!(quote_preparation_coverage_fields_missing(
+            Some(&behaviour), None));
     }
 
     #[test]

@@ -438,12 +438,18 @@ class QuotaChargeTests(unittest.IsolatedAsyncioTestCase):
 
 class SnapshotFairnessTests(unittest.TestCase):
     def test_oldest_polled_first_within_priority(self):
+        # Batch 32 lane split: hot lane, bounded near-gate lane,
+        # then the oldest-first rotation lane keeps every
+        # remaining slot in the same 30-mint batch.
         order = CLAIM_TOKENS_SQL[CLAIM_TOKENS_SQL.rindex("ORDER BY"):]
-        self.assertLess(order.index("c.priority"),
-                        order.index("p.last_polled_at"))
-        self.assertLess(order.index("p.last_polled_at"),
-                        order.index("c.score"))
+        self.assertLess(order.index("lane"),
+                        order.index("priority"))
+        self.assertLess(order.index("priority"),
+                        order.index("last_polled_at"))
+        self.assertLess(order.index("last_polled_at"),
+                        order.index("score"))
         self.assertIn("LIMIT $2", CLAIM_TOKENS_SQL)
+        self.assertIn("lane_rank<=12", CLAIM_TOKENS_SQL)
 
 
 if __name__ == "__main__":
