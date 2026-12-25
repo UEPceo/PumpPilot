@@ -901,7 +901,11 @@ fun PumpPilotScreen() {
                         onPairCodeChange={pairingCode=it}, onPair={pairDevice()}, onRevoke={revokeDevice()},
                         onToggle={toggleFeed()}, showSetupOnly=false,
                     )
-                    Tab.MAP -> WalletMapScreen(graphEvents, sessionManager, accessToken) { events, cursor ->
+                    Tab.MAP -> WalletMapScreen(
+                        graphEvents, sessionManager, accessToken,
+                        feedRunning = running, feedConnected = connected,
+                        onEnsureFeed = { if (!running) toggleFeed() },
+                    ) { events, cursor ->
                         graphCursor=cursor
                         events.forEach { addGraphEvent(it) }
                     }
@@ -1258,18 +1262,43 @@ private fun WalletMapScreen(
     events: List<GraphUiEvent>,
     sessionManager: DeviceSessionManager,
     accessToken: String?,
+    feedRunning: Boolean,
+    feedConnected: Boolean,
+    onEnsureFeed: () -> Unit,
     onSnapshot: (List<GraphUiEvent>, Long) -> Unit,
 ) {
     var walletId by remember { mutableStateOf("") }
-    var queryStatus by remember { mutableStateOf("Consulta una cartera para cargar su vecindario.") }
+    var queryStatus by remember { mutableStateOf("El mapa se alimenta del stream on-chain del Collector.") }
     var querying by remember { mutableStateOf(false) }
     var liquidityLinks by remember { mutableStateOf(emptyList<GraphMarketLink>()) }
+    var relationFilter by remember { mutableStateOf("all") }
+    var selectedEvent by remember { mutableStateOf<GraphUiEvent?>(null) }
     val scope = rememberCoroutineScope()
-    val live = events.isNotEmpty() || liquidityLinks.isNotEmpty()
-    val entityIds = remember(events,liquidityLinks) {
-        (events.flatMap { listOf(it.from,it.to) } + liquidityLinks.flatMap { listOf(it.from,it.to) })
-            .distinct().take(16)
+
+    // Opening On-chain starts the authenticated observer automatically. It
+    // remains read-only and reuses the same cursor/reconnect path as Radar.
+    LaunchedEffect(accessToken) {
+        if (!accessToken.isNullOrBlank() && !feedRunning && !feedConnected) onEnsureFeed()
     }
+
+    val filteredEvents = remember(events, relationFilter) {
+        val recent = events.takeLast(240)
+        if (relationFilter == "all") recent
+        else recent.filter { it.relation == relationFilter }
+    }
+    val entityIds = remember(filteredEvents, liquidityLinks) {
+        (filteredEvents.flatMap { listOf(it.from, it.to) } +
+            liquidityLinks.flatMap { listOf(it.from, it.to) })
+            .distinct().takeLast(48)
+    }
+    val degree = remember(entityIds, filteredEvents, liquidityLinks) {
+        entityIds.associateWith { id ->
+            filteredEvents.count { it.from == id || it.to == id } +
+                liquidityLinks.count { it.from == id || it.to == id }
+        }
+    }
+    val rootId = entityIds.maxByOrNull { degree[it] ?: 0 }
+    val live = entityIds.isNotEmpty()
 
     fun queryWallet() {
         val target = walletId.trim()
@@ -1312,15 +1341,13 @@ private fun WalletMapScreen(
                     }
                     val evidenceRows = edge.optJSONArray("evidence") ?: continue
                     val evidence = evidenceRows.optJSONObject(0) ?: continue
-                    val providerCount = (0 until evidenceRows.length()).mapNotNull { index ->
-                        evidenceRows.optJSONObject(index)?.optString("provider_id")?.takeIf { it.isNotBlank() }
+                    val providerCount = (0 until evidenceRows.length()).mapNotNull { evidenceIndex ->
+                        evidenceRows.optJSONObject(evidenceIndex)?.optString("provider_id")?.takeIf { it.isNotBlank() }
                     }.distinct().size
                     val observedAt = evidence.optString("observed_at")
                     val observedMs = try {
                         java.time.Instant.parse(observedAt).toEpochMilli()
-                    } catch (_: Exception) {
-                        0L
-                    }
+                    } catch (_: Exception) { 0L }
                     snapshot += GraphUiEvent(
                         edge.optLong("id", 0L), from, to, edge.getString("relation"), evidence.getString("signature"),
                         evidence.optInt("event_index", 0), evidence.getString("provider_id"),
@@ -1339,72 +1366,196 @@ private fun WalletMapScreen(
         }
     }
 
-    PanelCard {
-        Text("WALLET GRAPH", style=MaterialTheme.typography.titleMedium, color=Cyan)
-        Text("Consulta una cartera y carga sus relaciones verificadas de un salto.")
-        OutlinedTextField(
-            value=walletId,
-            onValueChange={walletId=it},
-            modifier=Modifier.fillMaxWidth(),
-            singleLine=true,
-            label={Text("Dirección pública Solana")},
-        )
-        Button(onClick={::queryWallet}, enabled=!querying && accessToken!=null && walletId.trim().length in 32..64) {
-            Text(if(querying) "CONSULTANDO…" else "CONSULTAR GRAFO")
-        }
-        Text(queryStatus, color=Muted, fontSize=12.sp)
-        Text(if(live) entityIds.size.toString()+" entidades · "+events.size+" relaciones · "+liquidityLinks.size+" pools con liquidez" else "Sin relaciones cargadas.", color=Muted, fontSize=12.sp)
-        liquidityLinks.forEach { link ->
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PanelCard {
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Text("ON-CHAIN LIVE GRAPH", style = MaterialTheme.typography.titleMedium, color = Cyan)
+                Surface(
+                    color = if (feedConnected) Good.copy(alpha = .14f) else Color(0xFF3B2630),
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text(
+                        if (feedConnected) "LIVE" else if (feedRunning) "CONECTANDO" else "DETENIDO",
+                        color = if (feedConnected) Good else Danger,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
             Text(
-                (link.from.take(7)+" → pool "+link.to.take(7))+
-                    (link.reserveSol?.let { " · reserva real "+String.format("%.4f",it)+" SOL" } ?: " · reservas no disponibles")+
-                    if(link.quoteQuorum) " · quorum RPC" else " · sin quorum",
-                color=Muted,fontSize=11.sp,
+                if (feedConnected) "Seguimiento autenticado · nuevas relaciones aparecen al confirmarse y persistirse."
+                else if (feedRunning) "Abriendo canal WSS y recuperando el stream desde el último cursor."
+                else if (accessToken == null) "Vincula el dispositivo en Radar para habilitar el seguimiento seguro."
+                else "El stream está detenido. Al entrar en esta pestaña se solicita la conexión.",
+                color = Muted, fontSize = 12.sp,
+            )
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Metric("NODOS", entityIds.size.toString(), Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                Metric("RELACIONES", filteredEvents.size.toString(), Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
+                Metric("POOLS", liquidityLinks.size.toString(), Modifier.weight(1f))
+            }
+            Text(
+                "Ventana visual: últimas " + filteredEvents.size + " relaciones recibidas · buffer local máximo 300.",
+                color = Muted, fontSize = 11.sp,
             )
         }
-    }
-    if(live) {
-        Canvas(Modifier.fillMaxWidth().height(300.dp).background(Panel, RoundedCornerShape(14.dp))) {
-            val center=androidx.compose.ui.geometry.Offset(size.width/2f,size.height/2f)
-            val radius=minOf(size.width*.36f,size.height*.36f)
-            val positions=entityIds.mapIndexed { i,_ ->
-                val angle=(2.0*Math.PI*i/entityIds.size)-Math.PI/2.0
-                androidx.compose.ui.geometry.Offset(center.x+radius*kotlin.math.cos(angle).toFloat(),center.y+radius*kotlin.math.sin(angle).toFloat())
-            }
-            liquidityLinks.forEach { edge ->
-                val a=entityIds.indexOf(edge.from); val b=entityIds.indexOf(edge.to)
-                if(a>=0 && b>=0) drawLine(Good.copy(alpha=.9f),positions[a],positions[b],strokeWidth=4.dp.toPx())
-            }
-            events.takeLast(120).forEach { edge ->
-                val a=entityIds.indexOf(edge.from); val b=entityIds.indexOf(edge.to)
-                if(a>=0 && b>=0) drawLine(if(edge.relation=="sold") Danger else Cyan.copy(alpha=.65f),positions[a],positions[b],strokeWidth=2.dp.toPx())
-            }
-            positions.forEachIndexed { i,p ->
-                drawCircle(Cyan,12.dp.toPx(),p)
-                val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                    color=android.graphics.Color.WHITE; textSize=10.sp.toPx(); textAlign=android.graphics.Paint.Align.CENTER
+
+        PanelCard {
+            Text("MAPA DE RELACIONES", style = MaterialTheme.typography.titleSmall, color = Cyan)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("all" to "Todo", "bought" to "Compras", "sold" to "Ventas", "funded_by" to "Funding").forEach { (value, label) ->
+                    FilterChip(
+                        selected = relationFilter == value,
+                        onClick = { relationFilter = value },
+                        label = { Text(label) },
+                    )
                 }
-                drawContext.canvas.nativeCanvas.drawText(entityIds[i].take(13),p.x,p.y+27.dp.toPx(),paint)
+            }
+            if (live) {
+                Canvas(
+                    Modifier.fillMaxWidth().height(390.dp)
+                        .background(Color(0xFF050A12), RoundedCornerShape(14.dp)),
+                ) {
+                    val center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
+                    val root = rootId
+                    val others = entityIds.filter { it != root }
+                    val radiusX = size.width * .37f
+                    val radiusY = size.height * .38f
+                    val positions = mutableMapOf<String, androidx.compose.ui.geometry.Offset>()
+                    if (root != null) positions[root] = center
+                    others.forEachIndexed { index, id ->
+                        val angle = (2.0 * Math.PI * index / maxOf(others.size, 1)) - Math.PI / 2.0
+                        positions[id] = androidx.compose.ui.geometry.Offset(
+                            center.x + radiusX * kotlin.math.cos(angle).toFloat(),
+                            center.y + radiusY * kotlin.math.sin(angle).toFloat(),
+                        )
+                    }
+                    liquidityLinks.forEach { edge ->
+                        val a = positions[edge.from]; val b = positions[edge.to]
+                        if (a != null && b != null) drawLine(Good.copy(alpha = .85f), a, b, strokeWidth = 3.dp.toPx())
+                    }
+                    filteredEvents.takeLast(180).forEach { edge ->
+                        val a = positions[edge.from]; val b = positions[edge.to]
+                        if (a != null && b != null) {
+                            val color = when (edge.relation) {
+                                "sold" -> Danger
+                                "funded_by" -> Color(0xFFFFB86B)
+                                "created" -> Color(0xFFB69CFF)
+                                else -> Cyan
+                            }
+                            drawLine(color.copy(alpha = .58f), a, b, strokeWidth = 1.5.dp.toPx())
+                        }
+                    }
+                    positions.forEach { (id, point) ->
+                        val isRoot = id == root
+                        val nodeColor = when {
+                            id.startsWith("wallet:") -> Cyan
+                            id.startsWith("token:") -> Color(0xFFB69CFF)
+                            id.startsWith("pool:") -> Good
+                            else -> Color(0xFFFFB86B)
+                        }
+                        if (isRoot) drawCircle(nodeColor.copy(alpha = .18f), 25.dp.toPx(), point)
+                        drawCircle(nodeColor, if (isRoot) 10.dp.toPx() else 6.dp.toPx(), point)
+                        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                            color = android.graphics.Color.WHITE
+                            textSize = 9.sp.toPx()
+                            textAlign = android.graphics.Paint.Align.CENTER
+                        }
+                        val label = id.substringAfter(":").let { if (it.length > 10) it.take(5) + "…" + it.takeLast(3) else it }
+                        drawContext.canvas.nativeCanvas.drawText(label, point.x, point.y + 19.dp.toPx(), paint)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("● Wallet", color = Cyan, fontSize = 10.sp)
+                    Text("● Token", color = Color(0xFFB69CFF), fontSize = 10.sp)
+                    Text("● Pool", color = Good, fontSize = 10.sp)
+                    Text("● Venta", color = Danger, fontSize = 10.sp)
+                }
+            } else {
+                Box(
+                    Modifier.fillMaxWidth().height(260.dp).background(Color(0xFF050A12), RoundedCornerShape(14.dp)),
+                    contentAlignment = androidx.compose.ui.Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
+                        Text("Esperando primeras relaciones verificadas", color = Color.White)
+                        Text("El mapa no genera nodos ni conexiones sintéticas.", color = Muted, fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+
+        if (filteredEvents.isNotEmpty()) {
+            PanelCard {
+                Text("ACTIVIDAD ON-CHAIN", style = MaterialTheme.typography.titleSmall, color = Cyan)
+                filteredEvents.takeLast(12).asReversed().forEach { event ->
+                    Column(
+                        Modifier.fillMaxWidth().clickable { selectedEvent = event }.padding(vertical = 5.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            event.from.substringAfter(":").take(9) + " → " +
+                                event.to.substringAfter(":").take(9) + " · " + event.relation,
+                            color = Color.White, fontSize = 12.sp,
+                        )
+                        Text(
+                            "slot " + event.slot + " · " + event.providerId +
+                                (if (event.providerQuorum) " · quorum dual" else " · evidencia individual"),
+                            color = Muted, fontSize = 10.sp,
+                        )
+                    }
+                    Divider(color = Color.White.copy(alpha = .06f))
+                }
+            }
+        }
+        selectedEvent?.let { event ->
+            PanelCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("DETALLE DE EVIDENCIA", color = Cyan, style = MaterialTheme.typography.titleSmall)
+                    TextButton(onClick = { selectedEvent = null }) { Text("Cerrar") }
+                }
+                Text(event.from + " → " + event.to, fontSize = 11.sp)
+                Text("Relación: " + event.relation + " · slot " + event.slot, fontSize = 11.sp)
+                Text("Firma: " + event.signature, fontSize = 10.sp)
+                Text("Instrucción: " + event.eventIndex + " · proveedor: " + event.providerId, fontSize = 10.sp)
+                Text(if (event.providerQuorum) "Confirmación de dos proveedores" else "No consta quorum dual para esta evidencia", color = if (event.providerQuorum) Good else Muted, fontSize = 11.sp)
+                Text(
+                    if (event.observedAtMs > 0L) "Observado: " + java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(event.observedAtMs)) + " UTC"
+                    else "Instante observado no disponible",
+                    color = Muted, fontSize = 10.sp,
+                )
+            }
+        }
+
+        PanelCard {
+            Text("EXPLORAR UNA WALLET", style = MaterialTheme.typography.titleSmall, color = Cyan)
+            Text("Carga el vecindario histórico de una dirección pública. El stream en vivo continúa desde el cursor devuelto por la API.", color = Muted, fontSize = 11.sp)
+            OutlinedTextField(
+                value = walletId, onValueChange = { walletId = it },
+                modifier = Modifier.fillMaxWidth(), singleLine = true,
+                label = { Text("Dirección pública Solana") },
+            )
+            Button(
+                onClick = ::queryWallet,
+                enabled = !querying && accessToken != null && walletId.trim().length in 32..64,
+            ) { Text(if (querying) "CONSULTANDO…" else "CARGAR VECINDARIO") }
+            Text(queryStatus, color = Muted, fontSize = 11.sp)
+            liquidityLinks.take(8).forEach { link ->
+                Text(
+                    link.from.take(7) + " → pool " + link.to.take(7) +
+                        (link.reserveSol?.let { " · reserva " + String.format("%.4f", it) + " SOL" } ?: " · reserva no disponible") +
+                        if (link.quoteQuorum) " · quorum RPC" else " · sin quorum",
+                    color = Muted, fontSize = 10.sp,
+                )
             }
         }
         PanelCard {
-            Text("RELACIONES RECIENTES", style=MaterialTheme.typography.titleSmall)
-            events.takeLast(8).asReversed().forEach { e ->
-                Text(e.from.take(10)+" → "+e.to.take(10)+" · "+e.relation+" · slot "+e.slot+" · "+e.providerId,fontSize=11.sp)
-            }
+            Text("INTEGRIDAD DE EVIDENCIA", style = MaterialTheme.typography.titleSmall)
+            Text("Las líneas representan instrucciones observadas; el color no expresa propiedad común.", color = Muted, fontSize = 11.sp)
+            Text("Funding confirmado, hipótesis de cluster y enlaces estructurales de pool se distinguen de los swaps. No se infiere propiedad común por proximidad temporal.", color = Muted, fontSize = 11.sp)
         }
-    } else {
-        Canvas(Modifier.fillMaxWidth().height(250.dp).background(Panel, RoundedCornerShape(14.dp))) {
-            val paint=android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                color=android.graphics.Color.LTGRAY; textSize=13.sp.toPx(); textAlign=android.graphics.Paint.Align.CENTER
-            }
-            drawContext.canvas.nativeCanvas.drawText("Esperando datos verificados",size.width/2f,size.height/2f,paint)
-        }
-    }
-    PanelCard {
-        Text("EVIDENCIA Y TRAZABILIDAD", style=MaterialTheme.typography.titleSmall)
-        Text("Cada relación conserva firma, slot, proveedor, instante observado e instrucción IDL.")
-        Text("No se infieren importes, PnL ni propiedad común a partir de una relación de compra o venta.", color=Muted, fontSize=12.sp)
     }
 }
 
