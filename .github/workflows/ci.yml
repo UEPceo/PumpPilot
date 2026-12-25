@@ -216,6 +216,41 @@ jobs:
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+      - name: Build permanently-signed parallel APK
+        working-directory: android
+        shell: bash
+        env:
+          PUMPPILOT_PARALLEL_KEYSTORE_BASE64: ${{ secrets.PUMPPILOT_PARALLEL_KEYSTORE_BASE64 }}
+          PUMPPILOT_PARALLEL_KEYSTORE_PASSWORD: ${{ secrets.PUMPPILOT_PARALLEL_KEYSTORE_PASSWORD }}
+          PUMPPILOT_PARALLEL_KEY_ALIAS: ${{ secrets.PUMPPILOT_PARALLEL_KEY_ALIAS }}
+          PUMPPILOT_PARALLEL_KEY_PASSWORD: ${{ secrets.PUMPPILOT_PARALLEL_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PUMPPILOT_PARALLEL_KEYSTORE_BASE64" ] || [ -z "$PUMPPILOT_PARALLEL_KEYSTORE_PASSWORD" ] || [ -z "$PUMPPILOT_PARALLEL_KEY_ALIAS" ] || [ -z "$PUMPPILOT_PARALLEL_KEY_PASSWORD" ]; then
+            echo "::warning::Parallel APK skipped: PUMPPILOT_PARALLEL_* signing secrets are not configured yet (docs/ANDROID_PARALLEL_APP.md)."
+            echo "Parallel APK skipped: signing secrets not configured." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          keystore_path="$RUNNER_TEMP/pumppilot-parallel.keystore"
+          printf '%s' "$PUMPPILOT_PARALLEL_KEYSTORE_BASE64" | base64 --decode > "$keystore_path"
+          chmod 600 "$keystore_path"
+          export PUMPPILOT_PARALLEL_KEYSTORE_FILE="$keystore_path"
+          gradle --no-daemon --max-workers=2 --stacktrace assembleParallel
+          apk="app/build/outputs/apk/parallel/app-parallel.apk"
+          test -f "$apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$apk" | tee "$RUNNER_TEMP/parallel-apk-certs.txt"
+          "$ANDROID_HOME/build-tools/35.0.0/aapt2" dump badging "$apk" | head -n 1 | tee "$RUNNER_TEMP/parallel-apk-badging.txt"
+          grep -q "package: name='com.uepceo.pumppilot.parallel'" "$RUNNER_TEMP/parallel-apk-badging.txt"
+          sha256sum "$apk" | tee "$RUNNER_TEMP/parallel-apk-sha256.txt"
+          rm -f "$keystore_path"
+      - name: Publish parallel APK
+        if: hashFiles('android/app/build/outputs/apk/parallel/app-parallel.apk') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pumppilot-parallel-apk
+          path: android/app/build/outputs/apk/parallel/app-parallel.apk
+          if-no-files-found: error
+          retention-days: 14
 
   collector-tests:
     name: Collector decoder and worker tests
