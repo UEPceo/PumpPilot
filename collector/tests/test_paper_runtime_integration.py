@@ -12,6 +12,7 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.api import create_app, _runtime_calibration_status
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
@@ -20,7 +21,7 @@ from collector.onchain_flows import MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
 from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, claim_next_pair, reserve_global_request_slot
 from collector.pumpfun_curve_quotes import CurveState, persist_quote, PUMP_PROGRAM_ID
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = integration_database_url()
 JWT_SECRET = "runtime-integration-jwt-secret-" + ("j" * 40)
 INTERNAL_SECRET = "runtime-integration-hmac-secret-" + ("h" * 40)
 

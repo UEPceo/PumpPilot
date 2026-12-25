@@ -7,12 +7,13 @@ from datetime import datetime, timezone
 import asyncpg
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.paper_account_unpause import _provider_quorum_healthy
 from collector.provider_pair import provider_pair_healthy
 from collector.worker import register_tiebreaker_provider
 
 
-DATABASE_URL = os.getenv("DATABASE_URL", "")
+DATABASE_URL = integration_database_url()
 
 PROVIDER_A = "tiebreak-test-a"
 PROVIDER_B = "tiebreak-test-b"

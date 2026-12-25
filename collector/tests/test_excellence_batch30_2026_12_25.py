@@ -85,7 +85,7 @@ class Batch30Tests(unittest.TestCase):
             self.assertIn("KNOWN_NONQUOTABLE", src)
             self.assertIn("KNOWN_IRRECOVERABLE", src)
         self.assertIn(
-            "ORDER BY best.near_gate_tier ASC, best.hot_tier ASC",
+            "ORDER BY pairs.near_gate_tier ASC, pairs.hot_tier ASC",
             (ROOT / "collector/worker.py").read_text())
 
 

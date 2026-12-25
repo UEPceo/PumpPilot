@@ -3181,13 +3181,33 @@ fn process_candidate_preselection(
                                     let (variable_cost, fixed_cost_sol) = pumpswap_cost_components
                                         .map(|parts| (parts.variable_cost_fraction, parts.fixed_cost_sol))
                                         .unwrap_or((all_in_cost, 0.0));
+                                    // Batch 31 confidence sizing: measured
+                                    // evidence quality scales capital inside
+                                    // the existing caps (never above, never
+                                    // an edge claim); the floor keeps the
+                                    // exact quote minimum fundable.
+                                    let confidence = pumppilot_engine::sizing_policy::confidence_sizing(
+                                        pumppilot_engine::sizing_policy::ConfidenceInputs {
+                                            organic_buyers_30s: build.input.behaviour.organic_buyers_30s,
+                                            unique_buyers_5m: build.input.behaviour.unique_buyers_5m,
+                                            sell_depth_to_position_ratio: build.input.execution.sell_depth_to_position_ratio,
+                                            sell_quote_age_ms: build.input.execution.sell_quote_age_ms,
+                                            round_trip_cost_fraction: Some(all_in_cost),
+                                        });
+                                    let base_risk_fraction = build.input.account.risk_fraction.min(0.001);
                                     let result = pumppilot_engine::sizing_policy::size_research_only(
                                         pumppilot_engine::sizing_policy::ResearchSizingInput {
                                             equity_sol: build.input.account.equity_sol,
                                             // Same cap the strategy applies; the account
                                             // default (0.005) otherwise fails
                                             // size_research_only input validation.
-                                            risk_fraction: build.input.account.risk_fraction.min(0.001),
+                                            risk_fraction: pumppilot_engine::sizing_policy::confidence_scaled_risk_fraction(
+                                                base_risk_fraction,
+                                                confidence.capital_multiplier,
+                                                build.input.account.equity_sol,
+                                                build.input.account.stop_distance_fraction,
+                                                variable_cost, fixed_cost_sol,
+                                                quote_capacity_sol),
                                             stop_loss_fraction: build.input.account.stop_distance_fraction,
                                             variable_round_trip_cost_fraction: variable_cost,
                                             fixed_round_trip_cost_sol: fixed_cost_sol,
@@ -3205,6 +3225,13 @@ fn process_candidate_preselection(
                                             result.estimated_stop_loss_sol, result.estimated_round_trip_cost_sol,
                                             variable_cost, fixed_cost_sol, all_in_cost
                                         );
+                                        sizing_policy_json = format!(
+                                            "{{\"confidence_score\":{},\"capital_multiplier\":{},\"break_even_gross_move_fraction\":{},\"sizing\":{}}}",
+                                            confidence.score, confidence.capital_multiplier,
+                                            confidence.break_even_gross_move_fraction
+                                                .map(|v| v.to_string())
+                                                .unwrap_or_else(|| "null".into()),
+                                            sizing_policy_json);
                                         decision_funnel.record_stage(FunnelStage::SizingAccepted);
                                     } else {
                                         decision.action = pumppilot_engine::strategy::EntryAction::Reject;

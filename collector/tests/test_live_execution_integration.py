@@ -9,6 +9,7 @@ from uuid import uuid4
 import asyncpg
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.live_arm import arm_account
 from collector.live_execution_journal import (
     LiveExecutionJournalConflict,
@@ -27,7 +28,7 @@ from collector.live_gates import evaluate_live_gate, load_live_gate_state
 from collector.live_risk import initialize_live_calibration_risk
 from collector.live_kill_switch import engage_kill_switch, release_kill_switch
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DATABASE_URL = integration_database_url()
 SOL = "So11111111111111111111111111111111111111112"
 MINT = "M" * 44
 JUPITER_POOL = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"

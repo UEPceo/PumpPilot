@@ -45,12 +45,12 @@ class CoverageClaimPriorityTests(unittest.TestCase):
         self.assertIn("near_gate_tier", sql)
         self.assertIn("COALESCE(q.unique_buyers_5m,0)>=20", sql)
         self.assertIn("unique_buyers_as_of >= now()-interval '60 seconds'", sql)
-        order = sql[sql.rindex("ORDER BY best.near_gate_tier"):]
+        order = sql[sql.rindex("ORDER BY pairs.near_gate_tier"):]
         self.assertLess(order.index("near_gate_tier"),
-                        order.index("best.pair_mint ASC"))
+                        order.index("pairs.mint ASC"))
         self.assertLess(
             order.index("last_decode_attempt_at ASC NULLS FIRST"),
-            order.index("best.pair_mint ASC"))
+            order.index("pairs.mint ASC"))
 
 
 class FlowBuySymmetryTests(unittest.TestCase):

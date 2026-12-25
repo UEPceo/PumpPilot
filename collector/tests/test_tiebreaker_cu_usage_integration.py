@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 import asyncpg
 
 from collector import alchemy_tiebreak, migrate
+from collector.test_database_guard import integration_database_url
 from collector.alchemy_tiebreak import (
     cumulative_monthly_cu,
     record_tiebreaker_cu,
@@ -25,7 +26,7 @@ from collector.tiebreaker_cu_usage import (
 )
 
 
-DATABASE_URL = os.getenv("DATABASE_URL", "")
+DATABASE_URL = integration_database_url()
 
 # UTC dates: the table keys usage by UTC day, like the production code.
 TODAY = datetime.now(timezone.utc).date()

@@ -3174,55 +3174,87 @@ HOT_SIBLING_CLAIM_BATCH = 4
 # inside one lease. The LATERAL picks each raw row's best matching
 # pair (a transaction can touch several awaiting mints) exactly
 # once; sibling-terminal still ranks first inside a mint/slot.
-COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-   FROM (
-     SELECT DISTINCT ON (raw.id) raw.id AS raw_id,
-            pair.mint AS pair_mint, pair.slot AS pair_slot,
-            CASE WHEN q.candidate_state='awaiting_engine_input'
-                 THEN 0 ELSE 1 END AS hot_tier,
-            CASE WHEN COALESCE(q.unique_buyers_5m,0)>=20
-                      AND q.unique_buyers_as_of IS NOT NULL
-                      AND q.unique_buyers_as_of >= now()-interval '60 seconds'
+COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
+     -- Batch 31: the pair-driven claim scanned every incomplete
+     -- coverage row (4.1k) x pairs (46.9k) with irrecoverable
+     -- subqueries per row and timed out at the 10 s pool limit
+     -- every cycle in production (2026-12-25), so coverage pairs
+     -- were never claimed and launch fields never completed.
+     -- Drive from a bounded candidate pool instead: hot, then
+     -- near-gate demand, then score; only mints with incomplete
+     -- coverage. Same batch, caps and gates -- claim order only.
+     SELECT q.mint, q.candidate_state, q.unique_buyers_5m,
+            q.unique_buyers_as_of, q.preselection_score
+     FROM paper_candidate_queue q
+     LEFT JOIN token_launches l ON l.mint=q.mint
+     WHERE q.candidate_state IN
+             ('awaiting_engine_input','awaiting_evidence')
+       AND EXISTS (SELECT 1 FROM collector_mint_slot_coverage cov
+                   WHERE cov.mint=q.mint AND cov.complete=FALSE)
+     ORDER BY (q.candidate_state='awaiting_engine_input') DESC,
+              (COALESCE(q.unique_buyers_5m,0)>=20
+               AND q.unique_buyers_as_of >= now()-interval '60 seconds') DESC,
+              (CASE WHEN {maturity_reachable_sql('q', 'l')}
+                    THEN 0 ELSE 1 END) ASC,
+              COALESCE(q.unique_buyers_5m,0) DESC,
+              q.preselection_score DESC NULLS LAST, q.mint ASC
+     LIMIT 32
+   ), cand AS MATERIALIZED (
+     -- Proven-impossible exclusion (batch 30) judged only on the
+     -- bounded pool, never on the whole queue.
+     SELECT pool.mint, pool.candidate_state, pool.unique_buyers_5m,
+            pool.unique_buyers_as_of
+     FROM cand_pool pool
+     JOIN paper_candidate_queue q ON q.mint=pool.mint
+     LEFT JOIN token_launches l ON l.mint=pool.mint
+     WHERE NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
+       AND NOT {KNOWN_IRRECOVERABLE_SQL}
+     ORDER BY (pool.candidate_state='awaiting_engine_input') DESC,
+              (COALESCE(pool.unique_buyers_5m,0)>=20
+               AND pool.unique_buyers_as_of >= now()-interval '60 seconds') DESC,
+              COALESCE(pool.unique_buyers_5m,0) DESC,
+              pool.preselection_score DESC NULLS LAST, pool.mint ASC
+     LIMIT 8
+   ), pairs AS MATERIALIZED (
+     SELECT pair.mint, pair.slot, pair.signature, pair.program_id,
+            cand.candidate_state,
+            CASE WHEN COALESCE(cand.unique_buyers_5m,0)>=20
+                      AND cand.unique_buyers_as_of IS NOT NULL
+                      AND cand.unique_buyers_as_of >= now()-interval '60 seconds'
                  THEN 0 ELSE 1 END AS near_gate_tier,
-            CASE WHEN {maturity_reachable_sql('q', 'l')}
-                 THEN 0 ELSE 1 END AS maturity_tier,
-            raw.last_decode_attempt_at AS last_decode_attempt_at
-     FROM collector_mint_slot_pairs pair
+            CASE WHEN cand.candidate_state='awaiting_engine_input'
+                 THEN 0 ELSE 1 END AS hot_tier
+     FROM cand
+     JOIN collector_mint_slot_pairs pair ON pair.mint=cand.mint
      JOIN collector_mint_slot_coverage cov
        ON cov.mint=pair.mint AND cov.slot=pair.slot
       AND cov.complete=FALSE
-     JOIN paper_candidate_queue q
-       ON q.mint=pair.mint
-      AND q.candidate_state IN
-            ('awaiting_engine_input','awaiting_evidence')
-     LEFT JOIN token_launches l ON l.mint=pair.mint
-     JOIN collector_raw_notifications raw
-       ON raw.signature=pair.signature
-      AND raw.program_id=pair.program_id
-      AND raw.slot=pair.slot
-     WHERE raw.provider_id=ANY($2::text[])
-       AND raw.decode_status IN ('pending','transaction_unavailable')
-       AND raw.retry_exhausted=FALSE AND raw.decode_attempts < 20
-       -- Batch 30: never spend coverage decode on proven
-       -- irrecoverable/nonquotable mints; same batch/caps.
-       AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
-       AND NOT {KNOWN_IRRECOVERABLE_SQL}
-       AND NOT (raw.id = ANY($3::bigint[]))
-       AND NOT (raw.signature = ANY($4::text[]))
-       AND (
-         raw.last_decode_attempt_at IS NULL
-         OR raw.last_decode_attempt_at < now() - make_interval(
-              secs => LEAST(300.0, 30.0 * power(2.0, LEAST(raw.decode_attempts, 4)))
-            )
-       )
-     ORDER BY raw.id, hot_tier ASC, near_gate_tier ASC,
-              maturity_tier ASC, pair.mint ASC, pair.slot ASC
-   ) best
-   JOIN collector_raw_notifications r ON r.id=best.raw_id
-   ORDER BY best.near_gate_tier ASC, best.hot_tier ASC,
-            best.maturity_tier ASC,
-            best.last_decode_attempt_at ASC NULLS FIRST,
-            best.pair_mint ASC, best.pair_slot ASC,
+   )
+   SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+   FROM pairs
+   -- Exact provider join: (provider_id, signature, program_id)
+   -- is the unique index; provider_id=ANY(...) forced bitmap
+   -- signature+slot scans per pair (7.4 s measured) instead of
+   -- index probes (0.11 s measured, 2026-12-25).
+   CROSS JOIN unnest($2::text[]) AS prov(provider_id)
+   JOIN collector_raw_notifications r
+     ON r.provider_id=prov.provider_id
+    AND r.signature=pairs.signature
+    AND r.program_id=pairs.program_id
+    AND r.slot=pairs.slot
+   WHERE r.decode_status IN ('pending','transaction_unavailable')
+     AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+     AND NOT (r.id = ANY($3::bigint[]))
+     AND NOT (r.signature = ANY($4::text[]))
+     AND (
+       r.last_decode_attempt_at IS NULL
+       OR r.last_decode_attempt_at < now() - make_interval(
+            secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+          )
+     )
+   ORDER BY pairs.near_gate_tier ASC, pairs.hot_tier ASC,
+            r.last_decode_attempt_at ASC NULLS FIRST,
+            pairs.mint ASC, pairs.slot ASC,
             CASE WHEN EXISTS (
                       SELECT 1 FROM collector_raw_notifications s
                       WHERE s.signature=r.signature

@@ -12,6 +12,7 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector.api import create_app
+from collector.test_database_guard import integration_database_url
 from collector.auth import internal_request_signature
 
 from collector import migrate
@@ -31,7 +32,7 @@ from collector.worker import (
     mark_provider_disconnected, update_heartbeat,
 )
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = integration_database_url()
 
 
 @unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")

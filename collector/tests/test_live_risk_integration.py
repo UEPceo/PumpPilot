@@ -7,6 +7,7 @@ from decimal import Decimal
 import asyncpg
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.live_risk import (
     LiveRiskBlocked,
     check_live_entry,
@@ -19,7 +20,7 @@ from collector.live_risk import (
 )
 from collector.paper_ledger import create_paper_account
 
-DATABASE_URL = os.getenv("DATABASE_URL", "")
+DATABASE_URL = integration_database_url()
 
 BUCKET = "regime=2/setup=5"
 

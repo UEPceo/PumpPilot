@@ -229,6 +229,12 @@ def _selection_sql(*, recheck: bool) -> str:
                                       l.created_slot+1,
                                       l.created_slot+2)
                     AND done.complete=TRUE)) ASC,
+            -- Batch 31: inside the same tier, demand proximity
+            -- before preselection score -- the mint already over
+            -- the unique bar completes coverage before a
+            -- higher-score mint with no demand. Same batch/grants.
+            COALESCE(c.unique_buyers_5m,0) DESC,
+            c.unique_buyers_as_of DESC NULLS LAST,
             c.preselection_score DESC NULLS LAST,
             c.mint ASC,
             slot ASC

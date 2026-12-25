@@ -14,6 +14,7 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.api import create_app
 from collector.auth import hash_secret, internal_request_signature
 from collector.worker import persist_decoded_event
@@ -28,7 +29,7 @@ from collector.provider_pair import configured_provider_ids
 from collector.pumpfun_net_quote import PumpFeeRates
 
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = integration_database_url()
 JWT_SECRET = "integration-test-secret-" + ("z" * 40)
 WALLET = "11111111111111111111111111111111"
 MINT = "22222222222222222222222222222222"

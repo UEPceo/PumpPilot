@@ -5,6 +5,7 @@ from uuid import uuid4
 import asyncpg
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.devnet_orca_journal import (
     DevnetOrcaJournalConflict,
     append_execution_event,
@@ -14,7 +15,7 @@ from collector.devnet_orca_journal import (
 )
 
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = integration_database_url()
 
 
 @unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
