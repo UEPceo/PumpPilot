@@ -8,6 +8,7 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.api import create_app
 from collector.auth import internal_request_signature
 from collector.live_gates import LiveGateError, require_live_gate
@@ -19,7 +20,7 @@ from collector.live_kill_switch import (
 from collector.paper_ledger import create_paper_account
 
 
-DATABASE_URL = os.environ.get("DATABASE_URL", "")
+DATABASE_URL = integration_database_url()
 JWT_SECRET = "kill-switch-integration-jwt-secret"
 OPERATOR = "kill-switch-integration"
 REASON = "integration test halt"
