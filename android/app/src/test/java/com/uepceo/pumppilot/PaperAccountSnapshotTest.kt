@@ -35,6 +35,21 @@ class PaperAccountSnapshotTest {
         assertEquals(1, snapshot?.closedPositionCount)
         assertEquals(2, snapshot?.fillCount)
         assertEquals("6.21", PaperAccountSnapshot.formatSol(snapshot?.estimatedAvailableCapitalSol))
+        // No equity_sol in payload: derived as starting + realized PnL.
+        assertEquals("10.3", PaperAccountSnapshot.formatSol(snapshot?.equitySol))
+    }
+
+    @Test
+    fun parsesExplicitEquityAndReserve() {
+        val json = JSONObject(
+            """{"paper_account":{"account_id":"acc-1","starting_capital_sol":"10",
+                "equity_sol":"10","reserve_sol":"3",
+                "estimated_available_capital_sol":"7"}}"""
+        )
+        val snapshot = PaperAccountSnapshot.fromTelemetry(json)
+        assertEquals("10", PaperAccountSnapshot.formatSol(snapshot?.equitySol))
+        assertEquals("3", PaperAccountSnapshot.formatSol(snapshot?.reserveSol))
+        assertEquals("7", PaperAccountSnapshot.formatSol(snapshot?.estimatedAvailableCapitalSol))
     }
 
     @Test

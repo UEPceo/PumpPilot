@@ -1036,7 +1036,7 @@ fun PumpPilotScreen() {
                         addGraphEvents(events)
                         setGraphCursor(GraphFeedState.advanceCursor(graphCursor, cursor))
                     }
-                    Tab.WALLET -> WalletManagementScreen()
+                    Tab.WALLET -> WalletManagementScreen(paperAccount)
                     Tab.LAB -> BrainConsole(
                         expanded=true, onExpandedChange={},
                         status=status, connected=connected, hasSession=accessToken!=null,
@@ -1124,7 +1124,7 @@ private fun DashboardScreen(
         TextButton(onClick=onOpenSettings, modifier=Modifier.align(androidx.compose.ui.Alignment.End)) { Text("CONFIGURAR VPS") }
     }
     Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-        DashboardMetric("SALDO PAPER", account?.let { PaperAccountSnapshot.formatSol(it.estimatedAvailableCapitalSol)+" SOL" } ?: "—", "Capital estimado")
+        DashboardMetric("SALDO PAPER", account?.let { PaperAccountSnapshot.formatSol(it.equitySol)+" SOL" } ?: "—", account?.let { "Disponible est. "+PaperAccountSnapshot.formatSol(it.estimatedAvailableCapitalSol)+" SOL" } ?: "Capital estimado")
         DashboardMetric("PNL NETO", account?.let { PaperAccountSnapshot.formatSol(it.realizedNetPnlTotalSol)+" SOL" } ?: "—", "Realizado")
     }
     Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
@@ -1359,8 +1359,8 @@ private fun RadarScreen(
             Text("Saldo PAPER sin sincronizar", style=MaterialTheme.typography.titleLarge)
             Text("El saldo real de la cuenta PAPER aparecerá cuando la app reciba el snapshot autenticado del VPS.", color=Muted)
         } else {
-            Text(PaperAccountSnapshot.formatSol(account.estimatedAvailableCapitalSol) + " SOL", style=MaterialTheme.typography.titleLarge)
-            Text("Saldo disponible estimado · capital inicial " + PaperAccountSnapshot.formatSol(account.startingCapitalSol) + " SOL", color=Muted)
+            Text(PaperAccountSnapshot.formatSol(account.equitySol) + " SOL", style=MaterialTheme.typography.titleLarge)
+            Text("Disponible estimado " + PaperAccountSnapshot.formatSol(account.estimatedAvailableCapitalSol) + " SOL · capital inicial " + PaperAccountSnapshot.formatSol(account.startingCapitalSol) + " SOL", color=Muted)
             Text("Posiciones abiertas: " + account.openPositionCount + " · Cerradas: " + account.closedPositionCount + " · Fills: " + account.fillCount, color=Muted)
             Text("PnL realizado total: " + PaperAccountSnapshot.formatSol(account.realizedNetPnlTotalSol) + " SOL · 24 h: " + PaperAccountSnapshot.formatSol(account.dailyRealizedPnl24hSol) + " SOL", color=Muted)
             Text("Exposición abierta (a coste): " + PaperAccountSnapshot.formatSol(account.openCostBasisExposureSol) + " SOL · sin mark-to-market", color=Muted)
@@ -2016,7 +2016,7 @@ private fun Metric(label:String,value:String,modifier:Modifier=Modifier) {
 
 
 @Composable
-private fun WalletManagementScreen() {
+private fun WalletManagementScreen(paperAccount: PaperAccountSnapshot?) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val addressStore = remember { WalletAddressStore(context) }
@@ -2029,6 +2029,31 @@ private fun WalletManagementScreen() {
     var busy by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("SALDO PAPER · VPS", color = Cyan, style = MaterialTheme.typography.titleMedium)
+                if (paperAccount == null) {
+                    Text("Saldo PAPER sin sincronizar: esperando telemetría autenticada del VPS.", color = Muted)
+                } else {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Saldo", color = Muted)
+                        Text(PaperAccountSnapshot.formatSol(paperAccount.equitySol) + " SOL", color = Color.White, style = MaterialTheme.typography.titleLarge)
+                    }
+                    Text(
+                        "Disponible estimado " + PaperAccountSnapshot.formatSol(paperAccount.estimatedAvailableCapitalSol) +
+                            " SOL · reserva " + PaperAccountSnapshot.formatSol(paperAccount.reserveSol) +
+                            " SOL · PnL realizado " + PaperAccountSnapshot.formatSol(paperAccount.realizedNetPnlTotalSol) + " SOL",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                    Text(
+                        "Posiciones abiertas " + paperAccount.openPositionCount +
+                            " · cerradas " + paperAccount.closedPositionCount +
+                            " · capital inicial " + PaperAccountSnapshot.formatSol(paperAccount.startingCapitalSol) + " SOL",
+                        color = Muted, fontSize = 12.sp,
+                    )
+                }
+            }
+        }
         Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("CARTERA OPERATIVA", color = Cyan, style = MaterialTheme.typography.titleMedium)

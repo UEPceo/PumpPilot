@@ -543,6 +543,8 @@ async def _paper_account_summary(conn, account_id) -> dict | None:
         "entries_frozen": bool(row["entries_frozen"]),
         "entry_freeze_cause": row["entry_freeze_cause"],
         "starting_capital_sol": str(starting),
+        "equity_sol": str(equity),
+        "reserve_sol": str(reserve),
         "realized_net_pnl_total_sol": str(realized),
         "open_cost_basis_exposure_sol": str(open_exposure),
         "estimated_available_capital_sol": str(available),
