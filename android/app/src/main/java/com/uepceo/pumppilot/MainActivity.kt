@@ -482,7 +482,7 @@ fun PumpPilotScreen() {
         graphEvents = (graphEvents.filterNot {
             it.signature == event.signature && it.eventIndex == event.eventIndex
         } + event).takeLast(300)
-        graphCursor = maxOf(graphCursor, event.id)
+        graphCursor = maxOf(graphCursor, event.eventId)
     }
 
     LaunchedEffect(sessionManager) {
