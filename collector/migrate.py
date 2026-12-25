@@ -59,6 +59,9 @@ CONCURRENT_INDEX_MIGRATIONS = {
     # Batch 20 sticky-pair fallback by mint.
     "154_batch20_ohlcv_poll_state_mint_index.sql":
         "idx_ohlcv_poll_state_mint_polled",
+    # Telemetry provider/received_at window (2026-12-25 balance fix).
+    "155_decoded_sources_provider_received_index.sql":
+        "idx_decoded_sources_provider_received",
 }
 # DROP INDEX CONCURRENTLY also cannot run inside a transaction, and a file
 # holding several drops cannot run as one multi-statement string either
