@@ -58,9 +58,20 @@ payloads, fewer indexes), the same duty cap lets outflow rise on its own.
 
 'decode_error' rows are still never expired or deleted: they are evidence of
 a decoder bug and need operator review. Their volume is bounded by decoder
-correctness, not by this module; the backlog probe logs old-row counts every
-cycle so growth is visible before it is fatal. Decoded events, quotes and the
+correctness, not by this module; the backlog probe counts old ones every
+cycle (``old_decode_error``, count only, never an expiry/delete source) so
+growth is visible before it is fatal. Decoded events, quotes and the
 paper ledger are never touched.
+
+Scheduling is per operation (one expire/delete op per status): the first
+round of a cycle runs every op, following rounds re-run only the ops that
+returned a full batch (saturated), so a single backed-up status no longer
+re-probes every other status each round. An op that fails inside a cycle is
+isolated: it is recorded, skipped for the rest of the cycle and counts as
+behind, while the remaining ops still run — one timing-out status must not
+starve the others. The cycle result and log carry per-op rows, rounds,
+work_ms and errors so the operator can see which status owns the backlog
+and what it costs. Windows, statuses and evidence handling are unchanged.
 
 Standalone use (collector stopped, e.g. during maintenance):
 ``python -m collector.raw_retention`` runs one bounded adaptive cycle with
@@ -102,6 +113,9 @@ RECEIVED_AT_DELETE_STATUSES = (
 )
 FAILED_DECODE_STATUS = "failed_transaction"
 EXPIRED_DECODE_STATUS = "expired"
+# Never expired or deleted (decoder-bug evidence); the backlog probe only
+# counts old rows of this status so growth stays visible.
+DECODE_ERROR_STATUS = "decode_error"
 PENDING_EXPIRY_REASON = "pending_expired"
 MIN_RETENTION_HOURS = 24
 MAX_RETENTION_HOURS = 24 * 14
@@ -337,23 +351,6 @@ async def _expire_status_batch(
     return len(rows)
 
 
-async def _expire_round(
-    pool: asyncpg.Pool, *, expiry_seconds: int, batch_size: int,
-) -> tuple[int, bool]:
-    """Expire one batch per retryable status. Returns (rows, saturated)."""
-    total = 0
-    saturated = False
-    async with pool.acquire() as conn:
-        for status in PENDING_EXPIRY_STATUSES:
-            expired = await _expire_status_batch(
-                conn, status=status,
-                expiry_seconds=expiry_seconds, batch_size=batch_size,
-            )
-            total += expired
-            saturated = saturated or expired >= batch_size
-    return total, saturated
-
-
 async def expire_stale_pending_notifications(
     pool: asyncpg.Pool, *, expiry_seconds: int, batch_size: int,
 ) -> int:
@@ -370,10 +367,10 @@ async def expire_stale_pending_notifications(
     """
     if expiry_seconds < MIN_PENDING_EXPIRY_HOURS * 3600 or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise RuntimeError("pending_expiry_arguments_rejected")
-    total, _saturated = await _expire_round(
-        pool, expiry_seconds=expiry_seconds, batch_size=batch_size,
-    )
-    return total
+    ops = _expire_ops(expiry_seconds, batch_size)
+    stats = _new_op_stats(ops)
+    await _run_ops_once(pool, ops, stats, isolate_errors=False)
+    return sum(entry.rows for entry in stats.values())
 
 
 async def _delete_status_batch(
@@ -399,29 +396,6 @@ async def _delete_status_batch(
         status, window_seconds, batch_size,
     )
     return len(rows)
-
-
-async def _delete_round(
-    pool: asyncpg.Pool, *, policy: RetentionPolicy,
-) -> tuple[int, bool]:
-    """Delete one batch per terminal status. Returns (rows, saturated)."""
-    plan = [
-        (status, policy.retention_seconds, False)
-        for status in RECEIVED_AT_DELETE_STATUSES
-    ]
-    plan.append((FAILED_DECODE_STATUS, policy.failed_retention_seconds, False))
-    plan.append((EXPIRED_DECODE_STATUS, policy.expired_retention_seconds, True))
-    total = 0
-    saturated = False
-    async with pool.acquire() as conn:
-        for status, window_seconds, by_expiry_time in plan:
-            deleted = await _delete_status_batch(
-                conn, status=status, window_seconds=window_seconds,
-                batch_size=policy.batch_size, by_expiry_time=by_expiry_time,
-            )
-            total += deleted
-            saturated = saturated or deleted >= policy.batch_size
-    return total, saturated
 
 
 async def delete_expired_terminal_notifications(
@@ -459,60 +433,229 @@ async def delete_expired_terminal_notifications(
         expired_retention_seconds=expired_seconds,
         cycle_budget_seconds=DEFAULT_CYCLE_BUDGET_SECONDS,
     )
-    total, _saturated = await _delete_round(pool, policy=policy)
-    return total
+    ops = _delete_ops(policy)
+    stats = _new_op_stats(ops)
+    await _run_ops_once(pool, ops, stats, isolate_errors=False)
+    return sum(entry.rows for entry in stats.values())
+
+
+@dataclass(frozen=True)
+class _RetentionOp:
+    """One bounded batch: expire or delete a single status past its window."""
+
+    kind: str  # "expire" or "delete"
+    status: str
+    window_seconds: int
+    batch_size: int
+    by_expiry_time: bool = False
+
+    @property
+    def name(self) -> str:
+        return f"{self.kind}:{self.status}"
+
+
+@dataclass
+class _OpStats:
+    rows: int = 0
+    rounds: int = 0
+    work_ms: float = 0.0
+    saturated: bool = False
+    errors: int = 0
+    last_error: str | None = None
+
+
+def _expire_ops(expiry_seconds: int, batch_size: int) -> tuple[_RetentionOp, ...]:
+    return tuple(
+        _RetentionOp("expire", status, expiry_seconds, batch_size)
+        for status in PENDING_EXPIRY_STATUSES
+    )
+
+
+def _delete_ops(policy: RetentionPolicy) -> tuple[_RetentionOp, ...]:
+    ops = [
+        _RetentionOp("delete", status, policy.retention_seconds,
+                     policy.batch_size)
+        for status in RECEIVED_AT_DELETE_STATUSES
+    ]
+    ops.append(_RetentionOp(
+        "delete", FAILED_DECODE_STATUS, policy.failed_retention_seconds,
+        policy.batch_size,
+    ))
+    ops.append(_RetentionOp(
+        "delete", EXPIRED_DECODE_STATUS, policy.expired_retention_seconds,
+        policy.batch_size, by_expiry_time=True,
+    ))
+    return tuple(ops)
+
+
+def _all_ops(policy: RetentionPolicy) -> tuple[_RetentionOp, ...]:
+    # Expire before delete, as before: rows expired this cycle become
+    # eligible for the expired-status delete only after their audit window.
+    return (
+        *_expire_ops(policy.expiry_seconds, policy.expiry_batch_size),
+        *_delete_ops(policy),
+    )
+
+
+def _new_op_stats(
+    ops: tuple[_RetentionOp, ...],
+) -> dict[str, _OpStats]:
+    return {op.name: _OpStats() for op in ops}
+
+
+async def _run_op(conn: asyncpg.Connection, op: _RetentionOp) -> int:
+    if op.kind == "expire":
+        return await _expire_status_batch(
+            conn, status=op.status, expiry_seconds=op.window_seconds,
+            batch_size=op.batch_size,
+        )
+    return await _delete_status_batch(
+        conn, status=op.status, window_seconds=op.window_seconds,
+        batch_size=op.batch_size, by_expiry_time=op.by_expiry_time,
+    )
+
+
+async def _run_ops_once(
+    pool: asyncpg.Pool, ops: tuple[_RetentionOp, ...],
+    stats: dict[str, _OpStats], *, isolate_errors: bool,
+    work_clock=time.monotonic,
+) -> tuple[_RetentionOp, ...]:
+    """Run one batch per op; return the ops that came back saturated.
+
+    With ``isolate_errors`` a failing op is recorded in its stats and
+    skipped instead of aborting the round, so the remaining statuses
+    still drain; without it (the one-shot helpers) the first
+    RetentionQueryError propagates, naming the operation as before.
+    """
+    saturated: list[_RetentionOp] = []
+    async with pool.acquire() as conn:
+        for op in ops:
+            entry = stats[op.name]
+            entry.rounds += 1
+            started = work_clock()
+            try:
+                rows = await _run_op(conn, op)
+            except RetentionQueryError as exc:
+                entry.work_ms += (work_clock() - started) * 1000.0
+                entry.errors += 1
+                cause = exc.__cause__
+                entry.last_error = (
+                    type(cause).__name__ if cause is not None else "unknown"
+                )
+                entry.saturated = False
+                if not isolate_errors:
+                    raise
+                LOG.warning(
+                    "raw_retention_op_failed operation=%s error=%s; "
+                    "isolated for this cycle, other ops continue",
+                    op.name, entry.last_error,
+                )
+                continue
+            entry.work_ms += (work_clock() - started) * 1000.0
+            entry.rows += rows
+            entry.saturated = rows >= op.batch_size
+            if entry.saturated:
+                saturated.append(op)
+    return tuple(saturated)
+
+
+def _op_stats_snapshot(
+    stats: dict[str, _OpStats],
+) -> dict[str, dict[str, int | float | bool | str | None]]:
+    return {
+        name: {
+            "rows": entry.rows,
+            "rounds": entry.rounds,
+            "work_ms": round(entry.work_ms, 1),
+            "saturated": entry.saturated,
+            "errors": entry.errors,
+            "last_error": entry.last_error,
+        }
+        for name, entry in stats.items()
+    }
+
+
+def format_op_stats(ops: dict) -> str:
+    """Compact per-op breakdown for the cycle log line."""
+    return ";".join(
+        f"{name}:rows={entry['rows']},rounds={entry['rounds']},"
+        f"work_ms={entry['work_ms']},saturated={entry['saturated']},"
+        f"errors={entry['errors']}"
+        for name, entry in ops.items()
+    )
 
 
 async def retention_cycle(
     pool: asyncpg.Pool, policy: RetentionPolicy, *,
-    clock=time.monotonic, sleep=asyncio.sleep,
-) -> dict[str, int | bool]:
-    """Repeat expire+delete rounds until caught up or the budget is spent.
+    clock=time.monotonic, sleep=asyncio.sleep, work_clock=time.monotonic,
+) -> dict[str, object]:
+    """Repeat rounds until caught up or the budget is spent.
 
-    A round is saturated when any status returned a full batch, meaning more
-    old rows are waiting. While saturated the cycle keeps working within the
-    time budget, pausing between rounds for ROUND_PAUSE_RATIO x the round's
-    duration so retention holds at most ~50% of disk bandwidth (see module
-    docstring); the pause counts against the cycle budget. Each batch is its
-    own short SKIP LOCKED transaction, so ingestion is never blocked behind
-    retention.
+    The first round runs every op (expire then delete, one batch per
+    status); following rounds re-run only the ops that returned a full
+    batch, so a single backed-up status no longer re-probes every other
+    status each round. While any op is saturated the cycle keeps working
+    within the time budget, pausing between rounds for ROUND_PAUSE_RATIO
+    x the round's duration so retention holds at most ~50% of disk
+    bandwidth (see module docstring); the pause counts against the cycle
+    budget. A failing op is isolated (recorded, skipped for the rest of
+    the cycle) and counts as behind so the loop retries it on the behind
+    cadence, while the other ops keep draining. Each batch is its own
+    short SKIP LOCKED transaction, so ingestion is never blocked behind
+    retention. The result carries per-op rows/rounds/work_ms/errors.
     """
     started = clock()
-    expired_total = 0
-    deleted_total = 0
+    ops = _all_ops(policy)
+    stats = _new_op_stats(ops)
     rounds = 0
     behind = False
     while True:
         rounds += 1
         round_started = clock()
-        expired, expire_saturated = await _expire_round(
-            pool, expiry_seconds=policy.expiry_seconds,
-            batch_size=policy.expiry_batch_size,
+        saturated = await _run_ops_once(
+            pool, ops, stats, isolate_errors=True, work_clock=work_clock,
         )
-        deleted, delete_saturated = await _delete_round(pool, policy=policy)
-        expired_total += expired
-        deleted_total += deleted
-        behind = expire_saturated or delete_saturated
-        if not behind:
+        behind = bool(saturated) or any(
+            entry.errors for entry in stats.values()
+        )
+        if not saturated:
             break
         if clock() - started >= policy.cycle_budget_seconds:
             break
         await sleep(max(0.0, (clock() - round_started) * ROUND_PAUSE_RATIO))
         if clock() - started >= policy.cycle_budget_seconds:
             break
+        # Only saturated ops are rescheduled; drained and failed ops wait
+        # for the next cycle.
+        ops = saturated
+    snapshot = _op_stats_snapshot(stats)
     return {
-        "expired": expired_total,
-        "deleted": deleted_total,
+        "expired": sum(
+            entry.rows for name, entry in stats.items()
+            if name.startswith("expire:")
+        ),
+        "deleted": sum(
+            entry.rows for name, entry in stats.items()
+            if name.startswith("delete:")
+        ),
         "rounds": rounds,
         "behind": behind,
+        "errors": sum(entry.errors for entry in stats.values()),
+        "work_ms": round(sum(entry.work_ms for entry in stats.values()), 1),
+        "ops": snapshot,
     }
 
 
 async def _probe_old_rows(
-    conn: asyncpg.Connection, *, name: str, statuses: tuple[str, ...],
-    window_seconds: int, cap: int, age_column: str = "received_at",
+    conn: asyncpg.Connection, *, name: str,
+    status_windows: tuple[tuple[str, int], ...],
+    cap: int, age_column: str = "received_at",
 ) -> int:
-    """Capped count of old rows across ``statuses``, probed per status.
+    """Capped count of old rows across ``status_windows``, probed per status.
+
+    Each status is counted past its own window: sharing the shortest
+    window across statuses (the old ``old_terminal`` shape) overcounted
+    statuses with a longer window whenever the windows diverged.
 
     Each status is probed with an equality predicate
     (``decode_status = $1 AND <age_column> < cutoff``) so the
@@ -528,7 +671,7 @@ async def _probe_old_rows(
     return of ``cap + 1`` still means "at least that many".
     """
     total = 0
-    for status in statuses:
+    for status, window_seconds in status_windows:
         remaining = cap + 1 - total
         if remaining <= 0:
             break
@@ -561,23 +704,32 @@ async def count_old_backlog(
     per status with equality predicates (see ``_probe_old_rows``) so the
     migration-083 index serves them instead of an oldest-first scan.
     """
+    # old_decode_error is count-only visibility: decode_error rows are
+    # decoder-bug evidence, never expired or deleted by this module. The
+    # terminal retention window is only the "old" reference age.
     probes = (
-        ("old_pending", PENDING_EXPIRY_STATUSES, policy.expiry_seconds,
+        ("old_pending",
+         tuple((status, policy.expiry_seconds)
+               for status in PENDING_EXPIRY_STATUSES),
          "received_at"),
         ("old_terminal",
-         (*RECEIVED_AT_DELETE_STATUSES, FAILED_DECODE_STATUS),
-         min(policy.retention_seconds, policy.failed_retention_seconds),
+         (*((status, policy.retention_seconds)
+            for status in RECEIVED_AT_DELETE_STATUSES),
+          (FAILED_DECODE_STATUS, policy.failed_retention_seconds)),
          "received_at"),
-        ("old_expired", (EXPIRED_DECODE_STATUS,),
-         policy.expired_retention_seconds, "last_decode_attempt_at"),
+        ("old_expired",
+         ((EXPIRED_DECODE_STATUS, policy.expired_retention_seconds),),
+         "last_decode_attempt_at"),
+        ("old_decode_error",
+         ((DECODE_ERROR_STATUS, policy.retention_seconds),),
+         "received_at"),
     )
     counts: dict[str, int] = {}
     async with pool.acquire() as conn:
-        for name, statuses, window_seconds, age_column in probes:
+        for name, status_windows, age_column in probes:
             counts[name] = await _probe_old_rows(
-                conn, name=name, statuses=statuses,
-                window_seconds=window_seconds, cap=cap,
-                age_column=age_column,
+                conn, name=name, status_windows=status_windows,
+                cap=cap, age_column=age_column,
             )
     return counts
 
@@ -616,13 +768,21 @@ async def retention_loop(pool: asyncpg.Pool) -> None:
             free_gib = disk_free_gib()
             LOG.info(
                 "raw_retention_cycle expired=%s deleted=%s rounds=%s behind=%s "
-                "old_pending=%s old_terminal=%s old_expired=%s disk_free_gib=%s",
+                "errors=%s work_ms=%s old_pending=%s old_terminal=%s "
+                "old_expired=%s old_decode_error=%s disk_free_gib=%s ops=%s",
                 result["expired"], result["deleted"], result["rounds"],
-                result["behind"], backlog["old_pending"],
-                backlog["old_terminal"], backlog["old_expired"],
+                result["behind"], result["errors"], result["work_ms"],
+                backlog["old_pending"], backlog["old_terminal"],
+                backlog["old_expired"], backlog["old_decode_error"],
                 None if free_gib is None else round(free_gib, 2),
+                format_op_stats(result["ops"]),
             )
-            backlog_total = sum(backlog.values())
+            # old_decode_error is operator-review evidence retention cannot
+            # drain; counting it here would blame retention for its growth.
+            backlog_total = sum(
+                value for name, value in backlog.items()
+                if name != "old_decode_error"
+            )
             if backlog_total > BACKLOG_WARNING_ROWS:
                 LOG.warning(
                     "raw_retention_backlog_growing old_rows_capped=%s cap=%s "
@@ -682,8 +842,11 @@ async def run_retention_once(database_url: str) -> dict[str, int]:
     finally:
         await pool.close()
     LOG.info(
-        "raw_retention_once expired=%s deleted=%s rounds=%s behind=%s",
-        result["expired"], result["deleted"], result["rounds"], result["behind"],
+        "raw_retention_once expired=%s deleted=%s rounds=%s behind=%s "
+        "errors=%s work_ms=%s ops=%s",
+        result["expired"], result["deleted"], result["rounds"],
+        result["behind"], result["errors"], result["work_ms"],
+        format_op_stats(result["ops"]),
     )
     return {"expired": int(result["expired"]), "deleted": int(result["deleted"])}
 

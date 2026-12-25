@@ -944,7 +944,9 @@ fi
 # (success and failure, errors reported). Build-cache/image prune
 # stays success-only, after verification passed. Never -a/volume prune.
 docker system df || true
-docker builder prune -f --filter until=72h || echo "WARNING: builder prune failed"
+# Bound build cache by size, not age: until=72h let frequent deploys pile
+# up unbounded cache younger than 72h; keep-storage caps it at 2GB.
+docker builder prune -f --keep-storage 2GB || echo "WARNING: builder prune failed"
 docker image prune -f || echo "WARNING: image prune failed"
 df -h "$ROOT" || true
 
