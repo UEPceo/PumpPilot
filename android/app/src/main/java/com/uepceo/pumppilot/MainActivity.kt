@@ -1406,7 +1406,7 @@ private fun WalletMapScreen(
         PanelCard {
             Text("MAPA DE RELACIONES", style = MaterialTheme.typography.titleSmall, color = Cyan)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("all" to "Todo", "bought" to "Compras", "sold" to "Ventas", "funded_by" to "Funding").forEach { (value, label) ->
+                listOf("all" to "Todo", "bought" to "Compras", "sold" to "Ventas", "funded_by" to "Funding", "cluster_candidate" to "Hipótesis").forEach { (value, label) ->
                     FilterChip(
                         selected = relationFilter == value,
                         onClick = { relationFilter = value },
@@ -1444,9 +1444,18 @@ private fun WalletMapScreen(
                                 "sold" -> Danger
                                 "funded_by" -> Color(0xFFFFB86B)
                                 "created" -> Color(0xFFB69CFF)
+                                "cluster_candidate" -> Color(0xFFFFD166)
                                 else -> Cyan
                             }
-                            drawLine(color.copy(alpha = .58f), a, b, strokeWidth = 1.5.dp.toPx())
+                            val candidateStyle = if (edge.relation == "cluster_candidate") {
+                                androidx.compose.ui.graphics.PathEffect.dashPathEffect(
+                                    floatArrayOf(7.dp.toPx(), 5.dp.toPx())
+                                )
+                            } else null
+                            drawLine(
+                                color.copy(alpha = .58f), a, b,
+                                strokeWidth = 1.5.dp.toPx(), pathEffect = candidateStyle,
+                            )
                         }
                     }
                     positions.forEach { (id, point) ->
@@ -1473,6 +1482,7 @@ private fun WalletMapScreen(
                     Text("● Token", color = Color(0xFFB69CFF), fontSize = 10.sp)
                     Text("● Pool", color = Good, fontSize = 10.sp)
                     Text("● Venta", color = Danger, fontSize = 10.sp)
+                    Text("┄ Hipótesis", color = Color(0xFFFFD166), fontSize = 10.sp)
                 }
             } else {
                 Box(
