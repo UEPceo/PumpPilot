@@ -44,6 +44,7 @@ class YellowstoneDurableHydrationTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         worker._SIGNATURE_HYDRATION_CACHE.clear()
         worker._SIGNATURE_HYDRATION_TASKS.clear()
+        worker._PROVIDER_TRANSACTION_CACHE.clear()
         self.provider_a = Provider(
             "publicnode", "wss://solana-rpc.publicnode.com", "https://solana-rpc.publicnode.com",
         )

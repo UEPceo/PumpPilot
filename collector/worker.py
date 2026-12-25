@@ -1753,6 +1753,17 @@ async def fetch_transaction(
                      provider.provider_id, exc.status, retry_delay, attempt + 1)
             await asyncio.sleep(retry_delay)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            # Batch 33: a slot-deadline expiry is queue admission
+            # shedding, not an RPC failure. Retrying it immediately
+            # re-queues the same waiter, lengthens the decode queue
+            # and expires the next waiters (production 2026-12-25:
+            # avg slot wait ~11 s, 15 waiters, both providers
+            # "TimeoutError" on the same signature). The row stays
+            # pending for durable retry; no grant was consumed.
+            if isinstance(exc, TimeoutError) and \
+                    str(exc) == "rpc_slot_deadline_expired":
+                last_reason = "rpc_slot_deadline_expired"
+                break
             last_reason = type(exc).__name__
             if attempt + 1 >= GET_TRANSACTION_MAX_ATTEMPTS:
                 break
@@ -2289,6 +2300,14 @@ _SIGNATURE_HYDRATION_CACHE: dict[tuple, tuple[float, list[tuple[Provider, dict]]
 _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS = 300.0
 _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
 _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
+# Batch 33: per-provider partial hydration cache. A signature is
+# immutable, so a provider view already fetched stays valid for the
+# same short window; when the other provider times out, the durable
+# retry must spend its grant only on the missing provider instead
+# of re-fetching both sides of the quorum pair. Provenance is kept
+# per provider; a cached view never substitutes the other provider.
+_PROVIDER_TRANSACTION_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES = 20_000
 
 
 async def load_prehydrated_provider_transactions(
@@ -2391,10 +2410,34 @@ async def fetch_transactions_from_providers(
                     if only_provider_ids is not None \
                             and item.provider_id not in only_provider_ids:
                         return item, None
-                    return item, await fetch_transaction(
+                    provider_key = (signature, item.provider_id)
+                    cached_view = _PROVIDER_TRANSACTION_CACHE.get(provider_key)
+                    if cached_view is not None:
+                        expires_at, cached_transaction = cached_view
+                        if expires_at > loop.time():
+                            return item, cached_transaction
+                        _PROVIDER_TRANSACTION_CACHE.pop(provider_key, None)
+                    transaction = await fetch_transaction(
                         session, item, signature, slot=slot, caller=caller,
                         deadline_seconds=deadline_seconds,
                     )
+                    if transaction is not None:
+                        cache_now = loop.time()
+                        if len(_PROVIDER_TRANSACTION_CACHE) >= \
+                                _PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES:
+                            for key, (expiry, _) in list(
+                                    _PROVIDER_TRANSACTION_CACHE.items()):
+                                if expiry <= cache_now:
+                                    _PROVIDER_TRANSACTION_CACHE.pop(key, None)
+                            if len(_PROVIDER_TRANSACTION_CACHE) >= \
+                                    _PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES:
+                                _PROVIDER_TRANSACTION_CACHE.pop(
+                                    next(iter(_PROVIDER_TRANSACTION_CACHE)))
+                        _PROVIDER_TRANSACTION_CACHE[provider_key] = (
+                            cache_now + _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS,
+                            transaction,
+                        )
+                    return item, transaction
 
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results

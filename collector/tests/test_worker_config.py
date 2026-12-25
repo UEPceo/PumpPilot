@@ -374,6 +374,7 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         _PROVIDER_RATE_STATES.clear()
         worker._SIGNATURE_HYDRATION_TASKS.clear()
         worker._SIGNATURE_HYDRATION_CACHE.clear()
+        worker._PROVIDER_TRANSACTION_CACHE.clear()
         worker._DECODE_QUEUE_ACTIVE_IDS.clear()
 
     async def test_rate_limit_defers_without_inline_sleep_or_retry(self):
@@ -462,17 +463,18 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([source.provider_id for source, _ in second], ["alpha", "beta"])
         self.assertEqual(len(session.requests), 2)
 
-    async def test_partial_dual_provider_hydration_is_not_cached(self):
+    async def test_partial_hydration_retry_spends_grant_only_on_missing_provider(self):
+        # Batch 33: the fetched provider view is cached per provider,
+        # so completing the quorum pair never re-spends a grant on
+        # the side that already answered. Provenance stays separate.
         from unittest.mock import AsyncMock
         primary = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
         peer = Provider("beta", "wss://beta.example/ws", "https://beta.example/rpc")
-        attempts = {"beta": 0}
+        attempts = {"alpha": 0, "beta": 0}
 
         async def fake_fetch(_session, provider, _signature, slot=None, caller="decode_get_transaction", deadline_seconds=None):
-            if provider.provider_id == "alpha":
-                return {"slot": 900, "meta": {"err": None}}
-            attempts["beta"] += 1
-            if attempts["beta"] == 1:
+            attempts[provider.provider_id] += 1
+            if provider.provider_id == "beta" and attempts["beta"] == 1:
                 return None
             return {"slot": 900, "meta": {"err": None}}
 
@@ -485,7 +487,21 @@ class TransactionFetchTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(len(first), 1)
         self.assertEqual(len(second), 2)
-        self.assertEqual(attempts["beta"], 2)
+        self.assertEqual(attempts, {"alpha": 1, "beta": 2})
+
+    async def test_slot_deadline_expiry_is_not_retried_inline(self):
+        # Batch 33: admission shedding must not re-queue itself.
+        provider = Provider("alpha", "wss://alpha.example/ws", "https://alpha.example/rpc")
+        session = FakeSession([FakeResponse(200, {"result": {"slot": 123}})])
+        wait = AsyncMock(side_effect=TimeoutError("rpc_slot_deadline_expired"))
+        sleep = AsyncMock()
+        with patch("collector.worker._wait_for_provider_slot", new=wait), \
+             patch("collector.worker.asyncio.sleep", new=sleep):
+            result = await fetch_transaction(session, provider, "signature")
+        self.assertIsNone(result)
+        self.assertEqual(wait.await_count, 1)
+        self.assertEqual(len(session.requests), 0)
+        sleep.assert_not_awaited()
 
     def test_decoded_event_fingerprint_detects_provider_account_disagreement(self):
         event = {"event_index": 1, "program_id": "Pump", "account_map": {"user": "WalletA"}}
