@@ -11,6 +11,8 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -1314,18 +1316,23 @@ private fun WalletMapScreen(
         if (relationFilter == "all") recent
         else recent.filter { it.relation == relationFilter }
     }
-    val entityIds = remember(filteredEvents, liquidityLinks) {
+    val allEntityIds = remember(filteredEvents, liquidityLinks) {
         (filteredEvents.flatMap { listOf(it.from, it.to) } +
-            liquidityLinks.flatMap { listOf(it.from, it.to) })
-            .distinct().takeLast(48)
+            liquidityLinks.flatMap { listOf(it.from, it.to) }).distinct()
     }
-    val degree = remember(entityIds, filteredEvents, liquidityLinks) {
-        entityIds.associateWith { id ->
+    val degree = remember(allEntityIds, filteredEvents, liquidityLinks) {
+        allEntityIds.associateWith { id ->
             filteredEvents.count { it.from == id || it.to == id } +
                 liquidityLinks.count { it.from == id || it.to == id }
         }
     }
+    // Keep the most connected/recently active entities in view to avoid
+    // unreadable label collisions on narrow phone screens.
+    val entityIds = remember(allEntityIds, degree) {
+        allEntityIds.sortedWith(compareByDescending<String> { degree[it] ?: 0 }.thenBy { it }).take(24)
+    }
     val rootId = entityIds.maxByOrNull { degree[it] ?: 0 }
+    var selectedEntity by remember { mutableStateOf<String?>(null) }
     val live = entityIds.isNotEmpty()
 
     fun queryWallet() {
@@ -1444,14 +1451,39 @@ private fun WalletMapScreen(
             }
             if (live) {
                 Canvas(
-                    Modifier.fillMaxWidth().height(390.dp)
-                        .background(Color(0xFF050A12), RoundedCornerShape(14.dp)),
+                    Modifier.fillMaxWidth().height(460.dp)
+                        .background(Color(0xFF050A12), RoundedCornerShape(14.dp))
+                        .pointerInput(entityIds, degree, selectedEntity) {
+                            detectTapGestures { tap ->
+                                val centerX = size.width / 2f
+                                val centerY = size.height / 2f
+                                val radiusX = size.width * .32f
+                                val radiusY = size.height * .34f
+                                val root = rootId
+                                val others = entityIds.filter { it != root }
+                                val hit = buildMap<String, androidx.compose.ui.geometry.Offset> {
+                                    if (root != null) put(root, androidx.compose.ui.geometry.Offset(centerX, centerY))
+                                    others.forEachIndexed { index, id ->
+                                        val angle = (2.0 * Math.PI * index / maxOf(others.size, 1)) - Math.PI / 2.0
+                                        put(id, androidx.compose.ui.geometry.Offset(
+                                            centerX + radiusX * kotlin.math.cos(angle).toFloat(),
+                                            centerY + radiusY * kotlin.math.sin(angle).toFloat(),
+                                        ))
+                                    }
+                                }.entries.minByOrNull { (_, point) ->
+                                    kotlin.math.hypot((point.x - tap.x).toDouble(), (point.y - tap.y).toDouble())
+                                }
+                                selectedEntity = hit?.takeIf { (_, point) ->
+                                    kotlin.math.hypot((point.x - tap.x).toDouble(), (point.y - tap.y).toDouble()) <= 28.dp.toPx()
+                                }?.key
+                            }
+                        },
                 ) {
                     val center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f)
                     val root = rootId
                     val others = entityIds.filter { it != root }
-                    val radiusX = size.width * .37f
-                    val radiusY = size.height * .38f
+                    val radiusX = size.width * .32f
+                    val radiusY = size.height * .34f
                     val positions = mutableMapOf<String, androidx.compose.ui.geometry.Offset>()
                     if (root != null) positions[root] = center
                     others.forEachIndexed { index, id ->
@@ -1460,10 +1492,6 @@ private fun WalletMapScreen(
                             center.x + radiusX * kotlin.math.cos(angle).toFloat(),
                             center.y + radiusY * kotlin.math.sin(angle).toFloat(),
                         )
-                    }
-                    liquidityLinks.forEach { edge ->
-                        val a = positions[edge.from]; val b = positions[edge.to]
-                        if (a != null && b != null) drawLine(Good.copy(alpha = .85f), a, b, strokeWidth = 3.dp.toPx())
                     }
                     filteredEvents.takeLast(180).forEach { edge ->
                         val a = positions[edge.from]; val b = positions[edge.to]
@@ -1475,34 +1503,35 @@ private fun WalletMapScreen(
                                 "cluster_candidate" -> Color(0xFFFFD166)
                                 else -> Cyan
                             }
-                            val candidateStyle = if (edge.relation == "cluster_candidate") {
-                                androidx.compose.ui.graphics.PathEffect.dashPathEffect(
-                                    floatArrayOf(7.dp.toPx(), 5.dp.toPx())
-                                )
-                            } else null
-                            drawLine(
-                                color.copy(alpha = .58f), a, b,
-                                strokeWidth = 1.5.dp.toPx(), pathEffect = candidateStyle,
-                            )
+                            val dashed = if (edge.relation == "cluster_candidate")
+                                androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(), 5.dp.toPx()))
+                            else null
+                            drawLine(color.copy(alpha = .68f), a, b, strokeWidth = 1.7.dp.toPx(), pathEffect = dashed)
                         }
+                    }
+                    liquidityLinks.forEach { edge ->
+                        val a = positions[edge.from]; val b = positions[edge.to]
+                        if (a != null && b != null) drawLine(Good.copy(alpha = .9f), a, b, strokeWidth = 2.5.dp.toPx())
                     }
                     positions.forEach { (id, point) ->
                         val isRoot = id == root
+                        val isSelected = id == selectedEntity
                         val nodeColor = when {
                             id.startsWith("wallet:") -> Cyan
                             id.startsWith("token:") -> Color(0xFFB69CFF)
                             id.startsWith("pool:") -> Good
                             else -> Color(0xFFFFB86B)
                         }
-                        if (isRoot) drawCircle(nodeColor.copy(alpha = .18f), 25.dp.toPx(), point)
-                        drawCircle(nodeColor, if (isRoot) 10.dp.toPx() else 6.dp.toPx(), point)
+                        if (isRoot || isSelected) drawCircle(nodeColor.copy(alpha = .20f), if (isSelected) 27.dp.toPx() else 22.dp.toPx(), point)
+                        drawCircle(nodeColor, if (isRoot || isSelected) 9.dp.toPx() else 6.dp.toPx(), point)
                         val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
                             color = android.graphics.Color.WHITE
                             textSize = 9.sp.toPx()
                             textAlign = android.graphics.Paint.Align.CENTER
                         }
-                        val label = id.substringAfter(":").let { if (it.length > 10) it.take(5) + "…" + it.takeLast(3) else it }
-                        drawContext.canvas.nativeCanvas.drawText(label, point.x, point.y + 19.dp.toPx(), paint)
+                        val raw = id.substringAfter(":")
+                        val label = if (raw.length > 8) raw.take(4) + "…" + raw.takeLast(2) else raw
+                        drawContext.canvas.nativeCanvas.drawText(label, point.x, point.y + 17.dp.toPx(), paint)
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1521,6 +1550,27 @@ private fun WalletMapScreen(
                         Text("Esperando primeras relaciones verificadas", color = Color.White)
                         Text("El mapa no genera nodos ni conexiones sintéticas.", color = Muted, fontSize = 11.sp)
                     }
+                }
+            }
+        }
+
+        selectedEntity?.let { entity ->
+            val related = filteredEvents.filter { it.from == entity || it.to == entity }
+            PanelCard {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("ENTIDAD SELECCIONADA", color = Cyan, style = MaterialTheme.typography.titleSmall)
+                    TextButton(onClick = { selectedEntity = null }) { Text("Cerrar") }
+                }
+                Text(entity, color = Color.White, fontSize = 11.sp)
+                Text(related.size.toString() + " relaciones observadas en la ventana visible · " +
+                    (degree[entity] ?: 0).toString() + " conexiones contabilizadas.", color = Muted, fontSize = 11.sp)
+                related.takeLast(5).asReversed().forEach { edge ->
+                    Text(
+                        edge.from.substringAfter(":").take(8) + " → " +
+                            edge.to.substringAfter(":").take(8) + " · " + edge.relation +
+                            " · slot " + edge.slot,
+                        color = Color.White, fontSize = 10.sp,
+                    )
                 }
             }
         }
