@@ -6062,7 +6062,7 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                 buys_m5 DESC NULLS LAST,
                                 preselection_score DESC NULLS LAST,
                                 last_seen_at DESC, mint ASC
-                       LIMIT 32"""
+                       LIMIT 64"""
 
 
 def _hot_activity_env_int(name: str, default: int) -> int:

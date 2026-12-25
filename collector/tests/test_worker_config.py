@@ -834,19 +834,19 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         coverage_query, coverage_args = pool.connection.queries[0]
         self.assertEqual(coverage_args[0], 12)
         self.assertIn("collector_mint_slot_pairs", coverage_query)
-        self.assertIn("raw.signature=pair.signature", coverage_query)
-        self.assertIn("raw.program_id=pair.program_id", coverage_query)
-        self.assertIn("raw.slot=pair.slot", coverage_query)
+        self.assertIn("r.signature=pairs.signature", coverage_query)
+        self.assertIn("r.program_id=pairs.program_id", coverage_query)
+        self.assertIn("r.slot=pairs.slot", coverage_query)
         self.assertIn("cov.complete=FALSE", coverage_query)
         self.assertIn("'awaiting_engine_input','awaiting_evidence'",
                       coverage_query)
         self.assertNotIn("received_at >= now()", coverage_query)
-        self.assertIn("raw.decode_attempts < 20", coverage_query)
+        self.assertIn("r.decode_attempts < 20", coverage_query)
         # Hot/mature/mint/slot first, then sibling-terminal, then
         # provider/received inside the mint/slot.
-        self.assertLess(coverage_query.index("ORDER BY best.near_gate_tier"),
-                        coverage_query.index("best.pair_slot"))
-        self.assertLess(coverage_query.index("best.pair_slot"),
+        self.assertLess(coverage_query.index("ORDER BY pairs.near_gate_tier"),
+                        coverage_query.index("pairs.slot"))
+        self.assertLess(coverage_query.index("pairs.slot"),
                         coverage_query.index("r.provider_id, r.received_at ASC"))
         query = pool.connection.query
         self.assertNotIn("collector_mint_slot_coverage", query)
