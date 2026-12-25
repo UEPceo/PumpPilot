@@ -24,7 +24,7 @@ def parse_args():
 async def issue(args):
     scopes = sorted(set(part.strip() for part in args.scopes.split(",") if part.strip()))
     if not scopes or any(scope not in ALLOWED_SCOPES for scope in scopes):
-        raise SystemExit("scopes must be selected from graph:read, wallet:read, market:read, assistant:chat, strategy:read, lab:read, lab:write")
+        raise SystemExit("scopes must be selected from graph:read, wallet:read, market:read, assistant:chat, strategy:read, strategy:control, lab:read, lab:write")
     if not 1 <= args.ttl_minutes <= 30:
         raise SystemExit("pairing code TTL must be between 1 and 30 minutes")
     database_url = os.getenv("DATABASE_URL", "").strip()

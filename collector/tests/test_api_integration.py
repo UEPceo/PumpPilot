@@ -1617,6 +1617,38 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unpaired.status, 401)
 
 
+    async def test_paper_control_requires_scope_and_audits_pause(self):
+        _, paired = await self.pair_device()
+        headers = {"Authorization": "Bearer " + paired["access_token"]}
+        account_id = await self.pool.fetchval(
+            """INSERT INTO paper_accounts(account_mode,label)
+               VALUES('research','mobile-paper-control-test') RETURNING account_id"""
+        )
+        payload = {
+            "account_id": str(account_id),
+            "action": "pause",
+            "reason": "operator requested mobile pause",
+        }
+        response = await self.client.post("/v1/paper/control", json=payload, headers=headers)
+        self.assertEqual(response.status, 200)
+        result = await response.json()
+        self.assertEqual(result["status"], "paused")
+        self.assertTrue(result["paused"])
+        self.assertTrue(result["entries_frozen"])
+        self.assertEqual(result["execution_mode"], "paper_only")
+        self.assertFalse(result["live_enabled"])
+        async with self.pool.acquire() as conn:
+            event = await conn.fetchrow(
+                """SELECT event_type,reason FROM paper_integrity_events
+                   WHERE account_id=$1 ORDER BY occurred_at DESC LIMIT 1""",
+                account_id,
+            )
+        self.assertEqual(event["event_type"], "operator_pause")
+        self.assertEqual(event["reason"], payload["reason"])
+        repeated = await self.client.post("/v1/paper/control", json=payload, headers=headers)
+        self.assertEqual(repeated.status, 200)
+        self.assertEqual((await repeated.json())["status"], "already_paused")
+
     async def test_strategy_telemetry_exposes_feed_freshness_and_provider_quorum(self):
         _, paired = await self.pair_device()
         headers = {"Authorization": "Bearer " + paired["access_token"]}
@@ -2088,7 +2120,7 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await conn.execute(
                 """INSERT INTO collector_pairing_codes(id,code_hash,scopes,expires_at)
                    VALUES($1,$2,$3,now()+interval '10 minutes')""",
-                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read", "market:read", "strategy:read"],
+                uuid.uuid4(), hash_secret(code), ["graph:read", "lab:read", "lab:write", "wallet:read", "market:read", "strategy:read", "strategy:control"],
             )
         response = await self.client.post(
             "/v1/device/pair", json={"pairing_code": code, "device_id": "integration-device"}
