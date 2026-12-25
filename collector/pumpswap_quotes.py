@@ -1184,19 +1184,31 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
           OR s.last_attempt_source IS DISTINCT FROM 'decision_endpoint'
           OR s.next_attempt_at<=now())
      AND (p.mint IS NULL OR p.next_attempt_at<=now()
-      OR (cand.is_hot AND p.last_attempt_at
+      OR ((cand.is_hot
+           -- Batch 27 near-gate pre-warm shares hot due override.
+           OR (c.candidate_state='awaiting_evidence'
+                   AND c.candles_1m_count>=29
+                   AND COALESCE(c.unique_buyers_5m,0)>=20
+                   AND c.unique_buyers_as_of
+                       >= now()-interval '60 seconds'))
+          AND p.last_attempt_at
             <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
    ORDER BY CASE
               WHEN cand.is_hot THEN 0
+              WHEN c.candidate_state='awaiting_evidence'
+                   AND c.candles_1m_count>=29
+                   AND COALESCE(c.unique_buyers_5m,0)>=20
+                   AND c.unique_buyers_as_of
+                       >= now()-interval '60 seconds' THEN 1
               WHEN cand.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL
                    AND l.created_at IS NOT NULL
-                   AND {maturity_reachable_sql('c', 'l')} THEN 1
-              WHEN cand.candidate_state='awaiting_evidence'
                    AND {maturity_reachable_sql('c', 'l')} THEN 2
-              WHEN cand.candidate_state='awaiting_evidence' THEN 3
-              ELSE 4 END,
+              WHEN cand.candidate_state='awaiting_evidence'
+                   AND {maturity_reachable_sql('c', 'l')} THEN 3
+              WHEN cand.candidate_state='awaiting_evidence' THEN 4
+              ELSE 5 END,
             {activity_buys_m5_sql('c')} DESC NULLS LAST,
             p.last_attempt_at ASC NULLS FIRST,cand.latest DESC NULLS LAST,
             cand.mint ASC

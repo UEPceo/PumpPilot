@@ -45,7 +45,8 @@ from .onchain_transfers import decode_direct_transfers
 from .pump_trade_events import persist_trade_events, trade_events_enabled
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
-    ACTIVITY_BUYS_M5_SQL, KNOWN_NONQUOTABLE_EXISTS_SQL,
+    ACTIVITY_BUYS_M5_SQL, COVERAGE_COMPLETE_EXISTS_SQL,
+    KNOWN_IRRECOVERABLE_SQL, KNOWN_NONQUOTABLE_EXISTS_SQL,
     MATURITY_CANDLES_1M, MATURITY_NEAR_CANDLES_1M,
     QUOTABLE_EXISTS_SQL, demand_flow_lateral_sql, discovery_loop,
     emit_candidate_wakeup, emit_trade_event_wakeup, maturity_reachable_sql,
@@ -4820,7 +4821,7 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
           GROUP BY mint,provider_id) latest
     GROUP BY mint
 ), recent_sources AS (
-    SELECT mint,2 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score,
+    SELECT mint,3 AS priority,MAX(COALESCE(observed_at,received_at)) AS last_seen,0 AS score,
            1 AS maturity_tier
     FROM collector_decoded_events
     WHERE received_at >= now()-interval '2 hours'
@@ -4832,7 +4833,19 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
            -- <=120 s old and this loop refreshes at 90 s, but ordering was
            -- random (md5) across every queue candidate, so ready
            -- candidates almost never won the single batch slot.
-           CASE WHEN q.candidate_state='awaiting_engine_input' THEN 0 ELSE 1 END AS priority,
+           -- Batch 27 near-gate pre-warm: a mature awaiting mint
+           -- with fresh unique>=20 is one organic spike from hot;
+           -- its authority evidence must already be fresh when it
+           -- is promoted, or the 30 s organic window decays while
+           -- token-risk catches up. Sub-tier behind real hot,
+           -- ahead of other awaiting mints, inside the same batch
+           -- and caps; holder spend stays hot-only (priority 0).
+           CASE WHEN q.candidate_state='awaiting_engine_input' THEN 0
+                WHEN q.candles_1m_count>=29
+                     AND COALESCE(q.unique_buyers_5m,0)>=20
+                     AND q.unique_buyers_as_of
+                         >= now()-interval '60 seconds'
+                THEN 1 ELSE 2 END AS priority,
            q.last_seen_at AS last_seen, q.preselection_score AS score,
            -- Maturity-reachable before young within each priority
            -- (2026-12-18): authority/holder refresh spent on a young
@@ -6469,10 +6482,17 @@ async def _hot_shadow_candidate(pool, exclude_mints):
     never displaces a hot mint: the caller only spends budget
     both hot mints left unused. Allocation only; entry gates,
     quorum and quotas unchanged.
+
+    Batch 27: a proven-impossible mint (known-nonquotable venue
+    or known-irrecoverable trait, the router's tier-4 set) must
+    not burn the shadow budget either, and quotable /
+    coverage-complete mints rank ahead of merely active ones:
+    decode spent on a mint that can never validate is the same
+    waste in shadow as in the hot set.
     """
     async with pool.acquire() as conn:
         return await conn.fetchrow(
-            """SELECT q.mint,q.unique_buyers_5m,
+            f"""SELECT q.mint,q.unique_buyers_5m,
                       (SELECT MAX(ms.buys_m5)
                        FROM collector_market_snapshots ms
                        WHERE ms.token_mint=q.mint
@@ -6486,6 +6506,8 @@ async def _hot_shadow_candidate(pool, exclude_mints):
                  AND l.created_slot IS NOT NULL
                  AND l.created_at IS NOT NULL
                WHERE q.candidate_state='awaiting_evidence'
+                 AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
+                 AND NOT {KNOWN_IRRECOVERABLE_SQL}
                  AND NOT (q.mint = ANY($1::text[]))
                  AND q.last_seen_at >= now()-interval '10 minutes'
                  AND (q.candles_1m_count >= 29
@@ -6499,7 +6521,9 @@ async def _hot_shadow_candidate(pool, exclude_mints):
                          AND ms.observed_at
                              >= now()-interval '10 minutes'
                          AND ms.observed_at <= now()),0) >= 120)
-               ORDER BY (q.unique_buyers_5m >= 20) DESC,
+               ORDER BY {QUOTABLE_EXISTS_SQL} DESC,
+                        {COVERAGE_COMPLETE_EXISTS_SQL} DESC,
+                        (q.unique_buyers_5m >= 20) DESC,
                         buys_m5_raw DESC NULLS LAST,
                         q.unique_buyers_5m DESC,
                         q.last_seen_at DESC, q.mint

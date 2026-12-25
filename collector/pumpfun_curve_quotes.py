@@ -1230,7 +1230,16 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
      AND (p.mint IS NULL OR p.claim_expires_at IS NULL
           OR p.claim_expires_at<=now())
      AND (p.mint IS NULL OR p.next_attempt_at<=now()
-          OR (c.candidate_state='awaiting_engine_input'
+          OR ((c.candidate_state='awaiting_engine_input'
+               -- Batch 27 near-gate pre-warm: mature awaiting
+               -- with fresh unique>=20 shares the hot due
+               -- override (sub-tier below hot in ORDER BY), so
+               -- its quote is already fresh at promotion.
+               OR (c.candidate_state='awaiting_evidence'
+                   AND c.candles_1m_count>=29
+                   AND COALESCE(c.unique_buyers_5m,0)>=20
+                   AND c.unique_buyers_as_of
+                       >= now()-interval '60 seconds'))
               -- Source-aware due-override: a decision-endpoint
               -- attempt pushed next_attempt_at +90 s on purpose;
               -- overriding it would re-spend the mint the
@@ -1241,18 +1250,23 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
    ORDER BY CASE
               WHEN c.candidate_state='awaiting_engine_input' THEN 0
               WHEN c.candidate_state='awaiting_evidence'
+                   AND c.candles_1m_count>=29
+                   AND COALESCE(c.unique_buyers_5m,0)>=20
+                   AND c.unique_buyers_as_of
+                       >= now()-interval '60 seconds' THEN 1
+              WHEN c.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL
                    AND l.created_at IS NOT NULL
-                   AND {maturity_reachable_sql('c', 'l')} THEN 1
-              WHEN c.candidate_state='awaiting_evidence'
                    AND {maturity_reachable_sql('c', 'l')} THEN 2
+              WHEN c.candidate_state='awaiting_evidence'
+                   AND {maturity_reachable_sql('c', 'l')} THEN 3
               WHEN c.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL
-                   AND l.created_at IS NOT NULL THEN 3
-              WHEN c.candidate_state='awaiting_evidence' THEN 4
-              ELSE 5 END,
+                   AND l.created_at IS NOT NULL THEN 4
+              WHEN c.candidate_state='awaiting_evidence' THEN 5
+              ELSE 6 END,
             -- Proven activity inside the tier (shared liquid-pair
             -- buys_m5): quoting a dead mature mint ahead of a live
             -- one wastes the batch; unknown activity ranks last in

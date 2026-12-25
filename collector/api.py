@@ -6529,9 +6529,13 @@ async def _internal_strategy_input_evidence_uncached(
     apply_strategy_evidence(components, evidence_fields)
     # Unified execution assessment (layer 5): per-component origin so
     # policy-zero (Jito not routed in PAPER) is distinct from unknown.
-    # Fee/rent values are observed in the Jupiter quote payload. Rust
-    # recomputes the state from origins and blocks on
-    # InsufficientEvidence; entry_allowed here is advisory only.
+    # Batch 27: fee/rent/depth values come from an unsimulated quote
+    # payload (priority fee is an estimate, rent is a reserve/deposit
+    # figure, depth is ladder/reserve math), so they are estimated,
+    # never observed; a complete set is partially_verified, not
+    # executable, while simulated=False. Rust recomputes the state
+    # from origins and blocks on InsufficientEvidence; entry_allowed
+    # here is advisory only. Numbers and gates unchanged.
     _exec = components.get("execution_readiness", {}).get("data")
     if isinstance(_exec, dict):
         from .execution_assessment import assess_execution as _assess
@@ -6548,15 +6552,26 @@ async def _internal_strategy_input_evidence_uncached(
         _exec["failure_cost_prior"] = dict(_prior)
         _exec["assessment"] = _assess({
             "route_quote": "observed",
-            "network_fees": "observed" if _exec.get("network_fees_complete") else "unknown",
+            "network_fees": "estimated" if _exec.get("network_fees_complete") else "unknown",
             "transfer_fee": "observed" if _exec.get("transfer_fee_complete") else "unknown",
-            "sell_depth": "observed" if _exec.get("sell_depth_to_position_ratio") is not None else "unknown",
+            "sell_depth": "estimated" if _exec.get("sell_depth_to_position_ratio") is not None else "unknown",
             "provider_quorum": "observed" if _quorum_ok else "unknown",
             "slot_continuity": "observed" if (_quorum_ok and _exec.get("slot_gap_detected") is False) else "unknown",
             "jito_tip": ({"origin": "policy_zero", "policy_id": "not_routed_in_paper"}
                          if _jito_ok else "unknown"),
-            "rent": "observed" if _exec.get("rent_and_ata_cost_lamports") is not None else "unknown",
+            "rent": "estimated" if _exec.get("rent_and_ata_cost_lamports") is not None else "unknown",
         })
+        # Batch 27: label the venue rent divergence instead of
+        # unifying it (unifying would move costs): Jupiter folds
+        # rent into the round-trip cost with no recoverable credit,
+        # curve/PumpSwap exclude it as recoverable cash deposit.
+        _exec["rent_treatment"] = (
+            "included_in_round_trip_cost_not_credited_recoverable"
+            if _exec.get("venue") == VENUE_JUPITER
+            else "recoverable_cash_deposit_excluded_from_cost"
+            if _exec.get("venue") in (
+                VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP)
+            else "unknown_venue_rent_treatment")
     cohort_rows, cohort_excluded_unverified = cohort_result
     cohort_data = _derive_paper_strategy_cohort(
         [dict(row) for row in cohort_rows],

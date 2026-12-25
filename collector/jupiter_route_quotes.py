@@ -629,19 +629,26 @@ QUOTE_CANDIDATE_SQL = f"""SELECT COALESCE(l.mint,c.mint) AS mint,
               AND ps.consecutive_failures=0
               AND ps.last_attempt_at <= now()-interval '15 seconds'))
    ORDER BY CASE WHEN c.candidate_state='awaiting_engine_input' THEN 0
+                 -- Batch 27 near-gate pre-warm sub-tier below hot;
+                 -- keyless turns unchanged, allocation only.
+                 WHEN c.candidate_state='awaiting_evidence'
+                      AND c.candles_1m_count>=29
+                      AND COALESCE(c.unique_buyers_5m,0)>=20
+                      AND c.unique_buyers_as_of
+                          >= now()-interval '60 seconds' THEN 1
                  WHEN c.candidate_state='awaiting_evidence'
                       AND l.completeness='complete'
                       AND l.created_slot IS NOT NULL
                       AND l.created_at IS NOT NULL
-                      AND {maturity_reachable_sql('c', 'l')} THEN 1
-                 WHEN c.candidate_state='awaiting_evidence'
                       AND {maturity_reachable_sql('c', 'l')} THEN 2
+                 WHEN c.candidate_state='awaiting_evidence'
+                      AND {maturity_reachable_sql('c', 'l')} THEN 3
                  WHEN c.candidate_state='awaiting_evidence'
                       AND l.completeness='complete'
                       AND l.created_slot IS NOT NULL
-                      AND l.created_at IS NOT NULL THEN 3
-                 WHEN c.candidate_state='awaiting_evidence' THEN 4
-                 ELSE 5 END,
+                      AND l.created_at IS NOT NULL THEN 4
+                 WHEN c.candidate_state='awaiting_evidence' THEN 5
+                 ELSE 6 END,
             latest_quote.latest_quote_at ASC NULLS FIRST,
             {activity_buys_m5_sql('c')} DESC NULLS LAST,
             c.preselection_score DESC NULLS LAST,
