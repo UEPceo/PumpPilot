@@ -1169,7 +1169,13 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
      LEFT JOIN paper_candidate_queue c ON c.mint=u.mint
      GROUP BY u.mint
    )
-   SELECT cand.mint,cand.is_hot
+   SELECT cand.mint,cand.is_hot,
+          COALESCE(c.candidate_state='awaiting_evidence'
+                   AND c.candles_1m_count>=29
+                   AND COALESCE(c.unique_buyers_5m,0)>=20
+                   AND c.unique_buyers_as_of
+                       >= now()-interval '60 seconds',FALSE)
+            AS is_near_gate
    FROM candidates cand
    LEFT JOIN paper_candidate_queue c ON c.mint=cand.mint
    LEFT JOIN token_launches l ON l.mint=cand.mint
@@ -1247,7 +1253,8 @@ async def pumpswap_quote_loop(pool) -> None:
                         WSOL_MINT, PUMPSWAP_QUOTE_BATCH,
                     )
 
-                async def observe(mint: str, is_hot: bool) -> None:
+                async def observe(mint: str, is_hot: bool,
+                                  is_near_gate: bool = False) -> None:
                     async with semaphore:
                         observe_started = time.monotonic()
                         outcome = "ok"
@@ -1289,7 +1296,10 @@ async def pumpswap_quote_loop(pool) -> None:
                                         rpc_b=rpc_b,
                                         bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
                                         bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
-                                        hot=is_hot))
+                                        # Batch 32: near-gate pre-warm
+                                        # shares evidence priority;
+                                        # scheduling stays non-hot.
+                                        hot=is_hot or is_near_gate))
                             except PumpSwapVaultIdentityError as identity_exc:
                                 async with pool.acquire() as conn:
                                     await persist_pool_vault_identity(
@@ -1370,7 +1380,8 @@ async def pumpswap_quote_loop(pool) -> None:
                                 "mint=%s", mint[:10])
 
                 await asyncio.gather(*(
-                    observe(row["mint"], bool(row["is_hot"])) for row in rows))
+                    observe(row["mint"], bool(row["is_hot"]),
+                            bool(row["is_near_gate"])) for row in rows))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

@@ -64,7 +64,7 @@ class CurveBatchDispatchTests(unittest.IsolatedAsyncioTestCase):
         started = []
         release = asyncio.Event()
 
-        async def observe(mint, is_hot):
+        async def observe(mint, is_hot, is_near_gate=False):
             started.append(mint)
             if not is_hot:
                 await release.wait()
@@ -86,7 +86,7 @@ class CurveBatchDispatchTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         release = asyncio.Event()
 
-        async def observe(mint, is_hot):
+        async def observe(mint, is_hot, is_near_gate=False):
             calls.append(mint)
             await release.wait()
 

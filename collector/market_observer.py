@@ -201,8 +201,20 @@ async def fetch_pairs(session: aiohttp.ClientSession, mints: list[str]) -> list[
 # them on stale snapshots. Oldest-polled-first inside each
 # priority rotates the whole tier; hot (priority 0, due every
 # 2 s) is unaffected. Batch size and due windows unchanged.
-CLAIM_TOKENS_SQL = """WITH candidate_sources AS (
-                     SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score
+# Batch 32 lane split: production 2026-12-25 had 3,947 awaiting
+# mints rotating oldest-first through ~28 non-hot slots per 2 s
+# batch, a ~282 s rotation, so 18/20 daemon candidates were
+# stale_component-token_snapshot (>120 s) every cycle and the
+# near-gate mints the router/quote producers prepare had frozen
+# buys_m5. The same 30-mint batch now reserves a bounded lane
+# (<=12) for near-gate awaiting mints (fresh unique>=12, the
+# router's near-miss demand floor) ahead of the rotation lane,
+# which keeps every remaining slot oldest-first. Same request
+# rate, batch size and due windows; allocation only.
+NEAR_GATE_SNAPSHOT_LANE_MAX = 12
+CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
+                     SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score,
+                            FALSE AS near_gate
                      FROM paper_strategy_observations o
                      WHERE o.observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '62 minutes')*1000)::BIGINT
                        AND EXISTS (
@@ -217,7 +229,8 @@ CLAIM_TOKENS_SQL = """WITH candidate_sources AS (
                        )
                      GROUP BY o.mint
                      UNION ALL
-                     SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 3 AS priority, 0 AS score
+                     SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 3 AS priority, 0 AS score,
+                            FALSE AS near_gate
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
                        AND COALESCE(e.observed_at,e.received_at) >= now()-interval '62 minutes'
@@ -234,19 +247,30 @@ CLAIM_TOKENS_SQL = """WITH candidate_sources AS (
                             CASE WHEN q.candidate_state='awaiting_engine_input' THEN 0
                                  WHEN q.candidate_state='awaiting_evidence' THEN 1
                                  ELSE 4 END AS priority,
-                            max(q.preselection_score) AS score
+                            max(q.preselection_score) AS score,
+                            bool_or(q.candidate_state='awaiting_evidence'
+                                    AND COALESCE(q.unique_buyers_5m,0)>=12
+                                    AND q.unique_buyers_as_of
+                                        >= now()-interval '60 seconds')
+                              AS near_gate
                      FROM paper_candidate_queue q
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
                        AND q.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                      GROUP BY q.mint, q.candidate_state
                    ),
                    candidates AS (
-                     SELECT mint,min(priority) AS priority,max(last_seen) AS last_seen,max(score) AS score
+                     SELECT mint,min(priority) AS priority,max(last_seen) AS last_seen,max(score) AS score,
+                            bool_or(near_gate) AS near_gate
                      FROM candidate_sources GROUP BY mint
-                   )
-                   SELECT c.mint FROM candidates c
-                   LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
-                   WHERE p.last_polled_at IS NULL
+                   ), due AS (
+                     SELECT c.mint,c.priority,c.score,c.last_seen,
+                            p.last_polled_at,
+                            CASE WHEN c.priority=0 THEN 0
+                                 WHEN c.near_gate THEN 1
+                                 ELSE 2 END AS lane
+                     FROM candidates c
+                     LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
+                     WHERE p.last_polled_at IS NULL
                       -- Hot tier due every 2 s: strategy rejects
                       -- source_lag_ms > 2000, so a 30 s refresh made only
                       -- ~7% of evaluations pass that gate by luck. DexScreener
@@ -259,8 +283,37 @@ CLAIM_TOKENS_SQL = """WITH candidate_sources AS (
                            CASE WHEN c.priority=0
                                 THEN ($3::int * interval '1 millisecond')
                                 ELSE ($1::int * interval '1 second') END)
-                   ORDER BY c.priority ASC,p.last_polled_at ASC NULLS FIRST,
-                            c.score DESC,c.last_seen DESC,c.mint ASC
+                   ), ranked AS (
+                     SELECT due.*,
+                            ROW_NUMBER() OVER (
+                              PARTITION BY lane
+                              ORDER BY priority ASC,
+                                       last_polled_at ASC NULLS FIRST,
+                                       score DESC,last_seen DESC,mint ASC
+                            ) AS lane_rank
+                     FROM due
+                   ), capped AS (
+                     SELECT ranked.*,
+                            SUM(CASE WHEN lane=0 THEN 1 ELSE 0 END)
+                              OVER () AS hot_taken,
+                            SUM(CASE WHEN lane=1
+                                      AND lane_rank<={NEAR_GATE_SNAPSHOT_LANE_MAX}
+                                     THEN 1 ELSE 0 END)
+                              OVER () AS near_taken
+                     FROM ranked
+                   )
+                   SELECT mint FROM capped
+                   WHERE lane=0
+                      OR (lane=1
+                          AND lane_rank<={NEAR_GATE_SNAPSHOT_LANE_MAX})
+                      -- Rotation lane keeps every slot the hot and
+                      -- near-gate lanes did not use, oldest first.
+                      OR (lane=2
+                          AND lane_rank <= GREATEST(
+                                0,$2::int-hot_taken-near_taken))
+                   ORDER BY lane ASC,priority ASC,
+                            last_polled_at ASC NULLS FIRST,
+                            score DESC,last_seen DESC,mint ASC
                    LIMIT $2"""
 
 
