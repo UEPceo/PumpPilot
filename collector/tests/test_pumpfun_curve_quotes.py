@@ -168,16 +168,18 @@ class CurveQuoteCandidatePriorityTests(unittest.TestCase):
         sql = CURVE_QUOTE_CANDIDATE_SQL
         self.assertIn("c.candidate_state='awaiting_engine_input' THEN 0", sql)
         self.assertIn("l.completeness='complete'", sql)
-        # Mature complete (1) > mature partial (2) > young complete
-        # (3) > young partial (4): a young partial must not be
-        # quoted ahead of a mature partial launch repair can turn
-        # into the router's tier-0 intersection.
+        # Batch 27 near-gate (1) sits behind hot (0); then mature
+        # complete (2) > mature partial (3) > young complete (4) >
+        # young partial (5): a young partial must not be quoted
+        # ahead of a mature partial launch repair can turn into
+        # the router's tier-0 intersection.
         self.assertIn("c.candles_1m_count>=35", sql)
-        self.assertLess(sql.index(") THEN 1"), sql.index(") THEN 2"))
-        self.assertLess(sql.index(") THEN 2"),
-                        sql.index("l.created_at IS NOT NULL THEN 3"))
-        self.assertIn("c.candidate_state='awaiting_evidence' THEN 4", sql)
-        self.assertIn("ELSE 5 END", sql)
+        self.assertIn("COALESCE(c.unique_buyers_5m,0)>=20", sql)
+        self.assertLess(sql.index(") THEN 2"), sql.index(") THEN 3"))
+        self.assertLess(sql.index(") THEN 3"),
+                        sql.index("l.created_at IS NOT NULL THEN 4"))
+        self.assertIn("c.candidate_state='awaiting_evidence' THEN 5", sql)
+        self.assertIn("ELSE 6 END", sql)
 
     def test_hot_mint_due_override_requotes_before_120s_bound(self):
         # A pre-promotion non-hot schedule stored next_attempt_at

@@ -2532,7 +2532,7 @@ fn process_candidate_preselection(
         let mut collector_launch_slot_coverage_json =
             "{\"status\":\"unavailable_missing_envelope_field\"}".to_string();
         let candidate_compute_started = Instant::now();
-        let evaluation = (|| -> Result<(String, String, String, String, String), String> {
+        let evaluation = (|| -> Result<(String, String, String, String, String, Option<(String, String)>), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
                 .unwrap_or_else(|| TimedStrategyInputFetch {
                     result: Err("candidate_strategy_input_prefetch_missing".into()),
@@ -2729,6 +2729,7 @@ fn process_candidate_preselection(
                     }
                 }
             }
+            let mut fresh_venue_quotes: Option<(String, String)> = None;
             let (adapter_status, decision_json, pumpswap_assessment_json) = match adapted {
                 Ok(mut build) => {
                     decision_funnel.record_stage(FunnelStage::EvidenceValidated);
@@ -3065,75 +3066,17 @@ fn process_candidate_preselection(
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) {
-                        let pumpswap_result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment, pumppilot_engine::paper_snapshot::PumpswapRoundTripCostComponents)> {
-                            let quote = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())?;
-                            if !pumpswap_quote_matches_entry_size(&quote, quote_size_lamports)
-                                || !decision.estimated_position_sol.is_finite()
-                                || decision.estimated_position_sol <= 0.0 {
-                                return None;
-                            }
-                            let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
-                            // The collector quote is for the exact configured input amount.
-                            // The sizing boundary below also caps the final position at this
-                            // amount and requires this quote minimum, so every accepted
-                            // PumpSwap entry is either exactly quote-sized or rejected.
-                            // Never assess route impact using the strategy's smaller
-                            // pre-sizing estimate while later sizing to the full quote.
-                            if quote.quote_input_raw != quote_size_lamports
-                                || !quote_capacity_sol.is_finite() || quote_capacity_sol <= 0.0 {
-                                return None;
-                            }
-                            let modeled_notional_lamports = quote.quote_input_raw as f64;
-                            let assessment = assess_pumpswap_round_trip_quote_model(
-                                &quote, modeled_notional_lamports,
+                        let (json, cost, components, validated) =
+                            assess_pumpswap_intent_quote(
+                                pumpfun_pumpswap_quote, quote_size_lamports,
+                                decision.estimated_position_sol,
                                 build.input.execution.expected_gross_edge_fraction,
                                 build.input.execution.minimum_net_edge_fraction,
-                                build.input.calibration_mode_allowed,
-                            ).ok()?;
-                            let cost_components = pumpswap_round_trip_cost_components(
-                                &quote, modeled_notional_lamports,
-                            )?;
-                            Some((quote, assessment, cost_components))
-                        })();
-                        match pumpswap_result {
-                            Some((quote, assessment, cost_components)) if assessment.paper_model_eligible => {
-                                pumpswap_cost_components = Some(cost_components);
-                                let route_binding = verify_pumpswap_route_binding(
-                                    pumpfun_pumpswap_quote, now_ms(), true,
-                                );
-                                if !route_binding.route_identity_verified {
-                                    // Preserve the strategy decision. Route identity is a
-                                    // venue-local gate and must not suppress the Pump path.
-                                    pumpswap_assessment_json = format!(
-                                        "{{\"status\":\"route_identity_unverified\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false,\"reason\":\"{}\"}}",
-                                        route_binding.reason,
-                                    );
-                                } else {
-                                    quote_validated = true;
-                                    pumpswap_cost_fraction = assessment.round_trip_cost_fraction;
-                                    let cost = assessment.round_trip_cost_fraction
-                                        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
-                                    let stressed = assessment.stressed_net_return_pct
-                                        .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
-                                    let reasons = assessment.reasons.iter()
-                                        .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
-                                    pumpswap_assessment_json = format!(
-                                        "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"buy_token_amount_raw\":{},\"minimum_buy_token_raw\":{},\"minimum_sell_quote_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
-                                        route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
-                                        route_binding.quote_input_raw, quote.buy_base_gross_raw,
-                                        quote.base_received_raw, quote.sell_quote_net_raw,
-                                        quote.quote_age_ms, quote.costs_complete, cost, stressed, reasons,
-                                    );
-                                }
-                            }
-                            _ => {
-                                // Venue rejection is not a strategy rejection. Keep the
-                                // strategy-approved action intact so an independently
-                                // validated Pump bonding-curve route can still be considered.
-                                pumpswap_assessment_json =
-                                    "{\"status\":\"round_trip_quote_model_gate_closed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
-                            }
-                        }
+                                build.input.calibration_mode_allowed);
+                        pumpswap_assessment_json = json;
+                        pumpswap_cost_fraction = cost;
+                        pumpswap_cost_components = components;
+                        if validated { quote_validated = true; }
                     }
                     if quote_validated {
                         decision_funnel.record_stage(FunnelStage::QuoteValidated);
@@ -3307,6 +3250,66 @@ fn process_candidate_preselection(
                             }
                         }
                     }
+                    // Batch 27 intent fresh-quote re-fetch: strategy
+                    // and sizing judged the decision-boundary tuple,
+                    // but intent eligibility above judged the quote
+                    // captured when the cycle fetched the queue. If
+                    // reserves moved, an Enter with sizing allowed
+                    // lost its intent to a stale queue quote no
+                    // safety gate requires losing. Re-read the
+                    // persisted queue row once (collector DB only,
+                    // no RPC) and re-judge with the identical
+                    // assessment; only an eligible fresh quote
+                    // replaces the queue-captured one for the job.
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) && sizing_policy_allowed
+                        && !pumpswap_assessment_json
+                            .contains("\"quote_model_eligible\":true")
+                    {
+                        if let Some((fresh_curve, fresh_pumpswap)) =
+                            refetch_candidate_venue_quotes(client, mint)
+                        {
+                            if fresh_pumpswap != pumpfun_pumpswap_quote
+                                && fresh_pumpswap != "null"
+                            {
+                                let (json, cost, components, validated) =
+                                    assess_pumpswap_intent_quote(
+                                        &fresh_pumpswap, quote_size_lamports,
+                                        decision.estimated_position_sol,
+                                        build.input.execution
+                                            .expected_gross_edge_fraction,
+                                        build.input.execution
+                                            .minimum_net_edge_fraction,
+                                        build.input.calibration_mode_allowed);
+                                if validated {
+                                    pumpswap_assessment_json = json;
+                                    pumpswap_cost_fraction = cost;
+                                    pumpswap_cost_components = components;
+                                    if !quote_validated {
+                                        quote_validated = true;
+                                        decision_funnel.record_stage(
+                                            FunnelStage::QuoteValidated);
+                                    }
+                                    fresh_venue_quotes =
+                                        Some((fresh_curve, fresh_pumpswap));
+                                    eprintln!(
+                                        "paper_runtime_intent_fresh_quote_refetch mint={} venue=pumpswap eligible=true",
+                                        &mint[..mint.len().min(10)]);
+                                }
+                            } else if fresh_curve != pumpfun_curve_quote
+                                && fresh_curve != "null"
+                            {
+                                // Curve fallback judges its quote in
+                                // the persist job; hand it the
+                                // fresher persisted row too.
+                                fresh_venue_quotes =
+                                    Some((fresh_curve, fresh_pumpswap));
+                            }
+                        }
+                    }
                     // A fresh quote-only route may pass the separate conservative PAPER
                     // model when its measured round-trip cost, plus the minimum net-edge
                     // buffer, is strictly below the strategy's expected gross edge.
@@ -3424,9 +3427,9 @@ fn process_candidate_preselection(
                 }
             };
     
-            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json))
+            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, fresh_venue_quotes))
         })();
-        let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json) = match evaluation {
+        let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, fresh_venue_quotes) = match evaluation {
             Ok(values) => values,
             Err(error) => {
                 decision_funnel.record_blocker(error.split(':').next().unwrap_or("strategy_input_unavailable"));
@@ -3438,9 +3441,21 @@ fn process_candidate_preselection(
                     "{\"status\":\"unavailable\",\"reason\":\"collector_strategy_input_unavailable\"}".to_string(),
                     incomplete_strategy_decision_json(&missing),
                     "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
+                    None,
                 )
             }
         };
+        // Batch 27: intent/evidence carry the fresher persisted
+        // venue quotes when the re-fetch replaced the queue quote.
+        let (fresh_curve_quote, fresh_pumpswap_quote) =
+            match fresh_venue_quotes {
+                Some((curve, pumpswap)) => (Some(curve), Some(pumpswap)),
+                None => (None, None),
+            };
+        let pumpfun_curve_quote = fresh_curve_quote
+            .as_deref().unwrap_or(pumpfun_curve_quote);
+        let pumpfun_pumpswap_quote = fresh_pumpswap_quote
+            .as_deref().unwrap_or(pumpfun_pumpswap_quote);
         // Store the source envelope once at the evidence root below. Duplicating it
         // inside readiness_evidence can exceed the 48 KiB API evidence / 64 KiB
         // authenticated request limits for otherwise valid candidate observations.
@@ -5273,6 +5288,19 @@ mod tests {
     }
 
     #[test]
+    fn batch27_intent_assessment_helper_gate_closed_on_null_quote() {
+        // Same helper judges queue-captured and re-fetched quotes;
+        // a missing quote can never become intent-eligible.
+        let (json, cost, components, validated) =
+            assess_pumpswap_intent_quote(
+                "null", 30_000_000, 0.03, None, None, true);
+        assert!(json.contains("\"quote_model_eligible\":false"));
+        assert!(cost.is_none() && components.is_none() && !validated);
+        assert!(!pumpswap_localnet_intent_eligible(
+            "{\"action\":\"EnterPaperResearch\"}", &json));
+    }
+
+    #[test]
     fn pumpswap_quote_parser_reads_full_round_trip_payload() {
         let now = 1_766_000_000_000u64;
         let quote =
@@ -6669,6 +6697,101 @@ fn run() -> Result<(), String> {
             break Ok(());
         }
     }
+}
+
+/// Batch 27: PumpSwap intent assessment as a reusable unit so the
+/// exact same gates judge the queue-captured quote and, when the
+/// decision is Enter with sizing allowed but that quote is not
+/// intent-eligible, the fresher persisted quote re-fetched from
+/// the queue (the decision quote endpoint persisted it; no extra
+/// RPC). Returns (assessment_json, cost_fraction, cost_components,
+/// quote_validated). Venue rejection is not a strategy rejection.
+fn assess_pumpswap_intent_quote(
+    pumpfun_pumpswap_quote: &str,
+    quote_size_lamports: u64,
+    estimated_position_sol: f64,
+    expected_gross_edge_fraction: Option<f64>,
+    minimum_net_edge_fraction: Option<f64>,
+    calibration_mode_allowed: bool,
+) -> (String, Option<f64>,
+      Option<pumppilot_engine::paper_snapshot::PumpswapRoundTripCostComponents>,
+      bool) {
+    let gate_closed = "{\"status\":\"round_trip_quote_model_gate_closed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string();
+    let result = (|| -> Option<(PumpswapRoundTripQuote, pumppilot_engine::paper_snapshot::PumpswapPaperQuoteModelAssessment, pumppilot_engine::paper_snapshot::PumpswapRoundTripCostComponents)> {
+        let quote = parse_pumpswap_round_trip_quote(pumpfun_pumpswap_quote, now_ms())?;
+        if !pumpswap_quote_matches_entry_size(&quote, quote_size_lamports)
+            || !estimated_position_sol.is_finite()
+            || estimated_position_sol <= 0.0 {
+            return None;
+        }
+        let quote_capacity_sol = quote_size_lamports as f64 / 1_000_000_000.0;
+        if quote.quote_input_raw != quote_size_lamports
+            || !quote_capacity_sol.is_finite() || quote_capacity_sol <= 0.0 {
+            return None;
+        }
+        let modeled_notional_lamports = quote.quote_input_raw as f64;
+        let assessment = assess_pumpswap_round_trip_quote_model(
+            &quote, modeled_notional_lamports,
+            expected_gross_edge_fraction,
+            minimum_net_edge_fraction,
+            calibration_mode_allowed,
+        ).ok()?;
+        let cost_components = pumpswap_round_trip_cost_components(
+            &quote, modeled_notional_lamports,
+        )?;
+        Some((quote, assessment, cost_components))
+    })();
+    match result {
+        Some((quote, assessment, cost_components))
+            if assessment.paper_model_eligible => {
+            let route_binding = verify_pumpswap_route_binding(
+                pumpfun_pumpswap_quote, now_ms(), true,
+            );
+            if !route_binding.route_identity_verified {
+                return (format!(
+                    "{{\"status\":\"route_identity_unverified\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false,\"reason\":\"{}\"}}",
+                    route_binding.reason,
+                ), None, Some(cost_components), false);
+            }
+            let cost = assessment.round_trip_cost_fraction
+                .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+            let stressed = assessment.stressed_net_return_pct
+                .map(|value| value.to_string()).unwrap_or_else(|| "null".into());
+            let reasons = assessment.reasons.iter()
+                .map(|reason| format!("\"{}\"", reason)).collect::<Vec<_>>().join(",");
+            (format!(
+                "{{\"status\":\"assessed\",\"venue\":\"pumpswap\",\"pool_address\":\"{}\",\"slot\":{},\"observed_at_ms\":{},\"quote_input_raw\":{},\"buy_token_amount_raw\":{},\"minimum_buy_token_raw\":{},\"minimum_sell_quote_raw\":{},\"quote_age_ms\":{},\"costs_complete\":{},\"round_trip_cost_fraction\":{},\"model_stressed_net_return_pct\":{},\"quote_model_eligible\":true,\"route_identity_verified\":true,\"reasons\":[{}]}}",
+                route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
+                route_binding.quote_input_raw, quote.buy_base_gross_raw,
+                quote.base_received_raw, quote.sell_quote_net_raw,
+                quote.quote_age_ms, quote.costs_complete, cost, stressed, reasons,
+            ), assessment.round_trip_cost_fraction, Some(cost_components), true)
+        }
+        _ => (gate_closed, None, None, false),
+    }
+}
+
+/// Batch 27: re-read this mint's persisted venue quotes from the
+/// candidate queue (collector DB only, no RPC spend). The decision
+/// quote endpoint persists its quote before responding, so the
+/// queue row can carry a fresher tuple than the one captured when
+/// the cycle fetched the queue.
+fn refetch_candidate_venue_quotes(
+    client: &PaperLedgerClient, mint: &str,
+) -> Option<(String, String)> {
+    let body = client.candidate_queue(20).ok()?;
+    for object in candidate_objects(&body).ok()? {
+        if json_field(object, "mint") == Some(mint) {
+            let curve = json_raw_value(object, "pumpfun_curve_quote")
+                .filter(|v| v.starts_with('{') && v.ends_with('}'))
+                .unwrap_or("null").to_owned();
+            let pumpswap = json_raw_value(object, "pumpfun_pumpswap_quote")
+                .filter(|v| v.starts_with('{') && v.ends_with('}'))
+                .unwrap_or("null").to_owned();
+            return Some((curve, pumpswap));
+        }
+    }
+    None
 }
 
 fn pumpswap_localnet_intent_eligible(

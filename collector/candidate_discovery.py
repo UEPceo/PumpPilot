@@ -834,6 +834,20 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                               AND COALESCE(unique_buyers_5m,0) < 12
                               AND hot_since_at
                                     <= now()-interval '2 minutes')
+                     -- Batch 27 lease progress: unique>=12 used to
+                     -- keep stickiness forever while organic stayed
+                     -- <=2, and the lease stamp renewed on every
+                     -- promotion, so a stagnant lease could block a
+                     -- unique>=20 mint outside indefinitely (the
+                     -- near-miss jump needs organic>=3). Half a
+                     -- lease (4 min) of focused decode with no
+                     -- organic progress loses stickiness whatever
+                     -- unique says; the mint still ranks by tier
+                     -- and activity and readmits on organic>=3.
+                     AND NOT (organic_buyers_30s IS NOT NULL
+                              AND organic_buyers_30s <= 2
+                              AND hot_since_at
+                                    <= now()-interval '4 minutes')
                 THEN 0 ELSE 1 END AS lease_tier,
            -- Proven dead (2026-12-19): hot >=2 min and organic
            -- demand still <=2. Excluded from hot like tier 4;
@@ -950,6 +964,12 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                       -- above or proven-dead. Activity still orders
                       -- non-sticky candidates.
                       lease_tier ASC,
+                      -- Batch 27: proven unique>=20 (the entry bar)
+                      -- orders ahead of other non-sticky candidates
+                      -- so the mint one organic burst from the gate
+                      -- wins the slot a stagnant lease released.
+                      (CASE WHEN COALESCE(unique_buyers_5m,0) >= 20
+                            THEN 0 ELSE 1 END) ASC,
                       -- Candle-proven maturity before age-only
                       -- maturity (batch 8): tier 0/1 by age alone
                       -- (35 min, 0 candles) cannot validate; 35

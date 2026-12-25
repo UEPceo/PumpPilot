@@ -12,7 +12,9 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
     def test_active_strategy_candidates_are_prioritized_for_risk_sampling(self):
         self.assertIn("FROM paper_candidate_queue", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("candidate_state IN ('awaiting_evidence','awaiting_engine_input')", TOKEN_RISK_CANDIDATE_SQL)
-        self.assertIn("awaiting_engine_input' THEN 0 ELSE 1 END AS priority", TOKEN_RISK_CANDIDATE_SQL)
+        self.assertIn("awaiting_engine_input' THEN 0", TOKEN_RISK_CANDIDATE_SQL)
+        # Batch 27 near-gate sub-tier behind hot, ahead of awaiting.
+        self.assertIn("THEN 1 ELSE 2 END AS priority", TOKEN_RISK_CANDIDATE_SQL)
         # Oldest-due-first within state priority, judged on the staler of
         # authority/holders: the mint whose evidence is oldest (or
         # missing) refreshes first, not the top-scored one, so the whole
