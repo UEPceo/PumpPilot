@@ -771,7 +771,7 @@ async def record_quote_poll_result(
                          $5::int)*interval '1 second'
                    ELSE now()+CASE
                      WHEN $2='ok' THEN $3::int
-                     WHEN $6='decision_endpoint' THEN $3::int
+                     WHEN $6='decision_endpoint' AND $2='ok' THEN $3::int
                      ELSE LEAST($4::int * (1 << LEAST(
                        pump_quote_poll_state.consecutive_failures,3)),
                        $5::int)

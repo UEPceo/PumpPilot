@@ -131,11 +131,13 @@ class OnchainFlowsTests(unittest.TestCase):
         cases = {}
         # Batch 28: legacy buy is symmetric by-construction
         # (covered in test_excellence_batch28_2026_12_25).
-        # sell_v2/PumpSwap resolve a quote mint: missing quote there is
-        # indistinguishable from a real failure, so it stays blocking.
+        # Batch 30: wSOL v2 with full native-SOL proof is
+        # by-construction (batch30 tests); a resolved non-SOL
+        # quote mint stays blocking.
         cases["resolved_quote_mint_sell"] = classify_capital_flow_event(
             "sold", self._native_sol_curve_sell_balance(), 1,
-            {"quote_mint": WSOL, "quote_amount_raw": None,
+            {"quote_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+             "quote_amount_raw": None,
              "quote_decimals": None, "source": None})
         # No instruction provenance at all: fail closed.
         cases["no_instruction_quote"] = classify_capital_flow_event(

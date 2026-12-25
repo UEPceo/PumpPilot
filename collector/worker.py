@@ -3203,6 +3203,10 @@ COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
      WHERE raw.provider_id=ANY($2::text[])
        AND raw.decode_status IN ('pending','transaction_unavailable')
        AND raw.retry_exhausted=FALSE AND raw.decode_attempts < 20
+       -- Batch 30: never spend coverage decode on proven
+       -- irrecoverable/nonquotable mints; same batch/caps.
+       AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
+       AND NOT {KNOWN_IRRECOVERABLE_SQL}
        AND NOT (raw.id = ANY($3::bigint[]))
        AND NOT (raw.signature = ANY($4::text[]))
        AND (
@@ -3215,7 +3219,7 @@ COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.rec
               maturity_tier ASC, pair.mint ASC, pair.slot ASC
    ) best
    JOIN collector_raw_notifications r ON r.id=best.raw_id
-   ORDER BY best.hot_tier ASC, best.near_gate_tier ASC,
+   ORDER BY best.near_gate_tier ASC, best.hot_tier ASC,
             best.maturity_tier ASC,
             best.last_decode_attempt_at ASC NULLS FIRST,
             best.pair_mint ASC, best.pair_slot ASC,

@@ -45,7 +45,10 @@ from .provider_pair import (
     configured_holder_provider_ids, configured_provider_ids,
     healthy_provider_ids, pair_slot_dispersion, provider_pair_healthy,
 )
-from .onchain_flows import MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
+from .onchain_flows import (
+    MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY,
+    MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+)
 from .pump_trade_events import PUMP_PROGRAM_ID
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, cached_sell_depth_ratio,
@@ -1630,14 +1633,14 @@ async def internal_market_context(request: web.Request) -> web.Response:
                                    AND provider_count=2) AS valid_events_5m,
                  COUNT(*) AS all_events_5m,
                  COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                  ) AS unattributable_by_construction_events_5m,
                  COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2
                  ) AS coverage_excluded_events_5m,
                  COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2)
                  ) AS coverage_denominator_events_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
@@ -1663,15 +1666,15 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                  ) AS latest_valid_event_at,
                  CASE WHEN COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2))=0 THEN NULL
                       ELSE COUNT(*) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                       )*100.0/COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2)) END AS provider_coverage_pct
                FROM evidence""",
-            mint, list(provider_ids), MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+            mint, list(provider_ids), [MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL, MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY],
         )
         flow_metrics = await conn.fetchrow(
             """WITH valid AS (
@@ -2026,10 +2029,10 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                       COUNT(*) FILTER (WHERE attribution_status NOT IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                                         OR matching_provider_count<>2) AS excluded_events,
                       COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                        AND details->>'missing_quote_kind'=$4
+                                        AND details->>'missing_quote_kind'=ANY($4::text[])
                       ) AS unattributable_by_construction_events,
                       COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                        AND details->>'missing_quote_kind'=$4
+                                        AND details->>'missing_quote_kind'=ANY($4::text[])
                                         AND matching_provider_count=2
                       ) AS coverage_excluded_events,
                       COALESCE(SUM(quote_amount_raw) FILTER (
@@ -2053,7 +2056,8 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                GROUP BY quote_mint,quote_decimals
                ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC""",
             mint, window_seconds, list(provider_ids),
-            MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+            [MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+             MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY],
         )
         top_wallets = await conn.fetch(
             """SELECT f.actor_wallet,f.quote_mint,f.quote_decimals,
@@ -3405,7 +3409,7 @@ async def _persisted_decision_quote(pool, mint: str, expected_size: int = 30_000
     """Fresh persisted curve/PumpSwap quote as decision response.
 
     Serving it costs zero RPC and lets the second runtime consume
-    the first runtime's fetch inside the 1.5 s gate instead of a
+    the first runtime's fetch inside the 3 s gate instead of a
     throttled 409 (2026-12-18). Same completeness bars as fetch.
     """
     async def fetch_curve_row():
@@ -3438,12 +3442,12 @@ async def _persisted_decision_quote(pool, mint: str, expected_size: int = 30_000
                 mint, expected_size)
 
     # Independent venue reads in parallel: sequential re-reads aged
-    # the quote inside the 1.5 s gate for no ordering benefit.
+    # the quote inside the 3 s gate for no ordering benefit.
     row, pool_row = await asyncio.gather(
         fetch_curve_row(), fetch_pool_row())
     candidates = []
     if row is not None and row["curve_complete"] is False \
-            and row["age_ms"] <= 1_500:
+            and row["age_ms"] <= 3_000:
         net = _json_object(row["net_quote_payload"])
         sell_net = net.get("sell_quote_net_lamports")
         chain = net.get("chain_costs") if isinstance(
@@ -3476,7 +3480,7 @@ async def _persisted_decision_quote(pool, mint: str, expected_size: int = 30_000
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
                 "execution_ready": False, "indicative_only": True, "reused_persisted_quote": True}))
-    if pool_row is not None and pool_row["age_ms"] <= 1_500:
+    if pool_row is not None and pool_row["age_ms"] <= 3_000:
         pool_data = pumpswap_execution_data(
             dict(pool_row), now=datetime.now(timezone.utc),
             quorum_fields={})
@@ -3670,6 +3674,16 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             # else 409; never record over the winner's schedule.
             persisted = await _persisted_decision_quote(
                 pool, mint, producer_size)
+            # Batch 30: demand-confirmed ask waits briefly (DB
+            # only, zero RPC) for the claim winner to land instead
+            # of 409-ing away the 30 s organic window.
+            if persisted is None and demand_confirmed and not substitution:
+                for _ in range(12):
+                    await asyncio.sleep(0.25)
+                    persisted = await _persisted_decision_quote(
+                        pool, mint, producer_size)
+                    if persisted is not None:
+                        break
             if persisted is not None:
                 await record_acceptance_event(
                     pool, kind="quote_attempt", mint=mint,
@@ -3735,6 +3749,30 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                 substitution_next_seconds=substitution_next),
             fetch_latest_curve_row(),
             fetch_latest_pool_row())
+        # Batch 30 venue fallback: a newer PumpSwap row that is
+        # stale/incomplete must not hide a fresh complete curve
+        # tuple (and vice versa). _persisted_decision_quote
+        # already chooses only among valid complete candidates
+        # inside the same 3 s gate; serve it when the fixed
+        # newest-row branch below would pick the other venue.
+        if (row is None or row["curve_complete"] is not False
+                or (pool_row is not None
+                    and pool_row["observed_at"] > row["observed_at"])):
+            persisted = await _persisted_decision_quote(
+                pool, mint, producer_size)
+            if persisted is not None and persisted.get("venue") != VENUE_PUMPSWAP:
+                if not substitution:
+                    _arm_decision_quote_throttle(
+                        mint, int(persisted.get("age_ms") or 0))
+                await record_acceptance_event(
+                    pool, kind="quote_attempt", mint=mint,
+                    venue=persisted.get("venue"),
+                    source="decision_endpoint", outcome="served_reused",
+                    quote_id=persisted.get("quote_id"),
+                    age_ms=persisted.get("age_ms"), fetch_ms=fetch_ms,
+                    lock_wait_ms=lock_wait_ms, reused=True,
+                    duplicate=False, detail={"venue_fallback": True})
+                return web.json_response(persisted)
         # Lock held through selection/throttle/response: releasing
         # it after fetch let a concurrent request start a second
         # fetch or misattribute this row (audit 2026-12-19).

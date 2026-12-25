@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v5-buy-exact-quote-in"
+DECODER_VERSION = "pump-public-docs@e244b35ba70864c029411e81ed1bbd4dee4d2926+create_v2-pumpswap-side-v6-pump-exact-quote-in"
 SUPPORTED_RELATIONS = {
     "create": "created",
     "create_v2": "created",
@@ -43,12 +43,37 @@ def _exact_quote_in_argument(instruction_data: bytes, definition: dict[str, Any]
     if definition.get("name") not in {"buy_exact_quote_in_v2", "buy_exact_quote_in"}:
         return None
     args = definition.get("args") or []
-    if (len(args) != 2
-            or args[0].get("name") != "spendable_quote_in" or args[0].get("type") != "u64"
-            or args[1].get("name") != "min_base_amount_out" or args[1].get("type") != "u64"):
+    # Batch 30: Pump curve buy_exact_quote_in_v2 is
+    # spendable_quote_in/min_tokens_out/partial_fill(OptionBool),
+    # while PumpSwap is spendable_quote_in/min_base_amount_out.
+    # Requiring only the PumpSwap layout meant curve exact buys
+    # never emitted instruction quote and blocked flow coverage.
+    pumpswap_layout = (
+        len(args) == 2
+        and args[0].get("name") == "spendable_quote_in" and args[0].get("type") == "u64"
+        and args[1].get("name") == "min_base_amount_out" and args[1].get("type") == "u64")
+    pump_layout = (
+        len(args) == 3
+        and args[0].get("name") == "spendable_quote_in" and args[0].get("type") == "u64"
+        and args[1].get("name") == "min_tokens_out" and args[1].get("type") == "u64"
+        and args[2].get("name") == "partial_fill"
+        and args[2].get("type") == {"defined": {"name": "OptionBool"}})
+    if not (pumpswap_layout or pump_layout):
         return None
-    if len(instruction_data) != 24:
-        raise ValueError("invalid exact quote-in instruction length")
+    if pumpswap_layout:
+        if len(instruction_data) != 24:
+            raise ValueError("invalid exact quote-in instruction length")
+    else:
+        # OptionBool: tag 0 = None (25 bytes total), tag 1 + bool
+        # byte (26 bytes). Anything else is not the pinned layout.
+        if len(instruction_data) == 25:
+            valid = instruction_data[24] == 0
+        elif len(instruction_data) == 26:
+            valid = instruction_data[24] == 1 and instruction_data[25] in (0, 1)
+        else:
+            valid = False
+        if not valid:
+            raise ValueError("invalid exact quote-in instruction length")
     amount = int.from_bytes(instruction_data[8:16], "little")
     return amount if amount > 0 else None
 

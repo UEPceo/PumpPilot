@@ -91,9 +91,15 @@ def _is_native_sol_curve_missing_quote(
         return False
     if not isinstance(instruction_quote, dict):
         return False
+    # Batch 30: *_v2/PumpSwap resolve quote_mint=wSOL even when
+    # settlement is native SOL and no wSOL token delta exists.
+    # That is by-construction only with the full proof below
+    # (zero nonzero quote candidates etc.); USDC/USDT or any
+    # exact instruction amount/source still blocks.
     if (
         "quote_mint" not in instruction_quote
-        or instruction_quote.get("quote_mint") is not None
+        or instruction_quote.get("quote_mint") not in (
+            None, "So11111111111111111111111111111111111111112")
         or instruction_quote.get("quote_amount_raw") is not None
         or instruction_quote.get("source")
     ):
