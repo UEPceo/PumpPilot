@@ -47,6 +47,8 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.math.BigDecimal
 
+private const val ONCHAIN_BOOTSTRAP_EVENTS = 200L
+
 private val Navy = Color(0xFF080D1A)
 private val Panel = Color(0xFF111827)
 private val Cyan = Color(0xFF53D8E8)
@@ -480,6 +482,7 @@ fun PumpPilotScreen() {
         graphEvents = (graphEvents.filterNot {
             it.signature == event.signature && it.eventIndex == event.eventIndex
         } + event).takeLast(300)
+        graphCursor = maxOf(graphCursor, event.id)
     }
 
     LaunchedEffect(sessionManager) {
@@ -488,7 +491,10 @@ fun PumpPilotScreen() {
         if (token != null) {
             authStatus = "Dispositivo vinculado. Sesión segura disponible."
             try {
-                graphCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+                val latestCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+                // Seed the shared feed with bounded recent history. This also
+                // works when Radar connects before the user opens On-chain.
+                graphCursor = (latestCursor - ONCHAIN_BOOTSTRAP_EVENTS).coerceAtLeast(0L)
             } catch (_: Exception) {
                 authStatus = "Sesión vinculada; API de grafo temporalmente no disponible."
             }
