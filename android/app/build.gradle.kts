@@ -5,6 +5,21 @@ plugins {
 }
 val wsEndpoint = providers.gradleProperty("PUMPPILOT_WS_URL").orElse("wss://endpoint-not-configured.invalid/feed")
 val apiEndpoint = providers.gradleProperty("PUMPPILOT_API_URL").orElse("https://api-not-configured.invalid")
+
+// Permanent signing for the parallel app. The keystore and its passwords
+// live only in GitHub Actions secrets; CI decodes the keystore into the
+// runner temp directory and passes its path/passwords through these
+// environment variables. Nothing signing-related is ever committed.
+// See docs/ANDROID_PARALLEL_APP.md.
+val parallelKeystoreFile = providers.environmentVariable("PUMPPILOT_PARALLEL_KEYSTORE_FILE")
+val parallelKeystorePassword = providers.environmentVariable("PUMPPILOT_PARALLEL_KEYSTORE_PASSWORD")
+val parallelKeyAlias = providers.environmentVariable("PUMPPILOT_PARALLEL_KEY_ALIAS")
+val parallelKeyPassword = providers.environmentVariable("PUMPPILOT_PARALLEL_KEY_PASSWORD")
+val parallelSigningConfigured = listOf(
+    parallelKeystoreFile, parallelKeystorePassword, parallelKeyAlias, parallelKeyPassword,
+).all { it.isPresent && it.get().isNotBlank() } &&
+    file(parallelKeystoreFile.get()).isFile
+
 android {
     namespace = "com.uepceo.pumppilot"
     compileSdk = 35
@@ -17,6 +32,37 @@ android {
         buildConfigField("String", "PUMPPILOT_WS_URL", "\""+wsEndpoint.get()+"\"")
         buildConfigField("String", "PUMPPILOT_API_URL", "\""+apiEndpoint.get()+"\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    signingConfigs {
+        if (parallelSigningConfigured) {
+            create("parallel") {
+                storeFile = file(parallelKeystoreFile.get())
+                storePassword = parallelKeystorePassword.get()
+                keyAlias = parallelKeyAlias.get()
+                keyPassword = parallelKeyPassword.get()
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
+    }
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("standard") {
+            dimension = "distribution"
+            resValue("string", "app_name", "PumpPilot")
+        }
+        // Side-by-side install next to the standard app: distinct
+        // applicationId, so installing/updating it never touches the
+        // already-installed app or its data.
+        create("parallel") {
+            dimension = "distribution"
+            applicationIdSuffix = ".parallel"
+            versionNameSuffix = "-parallel"
+            resValue("string", "app_name", "PumpPilot Parallel")
+            if (parallelSigningConfigured) {
+                signingConfig = signingConfigs.getByName("parallel")
+            }
+        }
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

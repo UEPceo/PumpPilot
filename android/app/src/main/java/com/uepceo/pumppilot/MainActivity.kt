@@ -16,6 +16,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -49,8 +50,6 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.math.BigDecimal
 
-private const val ONCHAIN_BOOTSTRAP_EVENTS = 200L
-
 private val Navy = Color(0xFF080D1A)
 private val Panel = Color(0xFF111827)
 private val Cyan = Color(0xFF53D8E8)
@@ -74,6 +73,11 @@ class FeedRepository(
     private var resilientListener: WebSocketListener? = null
     private var reconnectAttempt = 0
     private var pendingReconnect: ScheduledFuture<*>? = null
+    // Incremented on every disconnect/connect cycle so callbacks from a
+    // stale socket can never schedule a reconnect for a newer session.
+    private var generation = 0
+    private var terminalSocket: WebSocket? = null
+    @Volatile private var closed = false
 
     private fun isValidConnect(bearerToken: String?, afterId: Long): Boolean {
         if (!apiBaseUrl.startsWith("https://") || apiBaseUrl.contains(".invalid")) return false
@@ -110,24 +114,47 @@ class FeedRepository(
         afterId: Long,
         onReconnecting: (attempt: Int, delayMs: Long) -> Unit = { _, _ -> },
         onGiveUp: (reason: String) -> Unit = {},
+        // Resume cursor consulted at every reconnect attempt, so a dropped
+        // socket replays only what was not already received instead of
+        // restarting from the cursor captured at first connect.
+        afterIdProvider: () -> Long = { afterId },
     ): Boolean {
         disconnect()
-        if (!isValidConnect(initialToken, afterId)) return false
+        if (closed || !isValidConnect(initialToken, afterId)) return false
+        val sessionGeneration = synchronized(lock) { generation }
+        // socket is null only in the brief window before connect() assigns
+        // the freshly created socket; the generation check still rejects
+        // callbacks from any previous session in that window.
+        fun isCurrent(webSocket: WebSocket): Boolean = synchronized(lock) {
+            resilientActive && generation == sessionGeneration &&
+                (socket == null || socket === webSocket)
+        }
+        fun claimTerminal(webSocket: WebSocket): Boolean = synchronized(lock) {
+            if (!resilientActive || generation != sessionGeneration) return@synchronized false
+            if (terminalSocket === webSocket) return@synchronized false
+            if (socket != null && socket !== webSocket) return@synchronized false
+            terminalSocket = webSocket
+            if (socket === webSocket) socket = null
+            true
+        }
         val resilientListener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (!isCurrent(webSocket)) return
                 synchronized(lock) { reconnectAttempt = 0 }
                 listener.onOpen(webSocket, response)
             }
             override fun onMessage(webSocket: WebSocket, text: String) {
-                listener.onMessage(webSocket, text)
+                if (isCurrent(webSocket)) listener.onMessage(webSocket, text)
             }
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!claimTerminal(webSocket)) return
                 listener.onClosed(webSocket, code, reason)
-                scheduleReconnect(tokenProvider, afterId, onReconnecting, onGiveUp)
+                scheduleReconnect(tokenProvider, afterIdProvider, sessionGeneration, onReconnecting, onGiveUp)
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!claimTerminal(webSocket)) return
                 listener.onFailure(webSocket, t, response)
-                scheduleReconnect(tokenProvider, afterId, onReconnecting, onGiveUp)
+                scheduleReconnect(tokenProvider, afterIdProvider, sessionGeneration, onReconnecting, onGiveUp)
             }
         }
         synchronized(lock) {
@@ -135,43 +162,56 @@ class FeedRepository(
             resilientActive = true
             reconnectAttempt = 0
         }
-        return connect(resilientListener, initialToken, afterId)
+        val accepted = connect(resilientListener, initialToken, afterId)
+        if (!accepted) disconnect()
+        return accepted
     }
 
     private fun scheduleReconnect(
         tokenProvider: () -> String?,
-        afterId: Long,
+        afterIdProvider: () -> Long,
+        sessionGeneration: Int,
         onReconnecting: (attempt: Int, delayMs: Long) -> Unit,
         onGiveUp: (reason: String) -> Unit,
     ) {
         val (attempt, delayMs) = synchronized(lock) {
-            if (!resilientActive) return
+            if (!resilientActive || generation != sessionGeneration) return
             reconnectAttempt += 1
             reconnectAttempt to reconnectPolicy.delayForAttempt(reconnectAttempt - 1)
         }
         onReconnecting(attempt, delayMs)
-        val future = scheduler.schedule(Runnable {
-            val active = synchronized(lock) { resilientActive }
-            if (!active) return@Runnable
-            val token = try { tokenProvider() } catch (_: Exception) { null }
-            if (token.isNullOrBlank()) {
-                synchronized(lock) { resilientActive = false }
-                onGiveUp("Sesión caducada o revocada. Vuelve a vincular el dispositivo.")
-                return@Runnable
-            }
-            val listener = synchronized(lock) { resilientListener }
-            val opened = try {
-                listener != null && reconnectIfActive(listener, token, afterId)
-            } catch (_: Exception) {
-                false
-            }
-            if (!opened && synchronized(lock) { resilientActive }) {
-                // Local failure while the feed is still wanted: back off and try again.
-                scheduleReconnect(tokenProvider, afterId, onReconnecting, onGiveUp)
-            }
-        }, delayMs, TimeUnit.MILLISECONDS)
+        val future = try {
+            scheduler.schedule(Runnable {
+                val active = synchronized(lock) { resilientActive && generation == sessionGeneration }
+                if (!active) return@Runnable
+                val token = try { tokenProvider() } catch (_: Exception) { null }
+                if (token.isNullOrBlank()) {
+                    synchronized(lock) {
+                        if (generation == sessionGeneration) resilientActive = false
+                    }
+                    onGiveUp("Sesión caducada o revocada. Vuelve a vincular el dispositivo.")
+                    return@Runnable
+                }
+                val listener = synchronized(lock) { resilientListener }
+                // Fresh resume cursor per attempt: never replay from the
+                // fixed initial cursor, never go backwards.
+                val resumeAfterId = try { afterIdProvider().coerceAtLeast(0L) } catch (_: Exception) { 0L }
+                val opened = try {
+                    listener != null && reconnectIfActive(listener, token, resumeAfterId, sessionGeneration)
+                } catch (_: Exception) {
+                    false
+                }
+                if (!opened && synchronized(lock) { resilientActive && generation == sessionGeneration }) {
+                    // Local failure while the feed is still wanted: back off and try again.
+                    scheduleReconnect(tokenProvider, afterIdProvider, sessionGeneration, onReconnecting, onGiveUp)
+                }
+            }, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: Exception) {
+            return // Scheduler already shut down by close().
+        }
         synchronized(lock) {
-            if (resilientActive) pendingReconnect = future else future.cancel(false)
+            if (resilientActive && generation == sessionGeneration) pendingReconnect = future
+            else future.cancel(false)
         }
     }
 
@@ -181,14 +221,14 @@ class FeedRepository(
      * a concurrent [disconnect] cannot leak a live socket after the user
      * stopped the feed.
      */
-    private fun reconnectIfActive(listener: WebSocketListener, bearerToken: String, afterId: Long): Boolean {
+    private fun reconnectIfActive(listener: WebSocketListener, bearerToken: String, afterId: Long, sessionGeneration: Int): Boolean {
         if (!isValidConnect(bearerToken, afterId)) return false
         val url = apiBaseUrl.trimEnd('/').replaceFirst("https://", "wss://") + "/v1/graph/stream?after_id=" + afterId
         val request = Request.Builder().url(url)
             .header("Authorization", "Bearer " + bearerToken)
             .build()
         synchronized(lock) {
-            if (!resilientActive) return false
+            if (!resilientActive || generation != sessionGeneration) return false
             socket = client.newWebSocket(request, listener)
         }
         return true
@@ -197,6 +237,7 @@ class FeedRepository(
     fun disconnect() {
         val toClose: WebSocket?
         synchronized(lock) {
+            generation += 1
             resilientActive = false
             pendingReconnect?.cancel(false)
             pendingReconnect = null
@@ -205,6 +246,19 @@ class FeedRepository(
             socket = null
         }
         toClose?.close(1000, "user_stop")
+    }
+
+    /**
+     * Terminal release for when this repository leaves composition (for
+     * example after an endpoint change): socket, reconnect scheduler and
+     * the OkHttp dispatcher/pool are all shut down instead of leaking.
+     */
+    fun close() {
+        closed = true
+        disconnect()
+        scheduler.shutdownNow()
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
     }
 }
 
@@ -292,6 +346,11 @@ private class AssistantChatClient(
             return answer
         }
     }
+
+    fun close() {
+        client.dispatcher.executorService.shutdown()
+        client.connectionPool.evictAll()
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -305,8 +364,6 @@ private enum class Tab { HOME, RADAR, MAP, WALLET, LAB, SETTINGS }
 
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
-private data class GraphUiEvent(val eventId:Long,val from:String,val to:String,val relation:String,val signature:String,val eventIndex:Int,val providerId:String,val slot:Long,val observedAtMs:Long,val providerAgreementCount:Int,val providerQuorum:Boolean,val amount:Double?)
-private data class GraphMarketLink(val from:String,val to:String,val slot:Long,val reserveSol:Double?,val quoteQuorum:Boolean,val ageMs:Long?)
 
 @Composable
 fun PumpPilotScreen() {
@@ -327,7 +384,19 @@ fun PumpPilotScreen() {
     var authStatus by remember { mutableStateOf("Dispositivo sin vincular") }
     var accessToken by remember { mutableStateOf<String?>(null) }
     var graphCursor by remember { mutableLongStateOf(0L) }
+    // Thread-safe mirror read by the reconnect scheduler thread.
+    val graphCursorRef = remember { java.util.concurrent.atomic.AtomicLong(0L) }
+    fun setGraphCursor(value: Long) {
+        graphCursor = value.coerceAtLeast(0L)
+        graphCursorRef.set(graphCursor)
+    }
     var graphEvents by remember { mutableStateOf(emptyList<GraphUiEvent>()) }
+    // LRU identity retention beyond the 300-event display window, so a
+    // late second provider view merges instead of duplicating.
+    val graphEventBuffer = remember { GraphEventBuffer() }
+    // Monotonic feed-start generation: a stop (or a newer start) while
+    // credentials are still being renewed invalidates the pending start.
+    var feedGeneration by remember { mutableIntStateOf(0) }
     var labSessionId by remember { mutableStateOf<String?>(null) }
     var labSocket by remember { mutableStateOf<WebSocket?>(null) }
     var labConnected by remember { mutableStateOf(false) }
@@ -480,12 +549,16 @@ fun PumpPilotScreen() {
         }
     }
 
-    fun addGraphEvent(event: GraphUiEvent) {
-        graphEvents = (graphEvents.filterNot {
-            it.signature == event.signature && it.eventIndex == event.eventIndex
-        } + event).takeLast(300)
-        graphCursor = maxOf(graphCursor, event.eventId)
+    fun addGraphEvents(incoming: List<GraphUiEvent>) {
+        if (incoming.isEmpty()) return
+        graphEvents = graphEventBuffer.add(incoming)
+        // Only real stream ids advance the cursor; neighborhood snapshot
+        // rows carry eventId=0 and must not move it in either direction.
+        val furthest = incoming.maxOf { it.eventId }
+        if (furthest > 0L) setGraphCursor(GraphFeedState.advanceCursor(graphCursor, furthest))
     }
+
+    fun addGraphEvent(event: GraphUiEvent) = addGraphEvents(listOf(event))
 
     LaunchedEffect(sessionManager) {
         val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
@@ -496,7 +569,7 @@ fun PumpPilotScreen() {
                 val latestCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
                 // Seed the shared feed with bounded recent history. This also
                 // works when Radar connects before the user opens On-chain.
-                graphCursor = (latestCursor - ONCHAIN_BOOTSTRAP_EVENTS).coerceAtLeast(0L)
+                setGraphCursor(GraphFeedState.initialCursor(graphCursor, latestCursor, graphEvents.isNotEmpty()))
             } catch (_: Exception) {
                 authStatus = "Sesión vinculada; API de grafo temporalmente no disponible."
             }
@@ -515,7 +588,8 @@ fun PumpPilotScreen() {
                 pairingCode = ""
                 authStatus = "Dispositivo vinculado. Refresh token cifrado en Android Keystore."
                 try {
-                    graphCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+                    val latestCursor = withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+                    setGraphCursor(GraphFeedState.initialCursor(graphCursor, latestCursor, graphEvents.isNotEmpty()))
                 } catch (_: Exception) {
                     authStatus = "Vinculado. El cursor del grafo se cargará al conectar."
                 }
@@ -537,8 +611,9 @@ fun PumpPilotScreen() {
             endpointStatus = "Endpoint guardado. Comprueba la conexión y vincula el dispositivo."
             authStatus = "Dispositivo sin vincular en este backend."
             status = "Backend configurado; pendiente de conexión."
-            graphCursor = 0L
+            setGraphCursor(0L)
             graphEvents = emptyList()
+            graphEventBuffer.clear()
         } catch (error: Exception) {
             endpointStatus = error.message ?: "URL HTTPS no válida."
         }
@@ -579,6 +654,7 @@ fun PumpPilotScreen() {
                 labSessionId = null
                 labRelayStatus = "Telemetría detenida por revocación del dispositivo."
                 accessToken = null
+                feedGeneration += 1
                 repository.disconnect()
                 running = false
                 connected = false
@@ -738,36 +814,40 @@ fun PumpPilotScreen() {
 
     fun toggleFeed() {
         if (running) {
+            // Invalidate any start still renewing credentials, then stop.
+            feedGeneration += 1
             repository.disconnect()
             running = false
             connected = false
             status = "Radar detenido"
             return
         }
+        // Claim the feed synchronously: a second tap (or the On-chain tab
+        // auto-start) while credentials renew must see running=true and
+        // not launch a competing connect.
+        feedGeneration += 1
+        val generation = feedGeneration
+        running = true
+        connected = false
+        status = "Renovando credenciales y preparando el canal…"
         scope.launch {
-            status = "Renovando credenciales y preparando el canal…"
             val token = withContext(Dispatchers.IO) { sessionManager.currentAccessToken() }
+            if (generation != feedGeneration) return@launch // Stopped meanwhile.
             if (token.isNullOrBlank()) {
+                running = false
                 accessToken = null
                 authStatus = "Sesión caducada o revocada. Vuelve a vincular el dispositivo."
                 status = "Vincula primero este dispositivo con un código de un solo uso."
                 return@launch
             }
             accessToken = token
-            // graphCursor is explicitly initialized on pairing/session restore.
-            // Zero is a valid replay cursor when the persisted feed has fewer than
-            // the bounded bootstrap window of events.
+            // graphCursor is seeded with the bounded bootstrap window on
+            // pairing/session restore and only ever advances from there.
             val cursor = graphCursor.coerceAtLeast(0L)
-            try {
-                if (cursor < 0L) throw IllegalStateException("Cursor de grafo inválido.")
-            } catch (_: Exception) {
-                status = "No se pudo consultar el cursor del grafo."
-                return@launch
-            }
-            graphCursor = cursor
             val listener = object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     Handler(Looper.getMainLooper()).post {
+                        if (generation != feedGeneration) return@post
                         connected = true
                         status = "WSS autenticado. Esperando nuevas relaciones verificadas."
                     }
@@ -776,6 +856,10 @@ fun PumpPilotScreen() {
                     try {
                         val json = JSONObject(text)
                         if (json.optString("type") == "wallet.graph.edge") {
+                            // Stream contract: from=actor wallet, to=mint,
+                            // both raw base58 ids, no kind/amount fields.
+                            // Pools only arrive via neighborhood
+                            // trades_in/liquidity/PumpSwap links.
                             val event = GraphUiEvent(
                                 json.optLong("event_id", 0L), json.getString("from"), json.getString("to"),
                                 json.getString("relation"), json.getString("signature"),
@@ -783,35 +867,45 @@ fun PumpPilotScreen() {
                                 json.getLong("slot"), json.getLong("observed_at_ms"),
                                 json.optInt("provider_agreement_count", 0),
                                 json.optBoolean("provider_quorum", false),
-                                if (json.has("amount_quote")) json.optDouble("amount_quote") else null,
+                                null, // Stream sends no amount_quote.
+                                fromKind = GraphEntityKind.WALLET,
+                                toKind = GraphEntityKind.TOKEN,
+                                programId = json.optString("program_id"),
                             )
                             Handler(Looper.getMainLooper()).post {
+                                if (generation != feedGeneration) return@post
                                 addGraphEvent(event)
                                 status = "Grafo actualizado · " + graphEvents.size + " relaciones"
                             }
                         }
                     } catch (_: Exception) {
                         Handler(Looper.getMainLooper()).post {
-                            status = "Evento WSS ignorado: formato no reconocido"
+                            if (generation == feedGeneration) {
+                                status = "Evento WSS ignorado: formato no reconocido"
+                            }
                         }
                     }
                 }
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     Handler(Looper.getMainLooper()).post {
+                        if (generation != feedGeneration) return@post
                         connected = false
                         if (running) status = "Conexión WSS perdida — reintentando automáticamente…"
                     }
                 }
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     Handler(Looper.getMainLooper()).post {
+                        if (generation != feedGeneration) return@post
                         connected = false
                         if (running) status = "Canal WSS cerrado — reintentando automáticamente…"
                     }
                 }
             }
+            if (generation != feedGeneration) return@launch
             // Auto-reconnect (audit C2): a dropped socket re-opens with
-            // backoff and a fresh token while the user keeps the feed running.
-            // It only gives up when the session itself is gone.
+            // backoff, a fresh token and the *latest* received cursor
+            // while the user keeps the feed running. It only gives up when
+            // the session itself is gone.
             val accepted = repository.connectWithReconnect(
                 listener = listener,
                 initialToken = token,
@@ -819,33 +913,46 @@ fun PumpPilotScreen() {
                 afterId = cursor,
                 onReconnecting = { attempt, delayMs ->
                     Handler(Looper.getMainLooper()).post {
-                        if (running) status = "Reconectando al feed… intento " + attempt +
+                        if (generation == feedGeneration && running) status = "Reconectando al feed… intento " + attempt +
                             " · reintento en " + (delayMs / 1000) + "s"
                     }
                 },
                 onGiveUp = { reason ->
                     Handler(Looper.getMainLooper()).post {
+                        if (generation != feedGeneration) return@post
                         running = false
                         connected = false
                         status = reason
                     }
                 },
+                afterIdProvider = { graphCursorRef.get() },
             )
+            if (generation != feedGeneration) {
+                repository.disconnect()
+                return@launch
+            }
             if (!accepted) {
                 running = false
+                connected = false
                 status = "Endpoint HTTPS no configurado o token inválido. Conexión rechazada."
             } else {
-                running = true
                 status = "Abriendo canal WSS autenticado…"
             }
         }
     }
 
-    DisposableEffect(repository, labSocket) {
-        onDispose {
-            repository.disconnect()
-            labSocket?.close(1000, "app_disposed")
-        }
+    // Separate effects: a lab-socket change must never disconnect the
+    // graph feed, and leaving composition (or switching endpoint, which
+    // recreates these clients) releases scheduler/OkHttp resources.
+    DisposableEffect(repository) {
+        onDispose { repository.close() }
+    }
+    DisposableEffect(assistantClient) {
+        onDispose { assistantClient.close() }
+    }
+    val currentLabSocket by rememberUpdatedState(labSocket)
+    DisposableEffect(Unit) {
+        onDispose { currentLabSocket?.close(1000, "app_disposed") }
     }
     MaterialTheme(colorScheme = darkColorScheme(primary=Cyan, background=Navy, surface=Panel, onSurface=Color.White)) {
         Scaffold(
@@ -915,15 +1022,19 @@ fun PumpPilotScreen() {
                     Tab.MAP -> WalletMapScreen(
                         graphEvents, sessionManager, accessToken,
                         feedRunning = running, feedConnected = connected,
+                        graphCursor = graphCursor,
                         onEnsureFeed = { replayCursor ->
                             if (!running) {
-                                graphCursor = replayCursor
+                                // Resume cursor never moves backwards.
+                                setGraphCursor(GraphFeedState.advanceCursor(graphCursor, replayCursor))
                                 toggleFeed()
                             }
                         },
                     ) { events, cursor ->
-                        graphCursor=cursor
-                        events.forEach { addGraphEvent(it) }
+                        // Neighborhood snapshot: merge in one batch and
+                        // never lower the stream cursor.
+                        addGraphEvents(events)
+                        setGraphCursor(GraphFeedState.advanceCursor(graphCursor, cursor))
                     }
                     Tab.WALLET -> WalletManagementScreen()
                     Tab.LAB -> BrainConsole(
@@ -1280,6 +1391,7 @@ private fun WalletMapScreen(
     accessToken: String?,
     feedRunning: Boolean,
     feedConnected: Boolean,
+    graphCursor: Long,
     onEnsureFeed: (Long) -> Unit,
     onSnapshot: (List<GraphUiEvent>, Long) -> Unit,
 ) {
@@ -1302,7 +1414,10 @@ private fun WalletMapScreen(
                 val latest = withContext(Dispatchers.IO) {
                     sessionManager.currentGraphCursor(accessToken)
                 }
-                val replayFrom = (latest - 200L).coerceAtLeast(0L)
+                // Cold feed: bounded latest-200 bootstrap. Feed with
+                // events already buffered: resume at the exact cursor
+                // already reached, never replay or go backwards.
+                val replayFrom = GraphFeedState.resumeCursor(graphCursor, latest, events.isNotEmpty())
                 onEnsureFeed(replayFrom)
                 queryStatus = "Histórico reciente solicitado · cursor " + replayFrom
             } catch (error: Exception) {
@@ -1328,8 +1443,27 @@ private fun WalletMapScreen(
     }
     // Keep the most connected/recently active entities in view to avoid
     // unreadable label collisions on narrow phone screens.
-    val entityIds = remember(allEntityIds, degree) {
-        allEntityIds.sortedWith(compareByDescending<String> { degree[it] ?: 0 }.thenBy { it }).take(24)
+    val lastActiveSlot = remember(filteredEvents, liquidityLinks) {
+        val slots = mutableMapOf<String, Long>()
+        for (event in filteredEvents) {
+            slots[event.from] = maxOf(slots[event.from] ?: 0L, event.slot)
+            slots[event.to] = maxOf(slots[event.to] ?: 0L, event.slot)
+        }
+        for (link in liquidityLinks) {
+            slots[link.from] = maxOf(slots[link.from] ?: 0L, link.slot)
+            slots[link.to] = maxOf(slots[link.to] ?: 0L, link.slot)
+        }
+        slots
+    }
+    val entityKinds = remember(filteredEvents, liquidityLinks) {
+        GraphFeedState.entityKinds(filteredEvents, liquidityLinks)
+    }
+    val entityIds = remember(allEntityIds, degree, lastActiveSlot) {
+        allEntityIds.sortedWith(
+            compareByDescending<String> { degree[it] ?: 0 }
+                .thenByDescending { lastActiveSlot[it] ?: 0L }
+                .thenBy { it },
+        ).take(GraphFeedState.MAX_VISIBLE_ENTITIES)
     }
     val rootId = entityIds.maxByOrNull { degree[it] ?: 0 }
     var selectedEntity by remember { mutableStateOf<String?>(null) }
@@ -1354,6 +1488,17 @@ private fun WalletMapScreen(
                 val response = withContext(Dispatchers.IO) {
                     sessionManager.graphNeighborhood(target, token)
                 }
+                // Explicit node kinds from the API: raw ids carry no
+                // wallet:/token:/pool: prefix to guess from.
+                val nodeKinds = mutableMapOf<String, GraphEntityKind>()
+                val nodeArray = response.optJSONArray("nodes")
+                if (nodeArray != null) {
+                    for (index in 0 until nodeArray.length()) {
+                        val node = nodeArray.optJSONObject(index) ?: continue
+                        val id = node.optString("id")
+                        if (id.isNotBlank()) nodeKinds[id] = GraphEntityKind.fromApi(node.optString("kind"))
+                    }
+                }
                 val edgeArray = response.optJSONArray("edges") ?: org.json.JSONArray()
                 val snapshot = mutableListOf<GraphUiEvent>()
                 val marketLinks = mutableListOf<GraphMarketLink>()
@@ -1361,33 +1506,89 @@ private fun WalletMapScreen(
                     val edge = edgeArray.optJSONObject(index) ?: continue
                     val from = edge.optString("from")
                     val to = edge.optString("to")
+                    if (from.isBlank() || to.isBlank()) continue
+                    val relation = edge.optString("relation")
+                    val fromKind = nodeKinds[from] ?: GraphEntityKind.UNKNOWN
+                    val toKind = nodeKinds[to] ?: GraphEntityKind.UNKNOWN
+                    // Structural token -> pool link. The pool is the
+                    // bonding-curve / PumpSwap pool address from the
+                    // liquidity observation, not whichever endpoint the
+                    // evidence edge happens to have.
                     val liquidity = edge.optJSONObject("liquidity")
-                    if (liquidity != null) {
-                        val reserveRaw = liquidity.optString("real_quote_reserves")
-                        val reserveSol = reserveRaw.toDoubleOrNull()?.div(1_000_000_000.0)
-                        marketLinks += GraphMarketLink(
-                            from, to, liquidity.optLong("slot", 0L), reserveSol,
-                            liquidity.optBoolean("provider_quorum", false),
-                            if (liquidity.isNull("observed_at")) null else try {
-                                java.time.Instant.parse(liquidity.optString("observed_at")).toEpochMilli()
-                                    .let { (System.currentTimeMillis() - it).coerceAtLeast(0L) }
-                            } catch (_: Exception) { null },
-                        )
+                    val pumpswap = edge.optJSONObject("pumpswap_quote")
+                    val poolAddress = liquidity?.optString("curve_address")?.takeIf { it.isNotBlank() }
+                        ?: pumpswap?.optString("pool_address")?.takeIf { it.isNotBlank() }
+                    if (poolAddress != null) {
+                        val tokenId = when {
+                            fromKind == GraphEntityKind.TOKEN -> from
+                            toKind == GraphEntityKind.TOKEN -> to
+                            relation == "trades_in" -> from
+                            else -> null
+                        }
+                        if (tokenId != null && tokenId != poolAddress) {
+                            val reserveSol = liquidity?.optString("real_quote_reserves")
+                                ?.toDoubleOrNull()?.div(1_000_000_000.0)
+                            val observedRaw = liquidity?.optString("observed_at")?.takeIf { it.isNotBlank() }
+                                ?: pumpswap?.optString("observed_at")?.takeIf { it.isNotBlank() }
+                            val ageMs = observedRaw?.let {
+                                try {
+                                    (System.currentTimeMillis() -
+                                        java.time.Instant.parse(it).toEpochMilli()).coerceAtLeast(0L)
+                                } catch (_: Exception) { null }
+                            }
+                            val link = GraphMarketLink(
+                                tokenId, poolAddress,
+                                liquidity?.optLong("slot", 0L)?.takeIf { it > 0L }
+                                    ?: pumpswap?.optLong("slot", 0L) ?: 0L,
+                                reserveSol,
+                                liquidity?.optBoolean("provider_quorum", false) ?: false,
+                                ageMs,
+                            )
+                            val existingIndex = marketLinks.indexOfFirst { it.from == link.from && it.to == link.to }
+                            if (existingIndex < 0) marketLinks += link
+                            else if (link.slot >= marketLinks[existingIndex].slot) marketLinks[existingIndex] = link
+                        }
                     }
                     val evidenceRows = edge.optJSONArray("evidence") ?: continue
-                    val evidence = evidenceRows.optJSONObject(0) ?: continue
-                    val providerCount = (0 until evidenceRows.length()).mapNotNull { evidenceIndex ->
-                        evidenceRows.optJSONObject(evidenceIndex)?.optString("provider_id")?.takeIf { it.isNotBlank() }
-                    }.distinct().size
-                    val observedAt = evidence.optString("observed_at")
-                    val observedMs = try {
-                        java.time.Instant.parse(observedAt).toEpochMilli()
-                    } catch (_: Exception) { 0L }
-                    snapshot += GraphUiEvent(
-                        edge.optLong("id", 0L), from, to, edge.getString("relation"), evidence.getString("signature"),
-                        evidence.optInt("event_index", 0), evidence.getString("provider_id"),
-                        evidence.optLong("slot", 0L), observedMs, providerCount, providerCount >= 2, null,
-                    )
+                    // Keep the richest evidence row per edge (dual-provider
+                    // quorum first), not merely the first row returned.
+                    var best: GraphUiEvent? = null
+                    for (evidenceIndex in 0 until evidenceRows.length()) {
+                        val evidence = evidenceRows.optJSONObject(evidenceIndex) ?: continue
+                        val signature = evidence.optString("signature")
+                        if (signature.isBlank()) continue
+                        val agreement = evidence.optInt("provider_agreement_count", 0)
+                        val observedMs = try {
+                            java.time.Instant.parse(evidence.optString("observed_at")).toEpochMilli()
+                        } catch (_: Exception) { 0L }
+                        val candidate = GraphUiEvent(
+                            // Neighborhood edge ids are a different id
+                            // space from stream source ids: 0 = unknown,
+                            // so snapshots never move the stream cursor.
+                            0L, from, to, relation, signature,
+                            evidence.optInt("event_index", 0),
+                            evidence.optString("provider_id"),
+                            evidence.optLong("slot", 0L), observedMs,
+                            agreement,
+                            evidence.optBoolean("provider_quorum", agreement >= 2),
+                            null,
+                            fromKind = fromKind,
+                            toKind = toKind,
+                            programId = evidence.optString("program_id")
+                                .takeIf { it.isNotBlank() && it != "null" } ?: "",
+                        )
+                        val current = best
+                        best = when {
+                            current == null -> candidate
+                            candidate.identity == current.identity ->
+                                GraphFeedState.mergeEvent(current, candidate)
+                            candidate.providerAgreementCount > current.providerAgreementCount -> candidate
+                            candidate.providerQuorum && !current.providerQuorum -> candidate
+                            candidate.slot > current.slot -> candidate
+                            else -> current
+                        }
+                    }
+                    best?.let { snapshot += it }
                 }
                 liquidityLinks = marketLinks
                 val cursor = response.optLong("stream_cursor", 0L).coerceAtLeast(0L)
@@ -1440,8 +1641,15 @@ private fun WalletMapScreen(
 
         PanelCard {
             Text("MAPA DE RELACIONES", style = MaterialTheme.typography.titleSmall, color = Cyan)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("all" to "Todo", "bought" to "Compras", "sold" to "Ventas", "funded_by" to "Funding", "cluster_candidate" to "Hipótesis").forEach { (value, label) ->
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                listOf(
+                    "all" to "Todo", "bought" to "Compras", "sold" to "Ventas",
+                    "created" to "Creados", "trades_in" to "Pools",
+                    "funded_by" to "Funding", "cluster_candidate" to "Hipótesis",
+                ).forEach { (value, label) ->
                     FilterChip(
                         selected = relationFilter == value,
                         onClick = { relationFilter = value },
@@ -1497,16 +1705,26 @@ private fun WalletMapScreen(
                         val a = positions[edge.from]; val b = positions[edge.to]
                         if (a != null && b != null) {
                             val color = when (edge.relation) {
+                                "bought" -> Good
                                 "sold" -> Danger
-                                "funded_by" -> Color(0xFFFFB86B)
                                 "created" -> Color(0xFFB69CFF)
+                                "trades_in" -> Color(0xFF2DD4BF)
+                                "funded_by" -> Color(0xFFFFB86B)
                                 "cluster_candidate" -> Color(0xFFFFD166)
                                 else -> Cyan
                             }
-                            val dashed = if (edge.relation == "cluster_candidate")
+                            // Single-provider evidence is visually weaker:
+                            // lower alpha and dashed, never presented as
+                            // dual-provider confirmed.
+                            val dashed = if (edge.relation == "cluster_candidate" || !edge.providerQuorum)
                                 androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(7.dp.toPx(), 5.dp.toPx()))
                             else null
-                            drawLine(color.copy(alpha = .68f), a, b, strokeWidth = 1.7.dp.toPx(), pathEffect = dashed)
+                            drawLine(
+                                color.copy(alpha = if (edge.providerQuorum) .85f else .38f),
+                                a, b,
+                                strokeWidth = if (edge.providerQuorum) 2.dp.toPx() else 1.4.dp.toPx(),
+                                pathEffect = dashed,
+                            )
                         }
                     }
                     liquidityLinks.forEach { edge ->
@@ -1516,10 +1734,10 @@ private fun WalletMapScreen(
                     positions.forEach { (id, point) ->
                         val isRoot = id == root
                         val isSelected = id == selectedEntity
-                        val nodeColor = when {
-                            id.startsWith("wallet:") -> Cyan
-                            id.startsWith("token:") -> Color(0xFFB69CFF)
-                            id.startsWith("pool:") -> Good
+                        val nodeColor = when (entityKinds[id]) {
+                            GraphEntityKind.WALLET, GraphEntityKind.CREATOR -> Cyan
+                            GraphEntityKind.TOKEN -> Color(0xFFB69CFF)
+                            GraphEntityKind.POOL -> Good
                             else -> Color(0xFFFFB86B)
                         }
                         if (isRoot || isSelected) drawCircle(nodeColor.copy(alpha = .20f), if (isSelected) 27.dp.toPx() else 22.dp.toPx(), point)
@@ -1529,8 +1747,7 @@ private fun WalletMapScreen(
                             textSize = 9.sp.toPx()
                             textAlign = android.graphics.Paint.Align.CENTER
                         }
-                        val raw = id.substringAfter(":")
-                        val label = if (raw.length > 8) raw.take(4) + "…" + raw.takeLast(2) else raw
+                        val label = if (id.length > 8) id.take(4) + "…" + id.takeLast(2) else id
                         drawContext.canvas.nativeCanvas.drawText(label, point.x, point.y + 17.dp.toPx(), paint)
                     }
                 }
@@ -1538,8 +1755,11 @@ private fun WalletMapScreen(
                     Text("● Wallet", color = Cyan, fontSize = 10.sp)
                     Text("● Token", color = Color(0xFFB69CFF), fontSize = 10.sp)
                     Text("● Pool", color = Good, fontSize = 10.sp)
+                    Text("● Sin clasificar", color = Color(0xFFFFB86B), fontSize = 10.sp)
+                    Text("● Compra", color = Good, fontSize = 10.sp)
                     Text("● Venta", color = Danger, fontSize = 10.sp)
-                    Text("┄ Hipótesis", color = Color(0xFFFFD166), fontSize = 10.sp)
+                    Text("● Creado", color = Color(0xFFB69CFF), fontSize = 10.sp)
+                    Text("┄ Sin quorum/Hipótesis", color = Color(0xFFFFD166), fontSize = 10.sp)
                 }
             } else {
                 Box(
@@ -1547,7 +1767,15 @@ private fun WalletMapScreen(
                     contentAlignment = androidx.compose.ui.Alignment.Center,
                 ) {
                     Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
-                        Text("Esperando primeras relaciones verificadas", color = Color.White)
+                        Text(
+                            when {
+                                accessToken == null -> "Dispositivo sin vincular"
+                                feedConnected -> "Conectado · aún sin relaciones en la ventana"
+                                feedRunning -> "Conectando con el stream on-chain…"
+                                else -> "Stream detenido"
+                            },
+                            color = Color.White,
+                        )
                         Text("El mapa no genera nodos ni conexiones sintéticas.", color = Muted, fontSize = 11.sp)
                     }
                 }
@@ -1562,14 +1790,31 @@ private fun WalletMapScreen(
                     TextButton(onClick = { selectedEntity = null }) { Text("Cerrar") }
                 }
                 Text(entity, color = Color.White, fontSize = 11.sp)
-                Text(related.size.toString() + " relaciones observadas en la ventana visible · " +
-                    (degree[entity] ?: 0).toString() + " conexiones contabilizadas.", color = Muted, fontSize = 11.sp)
+                Text(
+                    "Tipo: " + when (entityKinds[entity]) {
+                        GraphEntityKind.WALLET -> "wallet"
+                        GraphEntityKind.TOKEN -> "token"
+                        GraphEntityKind.POOL -> "pool/curva"
+                        GraphEntityKind.CREATOR -> "creador"
+                        else -> "sin clasificar por la API"
+                    } + " · " + related.size.toString() + " relaciones observadas en la ventana visible · " +
+                        (degree[entity] ?: 0).toString() + " conexiones contabilizadas.",
+                    color = Muted, fontSize = 11.sp,
+                )
                 related.takeLast(5).asReversed().forEach { edge ->
                     Text(
-                        edge.from.substringAfter(":").take(8) + " → " +
-                            edge.to.substringAfter(":").take(8) + " · " + edge.relation +
-                            " · slot " + edge.slot,
+                        edge.from.take(8) + " → " + edge.to.take(8) + " · " + edge.relation +
+                            " · slot " + edge.slot +
+                            if (edge.providerQuorum) " · quorum dual" else " · evidencia individual",
                         color = Color.White, fontSize = 10.sp,
+                    )
+                }
+                liquidityLinks.filter { it.from == entity || it.to == entity }.forEach { link ->
+                    Text(
+                        "Pool: " + link.from.take(8) + " → " + link.to.take(8) + " · slot " + link.slot +
+                            (link.reserveSol?.let { " · reserva " + String.format("%.4f", it) + " SOL" } ?: "") +
+                            if (link.quoteQuorum) " · quorum RPC" else " · sin quorum RPC",
+                        color = Good, fontSize = 10.sp,
                     )
                 }
             }
@@ -1584,8 +1829,7 @@ private fun WalletMapScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
                         Text(
-                            event.from.substringAfter(":").take(9) + " → " +
-                                event.to.substringAfter(":").take(9) + " · " + event.relation,
+                            event.from.take(9) + " → " + event.to.take(9) + " · " + event.relation,
                             color = Color.White, fontSize = 12.sp,
                         )
                         Text(
@@ -1608,7 +1852,14 @@ private fun WalletMapScreen(
                 Text("Relación: " + event.relation + " · slot " + event.slot, fontSize = 11.sp)
                 Text("Firma: " + event.signature, fontSize = 10.sp)
                 Text("Instrucción: " + event.eventIndex + " · proveedor: " + event.providerId, fontSize = 10.sp)
-                Text(if (event.providerQuorum) "Confirmación de dos proveedores" else "No consta quorum dual para esta evidencia", color = if (event.providerQuorum) Good else Muted, fontSize = 11.sp)
+                Text(
+                    if (event.providerQuorum) "Confirmación de dos proveedores · acuerdo " + event.providerAgreementCount
+                    else "No consta quorum dual para esta evidencia · acuerdo " + event.providerAgreementCount,
+                    color = if (event.providerQuorum) Good else Muted, fontSize = 11.sp,
+                )
+                if (event.programId.isNotBlank()) {
+                    Text("Programa: " + event.programId, color = Muted, fontSize = 10.sp)
+                }
                 Text(
                     if (event.observedAtMs > 0L) "Observado: " + java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(event.observedAtMs)) + " UTC"
                     else "Instante observado no disponible",
@@ -1619,7 +1870,7 @@ private fun WalletMapScreen(
 
         PanelCard {
             Text("EXPLORAR UNA WALLET", style = MaterialTheme.typography.titleSmall, color = Cyan)
-            Text("Carga el vecindario histórico de una dirección pública. El stream en vivo continúa desde el cursor devuelto por la API.", color = Muted, fontSize = 11.sp)
+            Text("Carga el vecindario histórico de una dirección pública. El cursor del stream nunca retrocede por una consulta de vecindario.", color = Muted, fontSize = 11.sp)
             OutlinedTextField(
                 value = walletId, onValueChange = { walletId = it },
                 modifier = Modifier.fillMaxWidth(), singleLine = true,

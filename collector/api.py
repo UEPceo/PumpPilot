@@ -1080,7 +1080,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         evidence = []
         if edge_ids:
             evidence = await conn.fetch(
-                """SELECT e.edge_id,e.provider_id,e.signature,e.slot,e.event_index,e.observed_at,
+                """SELECT e.edge_id,e.provider_id,e.signature,e.slot,e.event_index,e.program_id,e.observed_at,
                           e.received_at,e.confidence,e.note,
                           COALESCE((
                             SELECT MAX(pair_counts.provider_count)
@@ -1119,6 +1119,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         evidence_by_edge.setdefault(int(item["edge_id"]), []).append({
             "provider_id": item["provider_id"], "signature": item["signature"],
             "slot": item["slot"], "event_index": item["event_index"],
+            "program_id": item["program_id"],
             "observed_at": _json_time(item["observed_at"]),
             "received_at": _json_time(item["received_at"]),
             "provider_agreement_count": int(item["provider_agreement_count"]),
