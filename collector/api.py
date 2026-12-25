@@ -2734,7 +2734,10 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                    ORDER BY observed_at_ms DESC,created_at DESC,observation_id DESC LIMIT 1""",
                 account_id, mint,
             )
-            if latest is None or latest["observation_id"] != observation_id or latest["action"] not in {"EnterPaper", "EnterPaperResearch"}:
+            # Batch 28: a newer Enter observation confirms the
+            # verdict and must not supersede this intent; only a
+            # latest Watch/Reject does. Bounds above unchanged.
+            if latest is None or latest["action"] not in {"EnterPaper", "EnterPaperResearch"}:
                 raise web.HTTPConflict(text="strategy_observation_superseded")
             evidence = observation["evidence"]
             if isinstance(evidence, str):
@@ -3597,7 +3600,13 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             return web.json_response(persisted)
         now_mono = time.monotonic()
         throttle_age = _decision_quote_throttle_age(mint, now_mono)
-        if throttle_age is not None:
+        # Batch 28: a demand-confirmed ask (daemon gates organic>=8
+        # + unique>=20 before setting demand=1) must not be locked
+        # out by the 45 s preparation throttle -- the spike the
+        # preparation anticipated would lose its only fresh quote.
+        # Claim/pacing downstream still bound the fetch.
+        demand_confirmed = request.query.get("demand") == "1"
+        if throttle_age is not None and not demand_confirmed:
             LOG.info(
                 "curve_decision_quote_throttled mint=%s throttle_age_s=%.1f "
                 "lock_wait_ms=%s", mint[:10], throttle_age, lock_wait_ms)

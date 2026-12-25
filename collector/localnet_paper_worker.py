@@ -70,6 +70,9 @@ async def _expire_stale(pool: asyncpg.Pool, account_id: UUID) -> int:
                           AND NOT EXISTS (
                             SELECT 1 FROM paper_strategy_observations newer
                             WHERE newer.account_id=o.account_id AND newer.mint=o.mint
+                              -- Batch 28: a newer Enter confirms the
+                              -- verdict; only Watch/Reject supersede.
+                              AND newer.action NOT IN ('EnterPaper','EnterPaperResearch')
                               AND (newer.observed_at_ms,newer.created_at,newer.observation_id)
                                   > (o.observed_at_ms,o.created_at,o.observation_id)
                           )
@@ -106,6 +109,7 @@ async def _claim_one(pool: asyncpg.Pool, account_id: UUID) -> asyncpg.Record | N
                          AND NOT EXISTS (
                            SELECT 1 FROM paper_strategy_observations newer
                            WHERE newer.account_id=o.account_id AND newer.mint=o.mint
+                             AND newer.action NOT IN ('EnterPaper','EnterPaperResearch')
                              AND (newer.observed_at_ms,newer.created_at,newer.observation_id)
                                  > (o.observed_at_ms,o.created_at,o.observation_id)
                          )
