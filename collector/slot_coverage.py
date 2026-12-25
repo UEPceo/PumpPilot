@@ -17,7 +17,13 @@ from typing import Any
 
 import aiohttp
 
-from .candidate_discovery import maturity_reachable_sql
+from .candidate_discovery import (
+    KNOWN_IRRECOVERABLE_SQL, KNOWN_NONQUOTABLE_EXISTS_SQL,
+    maturity_reachable_sql,
+)
+# Batch 30: proven-impossible exclusion, alias q->c for this query.
+_KNOWN_NONQUOTABLE_C = KNOWN_NONQUOTABLE_EXISTS_SQL.replace('q.mint', 'c.mint')
+_KNOWN_IRRECOVERABLE_C = KNOWN_IRRECOVERABLE_SQL.replace('q.mint', 'c.mint')
 from .rpc_rate_limit import record_provider_rate_limit, wait_for_provider_slot
 
 LOG = logging.getLogger("pumppilot.slot_coverage")
@@ -202,6 +208,8 @@ def _selection_sql(*, recheck: bool) -> str:
           OR l.created_at >= now()
                - ($1::int * interval '1 minute'))
      AND COALESCE(cov.complete, FALSE) = FALSE
+     AND NOT {_KNOWN_NONQUOTABLE_C}
+     AND NOT {_KNOWN_IRRECOVERABLE_C}
      AND {pair_predicate}
      {backoff}
    ORDER BY priority,
