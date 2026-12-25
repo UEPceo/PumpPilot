@@ -746,9 +746,12 @@ fun PumpPilotScreen() {
                 return@launch
             }
             accessToken = token
-            val cursor = try {
-                if (graphCursor > 0L) graphCursor
-                else withContext(Dispatchers.IO) { sessionManager.currentGraphCursor(token) }
+            // graphCursor is explicitly initialized on pairing/session restore.
+            // Zero is a valid replay cursor when the persisted feed has fewer than
+            // the bounded bootstrap window of events.
+            val cursor = graphCursor.coerceAtLeast(0L)
+            try {
+                if (cursor < 0L) throw IllegalStateException("Cursor de grafo inválido.")
             } catch (_: Exception) {
                 status = "No se pudo consultar el cursor del grafo."
                 return@launch
@@ -904,7 +907,12 @@ fun PumpPilotScreen() {
                     Tab.MAP -> WalletMapScreen(
                         graphEvents, sessionManager, accessToken,
                         feedRunning = running, feedConnected = connected,
-                        onEnsureFeed = { if (!running) toggleFeed() },
+                        onEnsureFeed = { replayCursor ->
+                            if (!running) {
+                                graphCursor = replayCursor
+                                toggleFeed()
+                            }
+                        },
                     ) { events, cursor ->
                         graphCursor=cursor
                         events.forEach { addGraphEvent(it) }
@@ -1264,7 +1272,7 @@ private fun WalletMapScreen(
     accessToken: String?,
     feedRunning: Boolean,
     feedConnected: Boolean,
-    onEnsureFeed: () -> Unit,
+    onEnsureFeed: (Long) -> Unit,
     onSnapshot: (List<GraphUiEvent>, Long) -> Unit,
 ) {
     var walletId by remember { mutableStateOf("") }
@@ -1275,10 +1283,24 @@ private fun WalletMapScreen(
     var selectedEvent by remember { mutableStateOf<GraphUiEvent?>(null) }
     val scope = rememberCoroutineScope()
 
-    // Opening On-chain starts the authenticated observer automatically. It
-    // remains read-only and reuses the same cursor/reconnect path as Radar.
-    LaunchedEffect(accessToken) {
-        if (!accessToken.isNullOrBlank() && !feedRunning && !feedConnected) onEnsureFeed()
+    // Bootstrap a bounded historical window before following live events.
+    // The WSS stream is replay-safe by monotonic event id; starting at
+    // latest-200 avoids an empty graph without scanning the entire event table.
+    // When Radar already owns the stream, its in-memory events are retained.
+    LaunchedEffect(accessToken, feedRunning, feedConnected) {
+        if (!accessToken.isNullOrBlank() && !feedRunning && !feedConnected) {
+            queryStatus = "Cargando últimas relaciones on-chain…"
+            try {
+                val latest = withContext(Dispatchers.IO) {
+                    sessionManager.currentGraphCursor(accessToken)
+                }
+                val replayFrom = (latest - 200L).coerceAtLeast(0L)
+                onEnsureFeed(replayFrom)
+                queryStatus = "Histórico reciente solicitado · cursor " + replayFrom
+            } catch (error: Exception) {
+                queryStatus = "No se pudo preparar el histórico: " + (error.message ?: "error").take(100)
+            }
+        }
     }
 
     val filteredEvents = remember(events, relationFilter) {
