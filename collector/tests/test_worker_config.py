@@ -844,10 +844,12 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("r.decode_attempts < 20", coverage_query)
         # Hot/mature/mint/slot first, then sibling-terminal, then
         # provider/received inside the mint/slot.
-        self.assertLess(coverage_query.index("ORDER BY pairs.near_gate_tier"),
-                        coverage_query.index("pairs.slot"))
-        self.assertLess(coverage_query.index("pairs.slot"),
-                        coverage_query.index("r.provider_id, r.received_at ASC"))
+        claim_order = coverage_query[
+            coverage_query.rindex("ORDER BY pairs.near_gate_tier"):]
+        self.assertLess(claim_order.index("pairs.near_gate_tier"),
+                        claim_order.index("pairs.slot"))
+        self.assertLess(claim_order.index("pairs.slot"),
+                        claim_order.index("r.provider_id, r.received_at ASC"))
         query = pool.connection.query
         self.assertNotIn("collector_mint_slot_coverage", query)
         self.assertNotIn("cov.slot=r.slot", query)
