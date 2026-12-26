@@ -22,6 +22,8 @@ data class PaperAccountSnapshot(
     val entriesFrozen: Boolean,
     val entryFreezeCause: String?,
     val startingCapitalSol: String?,
+    val equitySol: String?,
+    val reserveSol: String?,
     val realizedNetPnlTotalSol: String?,
     val openCostBasisExposureSol: String?,
     val estimatedAvailableCapitalSol: String?,
@@ -40,6 +42,9 @@ data class PaperAccountSnapshot(
                 entriesFrozen = obj.optBoolean("entries_frozen", false),
                 entryFreezeCause = obj.optString("entry_freeze_cause").takeIf { it.isNotBlank() },
                 startingCapitalSol = parseDecimalString(obj.optString("starting_capital_sol")),
+                equitySol = parseDecimalString(obj.optString("equity_sol"))
+                    ?: derivedEquity(obj),
+                reserveSol = parseDecimalString(obj.optString("reserve_sol")),
                 realizedNetPnlTotalSol = parseDecimalString(obj.optString("realized_net_pnl_total_sol")),
                 openCostBasisExposureSol = parseDecimalString(obj.optString("open_cost_basis_exposure_sol")),
                 estimatedAvailableCapitalSol = parseDecimalString(obj.optString("estimated_available_capital_sol")),
@@ -48,6 +53,17 @@ data class PaperAccountSnapshot(
                 closedPositionCount = obj.optInt("closed_position_count", 0).coerceAtLeast(0),
                 fillCount = obj.optInt("fill_count", 0).coerceAtLeast(0),
             )
+        }
+
+        /** Older servers omit equity_sol: equity is starting capital plus realized PnL. */
+        private fun derivedEquity(obj: JSONObject): String? {
+            val starting = parseDecimalString(obj.optString("starting_capital_sol")) ?: return null
+            val realized = parseDecimalString(obj.optString("realized_net_pnl_total_sol")) ?: return null
+            return try {
+                BigDecimal(starting).add(BigDecimal(realized)).toPlainString()
+            } catch (_: NumberFormatException) {
+                null
+            }
         }
 
         /** Returns the raw decimal string only if it parses, else null. Never throws. */

@@ -33,13 +33,17 @@ class FeedRepositoryReconnectTest {
     private class CapturingClient : OkHttpClient() {
         val requests = mutableListOf<Request>()
         val listeners = mutableListOf<WebSocketListener>()
-        val socket = FakeWebSocket()
+        private val sockets = mutableListOf<FakeWebSocket>()
+        // Most recently created socket, like OkHttp's per-connection socket.
+        val socket: FakeWebSocket get() = synchronized(requests) { sockets.last() }
         override fun newWebSocket(request: Request, listener: WebSocketListener): WebSocket {
+            val created = FakeWebSocket()
             synchronized(requests) {
                 requests += request
                 listeners += listener
+                sockets += created
             }
-            return socket
+            return created
         }
     }
 
@@ -178,5 +182,29 @@ class FeedRepositoryReconnectTest {
         assertFalse(repo.connectWithReconnect(object : WebSocketListener() {}, "tok", { "tok" }, -1))
         assertEquals(0, client.requests.size)
         repo.disconnect()
+    }
+
+    @Test
+    fun reconnectResumesFromLatestCursorNotInitialCursor() {
+        val client = CapturingClient()
+        val repo = repository(client)
+        var liveCursor = 42L
+        try {
+            assertTrue(repo.connectWithReconnect(
+                object : WebSocketListener() {},
+                "tok-1",
+                { "tok-2" },
+                42,
+                afterIdProvider = { liveCursor },
+            ))
+            assertEquals("42", client.requests[0].url.queryParameter("after_id"))
+            // Events arrive, advancing the shared cursor, then the socket drops.
+            liveCursor = 137L
+            client.listeners[0].onFailure(client.socket, IOException("boom"), null)
+            assertTrue(awaitRequests(client, 2))
+            assertEquals("137", client.requests[1].url.queryParameter("after_id"))
+        } finally {
+            repo.disconnect()
+        }
     }
 }

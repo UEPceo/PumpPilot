@@ -5,6 +5,21 @@ plugins {
 }
 val wsEndpoint = providers.gradleProperty("PUMPPILOT_WS_URL").orElse("wss://endpoint-not-configured.invalid/feed")
 val apiEndpoint = providers.gradleProperty("PUMPPILOT_API_URL").orElse("https://api-not-configured.invalid")
+
+// Permanent signing for the parallel app. The keystore and its passwords
+// live only in GitHub Actions secrets; CI decodes the keystore into the
+// runner temp directory and passes its path/passwords through these
+// environment variables. Nothing signing-related is ever committed.
+// See docs/ANDROID_PARALLEL_APP.md.
+val parallelKeystoreFile = providers.environmentVariable("PUMPPILOT_PARALLEL_KEYSTORE_FILE")
+val parallelKeystorePassword = providers.environmentVariable("PUMPPILOT_PARALLEL_KEYSTORE_PASSWORD")
+val parallelKeyAlias = providers.environmentVariable("PUMPPILOT_PARALLEL_KEY_ALIAS")
+val parallelKeyPassword = providers.environmentVariable("PUMPPILOT_PARALLEL_KEY_PASSWORD")
+val parallelSigningConfigured = listOf(
+    parallelKeystoreFile, parallelKeystorePassword, parallelKeyAlias, parallelKeyPassword,
+).all { it.isPresent && it.get().isNotBlank() } &&
+    file(parallelKeystoreFile.get()).isFile
+
 android {
     namespace = "com.uepceo.pumppilot"
     compileSdk = 35
@@ -12,11 +27,48 @@ android {
         applicationId = "com.uepceo.pumppilot"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
         buildConfigField("String", "PUMPPILOT_WS_URL", "\""+wsEndpoint.get()+"\"")
         buildConfigField("String", "PUMPPILOT_API_URL", "\""+apiEndpoint.get()+"\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+    signingConfigs {
+        if (parallelSigningConfigured) {
+            create("parallel") {
+                storeFile = file(parallelKeystoreFile.get())
+                storePassword = parallelKeystorePassword.get()
+                keyAlias = parallelKeyAlias.get()
+                keyPassword = parallelKeyPassword.get()
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            resValue("string", "app_name", "PumpPilot")
+        }
+        release {
+            resValue("string", "app_name", "PumpPilot")
+        }
+        // Side-by-side install next to the standard app: distinct
+        // applicationId, so installing/updating it never touches the
+        // already-installed app or its data. A build type (not a flavor)
+        // keeps the existing debug/test task names and CI unchanged.
+        // Permanently signed when the PUMPPILOT_PARALLEL_* environment
+        // variables are present (CI secrets); unsigned otherwise, never
+        // ephemeral-signed.
+        create("parallel") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".parallel"
+            versionNameSuffix = "-parallel"
+            resValue("string", "app_name", "PumpPilot Parallel")
+            matchingFallbacks += listOf("release")
+            if (parallelSigningConfigured) {
+                signingConfig = signingConfigs.getByName("parallel")
+            }
+        }
     }
     buildFeatures { compose = true; buildConfig = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
