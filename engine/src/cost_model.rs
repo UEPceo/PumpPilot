@@ -92,14 +92,19 @@ pub fn calibrate_exit_reliability(
     if !censor_rate.is_finite() || censor_rate > MAX_EXIT_RELIABILITY_CENSOR_RATE {
         return None;
     }
-    let n = resolved as f64;
-    let p = successful_positions as f64 / n;
+    // Censored positions are not silently assumed missing-at-random. Keep
+    // the explicit censor-rate ceiling above, and count every remaining
+    // censored position as a failed exit in the conservative lower bound.
+    // The returned raw counts remain separate for auditability.
+    let conservative_n = total as f64;
+    let p = successful_positions as f64 / conservative_n;
     // One-sided 95% Wilson lower bound (z = 1.6448536269514722).
     const Z: f64 = 1.644_853_626_951_472_2;
     let z2 = Z * Z;
-    let denominator = 1.0 + z2 / n;
-    let center = p + z2 / (2.0 * n);
-    let margin = Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+    let denominator = 1.0 + z2 / conservative_n;
+    let center = p + z2 / (2.0 * conservative_n);
+    let margin = Z * (p * (1.0 - p) / conservative_n
+        + z2 / (4.0 * conservative_n * conservative_n)).sqrt();
     let lower = ((center - margin) / denominator).clamp(0.0, 1.0);
     if !lower.is_finite() { return None; }
     Some(ExitReliabilityCalibration {
@@ -191,6 +196,15 @@ mod tests {
         assert!(calibrated.success_probability_lcb95 < 1.0);
         assert!(calibrated.success_probability_lcb95 > 0.8);
         assert_eq!(calibrated.successful_positions, 50);
+    }
+
+    #[test]
+    fn exit_reliability_treats_censored_positions_as_failures_in_lower_bound() {
+        let uncensored = calibrate_exit_reliability(80, 20, 0).unwrap();
+        let censored = calibrate_exit_reliability(80, 20, 10).unwrap();
+        assert!(censored.success_probability_lcb95 < uncensored.success_probability_lcb95);
+        assert_eq!(censored.censored_positions, 10);
+        assert!(calibrate_exit_reliability(80, 20, 26).is_none());
     }
 
     #[test]
