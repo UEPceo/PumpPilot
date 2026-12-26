@@ -18,7 +18,7 @@ Every request is GET and authenticated with HMAC-SHA256 using the existing PumpP
 - X-PumpPilot-Signature: HMAC over timestamp, nonce, method, raw request target (path including query string) and SHA-256 of the empty body.
 - Nonces are consumed in the existing shared paper_internal_nonces table, preventing replay across internal scopes.
 
-The only bridge-related database write is consuming that anti-replay nonce. Data access is performed inside PostgreSQL READ ONLY transactions, through fixed parameterized SELECT statements. Page size is hard-capped at 500, time windows at seven days, DB concurrency at four requests, and all responses are Cache-Control: no-store.
+The only bridge-related database writes are consuming the anti-replay nonce and occasional cleanup of expired nonce rows. No strategy, market, PAPER ledger or execution data is mutated. Data access is performed inside PostgreSQL READ ONLY transactions, through fixed parameterized SELECT statements. Page size is hard-capped at 500, time windows at seven days, DB concurrency at four requests, and all responses are Cache-Control: no-store.
 
 ## Current endpoints
 
