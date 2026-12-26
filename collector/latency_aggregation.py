@@ -152,6 +152,102 @@ def _nested_timing_samples(trace: dict[str, Any], field: str, prefix: str,
     return eligible
 
 
+def _provider_samples(
+    trace: dict[str, Any],
+    *,
+    generated_at_ms: int,
+    samples: dict[str, dict[tuple[str, int], tuple[int, float, float]]],
+    exclusions: Counter,
+    trace_field: str = "collector_event_trace",
+) -> None:
+    """Collect provider-scoped event freshness using only declared UTC wall anchors.
+
+    The envelope generation, collector receive and raw notification receive
+    timestamps are all collector-host UTC wall timestamps. Chain-observed
+    timestamps and monotonic values are deliberately excluded.
+    One canonical (signature, slot, provider) sample is retained, using
+    the newest envelope to avoid overweighting a hot event repeated across
+    candidate traces.
+    """
+    events = trace.get(trace_field)
+    if events is None:
+        exclusions[f"{trace_field}_missing"] += 1
+        return
+    if not isinstance(events, list):
+        exclusions[f"{trace_field}_malformed"] += 1
+        return
+    for event in events:
+        if not isinstance(event, dict):
+            exclusions["provider_event_malformed"] += 1
+            continue
+        signature = event.get("signature")
+        slot = event.get("slot")
+        providers = event.get("provider_observations")
+        if (not isinstance(signature, str) or not signature
+                or isinstance(slot, bool) or not isinstance(slot, int) or slot < 0):
+            exclusions["provider_event_identity_invalid"] += 1
+            continue
+        if not isinstance(providers, list):
+            exclusions["provider_observations_missing_or_malformed"] += 1
+            continue
+        for provider in providers:
+            if not isinstance(provider, dict):
+                exclusions["provider_observation_malformed"] += 1
+                continue
+            provider_id = provider.get("provider_id")
+            if (not isinstance(provider_id, str) or not provider_id
+                    or len(provider_id) > 64):
+                exclusions["provider_id_invalid"] += 1
+                continue
+            received = _number(provider.get("collector_received_at_ms"))
+            raw_received = _number(provider.get("raw_notification_received_at_ms"))
+            if received is None or raw_received is None:
+                exclusions["provider_receive_anchor_missing_or_invalid"] += 1
+                continue
+            freshness_ms = generated_at_ms - received
+            ingest_ms = received - raw_received
+            if freshness_ms < 0:
+                exclusions["provider_receive_anchor_in_future"] += 1
+                continue
+            if freshness_ms > 24 * 60 * 60 * 1000:
+                exclusions["provider_sample_older_than_24h"] += 1
+                continue
+            if ingest_ms < 0 or ingest_ms > 24 * 60 * 60 * 1000:
+                exclusions["provider_ingest_delay_invalid"] += 1
+                continue
+            bucket = samples.setdefault(provider_id, {})
+            identity = (signature, slot)
+            prior = bucket.get(identity)
+            if prior is None or generated_at_ms > prior[0]:
+                if prior is None and len(bucket) >= MAX_SAMPLES_PER_STAGE:
+                    exclusions[f"provider_{provider_id}_sample_cap_reached"] += 1
+                    continue
+                bucket[identity] = (generated_at_ms, freshness_ms, ingest_ms)
+
+
+def _provider_freshness_report(
+    samples: dict[str, dict[tuple[str, int], tuple[int, float, float]]],
+) -> dict[str, Any]:
+    providers = {}
+    for provider_id, events in sorted(samples.items()):
+        values = list(events.values())
+        providers[provider_id] = {
+            "unique_event_count": len(values),
+            "event_source_age_at_envelope_ms": nearest_rank(
+                [item[1] for item in values]),
+            "raw_to_decoded_ingest_delay_ms": nearest_rank(
+                [item[2] for item in values]),
+        }
+    return {
+        "providers": providers,
+        "clock_domain": "collector_host_utc_wall_only",
+        "deduplication_key": "signature_slot_provider_id",
+        "semantics": (
+            "recent_dual_provider_event_samples; not provider heartbeat health "
+            "or a full-stream availability census"),
+    }
+
+
 def _coverage(trace: dict[str, Any], counts: dict[str, Counter]) -> None:
     coverage = trace.get("launch_slot_coverage")
     if not isinstance(coverage, dict):
@@ -211,6 +307,7 @@ def aggregate_latency_traces(
         coverage[f"offset_{offset}_global"] = Counter()
         coverage[f"offset_{offset}_all"] = Counter()
     anchor_present: Counter = Counter()
+    provider_samples: dict[str, dict[tuple[str, int], tuple[int, float, float]]] = {}
     trace_count = 0
     eligible_trace_count = 0
     excluded_trace_count = 0
@@ -228,6 +325,20 @@ def aggregate_latency_traces(
         trace_eligible = False
         if trace.get("trace_id") is None:
             exclusions["trace_id_missing"] += 1
+        trace_generated_at = _number(trace.get("collector_generated_at_ms"))
+        if trace_generated_at is None:
+            exclusions["provider_trace_generated_at_missing_or_invalid"] += 1
+        else:
+            _provider_samples(
+                trace, generated_at_ms=int(trace_generated_at),
+                samples=provider_samples, exclusions=exclusions,
+                trace_field="collector_event_trace",
+            )
+            _provider_samples(
+                trace, generated_at_ms=int(trace_generated_at),
+                samples=provider_samples, exclusions=exclusions,
+                trace_field="refresh_event_trace",
+            )
         for stage, (field, _unit) in STAGES.items():
             raw = trace.get(field)
             if raw is None:
@@ -305,6 +416,7 @@ def aggregate_latency_traces(
         "trace_limit": max_rows,
         "truncated": truncated,
         "stages": stages,
+        "provider_freshness": _provider_freshness_report(provider_samples),
         "exclusions": dict(sorted(exclusions.items())),
         "slot_coverage": slot_coverage,
         "coverage_diagnostics": dict(sorted(coverage["status"].items())),
