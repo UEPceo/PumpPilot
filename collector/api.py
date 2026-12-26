@@ -8588,8 +8588,8 @@ def _validate_internal_secrets(
     """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
 
     Each configured secret must be at least 32 bytes, and no two configured
-    secrets may be equal: a leak of the PAPER secret must not authenticate
-    Devnet or LIVE requests. Unset secrets stay disabled (their routes answer
+    secrets may be equal: a leak of any execution secret must not authenticate another
+    execution surface or the Research Bridge. Unset secrets stay disabled (their routes answer
     503) rather than falling back to another secret.
     """
     configured = [
