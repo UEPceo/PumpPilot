@@ -48,6 +48,12 @@ class AuthTests(unittest.TestCase):
         self.assertIn("/internal/v1/market/{mint}/paper-position-exit-quote", paths)
         self.assertIn("/v1/lab/sessions/{session_id}/end", paths)
         self.assertIn("/v1/lab/sessions/{session_id}/ws", paths)
+        self.assertIn("/research/v1/health", paths)
+        self.assertIn("/research/v1/capabilities", paths)
+        self.assertIn("/research/v1/metrics", paths)
+        self.assertIn("/research/v1/opportunities", paths)
+        self.assertIn("/research/v1/trades", paths)
+        self.assertIn("/research/v1/data-quality", paths)
         with self.assertRaises(ValueError):
             create_app(object(), "too-short")
 
