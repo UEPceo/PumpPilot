@@ -3502,6 +3502,7 @@ fn process_candidate_preselection(
                         if validated { quote_validated = true; }
                     }
                     let mut quant_exit_risk_multiplier = 1.0f64;
+                    let mut quant_exit_reliability_rows = Vec::new();
                     let mut quant_allocator_cap_sol: Option<f64> = None;
                     let mut quant_allocation_json = "{\"status\":\"not_evaluated\",\"live_execution_authorized\":false}".to_string();
                     if matches!(
@@ -3519,6 +3520,7 @@ fn process_candidate_preselection(
                         };
                         match reliability_rows {
                             Ok(rows) => {
+                                quant_exit_reliability_rows = rows.clone();
                                 if let Some(row) = rows.iter().find(|row|
                                     row.regime == regime && row.setup == setup
                                 ) {
@@ -3646,6 +3648,7 @@ fn process_candidate_preselection(
                                 let (allocation_json, allocation_cap, allocator_blocked) =
                                     evaluate_quant_oos_allocator(
                                         &evidence,
+                                        &quant_exit_reliability_rows,
                                         &health,
                                         allocator_regime,
                                         &build.input.account,
