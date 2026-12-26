@@ -2520,10 +2520,10 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
 class MuseResearchBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
     """The bridge uses its own HMAC secret and serves bounded read-only views."""
 
-    @unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
     async def asyncSetUp(self):
         os.environ["DATABASE_URL"] = DATABASE_URL
         await migrate.main()
