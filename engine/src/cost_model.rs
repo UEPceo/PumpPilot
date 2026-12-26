@@ -141,7 +141,7 @@ pub fn expected_net_outcome(input: ExitOutcomeEstimate) -> Option<ExpectedNetOut
     if !p.is_finite() || !(0.0..=1.0).contains(&p)
         || !gross.is_finite() || !(-1.0..=10.0).contains(&gross)
         || !costs.is_finite() || !(0.0..=5.0).contains(&costs)
-        || !failure.is_finite() || !(-1.0..=0.0).contains(&failure)
+        || !failure.is_finite() || !(-6.0..=0.0).contains(&failure)
         || !uncertainty.is_finite() || !(0.0..=0.10).contains(&uncertainty) {
         return None;
     }
