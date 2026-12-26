@@ -5394,6 +5394,7 @@ mod tests {
                     "2026-01-01T00:{:02}:{:02}+00:00",
                     index / 60, index % 60
                 ),
+                closed_at_ms: 1_767_225_600_000 + (index as u64) * 1_000,
                 net_return_fraction: 0.05,
                 gross_return_fraction: Some(0.06),
                 all_in_cost_fraction: Some(0.01),
@@ -5403,6 +5404,7 @@ mod tests {
             status: "reported".into(),
             eligible_closed_trades: Some(600),
             oos_selected_closed_trades: Some(300),
+            oos_start_at_ms: Some(1_767_225_600_000),
             graduation_passed: true,
             graduation_failures: Vec::new(),
             selected_oos_series,
