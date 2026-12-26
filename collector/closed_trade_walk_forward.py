@@ -453,6 +453,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
             "pooled_selected_oos": _metrics([]),
             "selected_oos_series": [],
             "oos_start_at_ms": None,
+            "oos_calibration_before_ms": None,
             "graduation": graduation_verdict(_metrics([])),
             "folds": [], "excluded": dict(excluded or {}),
             "latency_sensitivity": {
@@ -557,6 +558,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
         "pooled_selected_oos": metrics,
         "selected_oos_series": [{
             "position_id": row["position_id"],
+            "opened_at_ms": int(row["opened_at"].timestamp() * 1000),
             "regime": row["regime"],
             "setup": row["setup"],
             "bucket": row["bucket"],
@@ -578,6 +580,14 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
         } for row in oos_rows],
         "oos_start_at_ms": (
             int(oos_rows[0]["closed_at"].timestamp() * 1000) if oos_rows else None
+        ),
+        # Pre-OOS exit calibration must predate the earliest OOS entry,
+        # not merely the earliest OOS close. Otherwise an exit outcome
+        # occurring after an OOS position opened could leak into its risk
+        # calibration even though the OOS return itself is chronologically held out.
+        "oos_calibration_before_ms": (
+            min(int(row["opened_at"].timestamp() * 1000) for row in oos_rows)
+            if oos_rows else None
         ),
         "graduation": graduation,
         "folds": folds,
