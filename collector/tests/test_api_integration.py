@@ -2549,6 +2549,12 @@ class MuseResearchBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await self.client.close()
         if hasattr(self, "pool"):
             async with self.pool.acquire() as conn:
+                # The account bootstrap trigger creates a LIVE control row;
+                # remove this test-owned child before deleting the account.
+                await conn.execute(
+                    "DELETE FROM live_execution_controls WHERE account_id=$1",
+                    self.account_id,
+                )
                 await conn.execute(
                     "DELETE FROM paper_accounts WHERE account_id=$1", self.account_id,
                 )
