@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{diagnose_onchain_flow_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
+use pumppilot_engine::cost_model::{calibrate_exit_reliability, expected_net_outcome, ExitOutcomeEstimate};
 use pumppilot_engine::decision_funnel::{DecisionFunnel, FunnelStage};
 use pumppilot_engine::latency::{PipelineLatency, Stage as LatencyStage};
 use pumppilot_engine::strategy::{diagnose_entry_gates, CurveMirrorObservation, EntryAction, GateState};
@@ -1614,6 +1615,69 @@ fn open_candidate_paper_position(
     if !pumpswap_assessment.paper_model_eligible {
         return Ok(None);
     }
+
+    // Quantitative exit-risk overlay. Reliability is calibrated only from
+    // terminal position-level PAPER exit intents, with censored positions
+    // retained in the denominator. This is not a prediction of landed
+    // on-chain fills; it is an additional conservative PAPER risk screen.
+    let exit_reliability_rows = client.exit_reliability(account_id).unwrap_or_default();
+    let exit_reliability = exit_reliability_rows.iter().find(|row|
+        row.regime == regime && row.setup == setup
+    );
+    let mut quant_status = "exit_reliability_bucket_missing";
+    let mut quant_probability = None;
+    let mut quant_successes = 0u64;
+    let mut quant_failures = 0u64;
+    let mut quant_censored = 0u64;
+    let mut quant_expected = None;
+    let quant_cost = match (resized_cost, pumpswap_assessment.round_trip_cost_fraction) {
+        (Some(jupiter), Some(pumpswap)) if jupiter.is_finite() && pumpswap.is_finite() =>
+            Some(jupiter.max(pumpswap)),
+        _ => None,
+    };
+    if let Some(reliability) = exit_reliability {
+        quant_successes = reliability.successful_positions;
+        quant_failures = reliability.failed_positions;
+        quant_censored = reliability.censored_positions;
+        if let Some(calibration) = calibrate_exit_reliability(
+            quant_successes, quant_failures, quant_censored,
+        ) {
+            quant_probability = Some(calibration.success_probability_lcb95);
+            match (
+                build.input.execution.expected_gross_edge_fraction,
+                quant_cost,
+                build.input.execution.minimum_net_edge_fraction,
+            ) {
+                (Some(gross), Some(cost), Some(buffer)) => {
+                    let outcome = expected_net_outcome(ExitOutcomeEstimate {
+                        successful_exit_probability: calibration.success_probability_lcb95,
+                        gross_return_if_exited_fraction: gross,
+                        all_in_cost_fraction: cost,
+                        failure_net_return_fraction: -1.0,
+                        uncertainty_buffer_fraction: buffer,
+                    });
+                    quant_expected = outcome.map(|value| value.expected_net_return_fraction);
+                    quant_status = if quant_expected.is_some() {
+                        "calibrated"
+                    } else {
+                        "invalid_expected_net_inputs"
+                    };
+                }
+                _ => quant_status = "validated_gross_edge_or_cost_buffer_missing",
+            }
+        } else {
+            quant_status = "exit_reliability_insufficient_or_censored";
+        }
+    }
+    let quant_pipeline_json = format!(
+        "{{\"status\":\"{}\",\"model\":\"paper_terminal_exit_intent_wilson_lcb95\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"success_probability_lcb95\":{},\"gross_edge_fraction\":{},\"all_in_cost_fraction\":{},\"failure_net_return_fraction\":-1.0,\"uncertainty_buffer_fraction\":{},\"expected_net_return_fraction\":{},\"execution_semantics\":\"paper_model_intent_not_onchain_fill_probability\",\"live_execution_authorized\":false}}",
+        quant_status, quant_successes, quant_failures, quant_censored,
+        quant_probability.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        build.input.execution.expected_gross_edge_fraction.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        quant_cost.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        build.input.execution.minimum_net_edge_fraction.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        quant_expected.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+    );
     let pumpswap_cost = pumpswap_assessment
         .round_trip_cost_fraction
         .map(|value| value.to_string())
@@ -1662,15 +1726,15 @@ fn open_candidate_paper_position(
     );
     let route_binding_json = pumpswap_route_binding_json(&route_binding);
     let evidence = format!(
-        "{{\"source\":\"conservative_dual_quote_paper_model\",\"fill_quote_venue\":\"jupiter\",\"pumpswap_quote_role\":\"independent_economic_gate_only\",\"calibration_mode\":{},\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"execution_route\":{},\"strategy_route\":{}}}",
+        "{{\"source\":\"conservative_dual_quote_paper_model\",\"fill_quote_venue\":\"jupiter\",\"pumpswap_quote_role\":\"independent_economic_gate_only\",\"calibration_mode\":{},\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"quant_pipeline\":{},\"execution_route\":{},\"strategy_route\":{}}}",
         build.input.calibration_mode_allowed, candidate_observation_id, quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
         round_trip_cost_fraction, actual_stressed_net_return_pct,
-        &pumpswap_assessment_json, &route_binding_json, &route_binding_json,
+        &pumpswap_assessment_json, &quant_pipeline_json, &route_binding_json, &route_binding_json,
     );
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
-        request, &evidence, env!("CARGO_PKG_VERSION"),
+        request, &evidence, env!("CARGO_PKG_VERSION"), quant_expected,
     ) {
         Ok(fill) => Ok(Some(fill.position_id)),
         Err(error) if error.contains("adaptive_strategy_did_not_authorize_entry") => Ok(None),
