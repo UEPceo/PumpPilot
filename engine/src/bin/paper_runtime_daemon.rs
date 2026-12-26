@@ -5328,6 +5328,18 @@ mod tests {
         }
     }
 
+    fn calibrated_exit_reliability_rows() -> Vec<pumppilot_engine::paper_snapshot::ExitReliabilityEvidence> {
+        (1..=2).map(|regime| pumppilot_engine::paper_snapshot::ExitReliabilityEvidence {
+            regime,
+            setup: 7,
+            successful_positions: 150,
+            failed_positions: 0,
+            censored_positions: 0,
+            exit_intent_count: 150,
+            latest_observed_at: Some("2026-12-26T12:00:00+00:00".into()),
+        }).collect()
+    }
+
     fn graduated_oos_evidence() -> QuantResearchEvidence {
         let selected_oos_series = (0..300usize).map(|index| {
             let regime = (index % 2 + 1) as u8;
@@ -5359,7 +5371,7 @@ mod tests {
     fn graduated_walk_forward_oos_drives_allocator_cap_in_paper_only() {
         let evidence = graduated_oos_evidence();
         let (json, cap, blocked) = evaluate_quant_oos_allocator(
-            &evidence, "healthy", MarketRegime::Expansion,
+            &evidence, &calibrated_exit_reliability_rows(), "healthy", MarketRegime::Expansion,
             &allocator_test_account(), Some(100.0), Some(100),
             Some(1.0), Some(0.10),
         );
@@ -5374,7 +5386,7 @@ mod tests {
     fn graduated_oos_allocator_blocks_unsafe_regime_and_unhealthy_account() {
         let evidence = graduated_oos_evidence();
         let (_, cap, blocked) = evaluate_quant_oos_allocator(
-            &evidence, "healthy", MarketRegime::HighVolatility,
+            &evidence, &calibrated_exit_reliability_rows(), "healthy", MarketRegime::HighVolatility,
             &allocator_test_account(), Some(100.0), Some(100),
             Some(3.0), Some(0.10),
         );
@@ -5382,7 +5394,7 @@ mod tests {
         assert!(cap.is_none());
 
         let (_, cap, blocked) = evaluate_quant_oos_allocator(
-            &evidence, "degraded", MarketRegime::Expansion,
+            &evidence, &calibrated_exit_reliability_rows(), "degraded", MarketRegime::Expansion,
             &allocator_test_account(), Some(100.0), Some(100),
             Some(1.0), Some(0.10),
         );
@@ -5397,7 +5409,7 @@ mod tests {
         evidence.graduation_passed = false;
         evidence.oos_selected_closed_trades = Some(120);
         let (json, cap, blocked) = evaluate_quant_oos_allocator(
-            &evidence, "healthy", MarketRegime::Expansion,
+            &evidence, &[], "healthy", MarketRegime::Expansion,
             &allocator_test_account(), Some(100.0), Some(100),
             Some(1.0), Some(0.10),
         );
