@@ -147,7 +147,7 @@ def _sealed_fee_fields(row, *, net_return, position_pnl_sol):
     except (TypeError, ValueError):
         return None, None, None, "sealed_manifest_not_canonicalizable"
     if hashlib.sha256(encoded).hexdigest() != digest:
-        return None, None, "sealed_manifest_digest_mismatch"
+        return None, None, None, "sealed_manifest_digest_mismatch"
     values = {}
     for field in ("gross_lamports", "success_cost_lamports",
                   "failed_cost_lamports", "rent_loss_lamports",
@@ -163,7 +163,7 @@ def _sealed_fee_fields(row, *, net_return, position_pnl_sol):
              + values["rent_loss_lamports"])
     if min(values["success_cost_lamports"], values["failed_cost_lamports"],
            values["rent_loss_lamports"]) < 0:
-        return None, None, "sealed_manifest_amount_invalid"
+        return None, None, None, "sealed_manifest_amount_invalid"
     if values["net_lamports"] != values["gross_lamports"] - costs:
         return None, None, None, "sealed_manifest_net_incoherent"
     entry_notional = manifest.get("entry_notional_lamports")
