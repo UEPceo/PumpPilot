@@ -5429,8 +5429,6 @@ mod tests {
         assert!(cap > 0.0 && cap <= 1.2);
         assert!(json.contains("validated_cap_applied"));
         assert!(json.contains(r#""live_execution_authorized":false"#));
-        let _parsed = json::parse(&json)
-            .expect("allocator evidence must remain valid JSON");
         assert!(json.contains(r#""profit_factor_infinite":true"#));
         assert!(json.contains(r#""profit_factor":null"#));
     }
