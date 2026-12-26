@@ -5448,6 +5448,19 @@ mod tests {
     }
 
     #[test]
+    fn graduated_allocator_blocks_when_pre_oos_exit_calibration_bucket_is_missing() {
+        let evidence = graduated_oos_evidence();
+        let (json, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, &[], "healthy", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(blocked);
+        assert!(cap.is_none());
+        assert!(json.contains("graduated_oos_exit_reliability_bucket_missing"));
+    }
+
+    #[test]
     fn ungraduated_oos_remains_shadow_only_to_avoid_circular_sample_freeze() {
         let mut evidence = graduated_oos_evidence();
         evidence.status = "insufficient_data".into();
