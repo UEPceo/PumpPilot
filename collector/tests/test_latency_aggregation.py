@@ -37,6 +37,39 @@ def test_aggregation_separates_valid_event_clock_spans_from_exclusions():
     assert report["slot_coverage"]["2"]["missing_row"] == 1
 
 
+def test_provider_freshness_uses_same_clock_domain_and_deduplicates_hot_events():
+    event = {
+        "signature": "sig-a", "slot": 42,
+        "provider_observations": [
+            {"provider_id": "rpc-a", "collector_received_at_ms": 900,
+             "raw_notification_received_at_ms": 850},
+            {"provider_id": "rpc-b", "collector_received_at_ms": 800,
+             "raw_notification_received_at_ms": 700},
+        ],
+    }
+    report = aggregate_latency_traces([
+        {"trace_id": "first", "collector_generated_at_ms": 1000,
+         "collector_event_trace": [event]},
+        {"trace_id": "newer", "collector_generated_at_ms": 1100,
+         "collector_event_trace": [{
+             **event,
+             "provider_observations": [
+                 {"provider_id": "rpc-a", "collector_received_at_ms": 1050,
+                  "raw_notification_received_at_ms": 1000},
+                 {"provider_id": "rpc-b", "collector_received_at_ms": 1200,
+                  "raw_notification_received_at_ms": 1150},
+             ],
+         }]},
+    ], generated_at_ms=1200)
+    providers = report["provider_freshness"]["providers"]
+    assert providers["rpc-a"]["unique_event_count"] == 1
+    assert providers["rpc-a"]["event_source_age_at_envelope_ms"]["p50"] == 50
+    assert providers["rpc-a"]["raw_to_decoded_ingest_delay_ms"]["p50"] == 50
+    assert providers["rpc-b"]["event_source_age_at_envelope_ms"]["p50"] == 200
+    assert report["exclusions"]["provider_receive_anchor_in_future"] == 1
+    assert report["provider_freshness"]["clock_domain"] == "collector_host_utc_wall_only"
+
+
 def test_missing_trace_and_missing_created_slot_remain_explicit():
     report = aggregate_latency_traces([{
         "launch_slot_coverage": {
