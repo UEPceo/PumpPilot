@@ -50,6 +50,7 @@ from .candidate_discovery import (
     MATURITY_CANDLES_1M, MATURITY_NEAR_CANDLES_1M,
     QUOTABLE_EXISTS_SQL, demand_flow_lateral_sql, discovery_loop,
     emit_candidate_wakeup, emit_trade_event_wakeup, maturity_reachable_sql,
+    near_gate_sql,
 )
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
@@ -3293,7 +3294,30 @@ COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
      -- near-gate demand, then score; only mints with incomplete
      -- coverage. Same batch, caps and gates -- claim order only.
      SELECT q.mint, q.candidate_state, q.unique_buyers_5m,
-            q.unique_buyers_as_of, q.preselection_score
+            q.unique_buyers_as_of, q.preselection_score,
+            -- Batch 39 finish-first: raw pair rows still short of
+            -- terminal-dual for this mint's incomplete launch
+            -- slots. The bounded claim batch finishes the mint
+            -- closest to complete coverage first (the batch-3
+            -- lesson slot_coverage already applies to getBlock
+            -- selection); without it the batch spread across the
+            -- pool and no mint's coverage completed inside its
+            -- hot life, so launch/token-control fields stayed
+            -- None and decision-quote named
+            -- coverage_cannot_unblock for whole windows.
+            (SELECT count(*)
+               FROM collector_mint_slot_pairs pr
+               JOIN collector_mint_slot_coverage cv
+                 ON cv.mint=pr.mint AND cv.slot=pr.slot
+                AND cv.complete=FALSE
+               JOIN collector_raw_notifications rn
+                 ON rn.signature=pr.signature
+                AND rn.program_id=pr.program_id
+               WHERE pr.mint=q.mint
+                 AND rn.decode_status IN
+                       ('pending','transaction_unavailable')
+                 AND rn.retry_exhausted=FALSE
+                 AND rn.decode_attempts<20) AS pair_rows_remaining
      FROM paper_candidate_queue q
      LEFT JOIN token_launches l ON l.mint=q.mint
      WHERE q.candidate_state IN
@@ -3312,7 +3336,7 @@ COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
      -- Proven-impossible exclusion (batch 30) judged only on the
      -- bounded pool, never on the whole queue.
      SELECT pool.mint, pool.candidate_state, pool.unique_buyers_5m,
-            pool.unique_buyers_as_of
+            pool.unique_buyers_as_of, pool.pair_rows_remaining
      FROM cand_pool pool
      JOIN paper_candidate_queue q ON q.mint=pool.mint
      LEFT JOIN token_launches l ON l.mint=pool.mint
@@ -3321,12 +3345,13 @@ COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
      ORDER BY (pool.candidate_state='awaiting_engine_input') DESC,
               (COALESCE(pool.unique_buyers_5m,0)>=20
                AND pool.unique_buyers_as_of >= now()-interval '60 seconds') DESC,
+              pool.pair_rows_remaining ASC,
               COALESCE(pool.unique_buyers_5m,0) DESC,
               pool.preselection_score DESC NULLS LAST, pool.mint ASC
      LIMIT 8
    ), pairs AS MATERIALIZED (
      SELECT pair.mint, pair.slot, pair.signature, pair.program_id,
-            cand.candidate_state,
+            cand.candidate_state, cand.pair_rows_remaining,
             CASE WHEN COALESCE(cand.unique_buyers_5m,0)>=20
                       AND cand.unique_buyers_as_of IS NOT NULL
                       AND cand.unique_buyers_as_of >= now()-interval '60 seconds'
@@ -3362,6 +3387,7 @@ COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
           )
      )
    ORDER BY pairs.near_gate_tier ASC, pairs.hot_tier ASC,
+            pairs.pair_rows_remaining ASC,
             r.last_decode_attempt_at ASC NULLS FIRST,
             pairs.mint ASC, pairs.slot ASC,
             CASE WHEN EXISTS (
@@ -4863,41 +4889,65 @@ async def _known_mint_supply(pool, mint: str, provider_ids: list[str]):
     return first["owner_program"], str(first["supply_raw"])
 
 
+async def _holder_spend_allowed(pool, mint: str, *,
+                                near_gate: bool = False) -> bool:
+    """Holder/census spend gate: hot set, or batch-39 near-gate pre-arm.
+
+    Near-gate eligibility is re-proven at spend time against the
+    shared near_gate_sql on the live queue row, so a mint whose
+    demand went stale between selection and spend does not consume
+    external holder budget. Fail-closed: no queue row, no spend.
+    """
+    async with pool.acquire() as conn:
+        if near_gate:
+            allowed = await conn.fetchval(
+                f"""SELECT c.candidate_state='awaiting_engine_input'
+                          OR ({near_gate_sql('c')})
+                     FROM paper_candidate_queue c WHERE c.mint=$1""",
+                mint,
+            )
+            return allowed is True
+        state = await conn.fetchval(
+            "SELECT candidate_state FROM paper_candidate_queue "
+            "WHERE mint=$1", mint,
+        )
+    return state == "awaiting_engine_input"
+
+
 async def observe_token_risk_for_mint(
     pool, session, providers: list[Provider], mint: str, *,
     include_holders: bool = True, hot: bool = False,
+    near_gate: bool = False,
 ) -> dict:
     """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample.
 
     Hot mints read authority in the bounded evidence class so both
     providers sample inside the 32-slot quorum window; background
-    mints keep the background class and its budget.
+    mints keep the background class and its budget. Batch 39:
+    near-gate mints (shared near_gate_sql) share the evidence class
+    and may pre-arm holder/census evidence before promotion.
     """
     # Overlap authority with holders when the supply denominator is
     # already dual-known (2026-12-19): the two reads use disjoint
     # provider pools (A/B authority vs Alchemy/OrbitFlare holders),
-    # so serializing them only aged both evidences. Holder spend
-    # stays hot-only; Alchemy pacing is untouched inside the holder
-    # producer. Without known supply the serial order is kept.
+    # so serializing them only aged both evidences. Alchemy pacing
+    # is untouched inside the holder producer. Without known supply
+    # the serial order is kept.
     holders_task = None
-    if include_holders and hot:
+    if include_holders and (hot or near_gate):
         known = await _known_mint_supply(
             pool, mint,
             [getattr(provider, "provider_id", None)
              for provider in providers])
         if known is not None:
-            async with pool.acquire() as conn:
-                candidate_state = await conn.fetchval(
-                    "SELECT candidate_state FROM paper_candidate_queue "
-                    "WHERE mint=$1", mint)
-            if candidate_state == "awaiting_engine_input":
+            if await _holder_spend_allowed(pool, mint, near_gate=near_gate):
                 holders_task = asyncio.create_task(
                     observe_holder_sample_external(
                         pool, session, mint, known[0], known[1]))
     try:
         authority = await observe_mint_with_quorum(
             pool, session, providers, mint,
-            priority="evidence" if hot else "background")
+            priority="evidence" if (hot or near_gate) else "background")
     except BaseException:
         if holders_task is not None:
             holders_task.cancel()
@@ -4935,11 +4985,11 @@ async def observe_token_risk_for_mint(
     # only awaiting_engine_input mints may consume them, at the token-risk
     # cadence (<=90 s period, 2-mint batch). A non-hot mint keeps the
     # named reservation instead of burning quota it cannot use yet.
-    async with pool.acquire() as conn:
-        candidate_state = await conn.fetchval(
-            "SELECT candidate_state FROM paper_candidate_queue WHERE mint=$1", mint,
-        )
-    if candidate_state != "awaiting_engine_input":
+    # Batch 39: near-gate pre-arm mints (near_gate=True from the
+    # token-risk loop's tier 1) may also consume them, re-proven
+    # against near_gate_sql at spend time; every other non-hot mint
+    # keeps the reservation.
+    if not await _holder_spend_allowed(pool, mint, near_gate=near_gate):
         return {"mint": mint, "authority_status": authority.get("status"),
                 "holder_status": "reserved_for_hot_set",
                 "holder_failure_reasons": []}
@@ -4996,12 +5046,20 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
            -- is promoted, or the 30 s organic window decays while
            -- token-risk catches up. Sub-tier behind real hot,
            -- ahead of other awaiting mints, inside the same batch
-           -- and caps; holder spend stays hot-only (priority 0).
+           -- and caps.
+           -- Batch 39: tier 1 is the shared near_gate_sql (the
+           -- quote pollers' definition, incl. the snapshot
+           -- buys>=120 arm the queue-only copy lacked), and
+           -- holder/census spend extends to tier 1: the traces of
+           -- 2026-12-26 showed promoted mints whose holder sample
+           -- and census only started at promotion, so token-control
+           -- stayed incomplete for the whole coincidence window.
+           -- The near-gate population is measured at 0-2 mints, the
+           -- due-age/batch/caps are unchanged, and holder spend for
+           -- tier 1 is re-proven against near_gate_sql at spend
+           -- time inside observe_token_risk_for_mint.
            CASE WHEN q.candidate_state='awaiting_engine_input' THEN 0
-                WHEN q.candles_1m_count>=29
-                     AND COALESCE(q.unique_buyers_5m,0)>=20
-                     AND q.unique_buyers_as_of
-                         >= now()-interval '60 seconds'
+                WHEN {near_gate_sql('q')}
                 THEN 1 ELSE 2 END AS priority,
            q.last_seen_at AS last_seen, q.preselection_score AS score,
            -- Maturity-reachable before young within each priority
@@ -5051,7 +5109,7 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
                     AND top20.top20_raw * 4 <= hs.supply_raw * 3)
                AS census_top20_le_75
     FROM collector_holder_sample_observations hs
-    JOIN recent r ON r.mint=hs.mint AND r.priority=0
+    JOIN recent r ON r.mint=hs.mint AND r.priority<=1
     CROSS JOIN LATERAL (
         SELECT COALESCE(SUM((acct->>'amount_raw')::numeric),0) AS top20_raw
         FROM jsonb_array_elements(
@@ -5070,9 +5128,11 @@ LEFT JOIN census c ON c.mint=r.mint
 WHERE (
     COALESCE(a.provider_count,0)<2
     OR a.authority_oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
-    -- Holder evidence is only spent on the hot set (priority 0); a
-    -- non-hot mint must not stay due forever on holders it may not buy.
-    OR (r.priority=0 AND (
+    -- Holder evidence is spent on the hot set (priority 0) and,
+    -- since batch 39, on near-gate tier 1 (pre-arm); any other
+    -- awaiting mint must not stay due forever on holders it may
+    -- not buy.
+    OR (r.priority<=1 AND (
         COALESCE(h.provider_count,0)<2
         OR h.oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
     ))
@@ -5082,7 +5142,7 @@ WHERE (
     -- this re-selection buys is the vehicle that enqueues the
     -- census; without it a failed census waited out the holder
     -- due age while the related bound stayed arithmetic.
-    OR (r.priority=0
+    OR (r.priority<=1
         AND COALESCE(c.provider_count,0)>=2
         AND c.census_top20_le_75
         AND (c.census_invalid_count>0
@@ -5146,7 +5206,8 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     list(configured_holder_provider_ids()),
                 )
             async def refresh(mint: str, hot: bool,
-                              delay_seconds: float = 0.0) -> None:
+                              delay_seconds: float = 0.0,
+                              near_gate: bool = False) -> None:
                 # Batch 20 stagger: both hot mints launched token
                 # risk at t0, but the second mint's holder scan
                 # waits the 20 s largest-accounts interval and its
@@ -5161,7 +5222,8 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     try:
                         result = await asyncio.wait_for(
                             observe_token_risk_for_mint(
-                                pool, session, providers, mint, hot=hot),
+                                pool, session, providers, mint, hot=hot,
+                                near_gate=near_gate),
                             timeout=TOKEN_RISK_MINT_TIMEOUT_SECONDS)
                         LOG.info("token risk refresh mint=%s authority=%s holders=%s authority_failures=%s holder_failures=%s",
                                  mint[:10], result["authority_status"], result["holder_status"],
@@ -5182,9 +5244,11 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
             refresh_jobs = []
             for row in rows:
                 hot = int(row["priority"]) == 0
+                near_gate = int(row["priority"]) == 1
                 delay = 20.0 if hot and hot_seen >= 1 else 0.0
                 hot_seen += 1 if hot else 0
-                refresh_jobs.append(refresh(row["mint"], hot, delay))
+                refresh_jobs.append(
+                    refresh(row["mint"], hot, delay, near_gate=near_gate))
             await asyncio.gather(*refresh_jobs)
         except asyncio.CancelledError:
             raise
