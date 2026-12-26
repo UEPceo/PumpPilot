@@ -1207,8 +1207,11 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
         # verdict is still shared for KNOWN_NONQUOTABLE.
         try:
             from .pumpswap_quotes import record_pumpswap_quote_poll_result
+            # Batch 40: a terminal verdict observed on a near-gate
+            # (prewarm) fetch cross-records with the same hot
+            # scheduling class the owner poller would have used.
             await record_pumpswap_quote_poll_result(
-                pool, mint, outcome, hot=hot)
+                pool, mint, outcome, hot=hot or prewarm)
         except Exception:
             LOG.warning(
                 "pumpswap_poll_state_cross_record_failed mint=%s",
@@ -1409,8 +1412,20 @@ async def _observe_quoted(pool, session, mint: str, is_hot: bool,
             outcome = await observe_curve_mint(
                 pool, session, mint, hot=is_hot, prewarm=prewarm)
             if outcome != QUOTE_CLAIM_HELD:
+                # Batch 40: a near-gate (prewarm) observe records
+                # with the hot scheduling class, like the PumpSwap
+                # poller. Selection/fetch already treated prewarm
+                # as hot-class (due override, tier-1 order,
+                # evidence priority, 45 s deadline), but the
+                # recorded schedule used the generic class:
+                # success refreshed at 180 s (past the 120 s
+                # envelope component bound) and failures backed
+                # off 120-1800 s, so the quote the gate would
+                # judge aged out between successes. Scheduling
+                # class only: batch size, pacing and the
+                # decision-endpoint +90 s guard are unchanged.
                 await record_quote_poll_result(
-                    pool, mint, outcome, hot=is_hot)
+                    pool, mint, outcome, hot=is_hot or prewarm)
             return outcome
 
         try:
@@ -1425,7 +1440,7 @@ async def _observe_quoted(pool, session, mint: str, is_hot: bool,
             # so a newer claim is untouched).
             outcome = "observe_timeout"
             await record_quote_poll_result(
-                pool, mint, outcome, hot=is_hot)
+                pool, mint, outcome, hot=is_hot or prewarm)
         from .acceptance import record_acceptance_event
         await record_acceptance_event(
             pool, kind="quote_attempt", mint=mint,

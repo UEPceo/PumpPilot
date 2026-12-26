@@ -42,21 +42,27 @@ class PrewarmPriorityTests(unittest.TestCase):
             'rpc_priority = "evidence" if (hot or prewarm)',
             source)
         loop = inspect.getsource(curve.quote_loop)
-        # Pre-warm bypasses the single non-hot semaphore slot;
-        # scheduling (record hot flag) stays non-hot.
+        # Pre-warm bypasses the single non-hot semaphore slot.
+        # Batch 40 supersedes the batch-32 scheduling note: the
+        # record now uses the hot scheduling class for prewarm
+        # (generic 180 s refresh exceeded the 120 s component
+        # bound between successes; measured near-gate ages
+        # 100-150 s).
         self.assertIn("if is_hot or is_near_gate:", loop)
         self.assertIn("prewarm=is_near_gate and not is_hot", loop)
         quoted = inspect.getsource(curve._observe_quoted)
         self.assertIn("hot=is_hot, prewarm=prewarm", quoted)
-        self.assertIn("hot=is_hot)", quoted)
+        self.assertIn("hot=is_hot or prewarm)", quoted)
 
     def test_pumpswap_prewarm_shares_evidence_priority(self):
         self.assertIn("AS is_near_gate",
                       pumpswap_quotes.PUMPSWAP_QUOTE_CANDIDATE_SQL)
         source = inspect.getsource(pumpswap_quotes.pumpswap_quote_loop)
         self.assertIn("hot=is_hot or is_near_gate", source)
-        # Poll scheduling still records the true hot flag.
-        self.assertIn("hot=is_hot)", source)
+        # Batch 40: poll scheduling records near-gate attempts
+        # with the hot class too (was: the true hot flag only).
+        self.assertIn(
+            "hot=is_hot or is_near_gate)", source)
 
 
 class DispatchPrewarmTests(unittest.IsolatedAsyncioTestCase):
