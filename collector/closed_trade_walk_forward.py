@@ -452,6 +452,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
             "minimum_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
             "pooled_selected_oos": _metrics([]),
             "selected_oos_series": [],
+            "oos_start_at_ms": None,
             "graduation": graduation_verdict(_metrics([])),
             "folds": [], "excluded": dict(excluded or {}),
             "latency_sensitivity": {
@@ -545,6 +546,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
             "setup": row["setup"],
             "bucket": row["bucket"],
             "closed_at": row["closed_at"].isoformat(),
+            "closed_at_ms": int(row["closed_at"].timestamp() * 1000),
             "net_return_fraction": row["net_return_fraction"],
             "gross_return_fraction": (
                 row["gross_lamports"] / row["entry_notional_lamports"]
@@ -559,6 +561,9 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
                 and row["entry_notional_lamports"] > 0 else None
             ),
         } for row in oos_rows],
+        "oos_start_at_ms": (
+            int(oos_rows[0]["closed_at"].timestamp() * 1000) if oos_rows else None
+        ),
         "graduation": graduation,
         "folds": folds,
         "excluded": dict(excluded or {}),
