@@ -82,6 +82,19 @@ pub struct ExitReliabilityCalibration {
     pub success_probability_lcb95: f64,
 }
 
+/// Current (not historical pre-OOS) exit calibration is usable only when
+/// its latest supporting terminal outcome is present, not future-dated, and
+/// within the configured freshness horizon.
+pub fn exit_reliability_is_fresh(
+    latest_observed_at_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    latest_observed_at_ms
+        .and_then(|observed_at| now_ms.checked_sub(observed_at))
+        .map(|age_ms| age_ms <= MAX_EXIT_RELIABILITY_AGE_MS)
+        .unwrap_or(false)
+}
+
 pub fn calibrate_exit_reliability(
     successful_positions: u64,
     failed_positions: u64,
@@ -190,6 +203,18 @@ mod tests {
             rent_and_ata_lamports: 0, tip_lamports: 0,
             quote_age_ms: 500,
         }
+    }
+
+    #[test]
+    fn current_exit_reliability_requires_fresh_non_future_timestamp() {
+        let now = 2_000_000_000;
+        assert!(exit_reliability_is_fresh(Some(now - 1_000), now));
+        assert!(exit_reliability_is_fresh(
+            Some(now - MAX_EXIT_RELIABILITY_AGE_MS), now));
+        assert!(!exit_reliability_is_fresh(
+            Some(now - MAX_EXIT_RELIABILITY_AGE_MS - 1), now));
+        assert!(!exit_reliability_is_fresh(Some(now + 1), now));
+        assert!(!exit_reliability_is_fresh(None, now));
     }
 
     #[test]
