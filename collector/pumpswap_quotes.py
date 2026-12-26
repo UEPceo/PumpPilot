@@ -88,6 +88,11 @@ PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_
 # 45 s after their last attempt regardless of a pre-promotion
 # schedule, and retry failures at 15/30/60 s. Same RPC pacing grants;
 # batch size unchanged, so free-tier spend does not grow.
+# Batch 40: near-gate mints (shared near_gate_sql) record with this
+# same hot scheduling class. They already shared the due override,
+# tier-1 order and evidence-priority fetch, but their recorded
+# schedule used the generic 180 s refresh / 120-900 s backoff, which
+# exceeds the 120 s envelope component bound between successes.
 PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS = max(
     30, min(60, int(os.getenv("PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS", "60"))))
 PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 45
@@ -1330,15 +1335,30 @@ async def pumpswap_quote_loop(pool) -> None:
                             outcome = _safe_pumpswap_error(exc)
                             LOG.warning("pumpswap_quote_unavailable mint=%s reason=%s",
                                         mint[:10], outcome)
+                        # Batch 40: near-gate records with the
+                        # hot scheduling class. Selection already
+                        # treated near-gate as hot-class (due
+                        # override, tier-1 order, evidence-priority
+                        # fetch), but the recorded schedule used the
+                        # generic class: success refreshed at 180 s
+                        # (past the 120 s envelope component bound)
+                        # and failures backed off 120-900 s, so a
+                        # near-gate quote aged out between successes
+                        # (measured near-gate ages 100-150 s with
+                        # next_attempt 200+ s out). Same batch size
+                        # and pacing grants; only the per-mint
+                        # schedule class changes.
                         await _record_pumpswap_quote_poll_result(
-                            pool, mint, outcome, hot=is_hot)
+                            pool, mint, outcome,
+                            hot=is_hot or is_near_gate)
                         from .acceptance import record_acceptance_event
                         await record_acceptance_event(
                             pool, kind="quote_attempt", mint=mint,
                             venue="pumpswap", source="poller",
                             outcome="served_fresh" if outcome == "ok" else outcome,
                             fetch_ms=int((time.monotonic() - observe_started) * 1000),
-                            reused=False, detail={"hot": is_hot})
+                            reused=False, detail={"hot": is_hot,
+                                                  "near_gate": is_near_gate})
                         # Cross-record only terminal verdicts
                         # (2026-12-23 batch 3): a special-fee /
                         # non-SOL verdict must be visible to
