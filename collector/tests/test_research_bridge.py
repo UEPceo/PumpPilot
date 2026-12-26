@@ -69,8 +69,8 @@ class ResearchBridgeUnitTests(unittest.TestCase):
         register_routes(app, pool_key, "", "")
         routes = [route for route in app.router.routes()
                   if route.resource.canonical.startswith("/research/v1/")]
-        self.assertEqual(len(routes), 12)  # six GET routes plus automatic HEAD routes
-        self.assertTrue(all(route.method in {"GET", "HEAD"} for route in routes))
+        self.assertEqual(len(routes), 6)
+        self.assertTrue(all(route.method == "GET" for route in routes))
 
 
 if __name__ == "__main__":
