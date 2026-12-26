@@ -3524,9 +3524,9 @@ fn process_candidate_preselection(
                             cache.as_ref().cloned().unwrap_or_else(|| Err("exit_reliability_cache_empty".into()))
                         };
                         match reliability_rows {
-                            Ok(rows) => {
-                                quant_exit_reliability_rows = rows.clone();
-                                if let Some(row) = rows.iter().find(|row|
+                            Ok(snapshot) => {
+                                quant_exit_reliability_rows = snapshot.items.clone();
+                                if let Some(row) = snapshot.items.iter().find(|row|
                                     row.regime == regime && row.setup == setup
                                 ) {
                                     match calibrate_exit_reliability(
