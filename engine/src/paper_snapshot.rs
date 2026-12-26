@@ -2141,6 +2141,14 @@ mod tests {
     }
 
     #[test]
+    fn exit_reliability_parser_preserves_pre_oos_cutoff() {
+        let json = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","as_of_before_ms":1767225600000,"items":[]}"#;
+        let snapshot = parse_exit_reliability(json).unwrap();
+        assert_eq!(snapshot.as_of_before_ms, Some(1_767_225_600_000));
+        assert!(snapshot.items.is_empty());
+    }
+
+    #[test]
     fn exit_reliability_parser_rejects_wrong_semantics_and_negative_counts() {
         let wrong = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"onchain_fill_probability","as_of_before_ms":null,"items":[]}"#;
         assert!(parse_exit_reliability(wrong).is_err());
