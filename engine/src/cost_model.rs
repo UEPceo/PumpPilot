@@ -236,6 +236,28 @@ mod tests {
     }
 
     #[test]
+    fn expected_net_outcome_includes_quoted_cost_proxy_in_failed_exit_case() {
+        let outcome = expected_net_outcome(ExitOutcomeEstimate {
+            successful_exit_probability: 0.0,
+            gross_return_if_exited_fraction: 0.10,
+            all_in_cost_fraction: 0.025,
+            failure_net_return_fraction: -1.025,
+            uncertainty_buffer_fraction: 0.0,
+        }).unwrap();
+        assert!((outcome.expected_net_return_fraction - (-1.025)).abs() < 1e-12);
+        let mut invalid = ExitOutcomeEstimate {
+            successful_exit_probability: 0.0,
+            gross_return_if_exited_fraction: 0.10,
+            all_in_cost_fraction: 0.025,
+            failure_net_return_fraction: -6.01,
+            uncertainty_buffer_fraction: 0.0,
+        };
+        assert_eq!(expected_net_outcome(invalid), None);
+        invalid.failure_net_return_fraction = -1.025;
+        assert!(expected_net_outcome(invalid).is_some());
+    }
+
+    #[test]
     fn expected_net_outcome_penalizes_unsellable_scenario() {
         let base = ExitOutcomeEstimate {
             successful_exit_probability: 1.0,
