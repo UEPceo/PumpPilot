@@ -1406,7 +1406,7 @@ fn evaluate_quant_oos_allocator(
     if evidence.status != "reported" || !evidence.graduation_passed {
         return (
             format!(
-                "{{\"status\":\"shadow_only_not_graduated\",\"walk_forward_status\":\"{}\",\"oos_trades\":{},\"graduation_failures\":[{}],\"profit_factor_infinite\":{},\"live_execution_authorized\":false}}",
+                "{{\"status\":\"shadow_only_not_graduated\",\"walk_forward_status\":\"{}\",\"oos_trades\":{},\"graduation_failures\":[{}],\"live_execution_authorized\":false}}",
                 evidence.status,
                 evidence.oos_selected_closed_trades.unwrap_or(0),
                 evidence.graduation_failures.iter()
@@ -1607,7 +1607,7 @@ fn evaluate_quant_oos_allocator(
     }
     (
         format!(
-            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"exit_risk_buckets\":{},\"exit_calibration_before_ms\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"live_execution_authorized\":false}}",
+            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"exit_risk_buckets\":{},\"exit_calibration_before_ms\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"profit_factor_infinite\":{},\"live_execution_authorized\":false}}",
             evidence.selected_oos_series.len(), weight, cap_sol,
             exit_reliability_rows.len(),
             evidence.oos_start_at_ms.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
