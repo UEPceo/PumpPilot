@@ -24,7 +24,9 @@ class Batch11Tests(unittest.TestCase):
         for marker in ("transfer_out", "cross_wash", "fee_payer_wallet",
                        "provider_agreement_count>=2"):
             self.assertIn(marker, sql)
-        api = (ROOT / "collector/api.py").read_text()
+        # Batch 37: api renders the same canonical chain.
+        from collector import api as collector_api
+        api = collector_api.launch_flow_sql()
         for marker in ("transfer_out", "cross_wash", "fee_payer_wallet"):
             self.assertIn(marker, api)
 

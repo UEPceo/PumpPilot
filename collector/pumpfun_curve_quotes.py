@@ -29,7 +29,7 @@ from .pump_fee_quote_integration import (
 )
 from .candidate_discovery import (
     activity_buys_m5_sql, is_terminal_quote_outcome,
-    maturity_reachable_sql,
+    maturity_reachable_sql, near_gate_sql,
 )
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 from .pumpswap_quotes import BASE_FEE_LAMPORTS_PER_SIGNATURE
@@ -1227,11 +1227,7 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
 # pre-promotion non-hot schedule stored a later next_attempt_at.
 CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
           COALESCE(c.candidate_state='awaiting_engine_input',FALSE) AS is_hot,
-          COALESCE(c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds',FALSE)
+          COALESCE({near_gate_sql('c')},FALSE)
             AS is_near_gate
    FROM token_launches l
    LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
@@ -1252,11 +1248,7 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
                -- with fresh unique>=20 shares the hot due
                -- override (sub-tier below hot in ORDER BY), so
                -- its quote is already fresh at promotion.
-               OR (c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds'))
+               OR ({near_gate_sql('c')}))
               -- Source-aware due-override: a decision-endpoint
               -- attempt pushed next_attempt_at +90 s on purpose;
               -- overriding it would re-spend the mint the
@@ -1266,11 +1258,7 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
                     <= now()-interval '{HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
    ORDER BY CASE
               WHEN c.candidate_state='awaiting_engine_input' THEN 0
-              WHEN c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds' THEN 1
+              WHEN {near_gate_sql('c')} THEN 1
               WHEN c.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL
