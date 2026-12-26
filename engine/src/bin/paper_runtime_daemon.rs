@@ -1610,7 +1610,7 @@ fn evaluate_quant_oos_allocator(
             "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"exit_risk_buckets\":{},\"exit_calibration_before_ms\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"profit_factor_infinite\":{},\"live_execution_authorized\":false}}",
             evidence.selected_oos_series.len(), weight, cap_sol,
             exit_reliability_rows.len(),
-            evidence.oos_start_at_ms.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+            evidence.oos_calibration_before_ms.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
             report.and_then(|value| value.stressed_lcb_95)
                 .filter(|value| value.is_finite())
                 .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
@@ -3640,7 +3640,7 @@ fn process_candidate_preselection(
                                     && evidence.graduation_passed;
                                 let mut pre_oos_error: Option<&str> = None;
                                 if needs_health {
-                                    match evidence.oos_start_at_ms {
+                                    match evidence.oos_calibration_before_ms {
                                         Some(cutoff_ms) => {
                                             let snapshot_result = {
                                                 let mut cache = cycle_oos_exit_reliability.borrow_mut();
@@ -3685,7 +3685,7 @@ fn process_candidate_preselection(
                                             format!(
                                                 "{{\"status\":\"{}\",\"oos_start_at_ms\":{},\"live_execution_authorized\":false}}",
                                                 error,
-                                                evidence.oos_start_at_ms.map(|value| value.to_string())
+                                                evidence.oos_calibration_before_ms.map(|value| value.to_string())
                                                     .unwrap_or_else(|| "null".into()),
                                             ),
                                             None,
