@@ -2168,6 +2168,7 @@ mod tests {
         assert_eq!(snapshot.items[0].censored_positions, 10);
         assert_eq!(snapshot.items[0].exit_intent_count, 74);
         assert!(snapshot.items[0].latest_observed_at.is_some());
+        assert_eq!(snapshot.items[0].latest_observed_at_ms, Some(1_798_372_800_000));
     }
 
     #[test]
