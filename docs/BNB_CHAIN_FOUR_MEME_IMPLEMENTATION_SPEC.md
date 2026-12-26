@@ -116,11 +116,12 @@ Never compare provider latency using block timestamps alone. Never mix milliseco
 
 ## 6. Four.meme V1/V2 contract discovery and verification
 
-The initial venue is Four.meme V1 and V2. The following names are research leads, not verified production interfaces:
-- `TokenManager`;
-- `TokenManager2`;
-- `TokenManagerHelper3`;
-- candidate Helper3 address: `0xF251F83e40a78868FcfA3FA4599Dad6494E46034`.
+The initial venue is Four.meme V1 and V2. The following names and BSC addresses are corroborated by the Four.meme community's published classic integration/trade documentation, but must still be checked against deployed bytecode, proxy status and block-bound on-chain state before being trusted by runtime code:
+- `TokenManager` V1: `0xEC4549caDcE5DA21Df6E6422d448034B5233bFbC`;
+- `TokenManager2` V2: `0x5c952063c7fc8610FFDB798152D69F0B9550762b`;
+- `TokenManagerHelper3`: `0xF251F83e40a78868FcfA3FA4599Dad6494E46034`.
+
+Four.meme's published integration guide maps tokens created before 2024-09-05 to V1 and tokens created on/after that date to V2; new token creation uses V2. Both versions are required for full classic-token coverage. The date is a routing hint only: use Helper3's returned `version` and `tokenManager`, then verify them against chain state.
 
 Before any of these are used:
 1. Retrieve the deployed contract bytecode from BNB mainnet and verify it is non-empty at the intended block.
@@ -357,3 +358,92 @@ The initial milestone is complete only when:
 - Arbitrary PancakeSwap routing or every pool version.
 - Paid RPC, trials, paid indexers or unapproved data vendors.
 - Production deployment, wallet operations, signing, broadcasting or configuration changes.
+
+
+## 17. Source-verified contract and RPC findings (2026-12-26)
+
+This section records published documentation findings. These are source-level corroborations, not a substitute for live bytecode/code-hash verification or a measured provider capability test.
+
+### 17.1 Four.meme classic integration
+
+The Four.meme community repository `four-meme-community/fourmeme-docs` publishes:
+- [Classic integration guide](https://github.com/four-meme-community/fourmeme-docs/blob/main/docs/integration-guide.md)
+- [Classic trade guide](https://github.com/four-meme-community/fourmeme-docs/blob/main/docs/trade-guide.md)
+- [TokenManager2 interface](https://github.com/four-meme-community/fourmeme-docs/blob/main/contracts/interfaces/ITokenManager2.sol)
+
+Published BSC addresses:
+- V1 `TokenManager`: `0xEC4549caDcE5DA21Df6E6422d448034B5233bFbC`.
+- V2 `TokenManager2`: `0x5c952063c7fc8610FFDB798152D69F0B9550762b`.
+- `TokenManagerHelper3`: `0xF251F83e40a78868FcfA3FA4599Dad6494E46034`.
+
+Published version policy:
+- V1 supports classic tokens created before 2024-09-05; it is not used for new launches.
+- V2 supports tokens created on/after 2024-09-05 and supports both native BNB and BEP20 quote assets.
+- Full classic Four.meme support requires both managers.
+- Helper3 `getTokenInfo(token)` returns `version` and the canonical `tokenManager`; prefer those values over date-only or locally guessed routing.
+
+The published `getTokenInfo` tuple includes:
+`version, tokenManager, quote, lastPrice, tradingFeeRate, minTradingFee, launchTime, offers, maxOffers, funds, maxFunds, liquidityAdded`.
+The docs state that `address(0)` as quote means native BNB; a non-zero address means a BEP20 quote. For V1, Helper3's `maxOffers` and `maxFunds` are documented as fixed constants rather than per-token storage, so they must not be interpreted as direct V1 storage observations.
+
+Helper3 estimates:
+- `tryBuy(address token, uint256 amount, uint256 funds)` is documented as `view`. It returns manager/quote identity, estimated token amount, curve cost, estimated fee, suggested `msg.value`, quote approval and AMAP funds arguments.
+- The guide notes that AntiSniperFeeMode can make estimated buy fee include base plus extra fee even though the buy event's `fee` records only the base fee. It also notes that launch fee may be included in suggested `msg.value` and that certain TaxToken modes affect suggested funding/approval.
+- `trySell(address token, uint256 amount)` returns manager, quote, estimated seller funds and protocol fee. The published signature does not declare `view`; treat it as a read-only observation only when invoked through JSON-RPC `eth_call`, and never send it as a transaction.
+- The published sell estimate's `funds` is described as curve gross less protocol fee and applicable TaxToken sell tax; it does not include a third-party router fee cut. The returned `fee` is protocol fee only. Do not equate it with all-in proceeds.
+- V1 trade methods include `purchaseTokenAMAP`, `purchaseToken` and `saleToken`; V2 includes `buyTokenAMAP`, `buyToken` and `sellToken`. Sell paths require token approval; BEP20 quote buys can require quote-token approval. These are interface facts only; approvals and writes remain prohibited in this phase.
+
+Migration:
+- The integration guide identifies `liquidityAdded` and V2 `TradeStop(token)` / `LiquidityAdded(base, offers, quote, funds)` as migration signals.
+- In the V2 event, the `offers` argument is documented as token amount added to LP, not remaining curve offers.
+- After migration, curve trading stops and routing must use the actual external DEX pool. Do not assume pool type or infer pool identity from token metadata alone.
+
+Critical cost-model consequence:
+- V2 `sellToken(..., minFunds, feeRate, feeRecipient)` compares `minFunds` with gross curve quote before protocol fee/router cut; seller proceeds are lower.
+- Router `feeRate` is separately deducted and is not included in Helper3 `trySell`'s documented estimate. This must be an explicit cost component if that route is ever modeled.
+- Quote-asset conversion helpers `buyWithEth` / `sellForEth` are documented for ERC20-quote pairs only, not native BNB pairs.
+
+These facts refine the interface design but do not validate the current deployed code hash, proxy implementation, live fee configuration, exact TaxToken variant behavior, or every revert condition. Those remain Phase 0/2 verification gates.
+
+### 17.2 NodeReal Free
+
+NodeReal's BSC RPC marketplace page publishes:
+- Free tier: 10M compute units/month.
+- Rate limit: 300 CUPS.
+- The product page advertises Secure HTTP and WebSocket APIs for BSC mainnet/testnet and mentions an archive node product.
+
+Do not infer that every advertised product capability is included in the Free tier. Specifically:
+- Treat HTTPS as the baseline transport.
+- Probe WebSocket using the actual Free endpoint/account and disable it if unavailable or not included.
+- Treat archive access as unavailable until the Free endpoint proves historical state support at a known old block.
+- Quota is shared across API packages that consume CUs; maintain a measured CU budget and hard stop before exhaustion.
+
+Source: [NodeReal BSC RPC marketplace](https://nodereal.io/api-marketplace/bsc-rpc).
+
+### 17.3 Ankr Freemium
+
+Ankr's current service-plan documentation publishes:
+- Freemium includes 200M API credits/month.
+- Freemium runs under Public rate limits.
+- Node API uses HTTPS on Freemium; WebSocket is Premium-only.
+- The plan matrix lists full/archive data as available for Freemium.
+- The current limits table lists approximately 1,800 Node API requests/minute across endpoints, maximum Node API batch size 100, and a temporary BNB Smart Chain `eth_getLogs` maximum block range of 1,000. Advanced API has a separate 50 requests/minute limit; it is not a substitute for unbounded indexing.
+
+Implementation constraints:
+- Use Ankr as HTTPS secondary only.
+- Bound `eth_getLogs` ranges to 1,000 blocks or lower and adapt downward on provider errors/large responses.
+- Keep the 200M credit budget and actual account usage under monitoring; do not treat it as unlimited.
+- The plan matrix's archive capability is a published plan feature, but historical-state support must still be verified for the exact BNB endpoint and method before the collector relies on it.
+- Recheck provider terms and quotas before deployment; this document is a dated snapshot.
+
+Sources:
+- [Ankr service plans](https://www.ankr.com/docs/rpc-service/service-plans/).
+- [Ankr pricing plans and limits](https://www.ankr.com/docs/rpc-service/pricing-plans/).
+
+### 17.4 Updated provider topology
+
+The current documented topology is:
+- NodeReal Free primary: HTTPS baseline; optional WSS only after Free-account capability confirmation; 10M CU/month and 300 CUPS budget.
+- Ankr Freemium secondary: HTTPS only; 200M API credits/month; public-rate-limit behavior; BNB `eth_getLogs` range bounded to at most 1,000 blocks based on current published temporary limit.
+
+Neither provider is treated as an unlimited historical indexer. Collector correctness must survive quota exhaustion, loss of WSS, endpoint degradation and bounded backfill without dropping or silently skipping blocks.
