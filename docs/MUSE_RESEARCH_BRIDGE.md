@@ -41,8 +41,6 @@ Not yet exposed: decoded event feed, detailed latency distributions, experiment 
 
 The API container still binds internally as before, and the host mapping remains 127.0.0.1:8080. Do not publish port 8080 or create a public reverse proxy for Muse.
 
-The API container still binds internally as before, and the host mapping remains 127.0.0.1:8080. Do not publish port 8080 or create a public reverse proxy for Muse.
-
 The currently documented Muse SSH identity (pumppilot-ops) belongs to the Docker group. **It must not be used for Research Bridge access**, because it can access much more than the read-only API. Before activation, the operator must provision a separate non-interactive OS identity such as pumppilot-research, with no sudo/Docker membership and a dedicated public key. Restrict its sshd Match block to public-key authentication, no TTY, no agent/X11 forwarding, local TCP forwarding only, and PermitOpen 127.0.0.1:8080. Tailscale ACLs must permit only the Muse device to reach the VPS SSH service. The private key is delivered out-of-band; neither key is stored in this repository.
 
 After that restricted identity is provisioned and approved, Muse can establish the local forward:
