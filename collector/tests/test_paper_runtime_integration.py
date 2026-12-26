@@ -1450,6 +1450,26 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     [provider_a, provider_b, stale_provider],
                 )
 
+    async def test_exit_reliability_endpoint_is_authenticated_and_keeps_empty_evidence_unknown(self):
+        path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+
+        response = await self.client.get(
+            path, headers=self.signed_headers("GET", path)
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "postgresql_paper_exit_intents")
+        self.assertEqual(payload["scope"], "position_level_terminal_intent_outcomes")
+        self.assertEqual(
+            payload["execution_semantics"],
+            "paper_model_intent_not_onchain_fill_probability",
+        )
+        # No terminal exit intents exist in the freshly-created account:
+        # the endpoint must not fabricate a 100% success estimate.
+        self.assertEqual(payload["items"], [])
+
     async def test_runtime_heartbeat_is_authenticated_and_idempotent_per_cycle(self):
         path = "/internal/v1/paper/runtime-heartbeat"
         now_ms = int(time.time() * 1000)
