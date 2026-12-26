@@ -56,7 +56,7 @@ from .pumpfun_net_quote import (
 )
 from .candidate_discovery import (
     activity_buys_m5_sql, is_terminal_quote_outcome,
-    maturity_reachable_sql,
+    maturity_reachable_sql, near_gate_sql,
 )
 from .economic_contract import (
     economic_contract, post_buy_sell_proof, rent_assessment)
@@ -1170,11 +1170,7 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
      GROUP BY u.mint
    )
    SELECT cand.mint,cand.is_hot,
-          COALESCE(c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds',FALSE)
+          COALESCE({near_gate_sql('c')},FALSE)
             AS is_near_gate
    FROM candidates cand
    LEFT JOIN paper_candidate_queue c ON c.mint=cand.mint
@@ -1192,20 +1188,12 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
      AND (p.mint IS NULL OR p.next_attempt_at<=now()
       OR ((cand.is_hot
            -- Batch 27 near-gate pre-warm shares hot due override.
-           OR (c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds'))
+           OR ({near_gate_sql('c')}))
           AND p.last_attempt_at
             <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
    ORDER BY CASE
               WHEN cand.is_hot THEN 0
-              WHEN c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds' THEN 1
+              WHEN {near_gate_sql('c')} THEN 1
               WHEN cand.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL

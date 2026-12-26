@@ -117,10 +117,17 @@ class WashDemandSqlTests(unittest.TestCase):
         self.assertIn("ORDER BY slot, observed_at", sql)
 
     def test_api_twin_matches(self):
-        source = (ROOT / "collector/api.py").read_text()
+        # Batch 37: the twin is now one canonical chain in
+        # funding_links_sql, rendered by api.launch_flow_sql().
+        from collector import api as collector_api
+        source = (ROOT / "collector/funding_links_sql.py").read_text()
         self.assertIn("quarantined AS", source)
         self.assertIn("DISTINCT ON (signature, actor_wallet, relation)",
                       source)
+        rendered = collector_api.launch_flow_sql()
+        self.assertIn("quarantined AS", rendered)
+        self.assertIn("DISTINCT ON (signature, actor_wallet, relation)",
+                      rendered)
 
 
 class DualDeltaFingerprintTests(unittest.TestCase):

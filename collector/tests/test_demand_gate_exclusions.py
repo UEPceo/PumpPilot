@@ -27,10 +27,10 @@ SUPPLY = 1_000_000
 
 
 def _launch_flow_sql() -> str:
-    source = (ROOT / "collector/api.py").read_text(encoding="utf-8")
-    start = source.index("async def _sec_launch_flow")
-    end = source.index("# Phase 1: independent sections", start)
-    return source[start:end]
+    # Batch 37: the query is built by api.launch_flow_sql() on the
+    # canonical demand_flow_ctes_sql chain; render the real SQL.
+    from collector import api
+    return api.launch_flow_sql()
 
 
 def test_launch_flow_excludes_creator_related_and_wash():
@@ -40,9 +40,9 @@ def test_launch_flow_excludes_creator_related_and_wash():
     # provider-confirmed funded_by/cluster_candidate graph edges.
     # Batch 8: related classification is exact membership via the
     # shared helper, never enumerated-set truncation.
-    assert "related_membership_sql" in sql
     from collector.funding_links_sql import related_membership_sql
     funding_sql = related_membership_sql("$2::text", "b.actor_wallet")
+    assert funding_sql in sql
     assert "collector_wallet_funding_links" in funding_sql
     assert "provider_agreement_count >= 2" in funding_sql
     assert "OR destination_wallet" not in funding_sql
