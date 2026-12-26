@@ -1541,6 +1541,60 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
     Ok(quote)
 }
 
+/// Position-level terminal exit-intent outcomes grouped by the entry learner bucket.
+/// These are PAPER-model outcomes, not landed-chain execution probabilities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitReliabilityEvidence {
+    pub regime: u8,
+    pub setup: u16,
+    pub successful_positions: u64,
+    pub failed_positions: u64,
+    pub censored_positions: u64,
+    pub exit_intent_count: u64,
+    pub latest_observed_at: Option<String>,
+}
+
+pub fn parse_exit_reliability(input: &str) -> Result<Vec<ExitReliabilityEvidence>, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "postgresql_paper_exit_intents"
+        || string(root, "scope")? != "position_level_terminal_intent_outcomes"
+        || string(root, "execution_semantics")? != "paper_model_intent_not_onchain_fill_probability" {
+        return Err("exit_reliability_source_or_scope_invalid".into());
+    }
+    let mut out = Vec::new();
+    for raw in array(field(root, "items")?)? {
+        let row = object(raw)?;
+        let regime = integer_field(row, "regime")?;
+        let setup = integer_field(row, "setup")?;
+        let successful_positions = integer_field(row, "successful_positions")?;
+        let failed_positions = integer_field(row, "failed_positions")?;
+        let censored_positions = integer_field(row, "censored_positions")?;
+        let exit_intent_count = integer_field(row, "exit_intent_count")?;
+        if !(0..=u8::MAX as i64).contains(&regime)
+            || !(0..=u16::MAX as i64).contains(&setup)
+            || successful_positions < 0 || failed_positions < 0
+            || censored_positions < 0 || exit_intent_count < 0 {
+            return Err("exit_reliability_numeric_range_invalid".into());
+        }
+        let latest_observed_at = match row.get("latest_observed_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+            _ => return Err("exit_reliability_timestamp_invalid".into()),
+        };
+        out.push(ExitReliabilityEvidence {
+            regime: regime as u8,
+            setup: setup as u16,
+            successful_positions: successful_positions as u64,
+            failed_positions: failed_positions as u64,
+            censored_positions: censored_positions as u64,
+            exit_intent_count: exit_intent_count as u64,
+            latest_observed_at,
+        });
+    }
+    Ok(out)
+}
+
 pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
