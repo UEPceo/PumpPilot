@@ -4641,19 +4641,17 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
 
 
 async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
-    """Read-only position-level terminal PAPER exit-intent outcomes by setup.
-
-    Closed positions with a reconciled intent are successes. Open positions
-    with a terminal failed intent and no reconciled intent are failures.
-    Pending/inconsistent positions remain censored. This measures the PAPER
-    intent model, not landed on-chain fill probability.
-    """
+    """Read-only terminal PAPER exit-intent outcomes, optionally as of a cutoff."""
     raw = await request.read()
     await authenticate_internal_paper(request, raw)
     try:
         account_id = uuid.UUID(request.match_info["account_id"])
+        before_ms_raw = request.query.get("before_ms")
+        before_ms = int(before_ms_raw) if before_ms_raw is not None else None
+        if before_ms is not None and before_ms <= 0:
+            raise ValueError("before_ms must be positive")
     except (ValueError, TypeError):
-        raise web.HTTPBadRequest(text="invalid_exit_reliability_account")
+        raise web.HTTPBadRequest(text="invalid_exit_reliability_account_or_cutoff")
     pool = request.app[POOL_KEY]
     async with pool.acquire() as conn:
         account = await conn.fetchval(
@@ -4664,27 +4662,47 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
         rows = await conn.fetch(
             """WITH per_position AS (
                  SELECT p.position_id,p.status,
+                        CASE WHEN $2::BIGINT IS NULL THEN p.status='closed'
+                             ELSE p.closed_at IS NOT NULL
+                                  AND p.closed_at < to_timestamp($2::DOUBLE PRECISION / 1000.0)
+                        END AS closed_as_of,
+                        CASE WHEN $2::BIGINT IS NULL THEN p.status='open'
+                             ELSE p.closed_at IS NULL
+                                  OR p.closed_at >= to_timestamp($2::DOUBLE PRECISION / 1000.0)
+                        END AS open_as_of,
                         CASE WHEN d.evidence->'adaptive_edge'->>'regime' ~ '^[0-9]{1,3}$'
                              THEN (d.evidence->'adaptive_edge'->>'regime')::INTEGER END AS regime,
                         CASE WHEN d.evidence->'adaptive_edge'->>'setup' ~ '^[0-9]{1,5}$'
                              THEN (d.evidence->'adaptive_edge'->>'setup')::INTEGER END AS setup,
-                        COALESCE(BOOL_OR(i.state='reconciled'),FALSE) AS has_reconciled,
-                        COALESCE(BOOL_OR(i.state='failed'),FALSE) AS has_failed,
-                        COALESCE(BOOL_OR(i.state NOT IN ('reconciled','failed')),FALSE) AS has_nonterminal,
+                        COALESCE(BOOL_OR(i.state='reconciled'
+                            AND ($2::BIGINT IS NULL OR i.updated_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))),FALSE) AS has_reconciled,
+                        COALESCE(BOOL_OR(i.state='failed'
+                            AND ($2::BIGINT IS NULL OR i.updated_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))),FALSE) AS has_failed,
+                        COALESCE(BOOL_OR(i.exit_intent_id IS NOT NULL AND (
+                            ($2::BIGINT IS NOT NULL AND i.updated_at >= to_timestamp($2::DOUBLE PRECISION / 1000.0))
+                            OR i.state NOT IN ('reconciled','failed')
+                        )),FALSE) AS has_nonterminal,
                         COUNT(i.exit_intent_id)::BIGINT AS intent_count,
-                        MAX(i.updated_at) AS latest_intent_at
+                        MAX(i.updated_at) FILTER (
+                            WHERE $2::BIGINT IS NULL
+                               OR i.updated_at < to_timestamp($2::DOUBLE PRECISION / 1000.0)
+                        ) AS latest_intent_at
                  FROM paper_positions p
                  JOIN paper_decisions d
                    ON d.decision_id=p.decision_id AND d.account_id=p.account_id
                  LEFT JOIN paper_exit_intents i
                    ON i.position_id=p.position_id AND i.account_id=p.account_id
+                  AND ($2::BIGINT IS NULL
+                       OR i.created_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))
                  WHERE p.account_id=$1
-                 GROUP BY p.position_id,p.status,d.evidence
+                   AND ($2::BIGINT IS NULL
+                        OR p.created_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))
+                 GROUP BY p.position_id,p.status,p.closed_at,p.created_at,d.evidence
                ), classified AS (
                  SELECT *,
                         CASE
-                          WHEN status='closed' AND has_reconciled THEN 'success'
-                          WHEN status='open' AND has_failed AND NOT has_reconciled AND NOT has_nonterminal THEN 'failure'
+                          WHEN closed_as_of AND has_reconciled THEN 'success'
+                          WHEN open_as_of AND has_failed AND NOT has_reconciled AND NOT has_nonterminal THEN 'failure'
                           ELSE 'censored'
                         END AS outcome
                  FROM per_position
@@ -4699,12 +4717,13 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
                FROM classified
                GROUP BY regime,setup
                ORDER BY regime,setup""",
-            account_id,
+            account_id, before_ms,
         )
     return web.json_response({
         "source": "postgresql_paper_exit_intents",
         "scope": "position_level_terminal_intent_outcomes",
         "execution_semantics": "paper_model_intent_not_onchain_fill_probability",
+        "as_of_before_ms": before_ms,
         "items": [{
             "regime": row["regime"],
             "setup": row["setup"],
@@ -4745,6 +4764,7 @@ async def internal_paper_quant_research_evidence(request: web.Request) -> web.Re
             "status": "row_cap_exceeded",
             "eligible_closed_trades": None,
             "oos_selected_closed_trades": None,
+            "oos_start_at_ms": None,
             "graduation_passed": False,
             "graduation_failures": ["quant_research_row_cap_exceeded"],
             "selected_oos_series": [],
@@ -4756,6 +4776,7 @@ async def internal_paper_quant_research_evidence(request: web.Request) -> web.Re
         "status": report.get("status", "insufficient_data"),
         "eligible_closed_trades": report.get("eligible_closed_trades", 0),
         "oos_selected_closed_trades": report.get("oos_selected_closed_trades", 0),
+        "oos_start_at_ms": report.get("oos_start_at_ms"),
         "graduation_passed": bool(report.get("graduation", {}).get("passed", False)),
         "graduation_failures": report.get("graduation", {}).get("failures", []),
         "selected_oos_series": report.get("selected_oos_series", []),
