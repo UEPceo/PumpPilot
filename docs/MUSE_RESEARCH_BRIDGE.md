@@ -62,7 +62,7 @@ For each request, Muse signs the exact raw target, including query parameters. T
 
 Before merge:
 1. Collector unit tests and the complete required CI suite pass (repository policy: 7/7).
-2. Security review confirms only GET/HEAD routes, separate secret, account allow-list, HMAC binding to query string, replay rejection, read-only SQL transactions, bounded queries and no raw evidence export.
+2. Security review confirms only GET routes, separate secret, account allow-list, HMAC binding to query string, replay rejection, read-only SQL transactions, bounded queries and no raw evidence export.
 3. PostgreSQL integration tests exercise real query paths and verify the bridge cannot write through its data-query transactions.
 
 Before runtime activation:
