@@ -6302,6 +6302,73 @@ def hot_gate_proximity(organic_buyers_30s, unique_buyers_5m) -> float:
 HOT_NEAR_MISS_PROXIMITY = 0.625
 
 
+# Batch 44 (anticipation): preparation must START while demand is
+# rising, not at the crossing -- the standing direction is to be
+# complete at the first valid crossing and enter among the first,
+# not to begin preparing once the gate is already met. A mint
+# whose demand accelerated between the hot loop's last two samples
+# and is already at least HOT_RISING_PROXIMITY of the way to the
+# gate earns the same up-to-max graph-finalization reservation as
+# a near-miss, so coverage repair runs at full batch while the
+# mint climbs and the graph leg is already complete at the
+# crossing. Allocation only; the gate itself is unchanged, and no
+# early-entry lane is authorized by a rising signal.
+HOT_RISING_PROXIMITY = 0.375
+HOT_RISING_SAMPLE_MIN_SECONDS = 5.0
+HOT_RISING_SAMPLE_MAX_SECONDS = 90.0
+HOT_RISING_ORGANIC_MIN_DELTA = 2
+HOT_RISING_UNIQUE_MIN_DELTA = 5
+
+
+def hot_demand_rising(previous, current, elapsed_seconds) -> bool:
+    """Demand acceleration between two hot-loop samples.
+
+    previous/current are (organic_buyers_30s, unique_buyers_5m)
+    pairs (None-safe; unknown counts as zero proven, never as
+    demand). Rising means organic gained at least
+    HOT_RISING_ORGANIC_MIN_DELTA or unique at least
+    HOT_RISING_UNIQUE_MIN_DELTA over a sample gap inside
+    [HOT_RISING_SAMPLE_MIN_SECONDS, HOT_RISING_SAMPLE_MAX_SECONDS]:
+    tighter gaps are poll noise, wider gaps are a different
+    market moment, and in both cases no anticipation is claimed.
+    """
+    if previous is None or current is None:
+        return False
+    try:
+        elapsed = float(elapsed_seconds)
+    except (TypeError, ValueError):
+        return False
+    if not (HOT_RISING_SAMPLE_MIN_SECONDS <= elapsed
+            <= HOT_RISING_SAMPLE_MAX_SECONDS):
+        return False
+
+    def _count(value):
+        return value if isinstance(value, int) and not isinstance(
+            value, bool) else 0
+
+    try:
+        prev_organic, prev_unique = previous
+        cur_organic, cur_unique = current
+    except (TypeError, ValueError):
+        return False
+    return (
+        _count(cur_organic) - _count(prev_organic)
+        >= HOT_RISING_ORGANIC_MIN_DELTA
+        or _count(cur_unique) - _count(prev_unique)
+        >= HOT_RISING_UNIQUE_MIN_DELTA)
+
+
+def hot_rising_reserve_trigger(proximities, rising_flags) -> bool:
+    """True when a rising mint is close enough to prepare for.
+
+    Rising alone is noise on a dead mint; the mint must also be at
+    least HOT_RISING_PROXIMITY of the way to the (unchanged) gate.
+    """
+    return any(
+        rising and proximity >= HOT_RISING_PROXIMITY
+        for proximity, rising in zip(proximities, rising_flags))
+
+
 def hot_focus_index(proximities, current_index: int) -> int:
     """Which hot row keeps decode focus this cycle.
 
@@ -6521,6 +6588,27 @@ def hot_activity_allocation(total: int, primary_meets: bool,
 # 30/min hot cap and the 40/min/provider ceiling are unchanged.
 HOT_GRAPH_FINALIZATION_MAX_SLOTS = 3
 
+# Batch 44: finalization is coverage repair, not freshness work.
+# Its transactions are already minutes old and their value is the
+# 30-minute graph coverage window, yet the fetch inherited the
+# 10 s hot-activity grant-wait deadline -- a freshness budget sized
+# for the 30 s organic window. Production 2026-12-26, post-batch
+# 43: every getTransaction failure in the window (710/710) was
+# rpc_slot_deadline_expired, single-provider graph evidence groups
+# aged 7-29 minutes never completed (their missing-provider fetch
+# was shed grant-free by the limiter on every attempt), and the
+# dominant hot mint's graph coverage sat at 98.71% against the
+# exact-100 builder bar while reserved finalization slots
+# reported "completed" for attempts that never landed. The repair
+# deadline is 30 s: inside the limiter's rank-0 EDF it sorts
+# behind every fresh hot buy (deadlines <=26 s) and ahead of the
+# background ranks, so it waits out a lull instead of being shed
+# at 10 s, and it bounds the hot cycle's gather stall to the
+# order of one decode burst. Grant count is unchanged: a served
+# finalization spends exactly the one grant its reserved slot
+# already accounted for; thresholds, quorum and caps unchanged.
+HOT_GRAPH_FINALIZATION_DEADLINE_SECONDS = 30.0
+
 
 def hot_graph_distinct_candidates(rows, limit: int) -> list:
     """Best-ranked candidate per signature, capped at ``limit``.
@@ -6546,7 +6634,8 @@ def hot_graph_distinct_candidates(rows, limit: int) -> list:
 def hot_graph_reserved_slots(num_candidates: int, *,
                              any_meets: bool,
                              max_proximity: float,
-                             primary_fresh: bool) -> int:
+                             primary_fresh: bool,
+                             any_rising: bool = False) -> int:
     """Graph-finalization slots reserved inside the cycle total.
 
     A fresh candidate keeps the historical single reserved slot.
@@ -6554,13 +6643,18 @@ def hot_graph_reserved_slots(num_candidates: int, *,
     (proximity >= HOT_NEAR_MISS_PROXIMITY), coverage is the only
     thing standing between the coincidence and a decision quote,
     so up to HOT_GRAPH_FINALIZATION_MAX_SLOTS slots are reserved.
-    Stale candidates with no demand reserve nothing; the caller
-    still finalizes them from truly unused budget. Allocation
-    only: thresholds, quorum and caps unchanged.
+    Batch 44: a mint whose demand is RISING toward the gate
+    (any_rising, see hot_demand_rising) reserves the same full
+    batch, so preparation completes during the climb instead of
+    starting at the crossing. Stale candidates with no demand
+    reserve nothing; the caller still finalizes them from truly
+    unused budget. Allocation only: thresholds, quorum and caps
+    unchanged.
     """
     if num_candidates <= 0:
         return 0
-    if any_meets or max_proximity >= HOT_NEAR_MISS_PROXIMITY:
+    if (any_meets or any_rising
+            or max_proximity >= HOT_NEAR_MISS_PROXIMITY):
         return min(num_candidates, HOT_GRAPH_FINALIZATION_MAX_SLOTS)
     return 1 if primary_fresh else 0
 
@@ -6629,6 +6723,7 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids,
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT de.signature,de.slot,de.program_id,de.mint,
+                      de.event_index,
                       de.relation,
                       COALESCE(de.observed_at,de.received_at)
                         AS event_observed_at,
@@ -6739,11 +6834,34 @@ async def _hot_graph_finalize_registered(pool, session, provider_map,
         pool, session, missing, int(raw_id), candidate["signature"],
         int(candidate["slot"]), datetime.now(timezone.utc), registry,
         provider_map, caller="hot_activity_decode",
-        only_provider_ids={missing_id})
+        only_provider_ids={missing_id},
+        deadline_seconds=HOT_GRAPH_FINALIZATION_DEADLINE_SECONDS)
     if result == "lease_held":
         # Another producer is decoding this signature; that decode
         # is the finalization, this attempt spent nothing.
         LOG.info("hot_graph_finalization_lease_held mint=%s "
+                 "missing_provider=%s",
+                 candidate["mint"][:8], missing_id)
+        return False
+    # Batch 44: "attempted" is not "finalized". When the missing
+    # provider's fetch was shed by the limiter (deadline expiry) or
+    # returned nothing, no source row exists for the candidate
+    # event and coverage did not move; reporting True spent the
+    # reserved slot's budget on a grant-free expiry and hid the
+    # failure behind the batch's completed count. Verify the
+    # exact event source landed and report False otherwise, so
+    # the caller returns the slot's unused budget to the other
+    # mint in the same cycle.
+    async with pool.acquire() as conn:
+        completed = await conn.fetchval(
+            """SELECT EXISTS (SELECT 1
+               FROM collector_decoded_event_sources
+               WHERE signature=$1 AND event_index=$2
+                 AND program_id=$3 AND provider_id=$4)""",
+            candidate["signature"], int(candidate["event_index"]),
+            candidate["program_id"], missing_id)
+    if not completed:
+        LOG.info("hot_graph_finalization_incomplete mint=%s "
                  "missing_provider=%s",
                  candidate["mint"][:8], missing_id)
         return False
@@ -6837,6 +6955,10 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     # hot mints; a focus mint leaving the set resets to the top row.
     focus_mint = None
     focus_cycles = 0
+    # Batch 44 anticipation: last demand sample per hot mint,
+    # mint -> (monotonic_ts, (organic, unique)); the slope between
+    # consecutive samples drives the rising reservation below.
+    demand_samples = {}
     while True:
         cycle_started = time.monotonic()
         cycle_attempts = 0
@@ -6904,6 +7026,30 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                         graph_age_seconds = (
                             datetime.now(timezone.utc)
                             - observed).total_seconds()
+                # Batch 44 anticipation: demand slope between
+                # this cycle's sample and the previous one, per
+                # mint. A rising mint near the gate is prepared
+                # during the climb (full finalization batch), so
+                # at the first valid crossing the graph leg is
+                # already complete instead of starting then.
+                sample_now = time.monotonic()
+                rising_flags = []
+                for row in rows:
+                    current_sample = (
+                        int(row["organic_buyers_30s"] or 0),
+                        int(row["unique_buyers_5m"] or 0))
+                    previous_sample = demand_samples.get(row["mint"])
+                    rising_flags.append(hot_demand_rising(
+                        previous_sample[1] if previous_sample else None,
+                        current_sample,
+                        (sample_now - previous_sample[0])
+                        if previous_sample else 0.0))
+                    demand_samples[row["mint"]] = (
+                        sample_now, current_sample)
+                demand_samples = {
+                    mint: sample for mint, sample
+                    in demand_samples.items()
+                    if sample_now - sample[0] <= 300}
                 # Batch 36: near the gate, coverage completion
                 # reserves up to HOT_GRAPH_FINALIZATION_MAX_SLOTS
                 # of the same cycle total instead of one, because
@@ -6918,7 +7064,12 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                         int(row["unique_buyers_5m"] or 0))
                         for row in rows),
                     primary_fresh=(graph_age_seconds is None
-                                   or graph_age_seconds <= 300))
+                                   or graph_age_seconds <= 300),
+                    any_rising=hot_rising_reserve_trigger(
+                        [hot_gate_proximity(
+                            int(row["organic_buyers_30s"] or 0),
+                            int(row["unique_buyers_5m"] or 0))
+                         for row in rows], rising_flags))
                 graph_reserved = graph_reserved_count > 0
                 graph_batch = graph_candidates[:graph_reserved_count]
                 # Graph slots inside the same total budget.
