@@ -1495,6 +1495,7 @@ fn evaluate_quant_oos_allocator(
     let mut peak = 1.0f64;
     let mut max_drawdown = 0.0f64;
     let mut consecutive_losses = 0u32;
+    let mut max_consecutive_losses = 0u32;
     for value in &stressed_nets {
         equity *= (1.0 + value).max(0.0);
         peak = peak.max(equity);
@@ -1503,6 +1504,7 @@ fn evaluate_quant_oos_allocator(
         }
         if *value < 0.0 {
             consecutive_losses = consecutive_losses.saturating_add(1);
+            max_consecutive_losses = max_consecutive_losses.max(consecutive_losses);
         } else {
             consecutive_losses = 0;
         }
@@ -1513,7 +1515,7 @@ fn evaluate_quant_oos_allocator(
         gross_returns,
         all_in_cost_fractions: costs,
         max_drawdown_fraction: max_drawdown,
-        max_consecutive_losses: consecutive_losses,
+        max_consecutive_losses,
         health: health.to_string(),
         edge: Some(edge),
         regimes_with_positive_lcb: Some(regimes_with_positive_lcb),
