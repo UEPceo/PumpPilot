@@ -1863,12 +1863,13 @@ fn open_candidate_paper_position(
         }
     }
     let quant_pipeline_json = format!(
-        "{{\"status\":\"{}\",\"model\":\"paper_terminal_exit_intent_wilson_lcb95\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"success_probability_lcb95\":{},\"gross_edge_fraction\":{},\"all_in_cost_fraction\":{},\"failure_net_return_fraction\":-1.0,\"failure_cost_fraction\":{},\"uncertainty_buffer_fraction\":{},\"expected_net_return_fraction\":{},\"execution_semantics\":\"paper_model_intent_not_onchain_fill_probability\",\"live_execution_authorized\":false}}",
+        "{{\"status\":\"{}\",\"model\":\"paper_terminal_exit_intent_wilson_lcb95\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"success_probability_lcb95\":{},\"gross_edge_fraction\":{},\"all_in_cost_fraction\":{},\"failure_net_return_fraction\":-1.0,\"failure_cost_fraction\":{},\"modeled_failure_net_return_fraction\":{},\"uncertainty_buffer_fraction\":{},\"expected_net_return_fraction\":{},\"execution_semantics\":\"paper_model_intent_not_onchain_fill_probability\",\"live_execution_authorized\":false}}",
         quant_status, quant_successes, quant_failures, quant_censored,
         quant_probability.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
         build.input.execution.expected_gross_edge_fraction.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
         quant_cost.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
         quant_cost.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        quant_cost.map(|v| (-1.0 - v).to_string()).unwrap_or_else(|| "null".into()),
         build.input.execution.minimum_net_edge_fraction.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
         quant_expected.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
     );
@@ -3522,7 +3523,7 @@ fn process_candidate_preselection(
                                                             calibration.censored_positions,
                                                             calibration.success_probability_lcb95,
                                                             quant_exit_risk_multiplier,
-                                                            gross, all_in_cost, all_in_cost, buffer,
+                                                            gross, all_in_cost, all_in_cost, -1.0 - all_in_cost, buffer,
                                                             outcome.expected_net_return_fraction,
                                                         );
                                                         if outcome.expected_net_return_fraction <= 0.0 {
