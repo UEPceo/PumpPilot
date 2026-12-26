@@ -4648,7 +4648,7 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
         account_id = uuid.UUID(request.match_info["account_id"])
         before_ms_raw = request.match_info.get("before_ms")
         before_ms = int(before_ms_raw) if before_ms_raw is not None else None
-        if before_ms is not None and before_ms <= 0:
+        if before_ms is not None and (before_ms <= 0 or before_ms > 9_223_372_036_854_775_807):
             raise ValueError("before_ms must be positive")
     except (ValueError, TypeError):
         raise web.HTTPBadRequest(text="invalid_exit_reliability_account_or_cutoff")
