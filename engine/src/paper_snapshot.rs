@@ -1660,7 +1660,7 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
             }
         }
         if previous_closed_at.as_ref().map(|previous| closed_at < *previous).unwrap_or(false)
-            || previous_closed_at_ms.map(|previous| closed_at_ms as u64 < previous).unwrap_or(false) {
+            || previous_closed_at_ms.map(|previous| (closed_at_ms as u64) < previous).unwrap_or(false) {
             return Err("quant_research_oos_series_not_chronological".into());
         }
         previous_closed_at = Some(closed_at.clone());
