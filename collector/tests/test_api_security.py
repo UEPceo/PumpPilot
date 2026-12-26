@@ -247,8 +247,8 @@ class InternalSecretSeparationTests(unittest.IsolatedAsyncioTestCase):
             ("", self.paper_secret, ""),
             (self.devnet_secret, self.devnet_secret, ""),
             ("", "", self.paper_secret),
-            ("", "", self.devnet_secret),
-            ("", "", self.live_secret),
+            (self.devnet_secret, "", self.devnet_secret),
+            ("", self.live_secret, self.live_secret),
         ):
             with self.subTest(devnet_secret=bool(devnet_secret),
                               live_secret=bool(live_secret),
