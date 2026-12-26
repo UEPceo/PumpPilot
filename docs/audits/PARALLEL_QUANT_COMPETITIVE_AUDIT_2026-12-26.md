@@ -12,7 +12,7 @@ The five workstreams now converge in the Rust candidate-preselection path. The c
 
 - Added `ExitOutcomeEstimate` and `expected_net_outcome` to `engine/src/cost_model.rs`.
 - Added a read-only authenticated API `GET /internal/v1/paper/accounts/{account_id}/exit-reliability`.
-- The endpoint groups terminal PAPER exit-intent outcomes by the same regime/setup bucket used by the learner. A closed position with a reconciled intent is a success; an open position with a terminal failed intent and no reconciled intent is a failure; all other cases remain censored.
+- The endpoint groups terminal PAPER exit-intent outcomes by the same regime/setup bucket used by the learner. A closed position with a reconciled intent is a success; an open position whose exit intents are all terminally failed, with no reconciled or nonterminal intent, is a failure; open positions without intents, active intents and inconsistent cases remain censored.
 - Rust calibration uses a one-sided 95% Wilson lower confidence bound. It requires at least 50 resolved positions and censoring no greater than 20%; otherwise the probability remains unavailable.
 - The candidate path computes probability-weighted EV from expected gross edge, the maximum available fresh round-trip cost across the quote assessments, a conservative full-notional loss for failed/unsellable exits (`-1.0)), and the existing minimum-net-edge uncertainty buffer. The failed-exit scenario applies a full-notional loss plus the quoted all-in round-trip cost as a conservative cost proxy; it is not presented as a measured failed-transaction cost.
 - A calibrated non-positive EV rejects the candidate. A positive EV applies the empirical exit-probability LCB as an additional position-size multiplier.
@@ -41,9 +41,10 @@ The five workstreams now converge in the Rust candidate-preselection path. The c
 
 ### 5. Capital Allocation — candidate sizing integration
 
-- The Rust candidate path fetches the OOS series and strategy-health status at most once per candidate cycle.
+- The Rust candidate path fetches the OOS series, per-bucket exit-reliability cohorts and strategy-health status at most once per candidate cycle.
 - Before walk-forward graduation, the allocator is explicitly `shadow_only_not_graduated`. This avoids a circular freeze that would prevent PAPER from collecting the evidence required for graduation; existing hard per-trade/account risk caps continue to apply.
 - Once the OOS report is `reported` and graduation passes, the Rust allocator recomputes stressed OOS returns, HAC edge, drawdown, loss streak and positive-regime count, then applies current health, regime, provider agreement, feed gap, volatility, indicator conflict, daily loss and risk constraints.
+- Each OOS trade must have a calibrated exit-probability LCB for its own regime/setup bucket. The allocator adjusts every OOS outcome for the probability of successful exit and a full-notional loss plus quoted-cost proxy on failure, then applies the 1.5x cost stress. Missing bucket calibration blocks allocation rather than silently treating failed exits as zero loss.
 - A positive allocation produces a strategy-level SOL cap that is applied to candidate sizing. If the graduated allocator blocks or the evidence is inconsistent, the candidate is rejected.
 - This remains PAPER-only. It does not relax account risk limits or authorize LIVE.
 
