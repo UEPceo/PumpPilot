@@ -1560,6 +1560,7 @@ pub struct OosTradeEvidence {
     pub regime: u8,
     pub setup: u16,
     pub bucket: String,
+    pub opened_at_ms: u64,
     pub closed_at: String,
     pub closed_at_ms: u64,
     pub net_return_fraction: f64,
@@ -1573,6 +1574,8 @@ pub struct QuantResearchEvidence {
     pub eligible_closed_trades: Option<u64>,
     pub oos_selected_closed_trades: Option<u64>,
     pub oos_start_at_ms: Option<u64>,
+    /// Earliest OOS position open time; calibration must predate this instant.
+    pub oos_calibration_before_ms: Option<u64>,
     pub graduation_passed: bool,
     pub graduation_failures: Vec<String>,
     pub selected_oos_series: Vec<OosTradeEvidence>,
@@ -1617,7 +1620,10 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
     let eligible_closed_trades = optional_integer_field(root, "eligible_closed_trades")?;
     let oos_selected_closed_trades = optional_integer_field(root, "oos_selected_closed_trades")?;
     let oos_start_at_ms = optional_integer_field(root, "oos_start_at_ms")?;
-    if oos_start_at_ms.map(|value| value > i64::MAX as u64).unwrap_or(false) {
+    let oos_calibration_before_ms =
+        optional_integer_field(root, "oos_calibration_before_ms")?;
+    if oos_start_at_ms.map(|value| value > i64::MAX as u64).unwrap_or(false)
+        || oos_calibration_before_ms.map(|value| value > i64::MAX as u64).unwrap_or(false) {
         return Err("quant_research_oos_start_timestamp_out_of_range".into());
     }
     let graduation_passed = boolean(root, "graduation_passed")?;
@@ -1638,6 +1644,7 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
         let regime = integer_field(row, "regime")?;
         let setup = integer_field(row, "setup")?;
         let bucket = string(row, "bucket")?;
+        let opened_at_ms = integer_field(row, "opened_at_ms")?;
         let closed_at = string(row, "closed_at")?;
         let closed_at_ms = integer_field(row, "closed_at_ms")?;
         let net_return_fraction = number(row, "net_return_fraction")?;
@@ -1647,6 +1654,7 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
             || !(0..=u8::MAX as i64).contains(&regime)
             || !(0..=u16::MAX as i64).contains(&setup)
             || bucket != format!("regime={}/setup={}", regime, setup)
+            || opened_at_ms <= 0 || opened_at_ms >= closed_at_ms
             || closed_at.is_empty() || closed_at.len() > 64
             || closed_at_ms <= 0
             || net_return_fraction < -1.0 || net_return_fraction > 10.0
@@ -1667,7 +1675,8 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
         previous_closed_at_ms = Some(closed_at_ms as u64);
         selected_oos_series.push(OosTradeEvidence {
             position_id, regime: regime as u8, setup: setup as u16,
-            bucket, closed_at, closed_at_ms: closed_at_ms as u64, net_return_fraction,
+            bucket, opened_at_ms: opened_at_ms as u64,
+            closed_at, closed_at_ms: closed_at_ms as u64, net_return_fraction,
             gross_return_fraction, all_in_cost_fraction,
         });
     }
@@ -1678,15 +1687,23 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
         if oos_start_at_ms != Some(first.closed_at_ms) {
             return Err("quant_research_oos_start_timestamp_mismatch".into());
         }
-    } else if oos_start_at_ms.is_some() {
+        let earliest_open = selected_oos_series.iter()
+            .map(|row| row.opened_at_ms).min();
+        if oos_calibration_before_ms != earliest_open {
+            return Err("quant_research_oos_calibration_cutoff_mismatch".into());
+        }
+    } else if oos_start_at_ms.is_some() || oos_calibration_before_ms.is_some() {
         return Err("quant_research_oos_start_without_series".into());
     }
-    if graduation_passed && (status != "reported" || oos_start_at_ms.is_none()) {
+    if graduation_passed && (
+        status != "reported" || oos_start_at_ms.is_none()
+        || oos_calibration_before_ms.is_none()
+    ) {
         return Err("quant_research_graduation_status_incoherent".into());
     }
     Ok(QuantResearchEvidence {
         status, eligible_closed_trades, oos_selected_closed_trades, oos_start_at_ms,
-        graduation_passed, graduation_failures, selected_oos_series,
+        oos_calibration_before_ms, graduation_passed, graduation_failures, selected_oos_series,
     })
 }
 
