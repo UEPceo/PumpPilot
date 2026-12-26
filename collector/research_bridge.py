@@ -353,9 +353,9 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
             "provider_rows_are_current_database_observations": True,
         })
 
-    app.router.add_get("/research/v1/health", health)
-    app.router.add_get("/research/v1/capabilities", capabilities)
-    app.router.add_get("/research/v1/metrics", metrics)
-    app.router.add_get("/research/v1/opportunities", opportunities)
-    app.router.add_get("/research/v1/trades", trades)
-    app.router.add_get("/research/v1/data-quality", data_quality)
+    app.router.add_get("/research/v1/health", health, allow_head=False)
+    app.router.add_get("/research/v1/capabilities", capabilities, allow_head=False)
+    app.router.add_get("/research/v1/metrics", metrics, allow_head=False)
+    app.router.add_get("/research/v1/opportunities", opportunities, allow_head=False)
+    app.router.add_get("/research/v1/trades", trades, allow_head=False)
+    app.router.add_get("/research/v1/data-quality", data_quality, allow_head=False)
