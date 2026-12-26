@@ -4733,6 +4733,9 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
             "exit_intent_count": row["exit_intent_count"],
             "latest_observed_at": row["latest_observed_at"].isoformat()
                 if row["latest_observed_at"] else None,
+            "latest_observed_at_ms": (
+                int(row["latest_observed_at"].timestamp() * 1000)
+                if row["latest_observed_at"] else None),
         } for row in rows],
     })
 
