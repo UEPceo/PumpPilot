@@ -654,6 +654,7 @@ impl PaperBook {
         mut request: PaperOpenRequest,
         evidence_json: &str,
         engine_version: &str,
+        quant_expected_net_return_fraction: Option<f64>,
     ) -> Result<PaperFill, String> {
         // Fetch current market/on-chain evidence and closed OHLCV at the point of candidate entry.
         // The candle vector supplied by the caller is not trusted for persisted decisions.
@@ -710,6 +711,22 @@ impl PaperBook {
         let strategy_health = client.strategy_health_status(account_id).map_err(|error| error.to_string())?;
         request.decision = apply_strategy_health_gate(request.decision, &strategy_health)
             .map_err(|error| error.to_string())?;
+        // A calibrated, conservative exit-reliability EV is an additional
+        // PAPER entry gate. Missing calibration leaves the existing strict
+        // strategy gates intact and is recorded as unavailable in evidence;
+        // it is never replaced with an assumed success probability.
+        if let Some(expected_net) = quant_expected_net_return_fraction {
+            if !expected_net.is_finite() || expected_net <= 0.0 {
+                request.decision.action = EntryAction::Reject;
+                request.decision.estimated_position_sol = 0.0;
+                request.decision.research_mode = false;
+                request.decision.reasons.push("quant_expected_net_outcome_non_positive");
+            } else if matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+                request.decision.reasons.push("quant_expected_net_outcome_positive_after_exit_risk");
+            }
+        } else if matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
+            request.decision.reasons.push("quant_exit_reliability_not_calibrated_shadow_only");
+        }
         let trimmed = evidence_json.trim();
         if !trimmed.starts_with('{') || !trimmed.ends_with('}')
             || trimmed.contains("\"adaptive_edge\"")
