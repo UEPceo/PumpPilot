@@ -9,6 +9,7 @@ from collector.research_bridge import (
     _account_id, _decode_cursor, _encode_cursor, _page_limit,
     _time_window, register_routes,
 )
+from collector.research_bridge_client import fetch_json, signed_headers
 
 
 class ResearchBridgeUnitTests(unittest.TestCase):
@@ -61,6 +62,26 @@ class ResearchBridgeUnitTests(unittest.TestCase):
                 secret, timestamp, nonce, "GET",
                 "/research/v1/opportunities?account_id=other&limit=10",
                 b"", signature, now=1798300000,
+            )
+
+    def test_client_signature_matches_server_canonicalization(self):
+        secret = "research-bridge-secret-" + ("r" * 40)
+        target = "/research/v1/metrics?account_id=abc&limit=10"
+        headers = signed_headers(
+            secret, target, timestamp="1798300000",
+            nonce="research-nonce-0123456789",
+        )
+        verify_internal_request(
+            secret, headers["X-PumpPilot-Timestamp"],
+            headers["X-PumpPilot-Nonce"], "GET", target, b"",
+            headers["X-PumpPilot-Signature"], now=1798300000,
+        )
+
+    def test_client_rejects_non_loopback_cleartext_http(self):
+        with self.assertRaisesRegex(ValueError, "loopback"):
+            fetch_json(
+                "http://example.com:8080", "/research/v1/health",
+                "research-bridge-secret-" + ("r" * 40),
             )
 
     def test_bridge_registers_get_only_routes(self):
