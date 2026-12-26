@@ -28,6 +28,17 @@ grant counts unchanged):
   source for the missing provider actually landed; otherwise the
   caller returns the reserved slot's unused budget to the other
   mint in the same cycle.
+
+Anticipation (standing direction, same batch): preparation must
+start while demand is RISING, not at the crossing. The hot loop
+now samples (organic, unique) per mint each cycle; a mint whose
+demand accelerated between samples (organic +2 or unique +5 over
+a 5-90 s gap) and is already >=0.375 of the way to the gate earns
+the same full finalization reservation as a near-miss, so the
+graph leg completes during the climb. This prioritizes
+PREPARATION only: the gate, the exact-100 bar and every
+authorization rule are unchanged, and no rising signal authorizes
+an entry by itself.
 """
 import inspect
 import unittest
@@ -146,6 +157,59 @@ class FinalizeCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(result)
         # Only the raw-row insert ran; no completion check needed.
         self.assertEqual(len(conn.calls), 1)
+
+
+class DemandRisingTests(unittest.TestCase):
+    def test_organic_acceleration_is_rising(self):
+        self.assertTrue(worker.hot_demand_rising((3, 20), (5, 20), 20.0))
+
+    def test_unique_acceleration_is_rising(self):
+        self.assertTrue(worker.hot_demand_rising((3, 10), (3, 15), 30.0))
+
+    def test_small_delta_is_not_rising(self):
+        self.assertFalse(worker.hot_demand_rising((3, 20), (4, 22), 20.0))
+
+    def test_falling_demand_is_not_rising(self):
+        self.assertFalse(worker.hot_demand_rising((6, 40), (2, 30), 20.0))
+
+    def test_gap_too_tight_is_noise(self):
+        self.assertFalse(worker.hot_demand_rising((1, 5), (6, 30), 2.0))
+
+    def test_gap_too_wide_is_a_different_moment(self):
+        self.assertFalse(worker.hot_demand_rising((1, 5), (6, 30), 300.0))
+
+    def test_missing_previous_sample_is_not_rising(self):
+        self.assertFalse(worker.hot_demand_rising(None, (6, 30), 20.0))
+
+    def test_unknown_counts_never_claim_demand(self):
+        self.assertFalse(
+            worker.hot_demand_rising((None, None), (None, None), 20.0))
+        self.assertFalse(
+            worker.hot_demand_rising((True, 5), (True, 9), 20.0))
+
+
+class RisingReservationTests(unittest.TestCase):
+    def test_trigger_requires_proximity_floor(self):
+        self.assertFalse(worker.hot_rising_reserve_trigger([0.2], [True]))
+        self.assertTrue(worker.hot_rising_reserve_trigger(
+            [worker.HOT_RISING_PROXIMITY], [True]))
+        self.assertFalse(worker.hot_rising_reserve_trigger([0.9], [False]))
+
+    def test_rising_reserves_full_batch_below_near_miss(self):
+        # Proximity 0.4 < HOT_NEAR_MISS_PROXIMITY and the primary
+        # candidate is stale: without rising this reserves 0.
+        self.assertEqual(worker.hot_graph_reserved_slots(
+            3, any_meets=False, max_proximity=0.4,
+            primary_fresh=False), 0)
+        self.assertEqual(worker.hot_graph_reserved_slots(
+            3, any_meets=False, max_proximity=0.4,
+            primary_fresh=False, any_rising=True),
+            worker.HOT_GRAPH_FINALIZATION_MAX_SLOTS)
+
+    def test_loop_wires_slope_into_reservation(self):
+        src = inspect.getsource(worker.hot_activity_loop)
+        self.assertIn("hot_demand_rising(", src)
+        self.assertIn("any_rising=hot_rising_reserve_trigger(", src)
 
 
 if __name__ == "__main__":
