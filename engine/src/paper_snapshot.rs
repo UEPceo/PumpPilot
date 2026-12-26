@@ -1561,6 +1561,7 @@ pub struct OosTradeEvidence {
     pub setup: u16,
     pub bucket: String,
     pub closed_at: String,
+    pub closed_at_ms: u64,
     pub net_return_fraction: f64,
     pub gross_return_fraction: Option<f64>,
     pub all_in_cost_fraction: Option<f64>,
@@ -1571,6 +1572,7 @@ pub struct QuantResearchEvidence {
     pub status: String,
     pub eligible_closed_trades: Option<u64>,
     pub oos_selected_closed_trades: Option<u64>,
+    pub oos_start_at_ms: Option<u64>,
     pub graduation_passed: bool,
     pub graduation_failures: Vec<String>,
     pub selected_oos_series: Vec<OosTradeEvidence>,
@@ -1614,6 +1616,7 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
     }
     let eligible_closed_trades = optional_integer_field(root, "eligible_closed_trades")?;
     let oos_selected_closed_trades = optional_integer_field(root, "oos_selected_closed_trades")?;
+    let oos_start_at_ms = optional_integer_field(root, "oos_start_at_ms")?;
     let graduation_passed = boolean(root, "graduation_passed")?;
     let mut graduation_failures = Vec::new();
     for raw in array(field(root, "graduation_failures")?)? {
@@ -1632,6 +1635,7 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
         let setup = integer_field(row, "setup")?;
         let bucket = string(row, "bucket")?;
         let closed_at = string(row, "closed_at")?;
+        let closed_at_ms = integer_field(row, "closed_at_ms")?;
         let net_return_fraction = number(row, "net_return_fraction")?;
         let gross_return_fraction = optional_finite_number(row, "gross_return_fraction")?;
         let all_in_cost_fraction = optional_finite_number(row, "all_in_cost_fraction")?;
@@ -1640,6 +1644,7 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
             || !(0..=u16::MAX as i64).contains(&setup)
             || bucket != format!("regime={}/setup={}", regime, setup)
             || closed_at.is_empty() || closed_at.len() > 64
+            || closed_at_ms <= 0
             || net_return_fraction < -1.0 || net_return_fraction > 10.0
             || gross_return_fraction.map(|v| !(-1.0..=10.0).contains(&v)).unwrap_or(false)
             || all_in_cost_fraction.map(|v| !(0.0..=5.0).contains(&v)).unwrap_or(false) {
@@ -1656,23 +1661,36 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
         previous_closed_at = Some(closed_at.clone());
         selected_oos_series.push(OosTradeEvidence {
             position_id, regime: regime as u8, setup: setup as u16,
-            bucket, closed_at, net_return_fraction,
+            bucket, closed_at, closed_at_ms: closed_at_ms as u64, net_return_fraction,
             gross_return_fraction, all_in_cost_fraction,
         });
     }
     if status == "row_cap_exceeded" && !selected_oos_series.is_empty() {
         return Err("quant_research_truncated_series_forbidden".into());
     }
-    if graduation_passed && status != "reported" {
+    if let Some(first) = selected_oos_series.first() {
+        if oos_start_at_ms != Some(first.closed_at_ms) {
+            return Err("quant_research_oos_start_timestamp_mismatch".into());
+        }
+    } else if oos_start_at_ms.is_some() {
+        return Err("quant_research_oos_start_without_series".into());
+    }
+    if graduation_passed && (status != "reported" || oos_start_at_ms.is_none()) {
         return Err("quant_research_graduation_status_incoherent".into());
     }
     Ok(QuantResearchEvidence {
-        status, eligible_closed_trades, oos_selected_closed_trades,
+        status, eligible_closed_trades, oos_selected_closed_trades, oos_start_at_ms,
         graduation_passed, graduation_failures, selected_oos_series,
     })
 }
 
-pub fn parse_exit_reliability(input: &str) -> Result<Vec<ExitReliabilityEvidence>, String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitReliabilitySnapshot {
+    pub as_of_before_ms: Option<u64>,
+    pub items: Vec<ExitReliabilityEvidence>,
+}
+
+pub fn parse_exit_reliability(input: &str) -> Result<ExitReliabilitySnapshot, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
     if string(root, "source")? != "postgresql_paper_exit_intents"
@@ -1680,6 +1698,7 @@ pub fn parse_exit_reliability(input: &str) -> Result<Vec<ExitReliabilityEvidence
         || string(root, "execution_semantics")? != "paper_model_intent_not_onchain_fill_probability" {
         return Err("exit_reliability_source_or_scope_invalid".into());
     }
+    let as_of_before_ms = optional_integer_field(root, "as_of_before_ms")?;
     let mut out = Vec::new();
     for raw in array(field(root, "items")?)? {
         let row = object(raw)?;
@@ -1710,7 +1729,7 @@ pub fn parse_exit_reliability(input: &str) -> Result<Vec<ExitReliabilityEvidence
             latest_observed_at,
         });
     }
-    Ok(out)
+    Ok(ExitReliabilitySnapshot { as_of_before_ms, items: out })
 }
 
 pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
