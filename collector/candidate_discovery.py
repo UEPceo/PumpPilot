@@ -15,11 +15,14 @@ from decimal import Decimal, InvalidOperation
 
 from collector.balance_deltas import QUOTE_MINTS
 from collector.funding_links_sql import (
-    demand_flow_ctes_sql, related_membership_sql)
+    activity_buys_m5_sql, demand_flow_ctes_sql, near_gate_sql,
+    related_membership_sql)
 from collector.gecko_ohlcv import (
     contiguous_candle_suffix_sql, sticky_best_pair_sql,
 )
 from collector.provider_pair import configured_provider_ids
+
+ACTIVITY_BUYS_M5_SQL = activity_buys_m5_sql()
 
 LOG = logging.getLogger("pumppilot.candidate_discovery")
 DISCOVERY_INTERVAL_SECONDS = 10
@@ -342,66 +345,6 @@ def demand_flow_lateral_sql(mint_expr: str, creator_expr: str,
                FROM events e)"""
 
 
-def activity_buys_m5_sql(queue_alias: str = "q") -> str:
-    """Proven-activity buys_m5: max over liquid pairs, latest window.
-
-    The old latest-snapshot-any-pair read let a dust pair's stale/low
-    buys_m5 (or a dust pair's inflated count) rank the mint
-    (2026-12-18). Only pairs with real liquidity count
-    (liquidity_usd>=50, the PumpSwap producer's own floor), only
-    snapshots within 60 s of the mint's latest snapshot (one poll
-    batch, not a 10-minute-old spike), and the max across those
-    liquid pairs is the mint's proven activity. NULL when no liquid
-    pair snapshot is fresh: unknown never evicts or demotes.
-    """
-    if not queue_alias.isidentifier():
-        raise ValueError("activity_buys_alias_invalid")
-    return f"""(SELECT MAX(ms.buys_m5)
-            FROM collector_market_snapshots ms
-            WHERE ms.token_mint={queue_alias}.mint
-              AND ms.target_is_base=TRUE
-              AND ms.liquidity_usd>=50
-              AND ms.observed_at >= now()-interval '10 minutes'
-              AND ms.observed_at <= now()
-              AND ms.observed_at >= (
-                SELECT MAX(ms2.observed_at)
-                FROM collector_market_snapshots ms2
-                WHERE ms2.token_mint={queue_alias}.mint
-                  AND ms2.target_is_base=TRUE
-                  AND ms2.observed_at <= now())
-                - interval '60 seconds')"""
-
-
-ACTIVITY_BUYS_M5_SQL = activity_buys_m5_sql()
-
-
-def near_gate_sql(queue_alias: str = "c") -> str:
-    """Near-gate pre-warm predicate shared by both quote pollers.
-
-    Batch 37: one definition for the curve and PumpSwap pollers
-    (they had drifted into separate hand copies). A mature
-    awaiting mint is near the gate when the queue's exact unique
-    count is fresh at the entry bar, OR when snapshot-proven
-    activity is at the router's own surge bar (buys_m5>=120):
-    the queue count is refreshed by a 70-row rotation over
-    ~2.4 k awaiting mints, so its as_of can be minutes old
-    exactly while a mint surges, and the pre-warm then missed
-    the mint whose sell quote had to be fresh at promotion
-    (first post-batch-36 trace: sell quote 26-78 s old at the
-    coincidence). Snapshot activity is fresh by construction.
-    Pre-warm only: it orders/due-overrides poller work inside
-    existing batches and pacing; it never authorizes a quote
-    spend the gate would not already allow, and thresholds are
-    unchanged.
-    """
-    if not queue_alias.isidentifier():
-        raise ValueError("near_gate_alias_invalid")
-    return f"""({queue_alias}.candidate_state='awaiting_evidence'
-       AND {queue_alias}.candles_1m_count>=29
-       AND ((COALESCE({queue_alias}.unique_buyers_5m,0)>=20
-             AND {queue_alias}.unique_buyers_as_of
-                   >= now()-interval '60 seconds')
-            OR COALESCE({activity_buys_m5_sql(queue_alias)},0)>=120))"""
 # Launch fields need dual coverage of created_slot AND +1/+2
 # (snipers window); tiering on +0 alone promoted mints whose
 # remaining slots were archival-unavailable on the free pair.
