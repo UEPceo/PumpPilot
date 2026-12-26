@@ -1198,6 +1198,29 @@ fn pumpswap_route_binding_unverified(reason: &'static str) -> PumpswapRouteBindi
     }
 }
 
+/// Batch 50: the ledger API only accepts localnet PumpSwap intents
+/// for classic-SPL mints with zero transfer fees on both legs
+/// (collector/api.py: `localnet_intent_requires_classic_spl_mint`
+/// and the route tuple ending in (0, 0)). The Rust route binding
+/// checked neither condition, so a Token-2022 / transfer-fee mint
+/// passed every Rust gate and then failed the intent POST with
+/// HTTP 409 — surfaced as a hard cycle error and skipping the
+/// curve fallback for that candidate. Mirror the API's
+/// preconditions here so the intent branch defers softly with a
+/// named reason instead.
+fn pumpswap_localnet_api_preconditions_met(pumpfun_pumpswap_quote: &str) -> bool {
+    let provenance = json_raw_value(pumpfun_pumpswap_quote, "fee_provenance")
+        .unwrap_or("");
+    if json_field(provenance, "base_mint_owner")
+        != Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+    {
+        return false;
+    }
+    let payload = json_raw_value(pumpfun_pumpswap_quote, "quote").unwrap_or("");
+    json_field(payload, "buy_transfer_fee_raw") == Some("0")
+        && json_field(payload, "sell_transfer_fee_raw") == Some("0")
+}
+
 fn verify_pumpswap_route_binding(
     pumpfun_pumpswap_quote: &str,
     now: u64,
@@ -2127,10 +2150,6 @@ fn decision_quote_worth_spending(
     // downstream, not here: one spender runtime
     // (PAPER_DECISION_QUOTE_SPENDER), the shared claim, and the
     // endpoint's >=75 s shared last-attempt gate.
-    let subset = missing_evidence.iter().all(|entry|
-        *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs"
-        || *entry == "closed_trade_strategy_cohort"
-        || *entry == "complete_token_control_ownership_and_exit_risk");
     let fresh_missing = missing_evidence.iter().any(|entry|
         *entry == "fresh_size_specific_exit_quote_depth_and_all_in_costs");
     let token_missing = missing_evidence.iter().any(|entry|
@@ -2140,7 +2159,9 @@ fn decision_quote_worth_spending(
     // rugpull burned the shared 75/90 s window for the coherent
     // cycle. Real RPC only when a fresh quote could unblock;
     // persisted reuse (zero RPC) still serves other cycles.
-    let _ = subset;
+    // Batch 50: the old {fresh, cohort, token} subset filter was
+    // computed and discarded (`let _ = subset`); removed so the
+    // code states the relaxed policy the comment describes.
     relevant && is_hot && rugpull_could_unblock && demand_confirmed
 }
 
@@ -2302,6 +2323,30 @@ fn decision_quote_no_spend_reason(
 /// anything but explicit true/1 means do not call.
 fn decision_quote_spender_enabled(value: Option<&str>) -> bool {
     matches!(value, Some("true") | Some("1"))
+}
+
+/// Batch 50: research max position after the exit-reliability
+/// multiplier and the OOS allocator cap. The research lot is the
+/// exact quote size: the pre-multiplier max already equals that
+/// lot, so any calibrated multiplier < 1 pushed the max below
+/// `size_research_only`'s exact minimum and became a permanent
+/// veto for the bucket (a probability LCB cannot scale a fixed
+/// lot; the expected-net gate above is the binding control and
+/// still rejects non-positive outcomes). Floor the multiplier's
+/// effect at the quote lot when the pre-multiplier max funded
+/// it. The allocator cap is a capital limit, not a probability:
+/// it still applies after the floor and can still veto.
+fn research_max_position_sol(
+    pre_multiplier_max_sol: f64, quant_exit_risk_multiplier: f64,
+    quant_allocator_cap_sol: Option<f64>, quote_capacity_sol: f64,
+) -> f64 {
+    let scaled = pre_multiplier_max_sol * quant_exit_risk_multiplier;
+    let floored = if pre_multiplier_max_sol >= quote_capacity_sol {
+        scaled.max(quote_capacity_sol)
+    } else {
+        scaled
+    };
+    floored.min(quant_allocator_cap_sol.unwrap_or(f64::INFINITY))
 }
 
 /// Circularity break (2026-12-19): adapt Err where the only hard
@@ -2617,6 +2662,12 @@ fn execute_hot_persist_intent_job(
             || route_binding.pool.is_empty() || route_binding.slot == 0
             || route_binding.quote_input_raw != job.quote_size_lamports {
             eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=pumpswap_route_identity_unverified",
+                &job.mint[..job.mint.len().min(10)]);
+        } else if !pumpswap_localnet_api_preconditions_met(&job.pumpfun_pumpswap_quote) {
+            // Batch 50: the API would 409 this intent (Token-2022
+            // mint or non-zero transfer fee); defer softly so the
+            // curve fallback below still gets its chance.
+            eprintln!("paper_runtime_localnet_intent_deferred mint={} reason=pumpswap_localnet_api_preconditions_unmet",
                 &job.mint[..job.mint.len().min(10)]);
         } else {
             client.record_localnet_candidate_intent(
@@ -3757,6 +3808,10 @@ fn process_candidate_preselection(
                         };
                         // Apply the conservative empirical exit-reliability
                         // multiplier to both validated and research sizing.
+                        // Batch 50: the research branch re-derives its max
+                        // with research_max_position_sol (multiplier floored
+                        // at the exact quote lot; allocator cap still hard).
+                        let pre_multiplier_max_position_sol = max_position_sol;
                         let max_position_sol = max_position_sol * quant_exit_risk_multiplier;
                         let max_position_sol = max_position_sol.min(
                             quant_allocator_cap_sol.unwrap_or(f64::INFINITY)
@@ -3764,6 +3819,20 @@ fn process_candidate_preselection(
                         if decision.action == pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                             || decision.research_mode
                         {
+                            // Batch 50: re-derive the research max with the
+                            // multiplier floored at the exact quote lot (see
+                            // research_max_position_sol); the shared max
+                            // above keeps the unfloored scaling for the
+                            // validated branch, whose sizes are not pinned.
+                            let research_max_position_sol = research_max_position_sol(
+                                pre_multiplier_max_position_sol,
+                                quant_exit_risk_multiplier,
+                                quant_allocator_cap_sol, quote_capacity_sol);
+                            if research_max_position_sol > max_position_sol {
+                                decision.reasons.push(
+                                    "quant_exit_reliability_multiplier_floored_at_quote_lot");
+                            }
+                            let max_position_sol = research_max_position_sol;
                             // Research entries are explicit exploration, not validated
                             // edge. They still require a measured admissible quote and
                             // are capped by the same account risk budget and exact quote size.
@@ -6206,6 +6275,267 @@ mod tests {
         assert!(cost.is_none() && components.is_none() && !validated);
         assert!(!pumpswap_localnet_intent_eligible(
             "{\"action\":\"EnterPaperResearch\"}", &json));
+    }
+
+    fn batch50_complete_pumpswap_payload() -> &'static str {
+        // Fully costed variant of pumpswap_quote_payload: every fee
+        // family present and costs_complete, at the production quote
+        // size (0.03 SOL). Route arithmetic is consistent: gross
+        // 29,850,000 - sell fees 8,955 = net 29,841,045; net return
+        // -158,955 lamports = -53 bps on 30,000,000 in.
+        r#"{"quote_input_raw":30000000,"buy_base_gross_raw":300000000,"buy_transfer_fee_raw":0,"base_received_raw":300000000,"sell_transfer_fee_raw":0,"base_delivered_to_pool_raw":300000000,"sell_quote_gross_raw":29850000,"buy_protocol_fee_raw":6000,"buy_lp_fee_raw":1500,"buy_creator_fee_raw":1500,"sell_protocol_fee_raw":5970,"sell_lp_fee_raw":1493,"sell_creator_fee_raw":1492,"sell_quote_net_raw":29841045,"trading_net_pnl_raw":-158955,"trading_net_return_bps":-53,"buy_network_fee_raw":5000,"sell_network_fee_raw":5000,"buy_priority_fee_raw":1000,"sell_priority_fee_raw":1000,"buy_jito_tip_raw":0,"sell_jito_tip_raw":0,"buy_rent_deposit_raw":0,"sell_rent_deposit_raw":0,"cash_requirements_complete":true,"costs_complete":true,"execution_ready":false}"#
+    }
+
+    fn batch50_complete_pumpswap_quote(observed_at_ms: u64) -> String {
+        format!(
+            r#"{{"source":"pumpfun_pumpswap_dual_rpc","pool_address":"11111111111111111111111111111111","slot":479194120,"quote_input_raw":30000000,"quote":{},"fee_provenance":{{"pool_digest":"abc"}},"observed_at_ms":{}}}"#,
+            batch50_complete_pumpswap_payload(),
+            observed_at_ms
+        )
+    }
+
+    fn batch50_complete_research_input(
+    ) -> pumppilot_engine::strategy::StrategyInput {
+        use pumppilot_engine::behavior::{LaunchBehaviour, TraderCohort};
+        use pumppilot_engine::market::Candle;
+        use pumppilot_engine::rugpull::{
+            MarketExitRisk, OwnershipRisk, RugpullSnapshot, TokenControlRisk,
+        };
+        use pumppilot_engine::strategy::{
+            AccountRisk, ExecutionAssessmentState, ExecutionReadiness,
+            OnchainGraphEvidence, StrategyInput,
+        };
+        StrategyInput {
+            onchain_graph: OnchainGraphEvidence {
+                edge_count: 4, connected_wallets: 3, event_count: 12,
+                evidence_count: 12, provider_confirmed_evidence_count: 12,
+                provider_agreement_coverage_pct: Some(100.0),
+                relation_types: 3, latest_event_age_ms: Some(250),
+            },
+            snapshot: pumppilot_engine::TokenSnapshot {
+                age_seconds: 90, liquidity_sol: Some(50.0),
+                market_cap_sol: Some(500.0),
+                mint_authority_active: Some(false),
+                freeze_authority_active: Some(false),
+                top10_holder_pct: Some(20.0), creator_rug_rate: Some(0.0),
+                buy_sell_ratio: Some(1.5), volume_5m_sol: Some(20.0),
+                volume_1h_sol: Some(100.0), source_lag_ms: 100,
+            },
+            behaviour: LaunchBehaviour {
+                age_seconds: 90, feed_gap_detected: false,
+                creator_prior_launches_60m: Some(0),
+                creator_sold_within_60s: Some(false),
+                creator_bundle_supply_pct: Some(2.0),
+                first_block_external_buyers: Some(3),
+                sniper_wallets_first_3_blocks: Some(1),
+                organic_buyers_30s: Some(15), unique_buyers_5m: Some(40),
+                top10_holder_pct: Some(20.0),
+                sell_depth_to_position_ratio: Some(3.0),
+                wash_trade_suspected: Some(false), metadata_host: None,
+            },
+            rugpull: RugpullSnapshot {
+                observed_at_ms: 10_000,
+                controls: TokenControlRisk {
+                    mint_authority_active: Some(false),
+                    freeze_authority_active: Some(false),
+                    permanent_delegate: Some(false),
+                    transfer_hook_present: Some(false),
+                    default_frozen: Some(false),
+                    non_transferable: Some(false),
+                    transfer_fee_pct: Some(0.0),
+                    metadata_mutable: Some(false),
+                },
+                ownership: OwnershipRisk {
+                    creator_sold_supply_pct_60s: Some(0.0),
+                    creator_sold_supply_pct_5m: Some(0.0),
+                    related_wallet_supply_pct: Some(5.0),
+                    related_wallet_sold_supply_pct_5m: Some(0.0),
+                    top1_holder_pct: Some(5.0), top5_holder_pct: Some(20.0),
+                    top10_holder_pct: Some(35.0),
+                    creator_funding_cluster_detected: Some(false),
+                },
+                market: MarketExitRisk {
+                    liquidity_now_quote: Some(100.0),
+                    liquidity_60s_ago_quote: Some(100.0),
+                    price_drawdown_60s_pct: Some(2.0),
+                    organic_buyers_30s: Some(20),
+                    wash_trading_suspected: Some(false),
+                    sell_quote_available: Some(true),
+                    sell_quote_age_ms: Some(200),
+                    sell_price_impact_pct: Some(2.0),
+                    sell_depth_to_position_ratio: Some(5.0),
+                    feed_gap_detected: false,
+                },
+            },
+            candles: vec![
+                Candle { open: 10.0, high: 10.2, low: 9.9, close: 10.1, volume: 10.0 },
+                Candle { open: 10.1, high: 10.3, low: 10.0, close: 10.2, volume: 10.0 },
+                Candle { open: 10.2, high: 10.4, low: 10.1, close: 10.3, volume: 10.0 },
+                Candle { open: 10.3, high: 10.5, low: 10.2, close: 10.4, volume: 10.0 },
+                Candle { open: 10.4, high: 10.6, low: 10.3, close: 10.5, volume: 10.0 },
+                Candle { open: 10.5, high: 11.2, low: 10.4, close: 11.0, volume: 20.0 },
+            ],
+            execution: ExecutionReadiness {
+                provider_count: 2, matching_provider_count: 2,
+                mismatched_provider_count: 0,
+                provider_agreement_coverage_pct: Some(100.0),
+                slot_gap_detected: false, sell_quote_fresh: true,
+                sell_quote_age_ms: Some(500),
+                sell_depth_to_position_ratio: Some(3.0),
+                round_trip_cost_fraction: Some(0.02),
+                expected_gross_edge_fraction: None,
+                minimum_net_edge_fraction: Some(0.005),
+                estimated_entry_impact_pct: Some(1.0),
+                estimated_exit_impact_pct: Some(2.0),
+                assessment_state: ExecutionAssessmentState::Executable,
+                assessment_unknown_components: Vec::new(),
+            },
+            account: AccountRisk {
+                equity_sol: 10_000.0, risk_fraction: 0.005,
+                stop_distance_fraction: 0.15, max_position_sol: 0.25,
+                current_exposure_sol: 0.0, max_exposure_sol: 1.0,
+                daily_loss_fraction: 0.0,
+            },
+            strategy_cohort: Some(TraderCohort::Unproven),
+            curve_mirror_observation: None,
+            calibration_mode_allowed: true,
+        }
+    }
+
+    #[test]
+    fn batch50_final_leg_candidate_passing_every_gate_reaches_intent_eligibility() {
+        use pumppilot_engine::sizing_policy::{
+            confidence_scaled_risk_fraction, confidence_sizing,
+            size_research_only, ConfidenceInputs, ResearchSizingInput,
+        };
+        use pumppilot_engine::strategy_runtime::{
+            apply_onchain_flow_gate, apply_strategy_health_gate,
+        };
+
+        // Spender + demand bars: the research runtime is the spender
+        // and the spend demand bars are the entry demand bars.
+        assert!(decision_quote_spender_enabled(Some("true")));
+        assert!(!decision_quote_spender_enabled(Some("false")));
+        assert!(decision_quote_demand_confirmed(Some(8), Some(20)));
+        assert!(!decision_quote_demand_confirmed(Some(7), Some(20)));
+
+        // Strategy: a calibration-research candidate with complete
+        // evidence is authorized as EnterPaperResearch.
+        let input = batch50_complete_research_input();
+        let decision = pumppilot_engine::strategy::evaluate_entry(&input);
+        assert_eq!(decision.action, EntryAction::EnterPaperResearch,
+            "complete calibration candidate must enter research: {:?}", decision.reasons);
+        assert!(decision.research_mode && decision.calibration_mode);
+        assert!(decision.estimated_position_sol > 0.0);
+
+        // The second, flow-based evaluation the daemon applies to
+        // entry candidates must not contradict the first on fresh,
+        // fully agreed flow evidence.
+        let flow = OnchainFlowEvidence {
+            age_ms: 0, provider_coverage_pct: Some(100.0),
+            event_count_5m: 10, unique_buyers_30s: 15,
+            unique_sellers_30s: 5, net_flow_ratio_pct: Some(10.0),
+            top_wallet_share_pct: Some(20.0),
+            buyer_change_pct: Some(5.0), creator_sold_60s: Some(false),
+            price_change_pct: Some(2.0),
+        };
+        let decision = apply_onchain_flow_gate(decision, &flow);
+        assert_eq!(decision.action, EntryAction::EnterPaperResearch);
+        let decision = apply_strategy_health_gate(decision, "insufficient_data")
+            .expect("production account health state");
+        assert_eq!(decision.action, EntryAction::EnterPaperResearch);
+
+        // Venue economics: a fully costed PumpSwap quote at the exact
+        // quote size validates in calibration mode (edge uncalibrated).
+        let now = now_ms();
+        let (assessment_json, cost, components, validated) =
+            assess_pumpswap_intent_quote(
+                &batch50_complete_pumpswap_quote(now - 1_000),
+                30_000_000, decision.estimated_position_sol,
+                None, Some(0.005), true);
+        assert!(validated, "complete quote must validate: {assessment_json}");
+        let cost = cost.expect("measured round-trip cost");
+        let components = components.expect("cost components");
+
+        // Research sizing with production-shaped values, including a
+        // calibrated exit-reliability multiplier < 1: the floored
+        // research max still funds the exact quote lot, while the
+        // allocator cap and a genuinely underfunded max still veto.
+        let quote_capacity_sol = 0.03;
+        let pre_multiplier_max = 0.25f64.min(1.0).min(quote_capacity_sol);
+        assert_eq!(research_max_position_sol(
+            pre_multiplier_max, 0.6, None, quote_capacity_sol),
+            quote_capacity_sol);
+        assert_eq!(research_max_position_sol(
+            pre_multiplier_max, 0.6, Some(0.02), quote_capacity_sol), 0.02);
+        assert!(research_max_position_sol(
+            0.02, 0.6, None, quote_capacity_sol) < quote_capacity_sol);
+        let confidence = confidence_sizing(ConfidenceInputs {
+            organic_buyers_30s: input.behaviour.organic_buyers_30s,
+            unique_buyers_5m: input.behaviour.unique_buyers_5m,
+            sell_depth_to_position_ratio:
+                input.execution.sell_depth_to_position_ratio,
+            sell_quote_age_ms: input.execution.sell_quote_age_ms,
+            round_trip_cost_fraction: Some(cost),
+        });
+        let sized = size_research_only(ResearchSizingInput {
+            equity_sol: input.account.equity_sol,
+            risk_fraction: confidence_scaled_risk_fraction(
+                input.account.risk_fraction.min(0.001),
+                confidence.capital_multiplier,
+                input.account.equity_sol,
+                input.account.stop_distance_fraction,
+                components.variable_cost_fraction, components.fixed_cost_sol,
+                quote_capacity_sol),
+            stop_loss_fraction: input.account.stop_distance_fraction,
+            variable_round_trip_cost_fraction:
+                components.variable_cost_fraction,
+            fixed_round_trip_cost_sol: components.fixed_cost_sol,
+            max_position_sol: research_max_position_sol(
+                pre_multiplier_max, 0.6, None, quote_capacity_sol),
+            minimum_notional_sol: quote_capacity_sol,
+        });
+        assert!(sized.allowed, "research sizing must fund the quote lot: {:?}", sized.reject);
+        assert!((sized.notional_sol - quote_capacity_sol).abs() < 1e-12);
+
+        // Intent eligibility: the exact conjunction the daemon
+        // requires before it queues a localnet intent.
+        let decision_json =
+            "{\"action\":\"EnterPaperResearch\",\"research_mode\":true}";
+        assert!(pumpswap_localnet_intent_eligible(
+            decision_json, &assessment_json));
+
+        // Paper book leg (library): a candidate that evaluates to an
+        // entry opens, closes and reaches a reconciled outcome the
+        // learner records. Already wired into the virtual lab; pinned
+        // here so the final leg is exercised end to end in one place.
+        assert!(pumppilot_engine::paper_execution::
+            run_realistic_quote_paper_outcome_smoke());
+        assert!(pumppilot_engine::paper_execution::run_lab_smoke());
+    }
+
+    #[test]
+    fn batch50_pumpswap_localnet_api_preconditions_mirror_the_ledger_api() {
+        // Classic SPL mint + zero transfer fees: the API accepts.
+        let ok = format!(
+            r#"{{"source":"pumpfun_pumpswap_dual_rpc","quote":{},"fee_provenance":{{"base_mint_owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","provider_a_slot":10,"provider_b_slot":11}}}}"#,
+            batch50_complete_pumpswap_payload());
+        assert!(pumpswap_localnet_api_preconditions_met(&ok));
+        // Token-2022 mint owner: the API 409s; Rust must defer first.
+        let token2022 = ok.replace(
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+        assert!(!pumpswap_localnet_api_preconditions_met(&token2022));
+        // Non-zero transfer fee on either leg: the API 409s.
+        let fee = ok.replace(
+            "\"buy_transfer_fee_raw\":0", "\"buy_transfer_fee_raw\":7");
+        assert!(!pumpswap_localnet_api_preconditions_met(&fee));
+        let fee = ok.replace(
+            "\"sell_transfer_fee_raw\":0", "\"sell_transfer_fee_raw\":3");
+        assert!(!pumpswap_localnet_api_preconditions_met(&fee));
+        // Missing provenance: fail closed.
+        assert!(!pumpswap_localnet_api_preconditions_met("null"));
+        assert!(!pumpswap_localnet_api_preconditions_met("{}"));
     }
 
     #[test]
