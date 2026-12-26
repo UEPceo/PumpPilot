@@ -4670,6 +4670,7 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
                              THEN (d.evidence->'adaptive_edge'->>'setup')::INTEGER END AS setup,
                         COALESCE(BOOL_OR(i.state='reconciled'),FALSE) AS has_reconciled,
                         COALESCE(BOOL_OR(i.state='failed'),FALSE) AS has_failed,
+                        COALESCE(BOOL_OR(i.state NOT IN ('reconciled','failed')),FALSE) AS has_nonterminal,
                         COUNT(i.exit_intent_id)::BIGINT AS intent_count,
                         MAX(i.updated_at) AS latest_intent_at
                  FROM paper_positions p
@@ -4683,7 +4684,7 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
                  SELECT *,
                         CASE
                           WHEN status='closed' AND has_reconciled THEN 'success'
-                          WHEN status='open' AND has_failed AND NOT has_reconciled THEN 'failure'
+                          WHEN status='open' AND has_failed AND NOT has_reconciled AND NOT has_nonterminal THEN 'failure'
                           ELSE 'censored'
                         END AS outcome
                  FROM per_position
