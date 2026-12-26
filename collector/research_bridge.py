@@ -205,7 +205,7 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
                            WHERE account_id=$1
                              AND opened_at BETWEEN to_timestamp($2/1000.0)
                                                AND to_timestamp($3/1000.0)""",
-                        account_id, end_ms, start_ms,
+                        account_id, start_ms, end_ms,
                     )
         return _response({
             "schema_version": 1, "chain_id": "solana-mainnet",
