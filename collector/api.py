@@ -4646,7 +4646,7 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
     await authenticate_internal_paper(request, raw)
     try:
         account_id = uuid.UUID(request.match_info["account_id"])
-        before_ms_raw = request.query.get("before_ms")
+        before_ms_raw = request.match_info.get("before_ms")
         before_ms = int(before_ms_raw) if before_ms_raw is not None else None
         if before_ms is not None and before_ms <= 0:
             raise ValueError("before_ms must be positive")
@@ -8665,6 +8665,7 @@ def create_app(
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-reliability", internal_paper_exit_reliability)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-reliability/before/{before_ms}", internal_paper_exit_reliability)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/quant-research-evidence", internal_paper_quant_research_evidence)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/learner-snapshot", internal_paper_learner_snapshot)
     app.router.add_post("/internal/v1/paper/learner-snapshot", internal_paper_learner_snapshot_update)
