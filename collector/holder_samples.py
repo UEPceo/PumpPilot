@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from .funding_links_sql import creator_funding_links_sql
+from .funding_links_sql import creator_funding_links_sql, near_gate_sql
 from .provider_pair import configured_holder_providers, holder_provider_gap_reasons
 from .rpc_rate_limit import (
     provider_method_cooldown_remaining,
@@ -1327,6 +1327,10 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
 # the first, and census-due SQL then re-bought the holder pair
 # only to re-enqueue. Freshness/digest are still judged in the
 # API at <=120 s; the deadline is self-imposed, not the gate's.
+# Batch 47: the dequeue revalidation (_census_mint_still_hot)
+# uses the batch-39 spend predicate (hot state OR near-gate),
+# not the hot state alone: near-gate censuses enqueued on a
+# proven spend were skipped at dequeue and re-bought in a loop.
 CENSUS_TOTAL_DEADLINE_SECONDS = 90.0
 _CENSUS_QUEUE: asyncio.Queue | None = None
 _CENSUS_PENDING: dict[str, tuple] = {}
@@ -1358,15 +1362,35 @@ def _enqueue_holder_census(pool, session, providers, mint, owner_program,
 
 
 async def _census_mint_still_hot(pool, mint: str) -> bool:
-    """Hot revalidation at dequeue; any doubt fails closed."""
+    """Census eligibility revalidation at dequeue; any doubt fails closed.
+
+    Batch 47: the predicate is the spend gate itself. Batch 39
+    extended holder/census spend to near-gate tier 1, re-proven at
+    spend time against the shared near_gate_sql (worker
+    _holder_spend_allowed), but this revalidation kept the pre-39
+    bar -- candidate_state exactly 'awaiting_engine_input' at the
+    dequeue instant. Only one mint holds that state at a time, so a
+    near-gate census was enqueued on a fresh dual sample and then
+    skipped, census-due re-bought the sample pair, and the loop
+    repeated without the census ever running (production
+    2026-12-26 post-batch-46: 18 of 51 census worker lines
+    skipped_not_hot, every one an awaiting_evidence mint). Judge
+    dequeue by the same definition that authorized the spend --
+    hot state OR near_gate_sql on the live queue row -- so a mint
+    that decayed out of both still skips, fail-closed, and a mint
+    still rising toward the gate gets its census completed before
+    promotion instead of starting it there.
+    """
     try:
         async with pool.acquire() as conn:
-            state = await conn.fetchval(
-                "SELECT candidate_state FROM paper_candidate_queue "
-                "WHERE mint=$1", mint)
+            allowed = await conn.fetchval(
+                f"""SELECT c.candidate_state='awaiting_engine_input'
+                          OR ({near_gate_sql('c')})
+                     FROM paper_candidate_queue c WHERE c.mint=$1""",
+                mint)
     except Exception:
         return False
-    return state == "awaiting_engine_input"
+    return allowed is True
 
 
 async def _holder_census_worker() -> None:
