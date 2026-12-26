@@ -149,6 +149,10 @@ pub struct StrategyInput {
     pub key: String,
     pub gross_returns: Vec<f64>,
     pub all_in_cost_fractions: Vec<f64>,
+    /// Per-trade conservative exit-success probabilities calibrated from
+    /// terminal PAPER exit-intent outcomes. Empty preserves legacy callers;
+    /// supplied values must align exactly with the OOS return series.
+    pub exit_success_probabilities: Vec<f64>,
     pub max_drawdown_fraction: f64,
     pub max_consecutive_losses: u32,
     pub health: String,
@@ -404,11 +408,22 @@ fn evaluate_strategy(input: &StrategyInput, ctx: &AllocationContext, tighten: bo
     } else if input.gross_returns.len() < policy.min_oos_trades {
         reasons.push("insufficient_oos_trades");
     }
+    if !input.exit_success_probabilities.is_empty()
+        && input.exit_success_probabilities.len() != input.gross_returns.len() {
+        reasons.push("exit_probability_length_mismatch");
+    }
 
     let stats = if input.gross_returns.len() == input.all_in_cost_fractions.len()
         && !input.gross_returns.is_empty()
+        && (input.exit_success_probabilities.is_empty()
+            || input.exit_success_probabilities.len() == input.gross_returns.len())
     {
-        match series_stats(&input.gross_returns, &input.all_in_cost_fractions) {
+        let exit_probabilities = if input.exit_success_probabilities.is_empty() {
+            None
+        } else {
+            Some(input.exit_success_probabilities.as_slice())
+        };
+        match series_stats(&input.gross_returns, &input.all_in_cost_fractions, exit_probabilities) {
             Ok(stats) => Some(stats),
             Err(reason) => {
                 reasons.push(reason);
@@ -519,8 +534,15 @@ struct SeriesStats {
     trades: usize,
 }
 
-fn series_stats(gross: &[f64], costs: &[f64]) -> Result<SeriesStats, &'static str> {
-    let nets = stressed_nets(gross, costs)?;
+fn series_stats(
+    gross: &[f64],
+    costs: &[f64],
+    exit_probabilities: Option<&[f64]>,
+) -> Result<SeriesStats, &'static str> {
+    let nets = match exit_probabilities {
+        Some(probabilities) => stressed_nets_with_exit_risk(gross, costs, probabilities)?,
+        None => stressed_nets(gross, costs)?,
+    };
     let lcb = hac_lcb(&nets).ok_or("oos_expectancy_lcb95_not_positive_after_cost_stress")?;
     let profit_factor = profit_factor(&nets).ok_or("profit_factor_undefined")?;
     let fee_drag = fee_drag_fraction(gross, costs).ok_or("fee_drag_undefined")?;
@@ -568,6 +590,36 @@ fn stressed_nets(gross: &[f64], costs: &[f64]) -> Result<Vec<f64>, &'static str>
             return Err("non_finite_stressed_net");
         }
         nets.push(net);
+    }
+    Ok(nets)
+}
+
+fn stressed_nets_with_exit_risk(
+    gross: &[f64],
+    costs: &[f64],
+    exit_probabilities: &[f64],
+) -> Result<Vec<f64>, &'static str> {
+    if gross.len() != costs.len() || gross.len() != exit_probabilities.len() || gross.is_empty() {
+        return Err("invalid_exit_risk_series_length");
+    }
+    let mut nets = Vec::with_capacity(gross.len());
+    for ((gross_return, cost), probability) in
+        gross.iter().zip(costs.iter()).zip(exit_probabilities.iter()) {
+        if !gross_return.is_finite() || !cost.is_finite() || !probability.is_finite() {
+            return Err("non_finite_exit_risk_input");
+        }
+        if *cost < 0.0 || !(0.0..=1.0).contains(probability) {
+            return Err("invalid_exit_risk_cost_or_probability");
+        }
+        // Stress successful exits at 1.5x quoted costs; failed exits lose
+        // the full notional plus the quoted all-in cost proxy.
+        let successful_net = gross_return - COST_STRESS_MULTIPLIER * cost;
+        let failed_net = -1.0 - cost;
+        let expected = probability * successful_net + (1.0 - probability) * failed_net;
+        if !expected.is_finite() {
+            return Err("non_finite_exit_risk_adjusted_net");
+        }
+        nets.push(expected);
     }
     Ok(nets)
 }
@@ -918,6 +970,7 @@ mod tests {
             key: key.to_string(),
             gross_returns: gross,
             all_in_cost_fractions: costs,
+            exit_success_probabilities: Vec::new(),
             max_drawdown_fraction: 0.05,
             max_consecutive_losses: 0,
             health: "healthy".to_string(),
