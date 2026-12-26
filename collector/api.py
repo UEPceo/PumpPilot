@@ -8582,7 +8582,8 @@ async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
 
 
 def _validate_internal_secrets(
-    internal_paper_secret: str, internal_devnet_secret: str, internal_live_secret: str,
+    internal_paper_secret: str, internal_devnet_secret: str,
+    internal_live_secret: str, research_bridge_secret: str = "",
 ) -> None:
     """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
 
@@ -8595,6 +8596,7 @@ def _validate_internal_secrets(
         ("PUMPPILOT_INTERNAL_PAPER_SECRET", internal_paper_secret),
         ("PUMPPILOT_INTERNAL_DEVNET_SECRET", internal_devnet_secret),
         ("PUMPPILOT_INTERNAL_LIVE_SECRET", internal_live_secret),
+        ("PUMPPILOT_RESEARCH_BRIDGE_SECRET", research_bridge_secret),
     ]
     present = [(name, value) for name, value in configured if value]
     for name, value in present:
@@ -8619,6 +8621,7 @@ def create_app(
         raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
     _validate_internal_secrets(
         internal_paper_secret, internal_devnet_secret, internal_live_secret,
+        research_bridge_secret,
     )
     app = web.Application(client_max_size=64 * 1024)
     app[POOL_KEY] = pool
