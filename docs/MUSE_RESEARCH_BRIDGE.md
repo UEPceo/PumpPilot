@@ -41,13 +41,17 @@ Not yet exposed: decoded event feed, detailed latency distributions, experiment 
 
 The API container still binds internally as before, and the host mapping remains 127.0.0.1:8080. Do not publish port 8080 or create a public reverse proxy for Muse.
 
-When the operator authorizes runtime configuration, Muse should reach the API over the existing Tailscale SSH path using a local SSH forward, for example:
+The API container still binds internally as before, and the host mapping remains 127.0.0.1:8080. Do not publish port 8080 or create a public reverse proxy for Muse.
 
-    ssh -N -L 18080:127.0.0.1:8080 pumppilot-ops@pumppilot-vps
+The currently documented Muse SSH identity (pumppilot-ops) belongs to the Docker group. **It must not be used for Research Bridge access**, because it can access much more than the read-only API. Before activation, the operator must provision a separate non-interactive OS identity such as pumppilot-research, with no sudo/Docker membership and a dedicated public key. Restrict its sshd Match block to public-key authentication, no TTY, no agent/X11 forwarding, local TCP forwarding only, and PermitOpen 127.0.0.1:8080. Tailscale ACLs must permit only the Muse device to reach the VPS SSH service. The private key is delivered out-of-band; neither key is stored in this repository.
 
-The exact hostname/identity must be verified against the current tailnet before use. The SSH identity currently documented for Muse has Docker-group membership; that is broader than this API's read-only data scope. The Research Bridge does not revoke or narrow existing SSH permissions. A separate restricted OS identity / Tailscale ACL is a distinct security-hardening task and is required before describing the whole Muse access path as least-privilege.
+After that restricted identity is provisioned and approved, Muse can establish the local forward:
 
-A stdlib-only signed client is included at collector/research_bridge_client.py. After the tunnel is open and the operator has provisioned the secret, Muse can use it with PUMPPILOT_RESEARCH_BRIDGE_SECRET set in its process environment:
+    ssh -N -L 18080:127.0.0.1:8080 pumppilot-research@pumppilot-vps
+
+The exact hostname/identity must be verified against the current tailnet before use. This PR does not create the OS user, install keys, edit sshd/Tailscale ACLs, or deploy anything. Until those steps are explicitly authorized and verified, the bridge API is not considered an end-to-end least-privilege connection.
+
+A stdlib-only signed client is included at collector/research_bridge_client.py. After the restricted tunnel is open and the operator has provisioned the bridge secret, Muse can use it with PUMPPILOT_RESEARCH_BRIDGE_SECRET set in its process environment:
 
     python -m collector.research_bridge_client /research/v1/capabilities
     python -m collector.research_bridge_client "/research/v1/opportunities?account_id=<UUID>&limit=100"
