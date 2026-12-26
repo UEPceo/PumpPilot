@@ -2735,6 +2735,13 @@ fn process_candidate_preselection(
     // entry candidate (see CycleAccountSnapshot).
     let cycle_account_snapshot =
         std::cell::RefCell::new(CycleAccountSnapshot::new());
+    let cycle_exit_reliability = std::cell::RefCell::new(
+        None::<Result<Vec<pumppilot_engine::paper_snapshot::ExitReliabilityEvidence>, String>>
+    );
+    let cycle_quant_research = std::cell::RefCell::new(
+        None::<Result<QuantResearchEvidence, String>>
+    );
+    let cycle_strategy_health = std::cell::RefCell::new(None::<Result<String, String>>);
     // Hot persist/intent jobs spawned off the evaluation path;
     // joined after the loop so no hot mint waits on another's HTTP.
     let hot_persist_intent_jobs: std::cell::RefCell<Vec<
@@ -3453,12 +3460,21 @@ fn process_candidate_preselection(
                         if validated { quote_validated = true; }
                     }
                     let mut quant_exit_risk_multiplier = 1.0f64;
+                    let mut quant_allocator_cap_sol: Option<f64> = None;
+                    let mut quant_allocation_json = "{\"status\":\"not_evaluated\",\"live_execution_authorized\":false}".to_string();
                     if matches!(
                         decision.action,
                         pumppilot_engine::strategy::EntryAction::EnterPaper
                             | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                     ) {
-                        let reliability_rows = client.exit_reliability(account_id);
+                        let reliability_rows = {
+                            let mut cache = cycle_exit_reliability.borrow_mut();
+                            if cache.is_none() {
+                                *cache = Some(client.exit_reliability(account_id)
+                                    .map_err(|error| error.to_string()));
+                            }
+                            cache.as_ref().cloned().unwrap_or_else(|| Err("exit_reliability_cache_empty".into()))
+                        };
                         match reliability_rows {
                             Ok(rows) => {
                                 if let Some(row) = rows.iter().find(|row|
@@ -3550,6 +3566,73 @@ fn process_candidate_preselection(
                             }
                         }
                     }
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        let research = {
+                            let mut cache = cycle_quant_research.borrow_mut();
+                            if cache.is_none() {
+                                *cache = Some(client.quant_research_evidence(account_id)
+                                    .map_err(|error| error.to_string()));
+                            }
+                            cache.as_ref().cloned().unwrap_or_else(|| Err("quant_research_cache_empty".into()))
+                        };
+                        match research {
+                            Ok(evidence) => {
+                                let needs_health = evidence.status == "reported"
+                                    && evidence.graduation_passed;
+                                let health = if needs_health {
+                                    let mut cache = cycle_strategy_health.borrow_mut();
+                                    if cache.is_none() {
+                                        *cache = Some(client.strategy_health_status(account_id)
+                                            .map_err(|error| error.to_string()));
+                                    }
+                                    cache.as_ref().and_then(|value| value.as_ref().ok())
+                                        .cloned().unwrap_or_else(|| "unavailable".into())
+                                } else {
+                                    "insufficient_data".to_string()
+                                };
+                                let allocator_regime = match indicators.as_ref().map(|value| value.regime) {
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::Expansion) => MarketRegime::Expansion,
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::Range) => MarketRegime::Range,
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::Distribution) => MarketRegime::Distribution,
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::HighVolatility) => MarketRegime::HighVolatility,
+                                    None => MarketRegime::Unknown,
+                                };
+                                let (allocation_json, allocation_cap, allocator_blocked) =
+                                    evaluate_quant_oos_allocator(
+                                        &evidence,
+                                        &health,
+                                        allocator_regime,
+                                        &build.input.account,
+                                        build.input.execution.provider_agreement_coverage_pct,
+                                        Some(build.input.snapshot.source_lag_ms),
+                                        indicators.as_ref().map(|value| value.volatility_ratio),
+                                        indicators.as_ref().map(|value| value.conflict_ratio),
+                                    );
+                                quant_allocation_json = allocation_json;
+                                quant_allocator_cap_sol = allocation_cap;
+                                if allocator_blocked {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_oos_allocator_blocked");
+                                    decision_funnel.record_blocker("paper_oos_allocator_blocked");
+                                } else if quant_allocator_cap_sol.is_some() {
+                                    decision.reasons.push("paper_oos_allocator_cap_applied");
+                                }
+                            }
+                            Err(_) => {
+                                quant_allocation_json = "{\"status\":\"quant_research_api_unavailable\",\"live_execution_authorized\":false}".into();
+                            }
+                        }
+                    }
+                    quant_pipeline_json = format!(
+                        "{{\"exit_reliability\":{},\"capital_allocation\":{}}}",
+                        quant_pipeline_json, quant_allocation_json,
+                    );
                     if quote_validated {
                         decision_funnel.record_stage(FunnelStage::QuoteValidated);
                     }
@@ -3583,6 +3666,9 @@ fn process_candidate_preselection(
                         // Apply the conservative empirical exit-reliability
                         // multiplier to both validated and research sizing.
                         let max_position_sol = max_position_sol * quant_exit_risk_multiplier;
+                        let max_position_sol = max_position_sol.min(
+                            quant_allocator_cap_sol.unwrap_or(f64::INFINITY)
+                        );
                         if decision.action == pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                             || decision.research_mode
                         {
