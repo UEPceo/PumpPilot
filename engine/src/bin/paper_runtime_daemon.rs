@@ -1612,6 +1612,7 @@ fn evaluate_quant_oos_allocator(
             exit_reliability_rows.len(),
             evidence.oos_start_at_ms.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
             report.and_then(|value| value.stressed_lcb_95)
+                .filter(|value| value.is_finite())
                 .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
             report.and_then(|value| value.profit_factor)
                 .filter(|value| value.is_finite())
