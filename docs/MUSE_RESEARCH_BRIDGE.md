@@ -47,6 +47,13 @@ When the operator authorizes runtime configuration, Muse should reach the API ov
 
 The exact hostname/identity must be verified against the current tailnet before use. The SSH identity currently documented for Muse has Docker-group membership; that is broader than this API's read-only data scope. The Research Bridge does not revoke or narrow existing SSH permissions. A separate restricted OS identity / Tailscale ACL is a distinct security-hardening task and is required before describing the whole Muse access path as least-privilege.
 
+A stdlib-only signed client is included at collector/research_bridge_client.py. After the tunnel is open and the operator has provisioned the secret, Muse can use it with PUMPPILOT_RESEARCH_BRIDGE_SECRET set in its process environment:
+
+    python -m collector.research_bridge_client /research/v1/capabilities
+    python -m collector.research_bridge_client "/research/v1/opportunities?account_id=<UUID>&limit=100"
+
+The client signs the exact path/query target, rejects non-loopback cleartext HTTP, and caps response bodies at 2 MiB. It does not persist or print the secret.
+
 ## Client signing
 
 For each request, Muse signs the exact raw target, including query parameters. The signature must be computed after the query string is finalized; changing parameter order or values requires a new signature. The request body is empty. The timestamp and nonce are unique per request. Never log the secret or signature inputs containing secrets.
