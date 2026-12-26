@@ -5271,6 +5271,96 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn allocator_test_account() -> pumppilot_engine::strategy::AccountRisk {
+        pumppilot_engine::strategy::AccountRisk {
+            equity_sol: 10.0,
+            risk_fraction: 0.005,
+            stop_distance_fraction: 0.05,
+            max_position_sol: 1.0,
+            current_exposure_sol: 0.0,
+            max_exposure_sol: 6.0,
+            daily_loss_fraction: 0.0,
+        }
+    }
+
+    fn graduated_oos_evidence() -> QuantResearchEvidence {
+        let selected_oos_series = (0..300usize).map(|index| {
+            let regime = (index % 2 + 1) as u8;
+            pumppilot_engine::paper_snapshot::OosTradeEvidence {
+                position_id: format!("oos-{index}"),
+                regime,
+                setup: 7,
+                bucket: format!("regime={regime}/setup=7"),
+                closed_at: format!(
+                    "2026-01-01T00:{:02}:{:02}+00:00",
+                    index / 60, index % 60
+                ),
+                net_return_fraction: 0.05,
+                gross_return_fraction: Some(0.06),
+                all_in_cost_fraction: Some(0.01),
+            }
+        }).collect();
+        QuantResearchEvidence {
+            status: "reported".into(),
+            eligible_closed_trades: Some(600),
+            oos_selected_closed_trades: Some(300),
+            graduation_passed: true,
+            graduation_failures: Vec::new(),
+            selected_oos_series,
+        }
+    }
+
+    #[test]
+    fn graduated_walk_forward_oos_drives_allocator_cap_in_paper_only() {
+        let evidence = graduated_oos_evidence();
+        let (json, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, "healthy", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(!blocked, "{json}");
+        let cap = cap.expect("graduated allocator must produce a positive cap");
+        assert!(cap > 0.0 && cap <= 1.2);
+        assert!(json.contains("validated_cap_applied"));
+        assert!(json.contains(r#""live_execution_authorized":false"#));
+    }
+
+    #[test]
+    fn graduated_oos_allocator_blocks_unsafe_regime_and_unhealthy_account() {
+        let evidence = graduated_oos_evidence();
+        let (_, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, "healthy", MarketRegime::HighVolatility,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(3.0), Some(0.10),
+        );
+        assert!(blocked);
+        assert!(cap.is_none());
+
+        let (_, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, "degraded", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(blocked);
+        assert!(cap.is_none());
+    }
+
+    #[test]
+    fn ungraduated_oos_remains_shadow_only_to_avoid_circular_sample_freeze() {
+        let mut evidence = graduated_oos_evidence();
+        evidence.status = "insufficient_data".into();
+        evidence.graduation_passed = false;
+        evidence.oos_selected_closed_trades = Some(120);
+        let (json, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, "healthy", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(!blocked);
+        assert!(cap.is_none());
+        assert!(json.contains("shadow_only_not_graduated"));
+    }
+
     #[test]
     fn curve_mirror_page_latency_log_is_observability_only_and_reports_outcomes() {
         let committed = curve_mirror_page_latency_log_line(
