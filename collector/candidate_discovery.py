@@ -924,10 +924,21 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                       -- with 35 candles 25 min later; jumping it
                       -- displaced a tier-0 mint whose window could
                       -- close now.
+                      -- Batch 36: a FULL coincidence (unique>=20
+                      -- also proven by the gate-identical probe)
+                      -- jumps without maturity: both entry bars
+                      -- are already proven, so decode focus and
+                      -- evidence assembly are the only things the
+                      -- hot set can still buy, and the 30 s
+                      -- organic window is shorter than any
+                      -- maturity wait. The maturity/candle gates
+                      -- still judge the entry itself in Rust;
+                      -- this is promotion to focus only.
                       (CASE WHEN organic_buyers_30s >= 8
                                  AND reachability_tier < 4
                                  AND (is_mature
-                                      OR candles_1m_count >= 29)
+                                      OR candles_1m_count >= 29
+                                      OR unique_buyers_5m >= 20)
                             THEN 0 ELSE 1 END) ASC,
                       -- Near-miss jump (2026-12-20 aggressive
                       -- coincidence): proven demand close to the
