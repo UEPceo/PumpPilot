@@ -5429,10 +5429,10 @@ mod tests {
         assert!(cap > 0.0 && cap <= 1.2);
         assert!(json.contains("validated_cap_applied"));
         assert!(json.contains(r#""live_execution_authorized":false"#));
-        let parsed: serde_json::Value = serde_json::from_str(&json)
+        let _parsed = json::parse(&json)
             .expect("allocator evidence must remain valid JSON");
-        assert_eq!(parsed["profit_factor_infinite"], true);
-        assert!(parsed["profit_factor"].is_null());
+        assert!(json.contains(r#""profit_factor_infinite":true"#));
+        assert!(json.contains(r#""profit_factor":null"#));
     }
 
     #[test]
