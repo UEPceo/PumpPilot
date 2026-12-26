@@ -9,8 +9,8 @@ use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::curve_mirror::{CurveEvent, CurveMirror};
 use pumppilot_engine::pump_trade_event::PumpTradeEvent;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
-use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, pumpswap_round_trip_cost_components, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
+use pumppilot_engine::adaptive::{MarketRegime, PositionAction, RegimeObservation};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, QuantResearchEvidence, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, pumpswap_round_trip_cost_components, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, UdpSocket};
@@ -1389,6 +1389,197 @@ fn pumpswap_quote_matches_entry_size(
 }
 
 #[allow(dead_code)] // Retained for the separately gated model-only research path; localnet intents never call it.
+fn evaluate_quant_oos_allocator(
+    evidence: &QuantResearchEvidence,
+    health: &str,
+    regime: MarketRegime,
+    account: &pumppilot_engine::strategy::AccountRisk,
+    provider_agreement_pct: Option<f64>,
+    feed_gap_ms: Option<u64>,
+    volatility_ratio: Option<f64>,
+    indicator_conflict_ratio: Option<f64>,
+) -> (String, Option<f64>, bool) {
+    // Before graduation the allocator remains shadow-only so PAPER research
+    // can accumulate evidence. Once the walk-forward gate graduates, any
+    // allocator rejection becomes an entry block.
+    if evidence.status != "reported" || !evidence.graduation_passed {
+        return (
+            format!(
+                "{{\"status\":\"shadow_only_not_graduated\",\"walk_forward_status\":\"{}\",\"oos_trades\":{},\"graduation_failures\":[{}],\"live_execution_authorized\":false}}",
+                evidence.status,
+                evidence.oos_selected_closed_trades.unwrap_or(0),
+                evidence.graduation_failures.iter()
+                    .map(|value| format!("\"{}\"", value))
+                    .collect::<Vec<_>>().join(","),
+            ),
+            None,
+            false,
+        );
+    }
+
+    let expected_count = evidence.oos_selected_closed_trades.unwrap_or(0) as usize;
+    if evidence.selected_oos_series.len() < pumppilot_engine::portfolio_allocator::MIN_OOS_TRADES
+        || evidence.selected_oos_series.len() != expected_count
+        || !account.equity_sol.is_finite() || account.equity_sol <= 0.0 {
+        return (
+            "{\"status\":\"graduated_evidence_inconsistent\",\"live_execution_authorized\":false}".into(),
+            None,
+            true,
+        );
+    }
+
+    let mut gross_returns = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut costs = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut net_returns = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut stressed_nets = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut by_regime: HashMap<u8, Vec<f64>> = HashMap::new();
+    for row in &evidence.selected_oos_series {
+        let (Some(gross), Some(cost)) =
+            (row.gross_return_fraction, row.all_in_cost_fraction) else {
+                return (
+                    "{\"status\":\"graduated_oos_cost_evidence_incomplete\",\"live_execution_authorized\":false}".into(),
+                    None,
+                    true,
+                );
+            };
+        let stressed = gross - pumppilot_engine::portfolio_allocator::COST_STRESS_MULTIPLIER * cost;
+        if !gross.is_finite() || !cost.is_finite() || cost < 0.0
+            || !stressed.is_finite()
+            || (gross - cost - row.net_return_fraction).abs() > 1e-8 {
+            return (
+                "{\"status\":\"graduated_oos_cost_reconciliation_failed\",\"live_execution_authorized\":false}".into(),
+                None,
+                true,
+            );
+        }
+        gross_returns.push(gross);
+        costs.push(cost);
+        net_returns.push(row.net_return_fraction);
+        stressed_nets.push(stressed);
+        by_regime.entry(row.regime).or_default().push(stressed);
+    }
+
+    let mean_net = net_returns.iter().sum::<f64>() / net_returns.len() as f64;
+    let edge_lcb = pumppilot_engine::statistics::mean_hac_lower_bound_95(&net_returns)
+        .map(|estimate| estimate.lower_bound_95);
+    let edge_validated = mean_net.is_finite()
+        && mean_net > 0.0
+        && edge_lcb.map(|value| value.is_finite() && value > 0.0).unwrap_or(false);
+    let edge = pumppilot_engine::edge_optimizer::EdgeAssessment {
+        action: if edge_validated {
+            pumppilot_engine::edge_optimizer::EdgeAction::AllowValidated
+        } else {
+            pumppilot_engine::edge_optimizer::EdgeAction::Block
+        },
+        sample_count: net_returns.len(),
+        mean_net_return: Some(mean_net),
+        mean_profit_score: None,
+        lower_confidence_bound: edge_lcb,
+        risk_multiplier: if edge_validated { 1.0 } else { 0.0 },
+        reason: if edge_validated {
+            "walk_forward_oos_net_edge_positive"
+        } else {
+            "walk_forward_oos_net_edge_not_positive"
+        },
+    };
+
+    let regimes_with_positive_lcb = by_regime.values().filter(|values| {
+        values.len() >= 30
+            && pumppilot_engine::statistics::mean_hac_lower_bound_95(values)
+                .map(|estimate| estimate.lower_bound_95.is_finite()
+                    && estimate.lower_bound_95 > 0.0)
+                .unwrap_or(false)
+    }).count();
+
+    let mut equity = 1.0f64;
+    let mut peak = 1.0f64;
+    let mut max_drawdown = 0.0f64;
+    let mut consecutive_losses = 0u32;
+    for value in &stressed_nets {
+        equity *= (1.0 + value).max(0.0);
+        peak = peak.max(equity);
+        if peak > 0.0 {
+            max_drawdown = max_drawdown.max(1.0 - equity / peak);
+        }
+        if *value < 0.0 {
+            consecutive_losses = consecutive_losses.saturating_add(1);
+        } else {
+            consecutive_losses = 0;
+        }
+    }
+
+    let strategy_input = pumppilot_engine::portfolio_allocator::StrategyInput {
+        key: "selective_launch".to_string(),
+        gross_returns,
+        all_in_cost_fractions: costs,
+        max_drawdown_fraction: max_drawdown,
+        max_consecutive_losses: consecutive_losses,
+        health: health.to_string(),
+        edge: Some(edge),
+        regimes_with_positive_lcb: Some(regimes_with_positive_lcb),
+        wallet: None,
+    };
+    let health_score = match health {
+        "healthy" => 100.0,
+        "degraded" => 60.0,
+        _ => 0.0,
+    };
+    let context = pumppilot_engine::portfolio_allocator::AllocationContext {
+        regime,
+        daily_loss_fraction: account.daily_loss_fraction,
+        health_score,
+        trade_risk_fraction: account.risk_fraction,
+        fractional_kelly: pumppilot_engine::portfolio_allocator::KELLY_FRACTION,
+        provider_agreement_pct,
+        feed_gap_ms,
+        volatility_ratio,
+        indicator_conflict_ratio,
+    };
+    let state = pumppilot_engine::portfolio_allocator::allocate_portfolio(
+        &[strategy_input], &context,
+    );
+    let weight = pumppilot_engine::portfolio_allocator::paper_allocation_fraction(
+        &state, "selective_launch",
+    );
+    let report = state.allocations.first();
+    let reasons = report.map(|value| value.reasons.iter()
+        .map(|reason| format!("\"{}\"", reason))
+        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+    if state.frozen || !weight.is_finite() || weight <= 0.0 {
+        return (
+            format!(
+                "{{\"status\":\"graduated_but_allocator_blocked\",\"oos_trades\":{},\"weight\":0.0,\"freeze_reasons\":[{}],\"strategy_reasons\":[{}],\"live_execution_authorized\":false}}",
+                evidence.selected_oos_series.len(),
+                state.freeze_reasons.iter().map(|reason| format!("\"{}\"", reason))
+                    .collect::<Vec<_>>().join(","),
+                reasons,
+            ),
+            None,
+            true,
+        );
+    }
+    let cap_sol = account.equity_sol * weight;
+    if !cap_sol.is_finite() || cap_sol <= 0.0 {
+        return (
+            "{\"status\":\"allocator_cap_invalid\",\"live_execution_authorized\":false}".into(),
+            None,
+            true,
+        );
+    }
+    (
+        format!(
+            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"live_execution_authorized\":false}}",
+            evidence.selected_oos_series.len(), weight, cap_sol,
+            report.and_then(|value| value.stressed_lcb_95)
+                .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+            report.and_then(|value| value.profit_factor)
+                .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+        ),
+        Some(cap_sol),
+        false,
+    )
+}
+
 fn open_candidate_paper_position(
     client: &PaperLedgerClient,
     account_id: &str,
