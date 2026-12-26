@@ -95,6 +95,24 @@ class DualPinAlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(mock.call_args_list[2].args[1],
                          "https://a.example")
 
+    async def test_background_final_round_dual_pin_converges(self):
+        # Background keeps 4 rounds: three sequential chases that
+        # keep overshooting, then the dual pin on the final round.
+        sequence = [_rows(100, b"v1"), _rows(101, b"v2"),
+                    _rows(102, b"v3"), _rows(103, b"v4"),
+                    _rows(104, b"v5"),
+                    _rows(105, b"v6"), _rows(105, b"v6")]
+        mock = AsyncMock(side_effect=sequence)
+        result = await _call(mock, priority="background")
+        self.assertEqual(mock.await_count, 7)
+        self.assertEqual(result["pooladdr"][0].data, b"v6")
+        dual_calls = mock.call_args_list[5:7]
+        self.assertEqual(
+            sorted(c.args[1] for c in dual_calls),
+            ["https://a.example", "https://b.example"])
+        for c in dual_calls:
+            self.assertEqual(c.args[4], 104)
+
     async def test_dual_pin_only_on_final_round(self):
         # First divergence is resolved by the cheap chase; no dual
         # pin is spent when the chase already converges.
