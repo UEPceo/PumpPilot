@@ -1497,6 +1497,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "expanding_walk_forward_realized_closed_paper_ledger",
         )
         self.assertEqual(payload["status"], "insufficient_data")
+        self.assertIsNone(payload["oos_start_at_ms"])
         self.assertFalse(payload["graduation_passed"])
         self.assertEqual(payload["selected_oos_series"], [])
 
@@ -1516,6 +1517,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             payload["execution_semantics"],
             "paper_model_intent_not_onchain_fill_probability",
         )
+        self.assertIsNone(payload["as_of_before_ms"])
         # No terminal exit intents exist in the freshly-created account:
         # the endpoint must not fabricate a 100% success estimate.
         self.assertEqual(payload["items"], [])
