@@ -1406,7 +1406,7 @@ fn evaluate_quant_oos_allocator(
     if evidence.status != "reported" || !evidence.graduation_passed {
         return (
             format!(
-                "{{\"status\":\"shadow_only_not_graduated\",\"walk_forward_status\":\"{}\",\"oos_trades\":{},\"graduation_failures\":[{}],\"live_execution_authorized\":false}}",
+                "{{\"status\":\"shadow_only_not_graduated\",\"walk_forward_status\":\"{}\",\"oos_trades\":{},\"graduation_failures\":[{}],\"profit_factor_infinite\":{},\"live_execution_authorized\":false}}",
                 evidence.status,
                 evidence.oos_selected_closed_trades.unwrap_or(0),
                 evidence.graduation_failures.iter()
@@ -1614,7 +1614,10 @@ fn evaluate_quant_oos_allocator(
             report.and_then(|value| value.stressed_lcb_95)
                 .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
             report.and_then(|value| value.profit_factor)
+                .filter(|value| value.is_finite())
                 .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+            report.and_then(|value| value.profit_factor)
+                .map(|value| value.is_infinite()).unwrap_or(false),
         ),
         Some(cap_sol),
         false,
@@ -5426,6 +5429,10 @@ mod tests {
         assert!(cap > 0.0 && cap <= 1.2);
         assert!(json.contains("validated_cap_applied"));
         assert!(json.contains(r#""live_execution_authorized":false"#));
+        let parsed: serde_json::Value = serde_json::from_str(&json)
+            .expect("allocator evidence must remain valid JSON");
+        assert_eq!(parsed["profit_factor_infinite"], true);
+        assert!(parsed["profit_factor"].is_null());
     }
 
     #[test]
