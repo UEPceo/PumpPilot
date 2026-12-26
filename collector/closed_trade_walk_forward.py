@@ -111,14 +111,14 @@ def _finite(value):
 
 
 def _sealed_fee_fields(row, *, net_return, position_pnl_sol):
-    """(gross_lamports, cost_lamports, reason) from the sealed manifest.
+    """(gross_lamports, cost_lamports, entry_notional_lamports, reason) from the sealed manifest.
 
     Fee drag is only ever computed from a verified sealed manifest:
     the canonical digest is recomputed, manifest/outcome/table
     columns must agree, and net must reconcile with gross - costs,
     the position PnL and the net return (2-lamport tolerance, as in
     the edge-history reconciliation). Absent manifest data yields
-    (None, None, None): the row may still be studied, but the
+    (None, None, None, None): the row may still be studied, but the
     graduation fee-drag gate then fails closed as unavailable.
     Present-but-incoherent data excludes the row by name.
     """
@@ -127,25 +127,25 @@ def _sealed_fee_fields(row, *, net_return, position_pnl_sol):
         try:
             manifest = json.loads(manifest)
         except ValueError:
-            return None, None, "sealed_manifest_unparseable"
+            return None, None, None, "sealed_manifest_unparseable"
     if manifest is None and row.get("manifest_digest") is None:
-        return None, None, None
+        return None, None, None, None
     if not isinstance(manifest, dict):
-        return None, None, "sealed_manifest_missing"
+        return None, None, None, "sealed_manifest_missing"
     digest = row.get("manifest_digest")
     if (not isinstance(digest, str) or len(digest) != 64
             or manifest.get("manifest_digest") != digest
             or row.get("outcome_manifest_digest") != digest
             or manifest.get("schema_version") != 2
             or str(manifest.get("trade_id")) != str(row.get("position_id"))):
-        return None, None, "sealed_manifest_identity_mismatch"
+        return None, None, None, "sealed_manifest_identity_mismatch"
     unsigned = {k: v for k, v in manifest.items() if k != "manifest_digest"}
     try:
         encoded = json.dumps(
             unsigned, sort_keys=True, separators=(",", ":"),
             ensure_ascii=False, allow_nan=False).encode("utf-8")
     except (TypeError, ValueError):
-        return None, None, "sealed_manifest_not_canonicalizable"
+        return None, None, None, "sealed_manifest_not_canonicalizable"
     if hashlib.sha256(encoded).hexdigest() != digest:
         return None, None, "sealed_manifest_digest_mismatch"
     values = {}
@@ -154,9 +154,9 @@ def _sealed_fee_fields(row, *, net_return, position_pnl_sol):
                   "net_lamports"):
         value = manifest.get(field)
         if isinstance(value, bool) or not isinstance(value, int):
-            return None, None, "sealed_manifest_amount_invalid"
+            return None, None, None, "sealed_manifest_amount_invalid"
         if row.get(field) != value or row.get(f"outcome_{field}") != value:
-            return None, None, "sealed_manifest_column_mismatch"
+            return None, None, None, "sealed_manifest_column_mismatch"
         values[field] = value
     costs = (values["success_cost_lamports"]
              + values["failed_cost_lamports"]
@@ -165,17 +165,17 @@ def _sealed_fee_fields(row, *, net_return, position_pnl_sol):
            values["rent_loss_lamports"]) < 0:
         return None, None, "sealed_manifest_amount_invalid"
     if values["net_lamports"] != values["gross_lamports"] - costs:
-        return None, None, "sealed_manifest_net_incoherent"
+        return None, None, None, "sealed_manifest_net_incoherent"
     entry_notional = manifest.get("entry_notional_lamports")
     if (isinstance(entry_notional, bool)
             or not isinstance(entry_notional, int) or entry_notional <= 0
             or row.get("entry_notional_lamports") != entry_notional):
-        return None, None, "sealed_manifest_notional_invalid"
+        return None, None, None, "sealed_manifest_notional_invalid"
     if abs(position_pnl_sol * 1_000_000_000 - values["net_lamports"]) > 2:
-        return None, None, "sealed_manifest_net_pnl_mismatch"
+        return None, None, None, "sealed_manifest_net_pnl_mismatch"
     if abs(net_return * entry_notional - values["net_lamports"]) > 2:
-        return None, None, "sealed_manifest_net_return_mismatch"
-    return values["gross_lamports"], costs, None
+        return None, None, None, "sealed_manifest_net_return_mismatch"
+    return values["gross_lamports"], costs, entry_notional, None
 
 
 def normalize_ledger_row(row):
@@ -227,7 +227,7 @@ def normalize_ledger_row(row):
         return None, "fill_position_score_pnl_mismatch"
     if abs(net - scored_pnl / entry_notional) > 1e-9:
         return None, "score_return_not_derived_from_net_pnl"
-    gross_lamports, cost_lamports, fee_reason = _sealed_fee_fields(
+    gross_lamports, cost_lamports, entry_notional_lamports, fee_reason = _sealed_fee_fields(
         row, net_return=net, position_pnl_sol=position_pnl)
     if fee_reason:
         return None, fee_reason
@@ -241,6 +241,7 @@ def normalize_ledger_row(row):
         "net_return_fraction": net,
         "gross_lamports": gross_lamports,
         "cost_lamports": cost_lamports,
+        "entry_notional_lamports": entry_notional_lamports,
     }, None
 
 
@@ -449,6 +450,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
             "oos_selected_closed_trades": 0,
             "minimum_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
             "pooled_selected_oos": _metrics([]),
+            "selected_oos_series": [],
             "graduation": graduation_verdict(_metrics([])),
             "folds": [], "excluded": dict(excluded or {}),
             "latency_sensitivity": {
@@ -536,6 +538,24 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
         "oos_selected_closed_trades": metrics["n"],
         "minimum_oos_closed_trades": MIN_OOS_CLOSED_TRADES,
         "pooled_selected_oos": metrics,
+        "selected_oos_series": [{
+            "position_id": row["position_id"],
+            "regime": row["regime"],
+            "bucket": row["bucket"],
+            "net_return_fraction": row["net_return_fraction"],
+            "gross_return_fraction": (
+                row["gross_lamports"] / row["entry_notional_lamports"]
+                if isinstance(row.get("gross_lamports"), int)
+                and isinstance(row.get("entry_notional_lamports"), int)
+                and row["entry_notional_lamports"] > 0 else None
+            ),
+            "all_in_cost_fraction": (
+                row["cost_lamports"] / row["entry_notional_lamports"]
+                if isinstance(row.get("cost_lamports"), int)
+                and isinstance(row.get("entry_notional_lamports"), int)
+                and row["entry_notional_lamports"] > 0 else None
+            ),
+        } for row in oos_rows],
         "graduation": graduation,
         "folds": folds,
         "excluded": dict(excluded or {}),
