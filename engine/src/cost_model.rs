@@ -64,6 +64,50 @@ pub fn net_edge_clears(
 }
 
 
+pub const MIN_EXIT_RELIABILITY_RESOLVED_POSITIONS: u64 = 50;
+pub const MAX_EXIT_RELIABILITY_CENSOR_RATE: f64 = 0.20;
+
+/// Conservative lower confidence bound from terminal PAPER exit-intent outcomes.
+/// Pending/unknown positions remain censored and excessive censoring invalidates
+/// calibration. This measures the PAPER intent model only, not chain execution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExitReliabilityCalibration {
+    pub successful_positions: u64,
+    pub failed_positions: u64,
+    pub censored_positions: u64,
+    pub success_probability_lcb95: f64,
+}
+
+pub fn calibrate_exit_reliability(
+    successful_positions: u64,
+    failed_positions: u64,
+    censored_positions: u64,
+) -> Option<ExitReliabilityCalibration> {
+    let resolved = successful_positions.checked_add(failed_positions)?;
+    let total = resolved.checked_add(censored_positions)?;
+    if resolved < MIN_EXIT_RELIABILITY_RESOLVED_POSITIONS || total == 0 {
+        return None;
+    }
+    let censor_rate = censored_positions as f64 / total as f64;
+    if !censor_rate.is_finite() || censor_rate > MAX_EXIT_RELIABILITY_CENSOR_RATE {
+        return None;
+    }
+    let n = resolved as f64;
+    let p = successful_positions as f64 / n;
+    // One-sided 95% Wilson lower bound (z = 1.6448536269514722).
+    const Z: f64 = 1.644_853_626_951_472_2;
+    let z2 = Z * Z;
+    let denominator = 1.0 + z2 / n;
+    let center = p + z2 / (2.0 * n);
+    let margin = Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+    let lower = ((center - margin) / denominator).clamp(0.0, 1.0);
+    if !lower.is_finite() { return None; }
+    Some(ExitReliabilityCalibration {
+        successful_positions, failed_positions, censored_positions,
+        success_probability_lcb95: lower,
+    })
+}
+
 /// Research-only estimate of the two mutually exclusive exit outcomes.
 /// `failure_net_return_fraction` must include the loss and costs incurred
 /// when a position cannot be exited as planned; it is never assumed to be 0.
@@ -137,6 +181,24 @@ mod tests {
             rent_and_ata_lamports: 0, tip_lamports: 0,
             quote_age_ms: 500,
         }
+    }
+
+    #[test]
+    fn exit_reliability_requires_minimum_resolved_sample_and_bounds_censoring() {
+        assert!(calibrate_exit_reliability(49, 1, 0).is_none());
+        assert!(calibrate_exit_reliability(50, 0, 13).is_none());
+        let calibrated = calibrate_exit_reliability(50, 0, 0).unwrap();
+        assert!(calibrated.success_probability_lcb95 < 1.0);
+        assert!(calibrated.success_probability_lcb95 > 0.8);
+        assert_eq!(calibrated.successful_positions, 50);
+    }
+
+    #[test]
+    fn exit_reliability_penalizes_failures_and_rejects_over_censoring() {
+        let clean = calibrate_exit_reliability(90, 10, 0).unwrap();
+        let lower = calibrate_exit_reliability(80, 20, 0).unwrap();
+        assert!(clean.success_probability_lcb95 > lower.success_probability_lcb95);
+        assert!(calibrate_exit_reliability(90, 10, 25).is_none());
     }
 
     #[test]
