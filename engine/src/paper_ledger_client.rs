@@ -451,7 +451,7 @@ impl PaperLedgerClient {
             return Err(PaperLedgerClientError("invalid pre-OOS exit reliability account id".into()));
         }
         let path = format!(
-            "/internal/v1/paper/accounts/{}/exit-reliability?before_ms={}",
+            "/internal/v1/paper/accounts/{}/exit-reliability/before/{}",
             safe_id, before_ms,
         );
         let body = self.send("GET", &path, b"")?;
