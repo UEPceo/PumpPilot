@@ -3509,6 +3509,7 @@ fn process_candidate_preselection(
                     let mut quant_exit_risk_multiplier = 1.0f64;
                     let mut quant_exit_reliability_rows = Vec::new();
                     let mut quant_allocator_cap_sol: Option<f64> = None;
+                    let mut quant_allocator_exit_rows = Vec::new();
                     let mut quant_allocation_json = "{\"status\":\"not_evaluated\",\"live_execution_authorized\":false}".to_string();
                     if matches!(
                         decision.action,
@@ -3632,6 +3633,29 @@ fn process_candidate_preselection(
                             Ok(evidence) => {
                                 let needs_health = evidence.status == "reported"
                                     && evidence.graduation_passed;
+                                let mut pre_oos_error: Option<&str> = None;
+                                if needs_health {
+                                    match evidence.oos_start_at_ms {
+                                        Some(cutoff_ms) => {
+                                            let snapshot_result = {
+                                                let mut cache = cycle_oos_exit_reliability.borrow_mut();
+                                                if cache.is_none() {
+                                                    *cache = Some(client.exit_reliability_before(account_id, cutoff_ms)
+                                                        .map_err(|error| error.to_string()));
+                                                }
+                                                cache.as_ref().cloned()
+                                                    .unwrap_or_else(|| Err("pre_oos_exit_reliability_cache_empty".into()))
+                                            };
+                                            match snapshot_result {
+                                                Ok(snapshot) if snapshot.as_of_before_ms == Some(cutoff_ms) => {
+                                                    quant_allocator_exit_rows = snapshot.items;
+                                                }
+                                                _ => pre_oos_error = Some("pre_oos_exit_reliability_unavailable_or_cutoff_mismatch"),
+                                            }
+                                        }
+                                        None => pre_oos_error = Some("walk_forward_oos_start_timestamp_missing"),
+                                    }
+                                }
                                 let health = if needs_health {
                                     let mut cache = cycle_strategy_health.borrow_mut();
                                     if cache.is_none() {
@@ -3651,17 +3675,30 @@ fn process_candidate_preselection(
                                     None => MarketRegime::Unknown,
                                 };
                                 let (allocation_json, allocation_cap, allocator_blocked) =
-                                    evaluate_quant_oos_allocator(
-                                        &evidence,
-                                        &quant_exit_reliability_rows,
-                                        &health,
-                                        allocator_regime,
-                                        &build.input.account,
-                                        build.input.execution.provider_agreement_coverage_pct,
-                                        Some(build.input.snapshot.source_lag_ms),
-                                        indicators.as_ref().map(|value| value.volatility_ratio),
-                                        indicators.as_ref().map(|value| value.conflict_ratio),
-                                    );
+                                    if let Some(error) = pre_oos_error {
+                                        (
+                                            format!(
+                                                "{{\"status\":\"{}\",\"oos_start_at_ms\":{},\"live_execution_authorized\":false}}",
+                                                error,
+                                                evidence.oos_start_at_ms.map(|value| value.to_string())
+                                                    .unwrap_or_else(|| "null".into()),
+                                            ),
+                                            None,
+                                            true,
+                                        )
+                                    } else {
+                                        evaluate_quant_oos_allocator(
+                                            &evidence,
+                                            &quant_allocator_exit_rows,
+                                            &health,
+                                            allocator_regime,
+                                            &build.input.account,
+                                            build.input.execution.provider_agreement_coverage_pct,
+                                            Some(build.input.snapshot.source_lag_ms),
+                                            indicators.as_ref().map(|value| value.volatility_ratio),
+                                            indicators.as_ref().map(|value| value.conflict_ratio),
+                                        )
+                                    };
                                 quant_allocation_json = allocation_json;
                                 quant_allocator_cap_sol = allocation_cap;
                                 if allocator_blocked {
