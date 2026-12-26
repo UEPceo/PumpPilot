@@ -114,9 +114,14 @@ class PumpSwapSchedulingClassTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             pq._pumpswap_quote_retry_delay(
                 "fee_account_provider_state_conflict", 1, hot=True), 15)
+        # Batch 43 supersedes the failures=3 -> 60 s expectation for
+        # the transient slot-timing class: measured droughts of
+        # 300-550 s on an active hot pool showed the exponent spaces
+        # attempts past the 120 s bound, so this class now retries
+        # flat at the base delay (see test_batch43).
         self.assertEqual(
             pq._pumpswap_quote_retry_delay(
-                "fee_account_provider_state_conflict", 3, hot=True), 60)
+                "fee_account_provider_state_conflict", 3, hot=True), 15)
         generic = pq._pumpswap_quote_retry_delay(
             "fee_account_provider_state_conflict", 1, hot=False)
         self.assertGreaterEqual(generic, 120)

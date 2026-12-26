@@ -21,6 +21,7 @@ import asyncpg
 
 from .shadow_outcomes import label_matured_observations, label_matured_ohlcv_observations
 from .gecko_ohlcv import start_ohlcv_task
+from .candidate_discovery import activity_buys_m5_sql
 
 LOG = logging.getLogger("pumppilot.market_observer")
 BASE_URL = "https://api.dexscreener.com"
@@ -212,6 +213,19 @@ async def fetch_pairs(session: aiohttp.ClientSession, mints: list[str]) -> list[
 # which keeps every remaining slot oldest-first. Same request
 # rate, batch size and due windows; allocation only.
 NEAR_GATE_SNAPSHOT_LANE_MAX = 12
+# Batch 43: near-gate lane refresh. The generic 30 s refresh made
+# the token_control liquidity-60s evidence a phase lottery: the
+# producer lookback needs a snapshot aged 45-90 s on the same pair,
+# and at a 30 s cadence one missed poll (DexScreener 429 backoff,
+# claim contention) empties that window exactly while a mint is
+# near the gate (measured 2026-12-26: liquidity_60s/drawdown
+# missing in near-gate envelopes with fresh current snapshots).
+# At 15 s the snapshot ages at envelope time are 0/15/30/45/60/75/
+# 90 s, so the window stays populated even with one missed poll.
+# Lane-1 mints ride the same 30-mint DexScreener batches the loop
+# already fires every 2 s; request rate and batch size unchanged,
+# allocation and per-mint due only.
+NEAR_GATE_SNAPSHOT_REFRESH_SECONDS = 15
 CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                      SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score,
                             FALSE AS near_gate
@@ -249,9 +263,20 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                                  ELSE 4 END AS priority,
                             max(q.preselection_score) AS score,
                             bool_or(q.candidate_state='awaiting_evidence'
-                                    AND COALESCE(q.unique_buyers_5m,0)>=12
-                                    AND q.unique_buyers_as_of
-                                        >= now()-interval '60 seconds')
+                                    AND ((COALESCE(q.unique_buyers_5m,0)>=12
+                                          AND q.unique_buyers_as_of
+                                              >= now()-interval '60 seconds')
+                                         -- Batch 43: snapshot-proven
+                                         -- activity arm, the same
+                                         -- buys_m5>=120 bar the quote
+                                         -- pollers' shared near-gate
+                                         -- definition uses; the queue
+                                         -- unique count is refreshed
+                                         -- by a slow rotation and can
+                                         -- be stale while a mint
+                                         -- surges, leaving its market
+                                         -- history full of holes.
+                                         OR COALESCE({activity_buys_m5_sql('q')},0)>=120))
                               AS near_gate
                      FROM paper_candidate_queue q
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
@@ -282,6 +307,8 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                       OR p.last_polled_at < now() - (
                            CASE WHEN c.priority=0
                                 THEN ($3::int * interval '1 millisecond')
+                                WHEN c.near_gate
+                                THEN ($4::int * interval '1 second')
                                 ELSE ($1::int * interval '1 second') END)
                    ), ranked AS (
                      SELECT due.*,
@@ -325,6 +352,7 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                 CLAIM_TOKENS_SQL,
                 TOKEN_REFRESH_SECONDS, BATCH_SIZE,
                 HOT_DUE_SECONDS * 1000 - HOT_DUE_JITTER_MS,
+                NEAR_GATE_SNAPSHOT_REFRESH_SECONDS,
             )
             mints = [row["mint"] for row in rows]
             for mint in mints:

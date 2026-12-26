@@ -27,6 +27,7 @@ from solders.pubkey import Pubkey
 from .pump_fee_quote_integration import (
     fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
 )
+from .pump_fee_evidence import is_transient_slot_timing_result
 from .candidate_discovery import (
     activity_buys_m5_sql, is_terminal_quote_outcome,
     maturity_reachable_sql, near_gate_sql,
@@ -794,7 +795,17 @@ async def record_quote_poll_result(
             mint, result, refresh_seconds,
             (QUOTE_RETRY_BASE_SECONDS if rate_limited else 120)
             if not hot else HOT_QUOTE_RETRY_BASE_SECONDS,
-            HOT_QUOTE_RETRY_MAX_SECONDS if hot else QUOTE_RETRY_MAX_SECONDS,
+            # Batch 43: hot/near-gate transient slot-timing failures
+            # (state conflicts, slot gaps, limiter deadline expiries)
+            # retry flat at the base delay -- max == base makes the
+            # SQL exponent a no-op for this class only. The class is
+            # a per-attempt timing lottery on active curves; other
+            # failures keep the bounded 15/30/60 s exponent and the
+            # generic schedule is unchanged.
+            (HOT_QUOTE_RETRY_BASE_SECONDS
+             if hot and is_transient_slot_timing_result(result)
+             else HOT_QUOTE_RETRY_MAX_SECONDS if hot
+             else QUOTE_RETRY_MAX_SECONDS),
             source, claim_token,
             substitution_next_seconds is not None,
         )

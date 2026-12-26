@@ -27,6 +27,32 @@ LOG = logging.getLogger(__name__)
 EVIDENCE_ALIGNMENT_REREAD_CAP = 2
 BACKGROUND_ALIGNMENT_REREAD_CAP = 4
 
+# Batch 43: transient slot-timing failure classes. These tokens mean
+# the dual read lost a timing lottery -- volatile pool/vault bytes
+# moved between the two providers' slots, the aligned re-reads did
+# not converge inside the slot-gap bar, or the RPC limiter deadline
+# expired before the grants landed. They are not provider illness
+# (429/transport has its own schedule) and not evidence against the
+# mint: a fresh attempt is a brand-new dual read that must still
+# pass byte identity and the slot-gap bar, unchanged. Measured on
+# the hot PumpSwap mint 3oUZobaF (2026-12-26): successful quotes
+# landed in pairs ~60 s apart, then droughts of 300-550 s while
+# attempts failed with this class and the hot retry exponent
+# (15/30/60 s) plus 10-45 s failed-fetch durations spaced attempts
+# past the 120 s envelope component bound. Hot/near-gate pollers
+# retry this class on the flat base delay; the failure counter
+# still increments for observability.
+TRANSIENT_SLOT_TIMING_TOKENS = (
+    "state_conflict", "slot_gap", "slot_deadline_expired",
+)
+
+
+def is_transient_slot_timing_result(result) -> bool:
+    """True when a recorded poll result is the transient timing class."""
+    if not isinstance(result, str):
+        return False
+    return any(token in result for token in TRANSIENT_SLOT_TIMING_TOKENS)
+
 from .pump_account_decoders import (
     PUMP_FEES_PROGRAM_ID,
     PUMP_PROGRAM_ID,

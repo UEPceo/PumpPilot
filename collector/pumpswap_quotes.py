@@ -50,6 +50,7 @@ from .pump_account_decoders import (
 from .pump_fee_evidence import (
     PumpFeeEvidenceError, _post_rpc_json, _validate_rpc_pair,
     fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
+    is_transient_slot_timing_result,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
@@ -1069,6 +1070,16 @@ def _pumpswap_quote_retry_delay(result: str, failures: int,
         return (PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS if hot
                 else PUMPSWAP_QUOTE_REFRESH_SECONDS)
     if hot:
+        # Batch 43: the transient slot-timing class (fee-account
+        # state conflicts, slot gaps, limiter deadline expiries) is
+        # a per-attempt timing lottery on active pools, not a
+        # decaying failure: retry it on the flat base delay so a
+        # hot/near-gate mint keeps drawing attempts inside the
+        # 120 s component bound instead of spacing them 30/60 s
+        # apart after expensive failed fetches. Other hot failures
+        # keep the bounded exponent.
+        if is_transient_slot_timing_result(result):
+            return PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS
         exponent = min(max(failures - 1, 0), 2)
         return min(PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS,
                    PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS * (2 ** exponent))
