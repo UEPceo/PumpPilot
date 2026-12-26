@@ -320,7 +320,7 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
                 "sell_fill_pnl_sol": row["sell_fill_pnl_sol"],
                 "pnl_reconciliation_delta_sol": str(delta) if delta is not None else None,
                 "pnl_reconciliation_valid": (
-                    abs(delta) <= Decimal("0.000000000002") if delta is not None else None
+                    abs(delta) <= Decimal("0.000000000001") if delta is not None else None
                 ),
             })
         next_cursor = _encode_cursor([rows[-1]["opened_at"].isoformat(), rows[-1]["position_id"]]) if has_more and rows else None
