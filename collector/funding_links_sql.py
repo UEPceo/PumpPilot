@@ -323,3 +323,69 @@ def demand_flow_ctes_sql(mint_expr: str, creator_expr: str,
                    WHERE relation='bought') b
                  WHERE {membership_sql}
                )"""
+
+def activity_buys_m5_sql(queue_alias: str = "q") -> str:
+    """Proven-activity buys_m5: max over liquid pairs, latest window.
+
+    The old latest-snapshot-any-pair read let a dust pair's stale/low
+    buys_m5 (or a dust pair's inflated count) rank the mint
+    (2026-12-18). Only pairs with real liquidity count
+    (liquidity_usd>=50, the PumpSwap producer's own floor), only
+    snapshots within 60 s of the mint's latest snapshot (one poll
+    batch, not a 10-minute-old spike), and the max across those
+    liquid pairs is the mint's proven activity. NULL when no liquid
+    pair snapshot is fresh: unknown never evicts or demotes.
+
+    Batch 41: moved here from candidate_discovery so every consumer
+    (discovery, quote pollers, worker, candidate queue API) shares
+    one definition from the same SQL home as the demand CTEs.
+    """
+    if not queue_alias.isidentifier():
+        raise ValueError("activity_buys_alias_invalid")
+    return f"""(SELECT MAX(ms.buys_m5)
+            FROM collector_market_snapshots ms
+            WHERE ms.token_mint={queue_alias}.mint
+              AND ms.target_is_base=TRUE
+              AND ms.liquidity_usd>=50
+              AND ms.observed_at >= now()-interval '10 minutes'
+              AND ms.observed_at <= now()
+              AND ms.observed_at >= (
+                SELECT MAX(ms2.observed_at)
+                FROM collector_market_snapshots ms2
+                WHERE ms2.token_mint={queue_alias}.mint
+                  AND ms2.target_is_base=TRUE
+                  AND ms2.observed_at <= now())
+                - interval '60 seconds')"""
+
+
+def near_gate_sql(queue_alias: str = "c") -> str:
+    """Near-gate predicate shared by quote pollers and the queue API.
+
+    Batch 37: one definition for the curve and PumpSwap pollers
+    (they had drifted into separate hand copies). A mature
+    awaiting mint is near the gate when the queue's exact unique
+    count is fresh at the entry bar, OR when snapshot-proven
+    activity is at the router's own surge bar (buys_m5>=120):
+    the queue count is refreshed by a 70-row rotation over
+    ~2.4 k awaiting mints, so its as_of can be minutes old
+    exactly while a mint surges, and the pre-warm then missed
+    the mint whose sell quote had to be fresh at promotion
+    (first post-batch-36 trace: sell quote 26-78 s old at the
+    coincidence). Snapshot activity is fresh by construction.
+    Pre-warm/selection only: it orders work inside existing
+    batches and pacing; it never authorizes a spend the gate
+    would not already allow, and thresholds are unchanged.
+
+    Batch 41: also the candidate queue's second ordering tier
+    (after hot), so a near-gate mint is always inside the daemon's
+    per-cycle batch and its StrategyInput envelope is constructed
+    and evaluated every cycle.
+    """
+    if not queue_alias.isidentifier():
+        raise ValueError("near_gate_alias_invalid")
+    return f"""({queue_alias}.candidate_state='awaiting_evidence'
+       AND {queue_alias}.candles_1m_count>=29
+       AND ((COALESCE({queue_alias}.unique_buyers_5m,0)>=20
+             AND {queue_alias}.unique_buyers_as_of
+                   >= now()-interval '60 seconds')
+            OR COALESCE({activity_buys_m5_sql(queue_alias)},0)>=120))"""

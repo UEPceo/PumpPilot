@@ -55,7 +55,7 @@ from .sell_depth import (
     intended_position_lamports, quote_sell_depth_ladder,
 )
 from .funding_links_sql import (
-    demand_flow_ctes_sql, related_membership_sql)
+    demand_flow_ctes_sql, near_gate_sql, related_membership_sql)
 from .gecko_ohlcv import sticky_best_pair_sql
 from .hot_coincidence import (
     HotCoincidenceTracker, TYPED_COMPONENTS, TypedCompleteLogGate,
@@ -7758,6 +7758,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                           'snapshot_source','persisted_discovery_snapshot'
                         ),TRUE) AS readiness_evidence,
                       c.strategy_input_ready,c.entry_authorized,
+                      COALESCE((NEAR_GATE_SQL),FALSE) AS near_gate,
                       (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
                       q.curve_address,q.slot AS curve_slot,q.quote_size_lamports,
                       q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
@@ -7793,14 +7794,15 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                    SELECT 1 FROM paper_localnet_candidate_intents i
                    WHERE i.mint=c.mint AND i.status IN ('queued','claimed')
                  )
-               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
+               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,near_gate DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""".replace("NEAR_GATE_SQL", near_gate_sql("c")),
             limit,
         )
         counts = await conn.fetchrow(
             """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
                       count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input,
-                      count(*) FILTER (WHERE candidate_state='blocked') AS blocked
-               FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
+                      count(*) FILTER (WHERE candidate_state='blocked') AS blocked,
+                      count(*) FILTER (WHERE NEAR_GATE_SQL) AS near_gate
+               FROM paper_candidate_queue c WHERE c.candidate_state<>'expired'""".replace("NEAR_GATE_SQL", near_gate_sql("c"))
         )
     return web.json_response({
         "source": "collector_autonomous_candidate_preselection",
@@ -7808,6 +7810,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         "counts": dict(counts),
         "candidates": [{
             "mint": row["mint"], "state": row["candidate_state"],
+            "near_gate": row["near_gate"],
             "preselection_score": row["preselection_score"],
             "dual_provider_flow_events": row["dual_provider_flow_events"],
             "unique_buyers_5m": row["unique_buyers_5m"],
