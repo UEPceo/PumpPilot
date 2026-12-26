@@ -55,6 +55,15 @@ class LatencyDiagnosticsApiTests(unittest.IsolatedAsyncioTestCase):
             "observation_id": "obs-1", "observed_at_ms": now_ms - 100,
             "latency_trace": {
                 "trace_id": "trace-1", "collector_server_duration_ms": 12,
+                "collector_generated_at_ms": now_ms - 100,
+                "collector_event_trace": [{
+                    "signature": "sig-a", "slot": 42,
+                    "provider_observations": [{
+                        "provider_id": "rpc-a",
+                        "collector_received_at_ms": now_ms - 110,
+                        "raw_notification_received_at_ms": now_ms - 130,
+                    }],
+                }],
                 "rust_decode_us": 250,
                 "event_receive_to_decision": [{
                     "clock_alignment_status": "same_boot_and_time_namespace",
@@ -95,6 +104,10 @@ class LatencyDiagnosticsApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(body["stages"]["refresh_event_receive_to_decision"]["p50"], 1200)
         self.assertEqual(body["stages"]["collector_server_timing_ms.market"]["p50"], 4)
         self.assertEqual(body["stages"]["refresh_server_timing_ms.auth"]["p50"], 2)
+        provider = body["provider_freshness"]["providers"]["rpc-a"]
+        self.assertEqual(provider["unique_event_count"], 1)
+        self.assertEqual(provider["event_source_age_at_envelope_ms"]["p50"], 10)
+        self.assertEqual(provider["raw_to_decoded_ingest_delay_ms"]["p50"], 20)
         self.assertNotIn("mint", body)
         self.assertNotIn("latency_trace", body)
         self.assertIn("ORDER BY observed_at_ms DESC,observation_id DESC", conn.query)
