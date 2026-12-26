@@ -1481,6 +1481,16 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(cutoff_row["censored_positions"], 1)
 
+        past_cutoff_ms = int(time.time() * 1000) - 60_000
+        past_path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability/before/{past_cutoff_ms}"
+        past_result = await self.client.get(
+            past_path, headers=self.signed_headers("GET", past_path)
+        )
+        self.assertEqual(past_result.status, 200)
+        past_payload = await past_result.json()
+        self.assertEqual(past_payload["as_of_before_ms"], past_cutoff_ms)
+        self.assertEqual(past_payload["items"], [])
+
     async def test_quant_research_endpoint_returns_bounded_empty_oos_without_inventing_edge(self):
         path = f"/internal/v1/paper/accounts/{self.account_id}/quant-research-evidence"
         denied = await self.client.get(path)
