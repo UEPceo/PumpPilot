@@ -2133,6 +2133,12 @@ mod tests {
     }
 
     #[test]
+    fn quant_research_parser_rejects_calibration_cutoff_after_oos_entry() {
+        let json = r#"{"source":"postgresql_reconciled_paper_fill_ledger","method":"expanding_walk_forward_realized_closed_paper_ledger","status":"reported","eligible_closed_trades":600,"oos_selected_closed_trades":300,"oos_start_at_ms":1767225600000,"oos_calibration_before_ms":1767225500001,"graduation_passed":true,"graduation_failures":[],"selected_oos_series":[{"position_id":"p-1","regime":1,"setup":7,"bucket":"regime=1/setup=7","opened_at_ms":1767225500000,"closed_at":"2026-01-01T00:00:00+00:00","closed_at_ms":1767225600000,"net_return_fraction":0.08,"gross_return_fraction":0.10,"all_in_cost_fraction":0.02}]}"#;
+        assert!(parse_quant_research_evidence(json).is_err());
+    }
+
+    #[test]
     fn quant_research_parser_rejects_non_reconciled_or_truncated_series() {
         let bad_cost = r#"{"source":"postgresql_reconciled_paper_fill_ledger","method":"expanding_walk_forward_realized_closed_paper_ledger","status":"reported","eligible_closed_trades":600,"oos_selected_closed_trades":300,"oos_start_at_ms":1767225600000,"graduation_passed":true,"graduation_failures":[],"selected_oos_series":[{"position_id":"p-1","regime":1,"setup":7,"bucket":"regime=1/setup=7","closed_at":"2026-01-01T00:00:00+00:00","closed_at_ms":1767225600000,"net_return_fraction":0.08,"gross_return_fraction":0.11,"all_in_cost_fraction":0.02}]}"#;
         assert!(parse_quant_research_evidence(bad_cost).is_err());
