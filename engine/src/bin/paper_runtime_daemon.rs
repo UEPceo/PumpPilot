@@ -1391,6 +1391,7 @@ fn pumpswap_quote_matches_entry_size(
 #[allow(dead_code)] // Retained for the separately gated model-only research path; localnet intents never call it.
 fn evaluate_quant_oos_allocator(
     evidence: &QuantResearchEvidence,
+    exit_reliability_rows: &[pumppilot_engine::paper_snapshot::ExitReliabilityEvidence],
     health: &str,
     regime: MarketRegime,
     account: &pumppilot_engine::strategy::AccountRisk,
@@ -1401,7 +1402,7 @@ fn evaluate_quant_oos_allocator(
 ) -> (String, Option<f64>, bool) {
     // Before graduation the allocator remains shadow-only so PAPER research
     // can accumulate evidence. Once the walk-forward gate graduates, any
-    // allocator rejection becomes an entry block.
+    // missing exit-risk bucket or allocator rejection blocks the candidate.
     if evidence.status != "reported" || !evidence.graduation_passed {
         return (
             format!(
@@ -1422,7 +1423,7 @@ fn evaluate_quant_oos_allocator(
         || evidence.selected_oos_series.len() != expected_count
         || !account.equity_sol.is_finite() || account.equity_sol <= 0.0 {
         return (
-            "{\"status\":\"graduated_evidence_inconsistent\",\"live_execution_authorized\":false}".into(),
+            "{{\"status\":\"graduated_evidence_inconsistent\",\"live_execution_authorized\":false}}".into(),
             None,
             true,
         );
@@ -1430,37 +1431,72 @@ fn evaluate_quant_oos_allocator(
 
     let mut gross_returns = Vec::with_capacity(evidence.selected_oos_series.len());
     let mut costs = Vec::with_capacity(evidence.selected_oos_series.len());
-    let mut net_returns = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut exit_success_probabilities = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut expected_nets = Vec::with_capacity(evidence.selected_oos_series.len());
     let mut stressed_nets = Vec::with_capacity(evidence.selected_oos_series.len());
     let mut by_regime: HashMap<u8, Vec<f64>> = HashMap::new();
     for row in &evidence.selected_oos_series {
         let (Some(gross), Some(cost)) =
             (row.gross_return_fraction, row.all_in_cost_fraction) else {
                 return (
-                    "{\"status\":\"graduated_oos_cost_evidence_incomplete\",\"live_execution_authorized\":false}".into(),
+                    "{{\"status\":\"graduated_oos_cost_evidence_incomplete\",\"live_execution_authorized\":false}}".into(),
                     None,
                     true,
                 );
             };
-        let stressed = gross - pumppilot_engine::portfolio_allocator::COST_STRESS_MULTIPLIER * cost;
         if !gross.is_finite() || !cost.is_finite() || cost < 0.0
-            || !stressed.is_finite()
             || (gross - cost - row.net_return_fraction).abs() > 1e-8 {
             return (
-                "{\"status\":\"graduated_oos_cost_reconciliation_failed\",\"live_execution_authorized\":false}".into(),
+                "{{\"status\":\"graduated_oos_cost_reconciliation_failed\",\"live_execution_authorized\":false}}".into(),
+                None,
+                true,
+            );
+        }
+        let reliability = exit_reliability_rows.iter().find(|item|
+            item.regime == row.regime && item.setup == row.setup
+        );
+        let Some(reliability) = reliability else {
+            return (
+                "{{\"status\":\"graduated_oos_exit_reliability_bucket_missing\",\"live_execution_authorized\":false}}".into(),
+                None,
+                true,
+            );
+        };
+        let Some(calibration) = calibrate_exit_reliability(
+            reliability.successful_positions,
+            reliability.failed_positions,
+            reliability.censored_positions,
+        ) else {
+            return (
+                "{{\"status\":\"graduated_oos_exit_reliability_uncalibrated\",\"live_execution_authorized\":false}}".into(),
+                None,
+                true,
+            );
+        };
+        let probability = calibration.success_probability_lcb95;
+        let failure_net = -1.0 - cost;
+        let expected = probability * row.net_return_fraction
+            + (1.0 - probability) * failure_net;
+        let stressed = probability
+            * (gross - pumppilot_engine::portfolio_allocator::COST_STRESS_MULTIPLIER * cost)
+            + (1.0 - probability) * failure_net;
+        if !expected.is_finite() || !stressed.is_finite() {
+            return (
+                "{{\"status\":\"graduated_oos_exit_adjusted_return_non_finite\",\"live_execution_authorized\":false}}".into(),
                 None,
                 true,
             );
         }
         gross_returns.push(gross);
         costs.push(cost);
-        net_returns.push(row.net_return_fraction);
+        exit_success_probabilities.push(probability);
+        expected_nets.push(expected);
         stressed_nets.push(stressed);
         by_regime.entry(row.regime).or_default().push(stressed);
     }
 
-    let mean_net = net_returns.iter().sum::<f64>() / net_returns.len() as f64;
-    let edge_lcb = pumppilot_engine::statistics::mean_hac_lower_bound_95(&net_returns)
+    let mean_net = expected_nets.iter().sum::<f64>() / expected_nets.len() as f64;
+    let edge_lcb = pumppilot_engine::statistics::mean_hac_lower_bound_95(&expected_nets)
         .map(|estimate| estimate.lower_bound_95);
     let edge_validated = mean_net.is_finite()
         && mean_net > 0.0
@@ -1471,15 +1507,15 @@ fn evaluate_quant_oos_allocator(
         } else {
             pumppilot_engine::edge_optimizer::EdgeAction::Block
         },
-        sample_count: net_returns.len(),
+        sample_count: expected_nets.len(),
         mean_net_return: Some(mean_net),
         mean_profit_score: None,
         lower_confidence_bound: edge_lcb,
         risk_multiplier: if edge_validated { 1.0 } else { 0.0 },
         reason: if edge_validated {
-            "walk_forward_oos_net_edge_positive"
+            "walk_forward_oos_exit_adjusted_net_edge_positive"
         } else {
-            "walk_forward_oos_net_edge_not_positive"
+            "walk_forward_oos_exit_adjusted_net_edge_not_positive"
         },
     };
 
@@ -1514,6 +1550,7 @@ fn evaluate_quant_oos_allocator(
         key: "selective_launch".to_string(),
         gross_returns,
         all_in_cost_fractions: costs,
+        exit_success_probabilities,
         max_drawdown_fraction: max_drawdown,
         max_consecutive_losses,
         health: health.to_string(),
@@ -1563,15 +1600,16 @@ fn evaluate_quant_oos_allocator(
     let cap_sol = account.equity_sol * weight;
     if !cap_sol.is_finite() || cap_sol <= 0.0 {
         return (
-            "{\"status\":\"allocator_cap_invalid\",\"live_execution_authorized\":false}".into(),
+            "{{\"status\":\"allocator_cap_invalid\",\"live_execution_authorized\":false}}".into(),
             None,
             true,
         );
     }
     (
         format!(
-            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"live_execution_authorized\":false}}",
+            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"exit_risk_buckets\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"live_execution_authorized\":false}}",
             evidence.selected_oos_series.len(), weight, cap_sol,
+            exit_reliability_rows.len(),
             report.and_then(|value| value.stressed_lcb_95)
                 .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
             report.and_then(|value| value.profit_factor)
