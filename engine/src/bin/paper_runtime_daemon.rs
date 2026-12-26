@@ -5386,6 +5386,7 @@ mod tests {
     fn graduated_oos_evidence() -> QuantResearchEvidence {
         let selected_oos_series = (0..300usize).map(|index| {
             let regime = (index % 2 + 1) as u8;
+            let net_return = 0.04 + (index % 10) as f64 * 0.002;
             pumppilot_engine::paper_snapshot::OosTradeEvidence {
                 position_id: format!("oos-{index}"),
                 regime,
@@ -5396,8 +5397,8 @@ mod tests {
                     index / 60, index % 60
                 ),
                 closed_at_ms: 1_767_225_600_000 + (index as u64) * 1_000,
-                net_return_fraction: 0.05,
-                gross_return_fraction: Some(0.06),
+                net_return_fraction: net_return,
+                gross_return_fraction: Some(net_return + 0.01),
                 all_in_cost_fraction: Some(0.01),
             }
         }).collect();
