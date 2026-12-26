@@ -3330,7 +3330,9 @@ def _decision_quote_throttle_age(mint: str, now_mono: float):
         return None
     served_mono, window = entry
     age = now_mono - served_mono
-    return age if age < window else None
+    # Compare against the absolute deadline: subtracting monotonic floats
+    # can represent an exact 45 s boundary as 44.999999999999986.
+    return age if now_mono < served_mono + window else None
 
 
 def _decision_quote_execution_tuple(venue: str, row: dict,
