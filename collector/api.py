@@ -4640,6 +4640,8047 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
+    """Read-only empirical PAPER exit-intent reliability by entry setup bucket.
+
+    Only terminal, position-level outcomes are resolved: a closed position with
+    a reconciled exit intent is a success; an open position with a terminal
+    failed intent and no reconciled intent is a failure. Open/pending and
+    inconsistent positions remain censored, never counted as successes.
+    This is PAPER model-intent reliability, not on-chain fill probability.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_exit_reliability_account")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """WITH per_position AS (
+                 SELECT p.position_id,p.status,
+                        CASE WHEN d.evidence->'adaptive_edge'->>'regime' ~ '^[0-9]{1,3}
+    """Return the latest durable learner snapshot for the account (D6).
+
+    The runtime loads this on startup instead of replaying the whole
+    closed-trade history, then catches up from ``last_edge_outcome_id``
+    with the keyset edge-history refresh. A missing row is a 404, never
+    an empty snapshot: the caller falls back to the full replay.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot_account")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        row = await conn.fetchrow(
+            """SELECT snapshot,last_edge_outcome_id,recorded_count,updated_at
+               FROM paper_learner_snapshots WHERE account_id=$1""",
+            account_id,
+        )
+    if row is None:
+        raise web.HTTPNotFound(text="learner_snapshot_not_found")
+    snapshot = row["snapshot"]
+    if not isinstance(snapshot, str):
+        snapshot = json.dumps(snapshot)
+    return web.json_response({
+        "version": 1,
+        "snapshot_json": snapshot,
+        "last_edge_outcome_id": row["last_edge_outcome_id"],
+        "recorded_count": row["recorded_count"],
+        "updated_at": _json_time(row["updated_at"]),
+    })
+
+
+async def internal_paper_learner_snapshot_update(request: web.Request) -> web.Response:
+    """Persist the versioned learner snapshot for the account (D6).
+
+    The document is re-validated fail-closed before storage; a later
+    snapshot overwrites the row. The write is idempotent for an
+    identical document. This only ever stores learner state the runtime
+    built from reconciled closed trades; it invents no edge, fill or
+    outcome and never touches LIVE state.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {"account_id", "snapshot_json"}:
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot_fields")
+    try:
+        if not isinstance(body["account_id"], str) or not isinstance(body["snapshot_json"], str):
+            raise ValueError()
+        account_id = uuid.UUID(body["account_id"])
+        snapshot_json = body["snapshot_json"]
+        if not 1 <= len(snapshot_json) <= MAX_LEARNER_SNAPSHOT_BYTES:
+            raise ValueError()
+        document = json.loads(snapshot_json)
+        validated = validate_learner_snapshot(document)
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        await conn.execute(
+            """INSERT INTO paper_learner_snapshots
+               (account_id,version,snapshot,last_edge_outcome_id,recorded_count,updated_at)
+               VALUES($1,1,$2::jsonb,$3,$4,now())
+               ON CONFLICT(account_id) DO UPDATE SET
+                 version=EXCLUDED.version, snapshot=EXCLUDED.snapshot,
+                 last_edge_outcome_id=EXCLUDED.last_edge_outcome_id,
+                 recorded_count=EXCLUDED.recorded_count, updated_at=now()""",
+            account_id, snapshot_json,
+            validated["last_edge_outcome_id"], validated["recorded_count"],
+        )
+    return web.json_response({
+        "persisted": True,
+        "recorded_count": validated["recorded_count"],
+        "last_edge_outcome_id": validated["last_edge_outcome_id"],
+    })
+
+
+async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, pool=None) -> dict:
+    if start_if_missing:
+        await conn.execute(
+            """INSERT INTO runtime_learning_calibration(id,started_at)
+               VALUES(1,now()) ON CONFLICT(id) DO NOTHING"""
+        )
+    config = await conn.fetchrow(
+        """SELECT started_at,min_duration_seconds,required_decoded_events,
+                  required_graph_edges,required_curve_quotes,required_market_snapshots,
+                  completed_at
+           FROM runtime_learning_calibration WHERE id=1"""
+    )
+    if config is None:
+        return {
+            "started": False, "ready": False, "remaining_seconds": 86400,
+            "reason": "awaiting_first_app_open",
+            "counts": {"decoded_events": 0, "graph_edges": 0,
+                       "curve_quotes": 0, "market_snapshots": 0},
+            "requirements": {"duration_seconds": 86400, "decoded_events": 5000,
+                             "graph_edges": 500, "curve_quotes": 500,
+                             "market_snapshots": 100},
+        }
+    provider_ids = configured_provider_ids()
+    if len(provider_ids) != 2:
+        # Do not scan decoded history with an empty provider filter. The API
+        # process must be given the same stable provider IDs as the collector.
+        return unavailable_calibration(
+            "configured_provider_pair_missing",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
+    # Once calibration has completed, the duration and evidence counts are
+    # proven historical facts recorded by completed_at; re-proving them on
+    # every poll only burns the 3 s probe budget against live evidence
+    # traffic and made ready oscillate false under load (2026-12-17) even
+    # though nothing about the proof had changed. The live gate that must
+    # be re-evaluated every poll is dual-feed health, checked below.
+    # Counts are reported at their requirements: that is exactly what
+    # completion proved, never an estimate of current table contents.
+    if config["completed_at"] is not None:
+        counts = {
+            "decoded_events": int(config["required_decoded_events"]),
+            "graph_edges": int(config["required_graph_edges"]),
+            "curve_quotes": int(config["required_curve_quotes"]),
+            "market_snapshots": int(config["required_market_snapshots"]),
+        }
+    else:
+        counts_started = time.monotonic()
+        try:
+            counts = await fetch_calibration_counts(
+                conn, config["started_at"], provider_ids,
+                decoded_cap=int(config["required_decoded_events"]) + 1,
+                graph_cap=int(config["required_graph_edges"]) + 1,
+                curve_cap=int(config["required_curve_quotes"]) + 1,
+                market_cap=int(config["required_market_snapshots"]) + 1,
+                pool=pool,
+            )
+        except (asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+            LOG.warning(
+                "calibration_counts_unavailable error=%s elapsed_ms=%d",
+                type(exc).__name__,
+                int((time.monotonic() - counts_started) * 1000),
+            )
+            counts = None
+        if counts is None:
+            LOG.warning(
+                "calibration_counts_unprovable elapsed_ms=%d",
+                int((time.monotonic() - counts_started) * 1000),
+            )
+            return unavailable_calibration(
+                "calibration_counts_unavailable",
+                started=True, started_at=_json_time(config["started_at"]),
+            )
+    provider_feeds = await conn.fetch(
+        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
+           FROM collector_feeds
+           WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+           ORDER BY provider_id""",
+        list(provider_ids),
+    ) if provider_ids else []
+    calibration_now = datetime.now(timezone.utc)
+    # Healthy count reflects pair slot dispersion (2026-12-19):
+    # the old per-row sum reported 2 healthy feeds for two fresh
+    # heartbeats >32 slots apart, a pair provider_pair_healthy
+    # rightly rejects. healthy_provider_ids is the single
+    # definition (fresh + connected + dispersion-bounded).
+    healthy_feeds = len(healthy_provider_ids(
+        provider_feeds, provider_ids, now=calibration_now,
+        max_age_seconds=30))
+    slot_dispersion = pair_slot_dispersion(provider_feeds, provider_ids)
+    heartbeat_ages = {
+        row["provider_id"]: (
+            round((calibration_now
+                   - row["last_heartbeat_at"]).total_seconds(), 1)
+            if row["last_heartbeat_at"] is not None else None)
+        for row in provider_feeds
+    }
+    dual_feeds_healthy = provider_pair_healthy(
+        provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
+    )
+    elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
+    remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    checks = {
+        "duration": remaining == 0,
+        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
+        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
+        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
+        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
+        "dual_feeds_healthy": dual_feeds_healthy,
+    }
+    ready = all(checks.values())
+    reasons = [name for name, passed in checks.items() if not passed]
+    if not ready:
+        LOG.warning(
+            "learning_calibration_not_ready reasons=%s healthy_feeds=%d "
+            "slot_dispersion=%s heartbeat_ages=%s counts=%s",
+            ",".join(reasons), healthy_feeds, slot_dispersion,
+            heartbeat_ages, counts,
+        )
+    if config["completed_at"] is not None:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
+        return {
+            "started": True, "ready": ready, "calibration_complete": True,
+            "started_at": _json_time(config["started_at"]),
+            "elapsed_seconds": elapsed, "remaining_seconds": remaining,
+            "completed_at": _json_time(config["completed_at"]),
+            "counts": {key: int(counts[key] or 0) for key in
+                       ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+            "requirements": {
+                "duration_seconds": int(config["min_duration_seconds"]),
+                "decoded_events": int(config["required_decoded_events"]),
+                "graph_edges": int(config["required_graph_edges"]),
+                "curve_quotes": int(config["required_curve_quotes"]),
+                "market_snapshots": int(config["required_market_snapshots"]),
+            },
+            "checks": checks, "blocking_reasons": reasons,
+            "healthy_solana_providers": healthy_feeds,
+        }
+    if ready and config["completed_at"] is None:
+        await conn.execute(
+            """UPDATE runtime_learning_calibration SET completed_at=now(),
+                      last_evaluated_at=now() WHERE id=1 AND completed_at IS NULL"""
+        )
+    else:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
+    return {
+        "started": True, "ready": ready, "calibration_complete": ready,
+        "started_at": _json_time(config["started_at"]),
+        "elapsed_seconds": elapsed, "remaining_seconds": remaining,
+        "completed_at": _json_time(config["completed_at"]) if config["completed_at"] else (_json_time(datetime.now(timezone.utc)) if ready else None),
+        "counts": {key: int(counts[key] or 0) for key in
+                   ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+        "requirements": {
+            "duration_seconds": int(config["min_duration_seconds"]),
+            "decoded_events": int(config["required_decoded_events"]),
+            "graph_edges": int(config["required_graph_edges"]),
+            "curve_quotes": int(config["required_curve_quotes"]),
+            "market_snapshots": int(config["required_market_snapshots"]),
+        },
+        "checks": checks, "blocking_reasons": reasons,
+        "healthy_solana_providers": healthy_feeds,
+    }
+
+
+async def paper_runtime_control(request: web.Request) -> web.Response:
+    """Authenticated, audited PAPER account pause/resume; never controls LIVE or process lifecycle."""
+    await authenticate(request, "strategy:control")
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {"account_id", "action", "reason"}:
+            raise ValueError("invalid_control_fields")
+        account_id = uuid.UUID(body["account_id"])
+        action = body["action"]
+        reason = body["reason"]
+        if action not in {"pause", "resume"}:
+            raise ValueError("invalid_control_action")
+        if (not isinstance(reason, str) or not 8 <= len(reason) <= 160
+                or any(ch in reason for ch in "\r\n")):
+            raise ValueError("control_reason_required")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_paper_control_request") from None
+
+    pool = request.app[POOL_KEY]
+    if action == "pause":
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """SELECT account_mode,paused,entries_frozen,entry_freeze_cause
+                       FROM paper_accounts WHERE account_id=$1 FOR UPDATE""",
+                    account_id,
+                )
+                if row is None:
+                    raise web.HTTPNotFound(text="paper_account_not_found")
+                if row["account_mode"] not in {"research", "validated"}:
+                    raise web.HTTPConflict(text="paper_account_mode_required")
+                if row["paused"]:
+                    status = "already_paused"
+                else:
+                    await conn.execute(
+                        """UPDATE paper_accounts
+                           SET paused=TRUE,entries_frozen=TRUE,
+                               entry_freeze_cause=CASE
+                                 WHEN entry_freeze_cause='risk_limit' THEN 'risk_limit'
+                                 ELSE 'integrity' END
+                           WHERE account_id=$1""",
+                        account_id,
+                    )
+                    await conn.execute(
+                        """INSERT INTO paper_integrity_events(account_id,event_type,reason)
+                           VALUES($1,'operator_pause',$2)""",
+                        account_id, reason,
+                    )
+                    status = "paused"
+    else:
+        # Resume is deliberately delegated to the existing audited recovery
+        # path: configured dual-provider quorum must be healthy, LIVE must be
+        # disabled, integrity freezes need an explicit reason, and risk-limit
+        # freezes require the separate reconciled risk-review workflow.
+        from .paper_account_unpause import unpause_account
+        try:
+            result = await unpause_account(pool, account_id, reason)
+        except ValueError as exc:
+            code = str(exc)
+            raise web.HTTPConflict(text=code[:160]) from None
+        status = result["status"]
+
+    async with pool.acquire() as conn:
+        account = await conn.fetchrow(
+            "SELECT account_mode,paused,entries_frozen,entry_freeze_cause FROM paper_accounts WHERE account_id=$1",
+            account_id,
+        )
+        snapshot = await _paper_account_summary(conn, account_id)
+    return web.json_response({
+        "status": status,
+        "account_id": str(account_id),
+        "account_mode": account["account_mode"],
+        "paused": bool(account["paused"]),
+        "entries_frozen": bool(account["entries_frozen"]),
+        "entry_freeze_cause": account["entry_freeze_cause"],
+        "paper_account": snapshot,
+        "execution_mode": "paper_only",
+        "live_enabled": False,
+    })
+
+
+async def runtime_first_open(request: web.Request) -> web.Response:
+    await authenticate(request, "strategy:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn, start_if_missing=True)
+    return web.json_response(status)
+
+
+async def internal_runtime_calibration_status(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn, pool=request.app[POOL_KEY])
+        status["calibration_mode"] = await _calibration_mode_status(conn)
+    return web.json_response(status)
+
+
+async def _calibration_mode_status(conn) -> dict:
+    """Effective calibration-mode state for the runtime calibration payload.
+
+    Fail-closed: a missing table or row reports the mode as disabled; the
+    daemon only ever enters through an enabled row. The numbers are the
+    ledger's own counters, read here for the daemon's pre-check; the
+    authoritative enforcement lives in ``paper_ledger.record_entry``.
+    """
+    try:
+        row = await conn.fetchrow(
+            """SELECT enabled,enabled_at,enabled_by,enable_reason,expires_at,
+                      max_trades,trades_opened,max_notional_sol,notional_opened_sol,
+                      max_loss_sol,realized_loss_sol,disabled_at,disabled_reason
+               FROM paper_calibration_mode WHERE id=1"""
+        )
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        return {"enabled": False, "reason": "calibration_mode_schema_missing"}
+    if row is None:
+        return {"enabled": False, "reason": "calibration_mode_row_missing"}
+    now = datetime.now(timezone.utc)
+    return {
+        "enabled": calibration_mode_is_active(row, now=now),
+        "enabled_at": _json_time(row["enabled_at"]),
+        "expires_at": _json_time(row["expires_at"]),
+        "enabled_by": row["enabled_by"],
+        "enable_reason": row["enable_reason"],
+        "max_trades": int(row["max_trades"]),
+        "trades_opened": int(row["trades_opened"]),
+        "max_notional_sol": float(row["max_notional_sol"]),
+        "notional_opened_sol": float(row["notional_opened_sol"]),
+        "max_loss_sol": float(row["max_loss_sol"]),
+        "realized_loss_sol": float(row["realized_loss_sol"]),
+        "disabled_at": _json_time(row["disabled_at"]),
+        "disabled_reason": row["disabled_reason"],
+    }
+
+# Account risk is identical for every candidate of an account in a daemon
+# cycle, yet recovery re-reads every position, fill and order key per mint
+# (186 ms in the 2026-12-16 slow-section log, second only to candles).
+# Coalesce concurrent reads per account and cache briefly like the cohort:
+# 30 s of staleness cannot authorize anything the uncached read would not,
+# because record_entry re-checks paused/frozen/max-open-positions and the
+# calibration budgets atomically at the ledger. Failures are never cached.
+_ACCOUNT_RISK_CACHE_TTL_SECONDS = 30.0
+_account_risk_cache: dict = {}
+_account_risk_inflight: dict = {}
+
+
+async def _account_risk_snapshot(pool, account_id):
+    """Recovered PAPER account risk for the envelope; (data, missing_reason)."""
+    now = time.monotonic()
+    cached = _account_risk_cache.get(account_id)
+    if cached is not None and now - cached[0] < _ACCOUNT_RISK_CACHE_TTL_SECONDS:
+        return cached[1]
+    inflight = _account_risk_inflight.get(account_id)
+    if inflight is not None:
+        return await inflight
+    task = asyncio.ensure_future(_account_risk_snapshot_uncached(pool, account_id))
+    _account_risk_inflight[account_id] = task
+    try:
+        result = await task
+    finally:
+        _account_risk_inflight.pop(account_id, None)
+    if result[0] is not None:
+        _account_risk_cache[account_id] = (time.monotonic(), result)
+    return result
+
+
+async def _account_risk_snapshot_uncached(pool, account_id):
+    try:
+        recovered_account = await recover_account_snapshot(pool, account_id)
+        recovered_risk = recovered_account["risk"]
+        recovered_policy = recovered_account["account"]
+        equity = Decimal(recovered_risk["equity_realized_only_sol"])
+        daily_pnl = Decimal(recovered_risk["daily_realized_pnl_24h_sol"])
+        if not equity.is_finite() or equity <= 0:
+            raise ValueError("paper_account_equity_not_positive")
+        max_position = equity * Decimal(recovered_policy["max_single_position_fraction"])
+        max_exposure = equity * Decimal(recovered_policy["max_aggregate_exposure_fraction"])
+        daily_loss_fraction = max(Decimal(0), -daily_pnl / equity)
+        account_risk_data = {
+            "account_id": recovered_account["account"]["account_id"],
+            "account_mode": recovered_account["account"]["account_mode"],
+            "paused": recovered_account["account"]["paused"],
+            "entries_frozen": recovered_account["account"]["entries_frozen"],
+            "reconciliation": recovered_account["reconciliation"],
+            "source": recovered_account["source"],
+            **recovered_risk,
+            "equity_sol": str(equity),
+            "risk_fraction": recovered_risk["risk_fraction"],
+            "stop_distance_fraction": recovered_risk["stop_distance_fraction"],
+            "max_position_sol": str(max_position),
+            "current_exposure_sol": recovered_risk["open_cost_basis_exposure_sol"],
+            "max_exposure_sol": str(max_exposure),
+            "daily_loss_fraction": str(daily_loss_fraction),
+            "mark_to_market_available": False,
+            "snapshot_scope": "fictitious_paper_account_only",
+        }
+        return account_risk_data, "mark_to_market_and_executable_exit_quote_unavailable"
+    except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
+        return None, "paper_ledger_recovery_or_risk_policy_invalid"
+
+# Singleflight for strategy-input envelopes (2026-12-19): two
+# runtimes ask for the same hot mints in the same cycle and each
+# assembly costs ~25 DB reads. Concurrent asks share one assembly;
+# no TTL cache, so freshness semantics are exactly as before.
+# Auth is verified per request before joining a flight.
+_strategy_input_inflight: dict = {}
+
+
+def _jupiter_quote_admissible(route_quote, now) -> tuple[bool, int | None]:
+    """(admissible, age_ms) for a Jupiter route quote as execution venue.
+
+    Single definition for the envelope venue selection and the
+    sell-depth ladder prewarm intention: a fresh (<=120 s),
+    fee-complete, positive-amount quote whose measured round-trip
+    cost and impacts are inside the entry bars. A quote that fails
+    here must not mask a complete curve/PumpSwap tuple, and must not
+    spend ladder turns prewarming a venue that will not be selected.
+    Thresholds are the existing entry bars, unchanged.
+    """
+    if route_quote is None:
+        return False, None
+    age_ms = max(0, int((now - route_quote["observed_at"]).total_seconds() * 1000))
+    fresh = (
+        age_ms <= 120_000
+        and bool(route_quote["network_fees_complete"])
+        and bool(route_quote["transfer_fee_complete"])
+        and str(route_quote["buy_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["buy_out_amount_raw"] or 0) > 0
+        and str(route_quote["sell_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["sell_out_amount_raw"] or 0) > 0
+    )
+    if not fresh:
+        return False, age_ms
+    cost = jupiter_round_trip_cost_fraction(route_quote)
+
+    def _impact_ok(value, cap):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return False
+        return value == value and 0.0 <= value <= cap
+
+    admissible = (
+        cost is not None and cost <= 0.20
+        and _impact_ok(route_quote["buy_price_impact_pct"], 3.0)
+        and _impact_ok(route_quote["sell_price_impact_pct"], 5.0)
+    )
+    return admissible, age_ms
+
+
+async def internal_strategy_input_evidence(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    account_id = request.query.get("account_id", "")
+    key = (mint, account_id)
+    inflight = _strategy_input_inflight.get(key)
+    if inflight is not None:
+        body = await asyncio.shield(inflight)
+        return web.Response(body=body, content_type="application/json")
+    future = asyncio.get_running_loop().create_future()
+    _strategy_input_inflight[key] = future
+    try:
+        response = await _internal_strategy_input_evidence_uncached(
+            request, authenticated=True)
+        body = response.body
+        if not future.done():
+            future.set_result(body)
+        return response
+    except BaseException as exc:
+        if not future.done():
+            future.set_exception(exc)
+            # Avoid unretrieved-exception noise when no waiter joined.
+            future.exception()
+        raise
+    finally:
+        _strategy_input_inflight.pop(key, None)
+
+
+def launch_flow_sql() -> str:
+    """Strategy-envelope demand query (batch 37, 2026-12-26).
+
+    Built on the canonical demand_flow_ctes_sql chain shared
+    verbatim with candidate_discovery.demand_flow_lateral_sql
+    (router / hot-activity view), so the envelope the Rust gate
+    judges and the shadow/router view cannot drift apart. This
+    final SELECT only adds envelope telemetry (reconciled, raw
+    and excluded counts, creator_sold_60s, demand_as_of_ms) on
+    top of the same events CTE. Params: $1 mint, $2 creator,
+    $3 provider id array.
+    """
+    return f"""{demand_flow_ctes_sql(
+        "$1", "$2::text", "($3::text[])[1]", "($3::text[])[2]")}
+               SELECT
+                 COUNT(DISTINCT (e.signature,e.event_index,e.program_id))
+                   AS reconciled_events_5m,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.observed_at >= now()-interval '30 seconds'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
+                   ) END AS organic_buyers_30s,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
+                   ) END AS unique_buyers_5m,
+                 (SELECT known FROM related_known) AS demand_related_known,
+                 -- Demand attribution funnel (batch 9): every dual
+                 -- buyer is accounted raw -> excluded -> counted, so
+                 -- a non-pass reads as market vs unmeasurable.
+                 -- Telemetry only; gate counts above are unchanged.
+                 (EXTRACT(EPOCH FROM now())*1000)::bigint
+                   AS demand_as_of_ms,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought'
+                     AND e.observed_at >= now()-interval '30 seconds')
+                   AS raw_dual_buyers_30s,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought') AS raw_dual_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet=$2)
+                   AS excluded_creator_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM related_actors))
+                   AS excluded_related_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet NOT IN
+                       (SELECT actor_wallet FROM related_actors)
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM wash))
+                   AS excluded_wash_buyers_5m,
+                 BOOL_OR(
+                   e.relation='sold' AND e.actor_wallet=$2
+                   AND e.observed_at >= now()-interval '60 seconds'
+                 ) AS creator_sold_60s,
+                 MAX(e.observed_at) AS latest_observed_at
+               FROM events e"""
+
+
+async def _internal_strategy_input_evidence_uncached(
+        request: web.Request, *, authenticated: bool = False) -> web.Response:
+    """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
+    evidence_started = time.monotonic()
+    request_received_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    request_received_monotonic_ns = time.monotonic_ns()
+    trace_id = uuid.uuid4().hex
+    timings: dict[str, int] = {}
+    raw = await request.read()
+    if not authenticated:
+        # The singleflight wrapper already verified HMAC+nonce;
+        # verifying again would trip nonce replay protection.
+        await authenticate_internal_paper(request, raw)
+    timings["auth"] = round((time.monotonic() - evidence_started) * 1000)
+    mint = request.match_info.get("mint", "")
+    if not 32 <= len(mint) <= 44 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+
+    provider_ids = configured_provider_ids()
+    # Holder rows come from the external dual providers (Alchemy C +
+    # Helius D); ids only here, RPC URLs/keys stay on the collector.
+    holder_provider_ids = configured_holder_provider_ids()
+    # Validate the account before the heavy reads: a bad account_id must
+    # fail fast instead of after ~25 evidence queries.
+    raw_account_id = request.query.get("account_id", "")
+    try:
+        requested_account_id = uuid.UUID(raw_account_id)
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="valid account_id query parameter required")
+    pool = request.app[POOL_KEY]
+    slots = request.app[EVIDENCE_DB_SLOTS_KEY]
+    async with pool.acquire() as conn:
+        paper_account = await conn.fetchrow(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1",
+            requested_account_id,
+        )
+    if paper_account is None:
+        raise web.HTTPNotFound(text="paper account not found")
+
+    async def _sec_launch(conn):
+        return await conn.fetchrow(
+            """SELECT creator,created_at,created_slot,decoder_version,completeness
+               FROM token_launches WHERE mint=$1""", mint,
+        )
+        # Exact two-branch form of "prefer a fresh SOL-quoted snapshot, else
+        # the latest": the boolean-expression ORDER BY forced sorting every
+        # snapshot of the mint (6.1 GB table) per candidate. Each branch is
+        # a bounded newest-first index probe; branch priority preserves the
+        # original ordering semantics.
+    async def _sec_market(conn):
+        return await conn.fetchrow(
+            """WITH fresh AS (
+                 SELECT pair_address,target_is_base,quote_token_address,price_native::text,
+                        liquidity_quote::text,price_usd::text,liquidity_usd::text,
+                        volume_m5_usd::text,volume_h1_usd::text,
+                        buys_m5,sells_m5,observed_at,source,0 AS branch
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND quote_token_address='So11111111111111111111111111111111111111112'
+                   AND price_native IS NOT NULL AND liquidity_quote IS NOT NULL
+                   AND observed_at >= now()-interval '75 seconds'
+                   AND observed_at <= now()
+                 ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+               ), latest AS (
+                 SELECT pair_address,target_is_base,quote_token_address,price_native::text,
+                        liquidity_quote::text,price_usd::text,liquidity_usd::text,
+                        volume_m5_usd::text,volume_h1_usd::text,
+                        buys_m5,sells_m5,observed_at,source,1 AS branch
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND observed_at <= now()
+                 ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+               )
+               SELECT pair_address,target_is_base,quote_token_address,price_native,
+                      liquidity_quote,price_usd,liquidity_usd,
+                      volume_m5_usd,volume_h1_usd,
+                      buys_m5,sells_m5,observed_at,source
+               FROM (SELECT * FROM fresh UNION ALL SELECT * FROM latest) ranked
+               -- Batch 20: a SOL-quoted snapshot up to 75 s old masked
+               -- a 1 s snapshot of another pair; no gate calls 75 s
+               -- fresh (2 s strategy lag, 120 s component). The SOL
+               -- branch only wins when it is within 2 s of the latest
+               -- snapshot overall; otherwise the newest wins.
+               ORDER BY (CASE WHEN branch=0 AND NOT EXISTS (
+                           SELECT 1 FROM latest
+                           WHERE latest.observed_at
+                                 > ranked.observed_at
+                                   + interval '2 seconds')
+                         THEN 0 ELSE 1 END),
+                        branch DESC LIMIT 1""", mint,
+        )
+    async def _sec_checkpoint(conn):
+        return await conn.fetchrow(
+            """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
+                      market_cap_quote::text,unique_buyers,unique_sellers,
+                      creator_sold_supply_pct::text,related_wallet_sold_supply_pct::text,
+                      top1_holder_pct::text,top5_holder_pct::text,top10_holder_pct::text,
+                      sell_quote_available,sell_quote_age_ms,sell_price_impact_pct::text,
+                      sell_depth_to_position_ratio::text,feed_coverage,completeness
+               FROM launch_checkpoints WHERE mint=$1
+               ORDER BY captured_at DESC LIMIT 1""", mint,
+        )
+    async def _sec_graph(conn):
+        return await conn.fetchrow(
+            """WITH graph AS (
+                 SELECT COUNT(*) AS edge_count,
+                        COUNT(DISTINCT CASE WHEN from_entity_id=$1 THEN to_entity_id
+                                            ELSE from_entity_id END) AS connected_wallets,
+                        COALESCE(SUM(event_count),0) AS event_count,
+                        COUNT(DISTINCT relation) AS relation_types,
+                        MAX(last_seen_at) AS latest_event_at
+                 FROM wallet_graph_edges
+                 WHERE from_entity_id=$1 OR to_entity_id=$1
+               ), evidence AS (
+                 SELECT COUNT(*) AS evidence_count,
+                        COUNT(*) FILTER (WHERE provider_count=2) AS provider_confirmed_evidence_count,
+                        -- Coverage over the last 30 minutes, not all history:
+                        -- one historical single-provider evidence (or purged
+                        -- sources) made 100% unreachable forever for a mint.
+                        CASE WHEN COUNT(*) FILTER (WHERE recent)=0 THEN 0
+                             ELSE COUNT(*) FILTER (WHERE recent AND provider_count=2)*100.0
+                                  / COUNT(*) FILTER (WHERE recent) END
+                          AS provider_agreement_coverage_pct
+                 FROM (
+                   SELECT e.signature,e.event_index,e.program_id,
+                          BOOL_OR(e.observed_at >= now()-interval '30 minutes') AS recent,
+                          CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM collector_decoded_events de
+                            JOIN collector_decoded_event_sources s
+                              ON s.signature=de.signature AND s.event_index=de.event_index
+                             AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                             AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                             AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                            WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
+                            GROUP BY de.program_id
+                            HAVING COUNT(DISTINCT s.provider_id)=2
+                          ) THEN 2 ELSE 0 END AS provider_count
+                   FROM wallet_graph_evidence e
+                   JOIN wallet_graph_edges ge ON ge.id=e.edge_id
+                   WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
+                   GROUP BY e.signature,e.event_index,e.program_id
+                 ) verified
+               )
+               SELECT graph.*,evidence.evidence_count,evidence.provider_confirmed_evidence_count,
+                      evidence.provider_agreement_coverage_pct
+               FROM graph CROSS JOIN evidence""", mint, list(provider_ids),
+        )
+    async def _sec_candles(conn):
+        # Bounded probes only (2026-12-16: candles was 4,440 ms of a 4,509 ms
+        # envelope, most mints >15 s under contention). The sticky-pair
+        # selection is the shared SQL from collector/gecko_ohlcv.py
+        # (materialised 30-minute slice on idx_market_snapshots_recent_pair,
+        # migration 099; a pair with persisted candles wins over a
+        # liquidity flip so the envelope reads the pair the OHLCV
+        # claim actually polls), and the candle probe is pair-led so
+        # idx_ohlcv_candles_pair_covering (100) serves the newest 120
+        # closed candles index-only.
+        return await conn.fetch(
+            f"""SELECT c.candle_opened_at,c.open_usd::text,c.high_usd::text,
+                      c.low_usd::text,c.close_usd::text,c.volume_usd::text,
+                      c.fetched_at,c.provider,c.pair_address
+               FROM collector_ohlcv_candles c
+               WHERE c.pair_address=({sticky_best_pair_sql("$1")})
+                 AND c.token_mint=$1 AND c.timeframe_seconds=60
+                 AND c.candle_opened_at <= now()-interval '60 seconds'
+               ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
+        )
+    async def _sec_authority(conn):
+        return await conn.fetch(
+            """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
+                      latest.mint_authority,latest.freeze_authority,latest.supply_raw,
+                      latest.decimals,latest.initialized,
+                      latest.token_2022_extensions_present,latest.account_data_len,
+                      latest.permanent_delegate,latest.transfer_hook_present,
+                      latest.default_frozen,latest.non_transferable,
+                      latest.transfer_fee_bps,latest.extensions_parse_status
+               FROM unnest($2::text[]) AS wanted(provider_id)
+               JOIN LATERAL (
+                 SELECT provider_id,slot,observed_at,owner_program,mint_authority,
+                        freeze_authority,supply_raw::text AS supply_raw,decimals,initialized,
+                        token_2022_extensions_present,account_data_len,
+                        permanent_delegate,transfer_hook_present,default_frozen,
+                        non_transferable,transfer_fee_bps,extensions_parse_status
+                 FROM collector_mint_authority_observations
+                 WHERE mint=$1 AND provider_id=wanted.provider_id
+                 ORDER BY observed_at DESC LIMIT 1
+               ) latest ON TRUE
+               ORDER BY latest.provider_id""", mint, list(provider_ids),
+        )
+    async def _sec_holder(conn):
+        return await conn.fetch(
+            """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
+                      latest.supply_raw,latest.account_count,latest.top10_account_balance_pct,
+                      latest.mapped_owner_count,latest.mapped_account_count,
+                      latest.owner_mapping_coverage_pct,latest.accounts,
+                      latest.census_accounted_raw,latest.census_account_count,
+                      latest.census_slot,latest.census_observed_at,
+                      latest.census_status,latest.census_reason,latest.census_provider_id,
+                      latest.census_supply_raw,latest.census_related_raw,
+                      latest.census_related_digest
+               FROM unnest($2::text[]) AS wanted(provider_id)
+               JOIN LATERAL (
+                 SELECT provider_id,slot,observed_at,owner_program,supply_raw::text AS supply_raw,
+                        account_count,top10_account_balance_pct::text AS top10_account_balance_pct,
+                        mapped_owner_count,mapped_account_count,
+                        owner_mapping_coverage_pct::text AS owner_mapping_coverage_pct,accounts,
+                        census_accounted_raw::text AS census_accounted_raw,
+                        census_account_count,census_slot,census_observed_at,
+                        census_status,census_reason,census_provider_id,
+                        census_supply_raw::text AS census_supply_raw,
+                        census_related_raw::text AS census_related_raw,
+                        census_related_digest
+                 FROM collector_holder_sample_observations
+                 WHERE mint=$1 AND provider_id=wanted.provider_id
+                 ORDER BY observed_at DESC LIMIT 1
+               ) latest ON TRUE
+               ORDER BY latest.provider_id""", mint, list(holder_provider_ids),
+        )
+    async def _sec_route_quote(conn):
+        # Batch 22: LIMIT 8 like curve/PumpSwap. LIMIT 1 took the
+        # newest row even when incomplete, masking an admissible
+        # quote seconds older inside the 120 s window (trio null
+        # with a valid quote in DB). Selection below picks the
+        # first admissible row, else the newest.
+        return await conn.fetch(
+            """SELECT quote_provider,observed_at,quote_size_lamports,
+                      buy_out_amount_raw::text,buy_router,buy_route_labels,
+                      buy_price_impact_pct::text,buy_fee_bps::text,buy_fee_mint,
+                      sell_out_amount_raw::text,sell_router,sell_route_labels,
+                      sell_price_impact_pct::text,sell_fee_bps::text,sell_fee_mint,
+                      round_trip_route_return_pct::text,quote_only,transaction_built,
+                      simulated,signature_fee_lamports,priority_fee_estimate_lamports,
+                      rent_and_ata_cost_lamports,network_fee_total_lamports,
+                      network_fees_complete,buy_network_fees,sell_network_fees,
+                      transfer_fee_complete,execution_ready,missing
+               FROM collector_jupiter_route_quotes
+               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
+        )
+    async def _sec_curve_quote(conn):
+        # Latest dual-RPC bonding-curve quote: the execution producer
+        # for pre-graduation mints Jupiter cannot route. Indexed by
+        # pumpfun_curve_quotes_latest_idx (mint, observed_at DESC).
+        return await conn.fetch(
+            """SELECT mint,curve_address,slot,virtual_token_reserves::text,
+                      virtual_quote_reserves::text,real_token_reserves::text,
+                      real_quote_reserves::text,token_total_supply::text,
+                      curve_complete,creator,quote_mint,quote_size_lamports,
+                      buy_impact_pct_gross::text,sell_impact_pct_gross::text,
+                      provider_quorum,fee_schedule_complete,execution_ready,
+                      net_quote_payload,observed_at
+               FROM pumpfun_curve_quotes
+               WHERE mint=$1
+                 AND provider_quorum=TRUE AND fee_schedule_complete=TRUE
+                 AND curve_complete=FALSE AND quote_mint IS NULL
+                 AND net_quote_payload IS NOT NULL
+                 AND observed_at >= now() - interval '120 seconds'
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
+        )
+    async def _sec_pumpswap_quote(conn):
+        # Latest dual-RPC PumpSwap quotes: execution producer for
+        # graduated (boost) mints Jupiter cannot route. Exact 0.03 SOL
+        # size only; execution_venue recomputes the payload exactly.
+        return await conn.fetch(
+            """SELECT mint,pool_address,slot,quote_input_raw,
+                      quote_payload,fee_provenance,observed_at
+               FROM pumpfun_pumpswap_quotes
+               WHERE mint=$1 AND quote_input_raw=30000000
+                 AND observed_at >= now() - interval '120 seconds'
+                 AND observed_at <= now()
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
+        )
+    async def _sec_hot_candidate(conn):
+        # Hot-set membership read in phase 1 (parallel) so the
+        # sell-depth ladder prewarm intention can fire as soon as
+        # the route quote and account risk land, instead of after
+        # every component is built; also removes the old serial
+        # hot-check query from the ladder section.
+        return await conn.fetchval(
+            "SELECT candidate_state='awaiting_engine_input' "
+            "FROM paper_candidate_queue WHERE mint=$1", mint)
+    async def _sec_vault_identity(conn):
+        # Dual-RPC venue vault identity (migration 111): quorum curve
+        # state or quorum pool state (boost pools included, recorded
+        # on the quote-rejection path). Freshness/proof are judged in
+        # strategy_evidence; a missing table is simply not proven.
+        try:
+            return await conn.fetch(
+                """SELECT mint,venue,authority,vault_token_account,
+                          token_program,slot,provider_a_slot,
+                          provider_b_slot,source,observed_at
+                   FROM collector_venue_vault_observations
+                   WHERE mint=$1
+                   ORDER BY observed_at DESC LIMIT 2""", mint,
+            )
+        except asyncpg.UndefinedTableError:
+            return []
+    async def _sec_feeds(conn):
+        return await conn.fetch(
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
+               FROM collector_feeds
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               ORDER BY provider_id""",
+            list(provider_ids),
+        )
+    async def _sec_event_trace(conn):
+        # Bounded provenance for the exact dual-provider events contributing to
+        # this mint's recent flow. UTC wall timestamps remain separate; Rust uses
+        # the explicit monotonic anchor only after verifying boot/time-namespace identity.
+        return await conn.fetch(
+            """WITH selected AS (
+                 SELECT e.signature,e.slot,
+                        array_agg(DISTINCT e.event_index ORDER BY e.event_index)
+                          AS event_indices,
+                        array_agg(DISTINCT e.program_id ORDER BY e.program_id)
+                          AS program_ids,
+                        array_agg(DISTINCT e.relation ORDER BY e.relation)
+                          AS relations,
+                        MAX(e.observed_at) AS event_observed_at,
+                        MAX(e.received_at) AS canonical_received_at
+                 FROM collector_decoded_events e
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND d.balance_status IN ('complete','quote_delta_missing')
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
+                 WHERE e.mint=$1 AND e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+                   AND EXISTS (
+                     SELECT 1 FROM collector_decoded_event_sources source
+                     WHERE source.signature=e.signature AND source.slot=e.slot
+                       AND source.event_index=e.event_index
+                       AND source.program_id=e.program_id
+                       AND source.mint=e.mint AND source.actor_wallet=e.actor_wallet
+                       AND source.relation=e.relation
+                       AND source.provider_id=ANY($2::text[])
+                     GROUP BY source.signature,source.slot,
+                              source.event_index,source.program_id
+                     HAVING COUNT(DISTINCT source.provider_id)=cardinality($2::text[])
+                   )
+                 GROUP BY e.signature,e.slot
+                 ORDER BY MAX(COALESCE(e.observed_at,e.received_at)) DESC,e.slot DESC
+                 LIMIT 12
+               )
+               SELECT e.signature,e.slot,e.event_indices,e.program_ids,e.relations,
+                      floor(extract(epoch FROM e.event_observed_at)*1000)::bigint
+                        AS event_observed_at_ms,
+                      floor(extract(epoch FROM e.canonical_received_at)*1000)::bigint
+                        AS canonical_received_at_ms,
+                      jsonb_agg(jsonb_build_object(
+                        'provider_id',p.provider_id,
+                        'source_observed_at_ms',
+                          floor(extract(epoch FROM p.source_observed_at)*1000)::bigint,
+                        'collector_received_at_ms',
+                          floor(extract(epoch FROM p.source_received_at)*1000)::bigint,
+                        'raw_notification_received_at_ms',
+                          floor(extract(epoch FROM p.raw_received_at)*1000)::bigint,
+                        'stream_received_monotonic_ns',p.stream_received_monotonic_ns,
+                        'host_boot_id',p.host_boot_id,
+                        'time_namespace_id',p.time_namespace_id,
+                        'transaction_fetched_at_ms',
+                          floor(extract(epoch FROM p.transaction_fetched_at)*1000)::bigint,
+                        'raw_notification_count',COALESCE(p.raw_notification_count,0),
+                        'decode_attempts_max',p.decode_attempts_max,
+                        'raw_persist_batch_us_max',p.raw_persist_batch_us_max,
+                        'raw_persist_batch_size_max',p.raw_persist_batch_size_max,
+                        'slot_offset_max',p.slot_offset_max,
+                        'queue_dispatch_us_max',p.queue_dispatch_us_max,
+                        'queue_wait_us_max',p.queue_wait_us_max,
+                        'decode_semaphore_wait_us_max',p.decode_semaphore_wait_us_max,
+                        'pre_hydration_setup_us_max',p.pre_hydration_setup_us_max,
+                        'hydration_us_max',p.hydration_us_max,
+                        'decode_persist_us_max',p.decode_persist_us_max,
+                        'decode_started_at_ms',
+                          floor(extract(epoch FROM p.decode_started_at)*1000)::bigint,
+                        'decode_completed_at_ms',
+                          floor(extract(epoch FROM p.decode_completed_at)*1000)::bigint,
+                        'decode_attempt_db_elapsed_ms_max',p.decode_attempt_db_elapsed_ms_max,
+                        'decode_statuses',COALESCE(p.decode_statuses,'[]'::jsonb)
+                      ) ORDER BY p.provider_id) AS provider_observations
+               FROM selected e
+               JOIN LATERAL (
+                 SELECT s.provider_id,
+                        MAX(s.observed_at) AS source_observed_at,
+                        MAX(s.received_at) AS source_received_at,
+                        r.raw_received_at,r.transaction_fetched_at,
+                        r.raw_notification_count,r.decode_attempts_max,
+                        r.stream_received_monotonic_ns,r.host_boot_id,
+                        r.time_namespace_id,r.raw_persist_batch_us_max,
+                        r.raw_persist_batch_size_max,r.slot_offset_max,
+                        r.queue_dispatch_us_max,r.queue_wait_us_max,
+                        r.decode_semaphore_wait_us_max,r.pre_hydration_setup_us_max,
+                        r.decode_attempt_db_elapsed_ms_max,r.hydration_us_max,
+                        r.decode_persist_us_max,r.decode_started_at,
+                        r.decode_completed_at,r.decode_statuses
+                 FROM collector_decoded_event_sources s
+                 LEFT JOIN LATERAL (
+                   SELECT MIN(received_at) AS raw_received_at,
+                          MAX(transaction_fetched_at) AS transaction_fetched_at,
+                          COUNT(*)::integer AS raw_notification_count,
+                          MAX(decode_attempts) AS decode_attempts_max,
+                          (array_agg(yellowstone_stream_received_monotonic_ns
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS stream_received_monotonic_ns,
+                          (array_agg(yellowstone_host_boot_id
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS host_boot_id,
+                          (array_agg(yellowstone_time_namespace_id
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS time_namespace_id,
+                          MAX(yellowstone_raw_persist_batch_us)
+                            AS raw_persist_batch_us_max,
+                          MAX(yellowstone_raw_persist_batch_size)
+                            AS raw_persist_batch_size_max,
+                          MAX(yellowstone_slot_offset) AS slot_offset_max,
+                          MAX(yellowstone_queue_dispatch_us)
+                            AS queue_dispatch_us_max,
+                          MAX(yellowstone_queue_wait_us) AS queue_wait_us_max,
+                          MAX(yellowstone_decode_semaphore_wait_us)
+                            AS decode_semaphore_wait_us_max,
+                          MAX(yellowstone_pre_hydration_setup_us)
+                            AS pre_hydration_setup_us_max,
+                          MAX(EXTRACT(EPOCH FROM (
+                            yellowstone_decode_completed_at-yellowstone_decode_started_at
+                          ))*1000.0) AS decode_attempt_db_elapsed_ms_max,
+                          MAX(yellowstone_hydration_us) AS hydration_us_max,
+                          MAX(yellowstone_decode_persist_us)
+                            AS decode_persist_us_max,
+                          MIN(yellowstone_decode_started_at) AS decode_started_at,
+                          MAX(yellowstone_decode_completed_at) AS decode_completed_at,
+                          to_jsonb(array_agg(DISTINCT decode_status))
+                            AS decode_statuses
+                   FROM collector_raw_notifications raw
+                   WHERE raw.signature=s.signature AND raw.slot=s.slot
+                     AND raw.provider_id=s.provider_id
+                 ) r ON TRUE
+                 WHERE s.signature=e.signature AND s.slot=e.slot
+                   AND s.mint=$1 AND s.provider_id=ANY($2::text[])
+                 GROUP BY s.provider_id,r.raw_received_at,r.transaction_fetched_at,
+                          r.raw_notification_count,r.decode_attempts_max,
+                          r.stream_received_monotonic_ns,r.host_boot_id,
+                          r.time_namespace_id,r.raw_persist_batch_us_max,
+                          r.raw_persist_batch_size_max,r.slot_offset_max,
+                          r.queue_dispatch_us_max,r.queue_wait_us_max,
+                          r.decode_semaphore_wait_us_max,r.pre_hydration_setup_us_max,
+                          r.decode_attempt_db_elapsed_ms_max,r.hydration_us_max,
+                          r.decode_persist_us_max,r.decode_started_at,
+                          r.decode_completed_at,r.decode_statuses
+               ) p ON TRUE
+               GROUP BY e.signature,e.slot,e.event_indices,e.program_ids,e.relations,
+                        e.event_observed_at,e.canonical_received_at
+               HAVING COUNT(DISTINCT p.provider_id)=cardinality($2::text[])
+               ORDER BY COALESCE(e.canonical_received_at,e.event_observed_at) DESC,e.slot DESC""",
+            mint, list(provider_ids),
+        )
+
+    async def _sec_launch_flow(conn):
+        # Demand gate counts (organic 30s / unique 5m, thresholds
+        # 8/20 unchanged) from dual-provider decoded events with
+        # direction-consistent token deltas, not quote-notional
+        # reconciliation: native-SOL PumpSwap quote legs never appear
+        # in token balances, so reconciled-only counting made
+        # unique_buyers_5m/organic_buyers_30s structurally 0 for
+        # graduated pools with real activity (2026-12-18 production:
+        # quote_delta_missing 322/349).
+        #
+        # Organic demand excludes the creator, creator-related
+        # wallets (dual-agreement funding links creator->dest and
+        # funder-of-creator->dest, plus provider-confirmed graph
+        # edges funded_by/cluster_candidate involving the creator;
+        # same definition as strategy_evidence._related_set and
+        # holder_samples._load_related_set, venue wallets not
+        # excluded so exclusion may overstate, never understate),
+        # and current-window wash round-trippers (sold >=80% of
+        # bought in the 5m window, inventory-matched like
+        # strategy_evidence._wash_trade). If the creator is unknown
+        # or the funding (>2000) / graph (>500) related fetch would
+        # truncate, the related set is unknown and both counts are
+        # NULL (missing evidence, fail-closed), never a partial
+        # count and never 0.
+        # Related membership, not enumeration (2026-12-23 batch
+        # 8): enumeration truncated permanently for hyperactive
+        # creators (>2000 funding pairs / >500 graph edges, table
+        # only grows), reading demand NULL forever. Membership
+        # classifies each distinct observed buyer exactly; unknown
+        # means only an unknown creator. Batch 37: the SQL itself
+        # is launch_flow_sql(), built on the canonical
+        # demand_flow_ctes_sql chain shared with the router /
+        # hot-activity lateral.
+        return await conn.fetchrow(
+            launch_flow_sql(),
+            mint, launch["creator"] if launch else None,
+            list(provider_ids),
+        )
+
+    # Phase 1: independent sections concurrently, slot-bounded globally.
+    (launch, market, checkpoint, graph, candles, authority_rows,
+     holder_rows, cohort_result, route_quote_rows, curve_quote_rows, feed_rows,
+     account_risk, vault_identity_rows, pumpswap_quote_rows,
+     hot_candidate) = await asyncio.gather(
+        _evidence_section(pool, slots, timings, "launch", _sec_launch),
+        _evidence_section(pool, slots, timings, "market", _sec_market),
+        _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
+        _evidence_section(pool, slots, timings, "graph", _sec_graph),
+        _evidence_section(pool, slots, timings, "candles", _sec_candles),
+        _evidence_section(pool, slots, timings, "authority", _sec_authority),
+        _evidence_section(pool, slots, timings, "holder", _sec_holder),
+        _evidence_section(pool, slots, timings, "cohort",
+                          lambda conn: _fetch_cohort_rows(conn, requested_account_id)),
+        _evidence_section(pool, slots, timings, "route_quote", _sec_route_quote),
+        _evidence_section(pool, slots, timings, "curve_quote", _sec_curve_quote),
+        _evidence_section(pool, slots, timings, "feeds", _sec_feeds),
+        _evidence_timed(slots, timings, "account_risk",
+                        lambda: _account_risk_snapshot(pool, paper_account["account_id"])),
+        _evidence_section(pool, slots, timings, "vault_identity",
+                          _sec_vault_identity),
+        _evidence_section(pool, slots, timings, "pumpswap_quote",
+                          _sec_pumpswap_quote),
+        _evidence_section(pool, slots, timings, "hot_candidate",
+                          _sec_hot_candidate),
+    )
+    # Graduation is terminal: a fresh pool identity wins over a curve
+    # identity from before migration; otherwise the freshest row.
+    vault_identity = None
+    if vault_identity_rows:
+        _now = datetime.now(timezone.utc)
+        fresh_rows = [
+            dict(row) for row in vault_identity_rows
+            if row["observed_at"] is not None
+            and 0 <= (_now - row["observed_at"]).total_seconds() <= 120
+        ]
+        pool_rows = [row for row in fresh_rows
+                     if row["venue"] == "pumpswap_pool"]
+        vault_identity = (pool_rows[0] if pool_rows
+                          else fresh_rows[0] if fresh_rows
+                          else dict(vault_identity_rows[0]))
+    account_risk_data, account_risk_missing_reason = account_risk
+    # Batch 22 route-quote selection: first admissible row wins;
+    # newest row is the fallback so age/no-spend telemetry still
+    # names the latest observation. Same admissibility bars.
+    route_quote = None
+    _route_now = datetime.now(timezone.utc)
+    for _row in route_quote_rows or []:
+        if _jupiter_quote_admissible(_row, _route_now)[0]:
+            route_quote = _row
+            break
+    if route_quote is None and route_quote_rows:
+        route_quote = route_quote_rows[0]
+    is_hot_candidate = bool(hot_candidate)
+    position_lamports = intended_position_lamports(account_risk_data)
+    # Sell-depth ladder prewarm intention (2026-12-22 batch 2): for a
+    # hot mint whose execution venue will be Jupiter (same
+    # admissibility definition as venue selection below), register
+    # ladder interest now, before phase 2 and component assembly,
+    # instead of only after every component is built. wait_seconds=0
+    # never blocks the envelope: it starts/queues the one ladder
+    # (cache, inflight coalescing and the 45 s refire throttle in
+    # sell_depth dedupe it, so no extra Jupiter turns are spent) and
+    # the bounded-wait call in the sell-depth section joins that
+    # same fetch or its cache entry. Curve/PumpSwap venues keep
+    # their deterministic reserve depth and never prewarm; an
+    # inadmissible Jupiter quote does not spend ladder turns either.
+    if is_hot_candidate and position_lamports is not None:
+        _prewarm_now = datetime.now(timezone.utc)
+        _jupiter_admissible, _ = _jupiter_quote_admissible(
+            route_quote, _prewarm_now)
+        if _jupiter_admissible:
+            _prewarm_started = time.monotonic()
+            try:
+                from .jupiter_gateway import JupiterGateway
+                await quote_sell_depth_ladder(
+                    mint, position_lamports,
+                    int(_prewarm_now.timestamp() * 1000),
+                    wait_seconds=0,
+                    gateway=JupiterGateway(request.app[POOL_KEY]),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            timings["sell_depth_prewarm"] = round(
+                (time.monotonic() - _prewarm_started) * 1000)
+    holder_owners = []
+    for holder_row in holder_rows:
+        holder_accounts = holder_row["accounts"]
+        if isinstance(holder_accounts, str):
+            holder_accounts = _json_value(holder_accounts)
+        if isinstance(holder_accounts, list):
+            holder_owners.extend(
+                item.get("owner") for item in holder_accounts if isinstance(item, dict)
+            )
+    # Phase 2: reads that depend on launch/market/holder rows.
+    async def _evidence_rows_timed():
+        started = time.monotonic()
+        try:
+            return await fetch_strategy_evidence_rows(
+                mint=mint, creator=launch["creator"] if launch else None,
+                created_at=launch["created_at"] if launch else None,
+                created_slot=int(launch["created_slot"]) if launch and launch["created_slot"] is not None else None,
+                provider_ids=list(provider_ids), holder_owners=holder_owners,
+                pair_address=market["pair_address"] if market else None,
+                quote_mint=market["quote_token_address"] if market else None,
+                now=datetime.now(timezone.utc),
+                pool=pool, db_slots=slots, timings=timings,
+            )
+        finally:
+            timings["evidence_rows"] = round((time.monotonic() - started) * 1000)
+
+    launch_flow, evidence_rows, event_trace_rows = await asyncio.gather(
+        _evidence_section(pool, slots, timings, "launch_flow", _sec_launch_flow),
+        _evidence_rows_timed(),
+        _evidence_section(pool, slots, timings, "event_trace", _sec_event_trace),
+    )
+    # Feed health is judged on one fresh single-statement read of
+    # both provider rows taken at component-build time, not on the
+    # phase-1 read that may be seconds old under load (2026-12-19:
+    # a stale phase-1 heartbeat made healthy feeds look gapped and
+    # stale_component masked the real blocker). A failed re-read
+    # keeps the older phase-1 rows: fail-closed, never fresher.
+    try:
+        feed_rows = await _evidence_section(
+            pool, slots, timings, "feeds_final", _sec_feeds)
+    except Exception:
+        pass
+
+    now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    # Healthy = fresh heartbeat (<=30 s) AND, for the pair, slot
+    # dispersion <=32 (provider_pair); count and pair verdict agree.
+    healthy_ids = set(healthy_provider_ids(
+        feed_rows, provider_ids, now=now, max_age_seconds=30))
+    healthy_feeds = [
+        row for row in feed_rows if row["provider_id"] in healthy_ids
+    ]
+    feed_healthy = provider_pair_healthy(
+        feed_rows, provider_ids, now=now, max_age_seconds=30
+    )
+    components = {}
+    holder_data = None
+    holder_data_raw = None
+    authority_agreement = False
+    authority_fresh = False
+    authority_data = None
+    if len(authority_rows) == 2 and authority_rows[0]["provider_id"] != authority_rows[1]["provider_id"]:
+        first, second = authority_rows
+        fields = ("owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized")
+        authority_agreement = all(first[field] == second[field] for field in fields)
+        slot_spread = abs(int(first["slot"]) - int(second["slot"]))
+        authority_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in authority_rows)
+        if authority_agreement and slot_spread <= 32 and authority_fresh:
+            authority_data = {
+                "provider_ids": [first["provider_id"], second["provider_id"]],
+                "provider_agreement_count": 2, "slot_spread": slot_spread,
+                "owner_program": first["owner_program"],
+                "mint_authority": first["mint_authority"],
+                "freeze_authority": first["freeze_authority"],
+                "mint_authority_active": first["mint_authority"] is not None,
+                "freeze_authority_active": first["freeze_authority"] is not None,
+                "supply_raw": first["supply_raw"], "decimals": int(first["decimals"]),
+                "initialized": bool(first["initialized"]),
+                "token_2022_extensions_present": any(row["token_2022_extensions_present"] for row in authority_rows),
+                "feed_gap_detected": not feed_healthy,
+                "top10_holder_pct": None,
+                "top10_account_balance_pct": holder_data["top10_account_balance_pct"] if holder_data else None,
+                "holder_sample": holder_data,
+                "ownership_distribution_status": "partial_top20_token_account_sample" if holder_data else "missing",
+            }
+
+    holder_gap_reason = None
+    if len(holder_provider_ids) != 2:
+        holder_gap_reason = "holder_provider_not_configured"
+    elif len(holder_rows) != 2:
+        holder_gap_reason = "holders_dual_sample_missing"
+    if len(holder_rows) == 2 and holder_rows[0]["provider_id"] != holder_rows[1]["provider_id"]:
+        first_holder, second_holder = holder_rows
+        verdict = holder_agreement(dict(first_holder), dict(second_holder))
+        holder_slot_spread = verdict["slot_spread"]
+        holder_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in holder_rows)
+        if not verdict["agreement"]:
+            holder_gap_reason = verdict["reason"]
+        elif not holder_fresh:
+            holder_gap_reason = "holders_dual_sample_stale"
+        if verdict["agreement"] and holder_fresh:
+            holder_data = {
+                "provider_ids": [first_holder["provider_id"], second_holder["provider_id"]],
+                "provider_agreement_count": 2, "slot_spread": holder_slot_spread,
+                "account_count": int(first_holder["account_count"]),
+                "top10_account_balance_pct": verdict["top10_account_balance_pct"],
+                "mapped_owner_count": int(first_holder["mapped_owner_count"]),
+                "mapped_account_count": int(first_holder["mapped_account_count"]),
+                "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
+                "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "owner_program": first_holder["owner_program"],
+                "supply_raw": first_holder["supply_raw"],
+                # Raw top-20 accounts stay internal (build_evidence_input
+                # receives holder_data_raw): embedding them here, twice
+                # more via token_snapshot/authority duplicates, pushed
+                # the daemon decision evidence past 48 KiB and depth 8,
+                # so exactly the hot mints with fresh dual holders
+                # failed to persist. Digest + counts keep provenance.
+                "accounts_digest": _holder_accounts_digest(
+                    first_holder["accounts"], second_holder["accounts"]),
+                "accounts_by_provider_count": [
+                    len(_json_value(first_holder["accounts"]) or []),
+                    len(_json_value(second_holder["accounts"]) or [])],
+            }
+            census_rows = [first_holder, second_holder]
+            # Full revalidation (distinct witnesses, spread <=32,
+            # accounted tolerance 0.50pp, census_supply_raw = sample
+            # supply, freshness <=120 s): status alone never raises
+            # the accounted bound.
+            census_ok, census_reason, census_accounted, \
+                census_related, census_digest = \
+                _census_revalidation(census_rows, now)
+            if census_ok:
+                holder_data["census"] = {
+                    "status": "available",
+                    "accounted_raw": census_accounted,
+                    "account_counts": [row.get("census_account_count")
+                                       for row in census_rows],
+                    "provider_ids": [row.get("census_provider_id")
+                                     for row in census_rows],
+                    "slot_spread": abs(int(first_holder["census_slot"])
+                                       - int(second_holder["census_slot"])),
+                }
+            elif any(row.get("census_status") for row in census_rows):
+                holder_data["census"] = {
+                    "status": "failed",
+                    "reason": census_reason or next(
+                        (row.get("census_reason") for row in census_rows
+                         if row.get("census_reason")), "census_unavailable"),
+                }
+            holder_data_raw = {
+                **holder_data,
+                "census_accounted_raw": census_accounted,
+                "census_related_raw": census_related,
+                "census_related_digest": census_digest,
+                "accounts": first_holder["accounts"],
+                "accounts_by_provider": [
+                    first_holder["accounts"], second_holder["accounts"]],
+            }
+    if authority_data is not None:
+        authority_data["top10_account_balance_pct"] = holder_data["top10_account_balance_pct"] if holder_data else None
+        authority_data["holder_sample"] = holder_data
+        authority_data["holder_gap_reason"] = holder_gap_reason
+        authority_data["ownership_distribution_status"] = (
+            "partial_top20_token_account_sample" if holder_data else "missing"
+        )
+
+    if market is not None:
+        observed_ms = int(market["observed_at"].timestamp() * 1000)
+        sol_metrics = _sol_market_metrics(dict(market), authority_data)
+        buy_sell_ratio = None
+        if market["sells_m5"] is not None and int(market["sells_m5"]) > 0:
+            buy_sell_ratio = str(Decimal(int(market["buys_m5"] or 0)) / Decimal(int(market["sells_m5"])))
+        components["token_snapshot"] = {
+            "status": "partial",
+            "source": market["source"],
+            "observed_at_ms": observed_ms,
+            "field_path": "token_snapshot",
+            "data": {
+                "age_seconds": max(0, (now_ms - observed_ms) // 1000),
+                "price_usd": market["price_usd"],
+                "liquidity_usd": market["liquidity_usd"],
+                "volume_m5_usd": market["volume_m5_usd"],
+                "volume_h1_usd": market["volume_h1_usd"],
+                "price_sol": sol_metrics["price_sol"],
+                "liquidity_sol": sol_metrics["liquidity_sol"],
+                "market_cap_sol": sol_metrics["market_cap_sol"],
+                "market_quote_mint": market["quote_token_address"],
+                "buy_sell_ratio": buy_sell_ratio,
+                "buys_m5": market["buys_m5"],
+                "sells_m5": market["sells_m5"],
+                "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
+                "freeze_authority_active": authority_data["freeze_authority_active"] if authority_data else None,
+                # Dual-agreement maximum; apply_strategy_evidence
+                # only replaces it with a computed value, never None.
+                "top10_holder_pct": (
+                    float(holder_data["top10_account_balance_pct"])
+                    if holder_data and holder_data.get("top10_account_balance_pct") is not None
+                    else None),
+                "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
+                "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
+                "holder_gap_reason": authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason,
+                "creator_rug_rate": None,
+                "source_lag_ms": max(0, now_ms - observed_ms),
+                "pair_address": market["pair_address"],
+                "liquidity_semantics": (
+                    "wrapped_sol_quote_side_reserve_not_executable_depth"
+                    if sol_metrics["liquidity_sol"] is not None
+                    else "displayed_market_liquidity_not_executable_depth"
+                ),
+            },
+        }
+    else:
+        components["token_snapshot"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "token_snapshot", "data": None,
+            "missing_reason": "no_market_snapshot",
+        }
+
+    if graph is not None and int(graph["evidence_count"] or 0) > 0:
+        # Provenance is when this cumulative graph state was observed, not
+        # when its newest event happened: a quiet mint has no new edges, so
+        # timestamping by latest event made every candidate without a trade
+        # in the last 120 s permanently stale in the Rust adapter even
+        # though the graph was just evaluated against healthy dual feeds
+        # (2026-12-17 funnel: stale_component-onchain_graph on 13-14 of 20).
+        # Event recency stays explicit in latest_event_age_ms for the
+        # strategy to judge. Provenance is the live evaluation time
+        # even when feeds are unhealthy (2026-12-19): falling back
+        # to the latest event/checkpoint made stale_component mask
+        # the real blockers. A feed gap still hard-blocks entry via
+        # launch_behaviour/token_control feed_gap_detected and the
+        # None live-flow fields; freshness here authorizes nothing.
+        latest_event_ms = int(graph["latest_event_at"].timestamp() * 1000) if graph["latest_event_at"] else None
+        observed_ms = now_ms
+        components["onchain_graph"] = {
+            "status": "partial",
+            "source": "wallet_graph_edges+wallet_graph_evidence",
+            "observed_at_ms": observed_ms,
+            "field_path": "onchain_graph",
+            "data": {
+                "edge_count": int(graph["edge_count"] or 0),
+                "connected_wallets": int(graph["connected_wallets"] or 0),
+                "event_count": int(graph["event_count"] or 0),
+                "evidence_count": int(graph["evidence_count"] or 0),
+                "provider_confirmed_evidence_count": int(graph["provider_confirmed_evidence_count"] or 0),
+                "provider_agreement_coverage_pct": float(graph["provider_agreement_coverage_pct"] or 0),
+                "relation_types": int(graph["relation_types"] or 0),
+                "latest_event_age_ms": max(0, now_ms - latest_event_ms) if latest_event_ms else None,
+                "latest_event_at_ms": latest_event_ms,
+                "scope": "direct_wallet_token_edges_only",
+            },
+        }
+    else:
+        components["onchain_graph"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "onchain_graph", "data": None,
+            "missing_reason": "no_wallet_graph_evidence",
+        }
+
+    if launch is not None or checkpoint is not None or feed_rows:
+        # Same provenance rule as onchain_graph: checkpoints are captured
+        # only at 1m/5m/15m milestones, so min(checkpoint, heartbeat) made
+        # launch_behaviour stale 120 s after the last milestone forever,
+        # while the live parts (dual-provider flow windows, feed health)
+        # are evaluated at query time. Provenance follows the live feed
+        # observation; the checkpoint keeps its own captured_at
+        # inside data. When feeds are unhealthy the component is
+        # still observed live (2026-12-19): falling back to the
+        # old checkpoint made stale_component-launch_behaviour mask
+        # feed_gap_detected and the None organic/unique/reconciled
+        # fields, which are the real, hard-blocking reasons. Live
+        # provenance authorizes nothing while feed_gap is true.
+        observed_ms = now_ms
+        components["launch_behaviour"] = {
+            "status": "partial",
+            "source": "collector_feeds+dual_provider_capital_flow+token_launches+launch_checkpoints",
+            "observed_at_ms": observed_ms,
+            "field_path": "launch_behaviour",
+            "data": {
+                "creator": launch["creator"] if launch else None,
+                "created_at_ms": int(launch["created_at"].timestamp() * 1000)
+                    if launch and launch["created_at"] else None,
+                "created_slot": launch["created_slot"] if launch else None,
+                "decoder_version": launch["decoder_version"] if launch else None,
+                "launch_completeness": launch["completeness"] if launch else None,
+                "feed_gap_detected": not feed_healthy,
+                "healthy_provider_count": len(healthy_feeds),
+                "reconciled_flow_events_5m": int(launch_flow["reconciled_events_5m"] or 0) if feed_healthy else None,
+                # NULL demand counts (related set unknown) stay
+                # None: missing evidence, never coerced to 0.
+                "organic_buyers_30s": int(launch_flow["organic_buyers_30s"]) if feed_healthy and launch_flow["organic_buyers_30s"] is not None else None,
+                "unique_buyers_5m": int(launch_flow["unique_buyers_5m"]) if feed_healthy and launch_flow["unique_buyers_5m"] is not None else None,
+                "demand_related_known": bool(launch_flow["demand_related_known"]),
+                "demand_as_of_ms": int(launch_flow["demand_as_of_ms"])
+                    if launch_flow["demand_as_of_ms"] is not None else None,
+                "demand_unknown_reason": (
+                    None if launch_flow["demand_related_known"]
+                    else "creator_unknown"),
+                "demand_diagnostics": {
+                    "raw_dual_buyers_30s": int(
+                        launch_flow["raw_dual_buyers_30s"] or 0),
+                    "raw_dual_buyers_5m": int(
+                        launch_flow["raw_dual_buyers_5m"] or 0),
+                    "excluded_creator_buyers_5m": int(
+                        launch_flow["excluded_creator_buyers_5m"] or 0),
+                    "excluded_related_buyers_5m": int(
+                        launch_flow["excluded_related_buyers_5m"] or 0),
+                    "excluded_wash_buyers_5m": int(
+                        launch_flow["excluded_wash_buyers_5m"] or 0),
+                },
+                "creator_sold_within_60s": True if launch_flow["creator_sold_60s"] is True else None,
+                "checkpoint": _json_safe(dict(checkpoint)) if checkpoint else None,
+            },
+            "missing_reason": (
+                "partial_checkpoint_is_not_complete_launch_behaviour"
+                if launch is not None or checkpoint is not None
+                else "launch_metadata_unavailable_feed_health_only"
+            ),
+        }
+    else:
+        components["launch_behaviour"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "launch_behaviour", "data": None,
+            "missing_reason": "no_launch_or_checkpoint_or_feed_health",
+        }
+
+    # The Rust StrategyInput decoder accepts at most 300 contiguous one-minute candles.
+    # Keep the newest bounded window; never let a long-lived token history invalidate
+    # the entire evidence envelope merely because the collector retains more history.
+    # Newest contiguous mono-provider suffix (batch 20): mixed
+    # provenance from an older provider prefix invalidated 238/314
+    # hot OHLCV components in production while a complete recent
+    # single-provider window sat behind it.
+    ordered_candles = _mono_provider_candle_suffix(
+        list(reversed(candles))[-300:])
+    # Trim a stale-fetched prefix: one old fetch must not poison an
+    # otherwise fresh >=35 window (Rust rejects per-row fetch >900 s).
+    while len(ordered_candles) > 35 and (now - ordered_candles[0]["fetched_at"]).total_seconds() > 900:
+        ordered_candles = ordered_candles[1:]
+    # Component provenance must describe when the source data was observed,
+    # not when the newest candle interval opened: the newest fetch in the
+    # window is when this candle set was last observed. Using the oldest
+    # fetch aged the component out whenever any closed (immutable) candle
+    # had been fetched earlier, even with a fresh poll. This does not mask
+    # stale rows: candle_fetches_fresh below still requires every fetch
+    # <=900 s and the newest opened_at <=240 s for status=available, and
+    # the Rust decoder independently rejects any per-row fetch >900 s.
+    candle_observed_ms = (
+        max(int(row["fetched_at"].timestamp() * 1000) for row in ordered_candles)
+        if ordered_candles else None
+    )
+    candle_gaps = [
+        int((b["candle_opened_at"] - a["candle_opened_at"]).total_seconds())
+        for a, b in zip(ordered_candles, ordered_candles[1:])
+    ]
+    candle_providers = sorted({
+        row["provider"] for row in ordered_candles
+        if isinstance(row["provider"], str) and row["provider"].strip()
+    })
+    candle_provider_consistent = (
+        len(candle_providers) == 1
+        and all(row["provider"] == candle_providers[0] for row in ordered_candles)
+    )
+    # A recently fetched database row is not enough: every candle used by the
+    # indicator window must itself have fresh provider provenance. Otherwise the
+    # Rust decoder would reject the entire envelope instead of treating OHLCV as
+    # an explicitly partial component.
+    # Closed candles are immutable; per-row fetch age <=120 s was
+    # provenance excess no free-tier cadence can sustain for 20 mints.
+    # Recency is proven by the newest candle's opened_at; fetch age is
+    # bounded at 900 s so a dead poller still fails closed.
+    candle_fetches_fresh = bool(ordered_candles) and all(
+        0 <= (now - row["fetched_at"]).total_seconds() <= 900
+        for row in ordered_candles
+    ) and 0 <= (now - ordered_candles[-1]["candle_opened_at"]).total_seconds() <= 240
+    candle_history_complete = (
+        len(ordered_candles) >= 35 and all(gap == 60 for gap in candle_gaps)
+        and candle_provider_consistent and candle_fetches_fresh
+    )
+    components["ohlcv_history"] = {
+        "status": "available" if candle_history_complete else "partial",
+        "source": "collector_ohlcv_candles",
+        "observed_at_ms": candle_observed_ms,
+        "field_path": "ohlcv_history",
+        "data": {
+            "timeframe_seconds": 60,
+            "provider_ids": candle_providers,
+            "provider_consistent": candle_provider_consistent,
+            "pair_address": ordered_candles[-1]["pair_address"] if ordered_candles else None,
+            "count": len(ordered_candles),
+            "max_gap_seconds": max(candle_gaps, default=0),
+            "candles": [{
+                "opened_at_ms": int(row["candle_opened_at"].timestamp() * 1000),
+                "open": row["open_usd"], "high": row["high_usd"],
+                "low": row["low_usd"], "close": row["close_usd"],
+                "volume": row["volume_usd"], "provider": row["provider"],
+                "fetched_at_ms": int(row["fetched_at"].timestamp() * 1000),
+            } for row in ordered_candles],
+        },
+        "missing_reason": (
+            "mixed_or_missing_candle_provider_provenance"
+            if not candle_provider_consistent else
+            "stale_candle_provider_provenance"
+            if not candle_fetches_fresh else
+            "insufficient_or_gapped_closed_candles"
+            if not candle_history_complete else None
+        ),
+    }
+
+    if authority_data is not None:
+        authority_observed_ms = int(min(row["observed_at"] for row in authority_rows).timestamp() * 1000)
+        components["token_control_and_ownership_risk"] = {
+            "status": "partial",
+            "source": "collector_mint_authority_observations",
+            "observed_at_ms": authority_observed_ms,
+            "field_path": "token_control_and_ownership_risk",
+            "data": authority_data,
+            "missing_reason": "complete_holder_census_beneficial_owner_clusters_and_full_rug_snapshot_unavailable",
+        }
+    else:
+        components["token_control_and_ownership_risk"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "token_control_and_ownership_risk", "data": None,
+            "missing_reason": "two_provider_fresh_mint_authority_quorum_unavailable",
+        }
+
+    # Execution venue semantics (collector/execution_venue.py): a fresh
+    # Jupiter route quote proves executability for graduated/PumpSwap
+    # mints; a pre-graduation bonding-curve mint is proven by the
+    # dual-RPC curve net quote instead, because Jupiter does not route
+    # it (jupiter_no_route_or_quote_error, hot blockers 2026-12-17).
+    # Same thresholds either way; neither producer builds or simulates
+    # a transaction, so the component stays partial, execution_ready
+    # false. No fresh quote from either venue = missing, fail-closed.
+    # Tuple admissibility (2026-12-22): a fresh Jupiter quote whose
+    # measured cost is uncomputable/>0.20 or whose impacts exceed
+    # the entry bars must not mask a complete curve/PumpSwap tuple
+    # already fetched in parallel. Depth is ladder-derived later
+    # and cannot be judged here. Same definition as the prewarm
+    # intention above (_jupiter_quote_admissible).
+    quote_is_fresh, quote_age_ms = _jupiter_quote_admissible(route_quote, now)
+    graph_coverage_pct = (
+        float(graph["provider_agreement_coverage_pct"])
+        if graph is not None and int(graph["evidence_count"] or 0) > 0
+        else None
+    )
+    execution_data = None
+    curve_quote = dict(curve_quote_rows[0]) if curve_quote_rows else None
+    pumpswap_quote = (
+        dict(pumpswap_quote_rows[0]) if pumpswap_quote_rows else None)
+    execution_venue = None
+    execution_observed_at = None
+    # Batch 21 complete-tuple venue choice: judge curve/PumpSwap
+    # tuples (with deterministic reserve depth) even when Jupiter
+    # is admissible. Jupiter admissible but with no cached ladder
+    # depth used to mask a complete local tuple, leaving
+    # sell_depth None for the whole envelope. Jupiter still wins
+    # when its ladder depth is already cached (no extra turns) or
+    # when no local tuple is complete.
+    _quorum = execution_quorum_and_costs(
+        feed_rows=feed_rows, provider_ids=provider_ids,
+        authority_rows=authority_rows,
+        graph_coverage_pct=graph_coverage_pct,
+        route_quote=None, quote_fresh=False, now=now)
+    curve_quote, curve_data = select_valid_curve_quote(
+        [dict(row) for row in (curve_quote_rows or [])],
+        now=now, quorum_fields=_quorum)
+    pumpswap_quote, pumpswap_data = select_valid_pumpswap_quote(
+        [dict(row) for row in (pumpswap_quote_rows or [])],
+        now=now, quorum_fields=_quorum)
+    local_venue = local_data = local_quote = None
+    if curve_data is not None and position_lamports is not None \
+            and curve_sell_depth_ratio(
+                dict(curve_quote), position_lamports) is not None:
+        local_venue, local_data, local_quote = (
+            VENUE_PUMP_BONDING_CURVE, curve_data, curve_quote)
+    elif pumpswap_data is not None and position_lamports is not None \
+            and pumpswap_sell_depth_ratio(
+                dict(pumpswap_quote), position_lamports) is not None:
+        local_venue, local_data, local_quote = (
+            VENUE_PUMPSWAP, pumpswap_data, pumpswap_quote)
+    jupiter_depth_cached = (
+        position_lamports is not None
+        and cached_sell_depth_ratio(mint, position_lamports, now_ms)
+        is not None)
+    if quote_is_fresh and (local_data is None or jupiter_depth_cached):
+        # Provider quorum and measured all-in round-trip cost (Fix #1):
+        # without these the Rust decoder applies fail-closed fallbacks and
+        # every candidate fails the execution gates. Gross edge stays None by
+        # design (uncalibrated, no closed cohort); see execution_quorum_and_costs.
+        # Graph coverage is passed only when graph evidence exists: the
+        # aggregate graph row is always present, so a 0.0 there would be a guess.
+        execution_data = {
+            **execution_quorum_and_costs(
+                feed_rows=feed_rows,
+                provider_ids=provider_ids,
+                authority_rows=authority_rows,
+                graph_coverage_pct=graph_coverage_pct,
+                route_quote=route_quote,
+                quote_fresh=True,
+                now=now,
+            ),
+            "venue": VENUE_JUPITER,
+            "quote_provider": route_quote["quote_provider"],
+            "quote_age_ms": quote_age_ms,
+            "quote_size_sol": str(Decimal(route_quote["quote_size_lamports"]) / Decimal(1_000_000_000)),
+            "buy_out_amount_raw": route_quote["buy_out_amount_raw"],
+            "buy_router": route_quote["buy_router"],
+            "buy_route_labels": _json_value(route_quote["buy_route_labels"]),
+            "buy_price_impact_pct": route_quote["buy_price_impact_pct"],
+            "buy_fee_bps": route_quote["buy_fee_bps"],
+            "buy_fee_mint": route_quote["buy_fee_mint"],
+            "sell_out_amount_lamports": route_quote["sell_out_amount_raw"],
+            "sell_router": route_quote["sell_router"],
+            "sell_route_labels": _json_value(route_quote["sell_route_labels"]),
+            "sell_price_impact_pct": route_quote["sell_price_impact_pct"],
+            "sell_fee_bps": route_quote["sell_fee_bps"],
+            "sell_fee_mint": route_quote["sell_fee_mint"],
+            "round_trip_route_return_pct": route_quote["round_trip_route_return_pct"],
+            "quote_only": bool(route_quote["quote_only"]),
+            "transaction_built": bool(route_quote["transaction_built"]),
+            "simulated": bool(route_quote["simulated"]),
+            "signature_fee_lamports": route_quote["signature_fee_lamports"],
+            "priority_fee_estimate_lamports": route_quote["priority_fee_estimate_lamports"],
+            "rent_and_ata_cost_lamports": route_quote["rent_and_ata_cost_lamports"],
+            "network_fee_total_lamports": route_quote["network_fee_total_lamports"],
+            "network_fees_complete": bool(route_quote["network_fees_complete"]),
+            "buy_network_fees": _json_value(route_quote["buy_network_fees"]),
+            "sell_network_fees": _json_value(route_quote["sell_network_fees"]),
+            "transfer_fee_complete": bool(route_quote["transfer_fee_complete"]),
+            "execution_ready": bool(route_quote["execution_ready"]),
+            "missing": _json_value(route_quote["missing"]),
+            "scope": "jupiter_route_quote_not_simulated_or_fill_guarantee",
+        }
+        execution_venue = VENUE_JUPITER
+        execution_observed_at = route_quote["observed_at"]
+    elif curve_data is not None:
+        execution_data = curve_data
+        execution_venue = VENUE_PUMP_BONDING_CURVE
+        execution_observed_at = curve_quote["observed_at"]
+    elif pumpswap_data is not None:
+        # Graduated (boost) mints: Jupiter cannot route them and
+        # the curve is complete, so the dual-RPC PumpSwap producer
+        # is the execution venue (2026-12-18). Same thresholds;
+        # component stays partial, execution_ready false.
+        execution_data = pumpswap_data
+        execution_venue = VENUE_PUMPSWAP
+        execution_observed_at = pumpswap_quote["observed_at"]
+    components["execution_readiness"] = {
+        "status": "partial" if execution_data is not None else "missing",
+        "source": (
+            "jupiter_swap_v2_order" if execution_venue == VENUE_JUPITER
+            else CURVE_QUOTE_SOURCE if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else PUMPSWAP_QUOTE_SOURCE if execution_venue == VENUE_PUMPSWAP
+            else None
+        ),
+        "observed_at_ms": (
+            int(execution_observed_at.timestamp() * 1000)
+            if execution_data is not None else None
+        ),
+        "field_path": "execution_readiness",
+        "data": execution_data,
+        "missing_reason": (
+            "curve_quote_simulation_and_landing_incomplete"
+            if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else "pumpswap_quote_simulation_and_landing_incomplete"
+            if execution_venue == VENUE_PUMPSWAP
+            else "transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None and execution_data["network_fees_complete"]
+            else "network_fee_transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None
+            else "no_fresh_size_specific_buy_sell_quote_any_venue"
+        ),
+    }
+    account_risk_has_mark_to_market = bool(
+        account_risk_data and account_risk_data.get("mark_to_market_available")
+    )
+    account_risk_has_open_positions = bool(
+        account_risk_data and int(account_risk_data.get("open_position_count", 0)) > 0
+    )
+    account_risk_status = (
+        "available" if account_risk_data is not None
+        and (not account_risk_has_open_positions or account_risk_has_mark_to_market)
+        else "partial" if account_risk_data is not None else "missing"
+    )
+    account_risk_reason = (
+        "mark_to_market_required_for_open_exposure"
+        if account_risk_status == "partial" else
+        None if account_risk_data is not None else account_risk_missing_reason
+    )
+    components["account_risk_snapshot"] = {
+        "status": account_risk_status,
+        "source": "postgresql_reconciled_paper_fill_ledger" if account_risk_data is not None else None,
+        "observed_at_ms": now_ms if account_risk_data is not None else None,
+        "field_path": "account_risk_snapshot",
+        "data": account_risk_data,
+        "missing_reason": account_risk_reason,
+    }
+    sell_depth_quotes = None
+    sell_depth_started = time.monotonic()
+    # Sell-depth ladders only for the hot set: a ladder is 5 Jupiter
+    # turns and the daemon evaluates 20 candidates/cycle, so laddering
+    # everyone demanded ~100 turns/cycle from a ~28/min keyless
+    # gateway and starved hot route quotes (2026-12-17). Non-hot
+    # candidates cannot validate simultaneous freshness anyway; their
+    # depth ratio stays None (fail-closed) until promoted.
+    # is_hot_candidate and position_lamports were resolved in phase 1
+    # for the ladder prewarm intention; this bounded-wait call joins
+    # that same fetch/cache instead of starting a second ladder.
+    # Bonding-curve depth is deterministic from the quorum reserves
+    # (same multiples/impact cap as the ladder); spending 5 Jupiter
+    # turns on a mint Jupiter cannot route only burns the keyless
+    # gateway. The ladder remains the depth producer for Jupiter venue
+    # (and for unknown venue, where a route may exist).
+    curve_depth_ratio = None
+    venue_depth_source = None
+    if (execution_venue == VENUE_PUMP_BONDING_CURVE
+            and position_lamports is not None and curve_quote is not None):
+        curve_depth_ratio = curve_sell_depth_ratio(
+            dict(curve_quote), position_lamports)
+        venue_depth_source = (
+            "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position")
+    elif (execution_venue == VENUE_PUMPSWAP
+            and position_lamports is not None and pumpswap_quote is not None):
+        # Same reserves as the quote, real-reserve payout check
+        # included; no Jupiter ladder turns burned on an unroutable
+        # boost pool.
+        curve_depth_ratio = pumpswap_sell_depth_ratio(
+            dict(pumpswap_quote), position_lamports)
+        venue_depth_source = (
+            "pumpswap_quorum_reserves_at_1x_2x_3x_5x_position")
+    if (position_lamports is not None and is_hot_candidate
+            and execution_venue not in (VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP)):
+        # Bounded wait: whatever of the envelope budget the database
+        # sections left, capped short. Missing depth is fail-closed
+        # (ratio None); queueing unbounded behind other mints' serialized
+        # ladders degraded every candidate on the daemon's client
+        # timeout, and waiting the full budget still cost ~65 s/cycle
+        # (2026-12-17) because each batch waited for ladders that
+        # keyless Jupiter completes at ~1 per 11 s. The fetch continues
+        # in the background (FIFO interest = candidate score order) and
+        # populates the cache for a later cycle; no cycle pays ladder
+        # latency beyond the cap.
+        wait_seconds = min(
+            LADDER_WAIT_CAP_SECONDS,
+            max(
+                0.0,
+                EVIDENCE_ENVELOPE_BUDGET_SECONDS
+                - (sell_depth_started - evidence_started),
+            ),
+        )
+        try:
+            from .jupiter_gateway import JupiterGateway
+            sell_depth_quotes = await quote_sell_depth_ladder(
+                mint, position_lamports, now_ms, wait_seconds=wait_seconds,
+                gateway=JupiterGateway(request.app[POOL_KEY]),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            sell_depth_quotes = None
+    timings["sell_depth"] = round((time.monotonic() - sell_depth_started) * 1000)
+    # Final market re-read (batch 20): the snapshot was read in
+    # phase 1, then phase 2 + ladder + assembly consumed the
+    # strategy's 2 s source-lag window, so hot snapshots were born
+    # stale although the DexScreener poller refreshes hot mints
+    # every ~2 s (snapshot stale was the #1 funnel blocker,
+    # 1065/2100). One bounded DB re-read at the end; a newer row
+    # replaces the market-derived fields and feeds evidence
+    # computation. A failed re-read keeps the phase-1 row:
+    # fail-closed, never fresher than observed.
+    try:
+        market_final = await _evidence_section(
+            pool, slots, timings, "market_final", _sec_market)
+    except Exception:
+        market_final = None
+    if (market_final is not None and market_final["observed_at"] is not None
+            and (market is None or market["observed_at"] is None
+                 or market_final["observed_at"] > market["observed_at"])):
+        market = market_final
+        observed_ms = int(market["observed_at"].timestamp() * 1000)
+        sol_metrics = _sol_market_metrics(dict(market), authority_data)
+        buy_sell_ratio = None
+        if market["sells_m5"] is not None and int(market["sells_m5"]) > 0:
+            buy_sell_ratio = str(Decimal(int(market["buys_m5"] or 0))
+                                 / Decimal(int(market["sells_m5"])))
+        snapshot_component = components.get("token_snapshot") or {}
+        snapshot_data = snapshot_component.get("data")
+        if not isinstance(snapshot_data, dict):
+            snapshot_data = {}
+            snapshot_component["data"] = snapshot_data
+            snapshot_component["field_path"] = "token_snapshot"
+            components["token_snapshot"] = snapshot_component
+        snapshot_component["status"] = "partial"
+        snapshot_component["source"] = market["source"]
+        snapshot_component["observed_at_ms"] = observed_ms
+        snapshot_component.pop("missing_reason", None)
+        snapshot_data.update({
+            "price_usd": market["price_usd"],
+            "liquidity_usd": market["liquidity_usd"],
+            "volume_m5_usd": market["volume_m5_usd"],
+            "volume_h1_usd": market["volume_h1_usd"],
+            "price_sol": sol_metrics["price_sol"],
+            "liquidity_sol": sol_metrics["liquidity_sol"],
+            "market_cap_sol": sol_metrics["market_cap_sol"],
+            "market_quote_mint": market["quote_token_address"],
+            "buy_sell_ratio": buy_sell_ratio,
+            "buys_m5": market["buys_m5"],
+            "sells_m5": market["sells_m5"],
+            "pair_address": market["pair_address"],
+            "liquidity_semantics": (
+                "wrapped_sol_quote_side_reserve_not_executable_depth"
+                if sol_metrics["liquidity_sol"] is not None
+                else "displayed_market_liquidity_not_executable_depth"),
+        })
+        # Batch 31: a snapshot rescued by this re-read (phase 1 had
+        # no market row) was created with market fields only, so
+        # authority/top10/holder fields stayed absent and the
+        # builder blocked on complete_token_snapshot_controls_and_
+        # market in exactly the cycle the re-read rescued. Fill
+        # them from the same authority/holder evidence phase 1
+        # uses; never overwrite a present value, never invent one.
+        for _key, _value in (
+            ("mint_authority_active",
+             authority_data["mint_authority_active"] if authority_data else None),
+            ("freeze_authority_active",
+             authority_data["freeze_authority_active"] if authority_data else None),
+            ("top10_holder_pct",
+             float(holder_data["top10_account_balance_pct"])
+             if holder_data and holder_data.get("top10_account_balance_pct") is not None
+             else None),
+            ("top10_account_balance_pct",
+             authority_data["top10_account_balance_pct"] if authority_data else None),
+            ("holder_sample_scope",
+             authority_data["ownership_distribution_status"] if authority_data else "missing"),
+            ("holder_gap_reason",
+             authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason),
+            ("creator_rug_rate", None),
+        ):
+            if snapshot_data.get(_key) is None:
+                snapshot_data[_key] = _value
+    # Batch 21 single evidence clock: market_final is re-read
+    # after `now` was fixed, so judging the newer snapshot
+    # against the older clock made market_age negative and
+    # nulled liquidity_quote/liquidity_60s_ago/drawdown in
+    # exactly the hot envelopes batch 20 meant to rescue.
+    evidence_now = datetime.now(timezone.utc)
+    evidence_fields = compute_strategy_evidence(build_evidence_input(
+        now=evidence_now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
+        authority_rows=authority_rows, authority_quorum=authority_data is not None,
+        holder_data=holder_data_raw, market=market, route_quote=route_quote,
+        launch_flow=launch_flow, fetched=evidence_rows,
+        sell_depth_quotes=sell_depth_quotes,
+        curve_quote=dict(curve_quote) if curve_quote is not None else None,
+        pumpswap_quote=(
+            dict(pumpswap_quote) if pumpswap_quote is not None else None),
+        sell_depth_ratio=curve_depth_ratio,
+        sell_depth_source=venue_depth_source,
+        mint=mint, vault_identity=vault_identity,
+        # Batch 22: checkpoint sell-quote trio from the same venue
+        # tuple as execution/depth, never a fresher-looking other
+        # venue with a staler quote.
+        preferred_venue=execution_venue,
+    ))
+    apply_strategy_evidence(components, evidence_fields)
+    # Unified execution assessment (layer 5): per-component origin so
+    # policy-zero (Jito not routed in PAPER) is distinct from unknown.
+    # Batch 27: fee/rent/depth values come from an unsimulated quote
+    # payload (priority fee is an estimate, rent is a reserve/deposit
+    # figure, depth is ladder/reserve math), so they are estimated,
+    # never observed; a complete set is partially_verified, not
+    # executable, while simulated=False. Rust recomputes the state
+    # from origins and blocks on InsufficientEvidence; entry_allowed
+    # here is advisory only. Numbers and gates unchanged.
+    _exec = components.get("execution_readiness", {}).get("data")
+    if isinstance(_exec, dict):
+        from .execution_assessment import assess_execution as _assess
+        def _jito_policy(fees):
+            return fees.get("jito_policy") if isinstance(fees, dict) else None
+        _jito_ok = (_jito_policy(_exec.get("buy_network_fees")) == "not_routed_in_paper"
+                    and _jito_policy(_exec.get("sell_network_fees")) == "not_routed_in_paper")
+        _quorum_ok = (
+            (_exec.get("provider_count") or 0) >= 2
+            and (_exec.get("matching_provider_count") or 0) >= 2
+            and (_exec.get("mismatched_provider_count") or 0) == 0
+            and _exec.get("provider_agreement_coverage_pct") == 100.0)
+        from .all_in_cost_model import DECLARED_FAILURE_PRIOR as _prior
+        _exec["failure_cost_prior"] = dict(_prior)
+        _exec["assessment"] = _assess({
+            "route_quote": "observed",
+            "network_fees": "estimated" if _exec.get("network_fees_complete") else "unknown",
+            "transfer_fee": "observed" if _exec.get("transfer_fee_complete") else "unknown",
+            "sell_depth": "estimated" if _exec.get("sell_depth_to_position_ratio") is not None else "unknown",
+            "provider_quorum": "observed" if _quorum_ok else "unknown",
+            "slot_continuity": "observed" if (_quorum_ok and _exec.get("slot_gap_detected") is False) else "unknown",
+            "jito_tip": ({"origin": "policy_zero", "policy_id": "not_routed_in_paper"}
+                         if _jito_ok else "unknown"),
+            "rent": "estimated" if _exec.get("rent_and_ata_cost_lamports") is not None else "unknown",
+        })
+        # Batch 27: label the venue rent divergence instead of
+        # unifying it (unifying would move costs): Jupiter folds
+        # rent into the round-trip cost with no recoverable credit,
+        # curve/PumpSwap exclude it as recoverable cash deposit.
+        _exec["rent_treatment"] = (
+            "included_in_round_trip_cost_not_credited_recoverable"
+            if _exec.get("venue") == VENUE_JUPITER
+            else "recoverable_cash_deposit_excluded_from_cost"
+            if _exec.get("venue") in (
+                VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP)
+            else "unknown_venue_rent_treatment")
+    cohort_rows, cohort_excluded_unverified = cohort_result
+    cohort_data = _derive_paper_strategy_cohort(
+        [dict(row) for row in cohort_rows],
+        excluded_unverified=cohort_excluded_unverified)
+    components["strategy_cohort"] = {
+        "status": "available",
+        "source": "postgresql_reconciled_paper_edge_outcomes",
+        "observed_at_ms": now_ms,
+        "field_path": "strategy_cohort",
+        "data": cohort_data,
+    }
+
+    # The envelope timestamp is taken here, after the sell-depth ladder and
+    # evidence assembly, not at the start of the handler. The ladder alone
+    # takes ~8-11 s of paced Jupiter quotes, so a timestamp taken up front
+    # arrives stale against the Rust decoder's 10 s envelope window. The
+    # component observed_at_ms values keep the earlier evidence-collection
+    # time; they are honestly older and are allowed 120 s.
+    generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    # source_lag_ms recalculated at generation (2026-12-22 batch 2):
+    # it was computed when the token_snapshot component was built,
+    # before phase-2 reads, the ladder wait and evidence assembly,
+    # so the strategy's 2 s lag gate judged a younger snapshot than
+    # the one actually delivered. Recompute from the component's
+    # observed_at_ms against generated_at_ms, before canonicalising
+    # so the digest binds the delivered value. Threshold unchanged.
+    _snapshot_component = components.get("token_snapshot") or {}
+    _snapshot_data = _snapshot_component.get("data")
+    _snapshot_observed_ms = _snapshot_component.get("observed_at_ms")
+    if isinstance(_snapshot_data, dict) and isinstance(_snapshot_observed_ms, int):
+        _source_lag_ms = max(0, generated_at_ms - _snapshot_observed_ms)
+        _snapshot_data["source_lag_ms"] = _source_lag_ms
+        _snapshot_data["age_seconds"] = _source_lag_ms // 1000
+
+    # Content-address every component and its provenance. Downstream Rust
+    # decisions can persist this digest to bind outcomes to the exact evidence set.
+    canonical_components = _json_value(components)
+    canonical_bytes = json.dumps(
+        canonical_components, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    evidence_digest = hashlib.sha256(canonical_bytes).hexdigest()
+    component_statuses = {
+        name: value.get("status", "missing")
+        for name, value in canonical_components.items()
+        if isinstance(value, dict)
+    }
+    missing_components = sorted(
+        name for name, status in component_statuses.items() if status != "available"
+    )
+    # Field-level diagnostic for the Rust decoder: which typed fields would
+    # still fail its is_some()/type checks for this mint. Diagnostic only; it
+    # never changes the envelope, the digest, or any gate.
+    rust_completeness_gaps = missing_rust_completeness_fields(canonical_components)
+
+    # Slow-envelope attribution at the end of the handler, after the
+    # sell-depth ladder: the previous log sat before the ladder, so the
+    # section that actually hung envelopes never appeared in it.
+    evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
+    launch_slot_coverage = build_launch_slot_coverage(
+        int(launch["created_slot"])
+        if launch and launch["created_slot"] is not None else None,
+        evidence_rows.get("slot_rows") or [],
+    )
+    event_trace = [{
+        "signature": row["signature"],
+        "slot": int(row["slot"]),
+        "event_indices": _json_value(row["event_indices"]),
+        "program_ids": _json_value(row["program_ids"]),
+        "relations": _json_value(row["relations"]),
+        "event_observed_at_ms": (
+            int(row["event_observed_at_ms"])
+            if row["event_observed_at_ms"] is not None else None),
+        "canonical_received_at_ms": (
+            int(row["canonical_received_at_ms"])
+            if row["canonical_received_at_ms"] is not None else None),
+        "provider_observations": (
+            _json_value(row["provider_observations"])
+            if row["provider_observations"] is not None else []),
+    } for row in event_trace_rows]
+    LOG.debug(
+        "strategy_input_trace trace_id=%s mint=%s total_ms=%s event_trace_count=%s",
+        trace_id, mint[:8], evidence_total_ms, len(event_trace),
+    )
+    event_trace_digest = hashlib.sha256(json.dumps(
+        event_trace, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+    if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
+        LOG.warning(
+            "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s pending=%s",
+            mint[:8], evidence_total_ms,
+            " ".join(f"{k}={v}" for k, v in sorted(timings.items(), key=lambda kv: -kv[1])),
+            ",".join(name for name in EVIDENCE_SECTIONS if name not in timings) or "-",
+        )
+
+    # Hot coincidence ledger (batch 6, observability only): per
+    # decision cycle, which component is stale/missing for this hot
+    # mint, which producer owns it, and the due->fresh latency when
+    # it recovers, reusing the funnel blockers below. Logged for
+    # every hot envelope, including a fully fresh one (recovery
+    # samples only exist if the fresh cycle is observed).
+    if is_hot_candidate:
+        _typed_complete = typed_complete_components(
+            canonical_components, generated_at_ms=generated_at_ms,
+            typed_gaps=rust_completeness_gaps)
+        _ledger = component_ledger(
+            canonical_components, generated_at_ms=generated_at_ms)
+        _recoveries = _HOT_COINCIDENCE_TRACKER.observe(
+            mint, _ledger, generated_at_ms=generated_at_ms)
+        # Batch 22: api logs at WARNING, so the INFO line never
+        # appeared in production. WARNING only count>=5, gated
+        # against per-cycle spam, with the missing component,
+        # demand and recoveries folded in.
+        _emit, _suppressed = _TYPED_COMPLETE_LOG_GATE.observe(
+            mint, _typed_complete, generated_at_ms=generated_at_ms)
+        if _emit:
+            LOG.warning(
+                "hot_typed_complete mint=%s count=%d/6 components=%s "
+                "missing=%s organic=%s unique=%s gaps=%d "
+                "suppressed=%d recovered=%s",
+                mint[:8], len(_typed_complete),
+                ",".join(_typed_complete) or "-",
+                ",".join(name for name in TYPED_COMPONENTS
+                         if name not in _typed_complete) or "-",
+                evidence_fields.get("organic_buyers_30s"),
+                evidence_fields.get("unique_buyers_5m"),
+                len(rust_completeness_gaps), _suppressed,
+                ",".join(
+                    f"{r['component']}:due_to_fresh_ms="
+                    f"{r['due_to_fresh_ms']}"
+                    for r in _recoveries) or "-")
+
+    # Hot-set field-level attribution: the daemon funnel only counts
+    # component blockers, so production could not name which typed
+    # field or component age kept a hot mint from validating
+    # (2026-12-17: hot=2, evidence_validated=0, no field named).
+    # One line per hot envelope with gaps; ages are honest component
+    # observed_at ages at envelope generation.
+    if is_hot_candidate and (rust_completeness_gaps or missing_components):
+        ages = {}
+        reasons = {}
+        for name, value in canonical_components.items():
+            if not isinstance(value, dict):
+                continue
+            observed = value.get("observed_at_ms")
+            if isinstance(observed, int) and observed > 0:
+                ages[name] = max(0, generated_at_ms - observed)
+            if value.get("missing_reason"):
+                reasons[name] = value["missing_reason"]
+        holder_age_ms = (
+            max(0, int((now - min(
+                row["observed_at"] for row in holder_rows
+            )).total_seconds() * 1000))
+            if holder_rows and all(
+                row["observed_at"] is not None for row in holder_rows)
+            else None
+        )
+        coverage_gap_reason = "-"
+        created_slot = launch["created_slot"] if launch else None
+        if created_slot is not None:
+            by_slot = {}
+            for row in (evidence_rows.get("slot_rows") or []):
+                slot = int(row["slot"])
+                # Mint-scoped row wins over the global row for the
+                # same slot when it is complete or names a reason.
+                if slot not in by_slot or row.get("complete") or row.get("gap_reason"):
+                    by_slot[slot] = row
+            parts = []
+            for offset in (0, 1, 2):
+                slot = int(created_slot) + offset
+                row = by_slot.get(slot)
+                if row is None:
+                    parts.append(f"+{offset}:no_coverage_row")
+                elif not row.get("complete"):
+                    parts.append(f"+{offset}:{row.get('gap_reason') or 'incomplete'}")
+            coverage_gap_reason = ",".join(parts) or "complete"
+        mint_age_ms = (
+            max(0, int((now - launch["created_at"]).total_seconds() * 1000))
+            if launch and launch["created_at"] is not None else None
+        )
+        age_gated = age_gated_missing_fields(
+            rust_completeness_gaps, mint_age_ms)
+        LOG.warning(
+            "hot_evidence_gaps mint=%s missing_components=%s "
+            "component_statuses=%s "
+            "missing_fields=%s component_age_ms=%s missing_reasons=%s "
+            "holder_gap_reason=%s holder_age_ms=%s "
+            "holder_top20_accounted_pct=%s "
+            "related_observed_pct=%s related_bound_pct=%s "
+            "top1_pct=%s top5_pct=%s top10_pct=%s "
+            "vault_exclusion=%s coverage_gap_reason=%s "
+            "creator_rug_rate=%s creator_prior_count=%s "
+            "creator_prior_detail_examined=%s permanent_delegate=%s "
+            "unique_buyers_5m=%s organic_buyers_30s=%s "
+            "dual_flow_events_5m=%s execution_venue=%s "
+            "execution_quote_age_ms=%s mint_age_ms=%s "
+            "age_gated_missing_fields=%s",
+            mint[:8],
+            ",".join(missing_components) or "-",
+            ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
+            ",".join(rust_completeness_gaps) or "-",
+            ",".join(f"{k}={v}" for k, v in sorted(ages.items())) or "-",
+            ",".join(f"{k}:{v}" for k, v in sorted(reasons.items())) or "-",
+            holder_gap_reason or "-",
+            holder_age_ms if holder_age_ms is not None else "-",
+            evidence_fields.get("holder_top20_accounted_pct"),
+            evidence_fields.get("related_wallet_observed_supply_pct"),
+            evidence_fields.get("related_wallet_residual_bound_pct"),
+            evidence_fields.get("top1_holder_pct"),
+            evidence_fields.get("top5_holder_pct"),
+            evidence_fields.get("top10_holder_pct"),
+            (
+                lambda v: (
+                    f"{v.get('venue')}:vault_pct={v.get('vault_supply_pct')}"
+                    f":top10_incl={v.get('top10_incl_vault_pct')}"
+                    if v.get("status") == "excluded_proven_dual_rpc"
+                    else f"not_proven:{v.get('reason')}"
+                )
+            )(evidence_fields.get("holder_vault_exclusion") or {}),
+            coverage_gap_reason,
+            evidence_fields.get("creator_rug_rate"),
+            evidence_fields.get("creator_prior_count"),
+            evidence_fields.get("creator_prior_detail_examined"),
+            evidence_fields.get("permanent_delegate"),
+            evidence_fields.get("unique_buyers"),
+            evidence_fields.get("organic_buyers_30s"),
+            (int(launch_flow["reconciled_events_5m"] or 0)
+             if launch_flow else None),
+            execution_venue,
+            (max(0, int((now - execution_observed_at).total_seconds() * 1000))
+             if execution_observed_at is not None else None),
+            mint_age_ms if mint_age_ms is not None else "-",
+            ",".join(age_gated) or "-",
+        )
+
+    return web.json_response({
+        "schema_version": 1,
+        "contract_id": "pumppilot.strategy-input.v1",
+        "mint": mint,
+        "trace_id": trace_id,
+        "trace_clock_domain": "collector_process_monotonic_for_durations_utc_wall_for_timestamps",
+        "monotonic_clock_host_boot_id": API_HOST_BOOT_ID,
+        "monotonic_clock_time_namespace_id": API_TIME_NAMESPACE_ID,
+        "request_received_monotonic_ns": request_received_monotonic_ns,
+        "trace_timestamp_clock_domains": {
+            "request_received_at_ms": "collector_host_utc_wall",
+            "request_received_monotonic_ns": "collector_linux_clock_monotonic",
+            "monotonic_clock_host_boot_id": "linux_boot_id",
+            "monotonic_clock_time_namespace_id": "linux_time_namespace_id",
+            "generated_at_ms": "collector_host_utc_wall",
+            "event_observed_at_ms": "chain_observed_utc",
+            "canonical_received_at_ms": "collector_host_utc_wall",
+            "source_observed_at_ms": "chain_observed_utc",
+            "collector_received_at_ms": "collector_host_utc_wall",
+            "raw_notification_received_at_ms": "collector_host_utc_wall",
+            "stream_received_monotonic_ns": "collector_linux_clock_monotonic",
+            "host_boot_id": "linux_boot_id",
+            "time_namespace_id": "linux_time_namespace_id",
+            "transaction_fetched_at_ms": "postgres_utc_wall",
+            "decode_started_at_ms": "postgres_utc_wall",
+            "decode_completed_at_ms": "postgres_utc_wall",
+        },
+        "request_received_at_ms": request_received_at_ms,
+        "server_duration_ms": evidence_total_ms,
+        "server_timings_ms": timings,
+        "event_trace_status": "available" if event_trace else "unknown",
+        "event_trace_window_seconds": 300,
+        "event_trace_limit": 12,
+        "event_trace_digest": event_trace_digest,
+        "event_trace": event_trace,
+        "launch_slot_coverage": launch_slot_coverage,
+        "generated_at_ms": generated_at_ms,
+        "evidence_digest": evidence_digest,
+        "component_statuses": component_statuses,
+        "missing_components": missing_components,
+        "missing_rust_completeness_fields": rust_completeness_gaps,
+        "components": canonical_components,
+        "entry_authorization_supported": False,
+        "decision": "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE",
+        "limitations": {
+            "displayed_liquidity_is_not_executable_depth": True,
+            # Venue semantics: the bonding-curve net quote IS a
+            # size-specific sell quote (dual-RPC quorum reserves + fee
+            # schedule); it is still not a simulated/fill-guaranteed
+            # execution, and neither is the Jupiter route quote.
+            "bonding_curve_quote_is_not_a_size_specific_sell_quote": False,
+            "execution_quote_is_not_simulated_or_fill_guarantee": True,
+            "partial_launch_checkpoint_is_not_complete_behaviour": True,
+            "absent_values_are_null_not_defaults": True,
+            "sell_depth_to_position_ratio_from_quoted_multiples": True,
+        },
+    })
+
+
+async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
+    """Read-only, keyset-paginated Pump TradeEvents corroborated by both active RPC providers.
+
+    This endpoint is an observation feed only. It never authorizes StrategyInput,
+    PAPER fills, quotes, or execution. Events without a deterministic transaction
+    index or exact cross-provider field agreement are deliberately withheld.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        limit = int(request.query.get("limit", "100"))
+        if not 1 <= limit <= 500:
+            raise ValueError
+        cursor_values = [
+            request.query.get("after_slot"),
+            request.query.get("after_transaction_index"),
+            request.query.get("after_event_index"),
+        ]
+        if any(value is not None for value in cursor_values):
+            if any(value is None for value in cursor_values):
+                raise ValueError
+            after_slot, after_tx, after_event = (
+                int(cursor_values[0]), int(cursor_values[1]), int(cursor_values[2])
+            )
+            if min(after_slot, after_tx, after_event) < 0:
+                raise ValueError
+        else:
+            after_slot = after_tx = after_event = 0
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_cursor_or_limit")
+
+    provider_ids = list(configured_provider_ids())
+    if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": "two_configured_independent_providers_required",
+            "provider_ids": [], "events": [], "next_cursor": None,
+        })
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        providers = await conn.fetch(
+            """SELECT provider_id, last_heartbeat_at
+               FROM collector_feeds
+               WHERE provider_id=ANY($1::text[]) AND enabled=TRUE
+                 AND connected=TRUE AND integrity_blocked=FALSE
+                 AND last_heartbeat_at >= now()-interval '30 seconds'
+               ORDER BY provider_id""",
+            provider_ids,
+        )
+        if len(providers) != 2:
+            return web.json_response({
+                "schema_version": 1, "status": "degraded",
+                "reason": "two_fresh_independent_providers_required",
+                "provider_ids": provider_ids, "events": [], "next_cursor": None,
+            })
+        # The block transaction index is ordering metadata observed by the
+        # Yellowstone transport for provider A; provider B's HTTP view does
+        # not carry it. Require exact dual-provider payload agreement plus at
+        # least one index, and reject conflicting non-null indexes. Copying
+        # A's index onto B's row would falsify provenance, while requiring it
+        # on both rows makes the real worker output permanently unusable.
+        gap = await conn.fetchrow(
+            """WITH grouped AS (
+                 SELECT signature,event_index,MIN(slot) AS slot,
+                        COUNT(DISTINCT slot) AS slot_variants,
+                        MIN(transaction_index) AS transaction_index,
+                        COUNT(DISTINCT transaction_index) AS index_variants,
+                        COUNT(DISTINCT provider_id) AS provider_count,
+                        COUNT(DISTINCT ROW(
+                          mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                          virtual_sol_reserves,virtual_token_reserves,
+                          real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                          creator,creator_fee_basis_points,creator_fee,block0_fee,
+                          quote_mint,ix_name,event_timestamp
+                        )) AS payload_variants
+                 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND fee_recipient IS NOT NULL
+                   AND slot >= $2
+                 GROUP BY signature,event_index
+               ), provider_gaps AS (
+                 SELECT slot,transaction_index,event_index,
+                        CASE
+                          WHEN index_variants = 0
+                            THEN 'recent_trade_event_missing_transaction_index'
+                          WHEN index_variants <> 1
+                            THEN 'provider_transaction_index_mismatch'
+                          WHEN slot_variants <> 1 THEN 'provider_slot_mismatch'
+                          WHEN provider_count <> 2
+                            THEN 'provider_observation_missing'
+                          ELSE 'provider_payload_mismatch' END AS reason
+                 FROM grouped
+                 WHERE (slot > $2 OR transaction_index IS NULL
+                        OR (transaction_index,event_index) > ($3::bigint,$4::integer))
+                   AND (provider_count <> 2 OR payload_variants <> 1
+                        OR slot_variants <> 1 OR index_variants <> 1)
+               ), coverage_gaps AS (
+                 SELECT g.slot,g.transaction_index,g.event_index,
+                        'slot_coverage_incomplete'::text AS reason
+                 FROM grouped g
+                 JOIN collector_slot_coverage sc ON sc.slot=g.slot
+                 WHERE g.transaction_index IS NOT NULL AND sc.complete IS FALSE
+                   AND (g.slot,g.transaction_index,g.event_index)>
+                       ($2::bigint,$3::bigint,$4::integer)
+               )
+               SELECT slot,transaction_index,event_index,reason
+               FROM (
+                 SELECT * FROM provider_gaps
+                 UNION ALL
+                 SELECT * FROM coverage_gaps
+               ) unresolved
+               ORDER BY slot,transaction_index NULLS FIRST,event_index
+               LIMIT 1""",
+            provider_ids, after_slot, after_tx, after_event,
+        )
+        rows = await conn.fetch(
+            """WITH corroborated AS (
+                 SELECT signature,event_index,MIN(slot) AS slot,
+                        MIN(transaction_index) AS transaction_index,
+                        MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,
+                        MIN(fee_recipient) AS fee_recipient,
+                        BOOL_AND(is_buy) AS is_buy,
+                        MIN(sol_amount)::text AS sol_amount,
+                        MIN(token_amount)::text AS token_amount,
+                        MIN(virtual_sol_reserves)::text AS virtual_sol_reserves,
+                        MIN(virtual_token_reserves)::text AS virtual_token_reserves,
+                        MIN(real_sol_reserves)::text AS real_sol_reserves,
+                        MIN(real_token_reserves)::text AS real_token_reserves,
+                        MIN(fee_basis_points) AS fee_basis_points,
+                        MIN(fee)::text AS fee, MIN(creator) AS creator,
+                        MIN(creator_fee_basis_points) AS creator_fee_basis_points,
+                        MIN(creator_fee)::text AS creator_fee,
+                        MIN(block0_fee)::text AS block0_fee,
+                        MIN(quote_mint) AS quote_mint, MIN(ix_name) AS ix_name,
+                        MIN(event_timestamp) AS event_timestamp,
+                        COUNT(DISTINCT provider_id) AS provider_count,
+                        COUNT(DISTINCT slot) AS slot_variants,
+                        COUNT(DISTINCT transaction_index) AS index_variants,
+                        COUNT(DISTINCT ROW(
+                          mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                          virtual_sol_reserves,virtual_token_reserves,
+                          real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                          creator,creator_fee_basis_points,creator_fee,block0_fee,
+                          quote_mint,ix_name,event_timestamp
+                        )) AS payload_variants
+                 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND fee_recipient IS NOT NULL
+                   AND slot >= $2
+                 GROUP BY signature,event_index
+                 HAVING COUNT(DISTINCT provider_id)=2
+                    AND COUNT(DISTINCT slot)=1
+                    AND COUNT(DISTINCT transaction_index)=1
+                    AND COUNT(DISTINCT ROW(
+                      mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                      virtual_sol_reserves,virtual_token_reserves,
+                      real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                      creator,creator_fee_basis_points,creator_fee,block0_fee,
+                      quote_mint,ix_name,event_timestamp
+                    ))=1
+               )
+               SELECT c.*, sc.complete AS slot_coverage_complete,
+                      sc.gap_reason AS slot_coverage_gap_reason
+               FROM corroborated c
+               LEFT JOIN collector_slot_coverage sc ON sc.slot=c.slot
+               WHERE (c.slot,c.transaction_index,c.event_index)>($2::bigint,$3::bigint,$4::integer)
+                 AND ($6::bigint IS NULL OR c.slot < $6::bigint OR
+                      ($7::bigint IS NOT NULL AND
+                       (c.slot,c.transaction_index,c.event_index)<($6::bigint,$7::bigint,$8::integer)))
+               ORDER BY c.slot,c.transaction_index,c.event_index
+               LIMIT $5""",
+            provider_ids, after_slot, after_tx, after_event, limit,
+            gap["slot"] if gap else None, gap["transaction_index"] if gap else None,
+            gap["event_index"] if gap else None,
+        )
+    events = [{
+        "signature": row["signature"], "event_index": int(row["event_index"]),
+        "slot": int(row["slot"]), "transaction_index": int(row["transaction_index"]),
+        "mint": row["mint"], "user_wallet": row["user_wallet"],
+        "fee_recipient": row["fee_recipient"], "is_buy": row["is_buy"],
+        "sol_amount": row["sol_amount"], "token_amount": row["token_amount"],
+        "virtual_sol_reserves": row["virtual_sol_reserves"],
+        "virtual_token_reserves": row["virtual_token_reserves"],
+        "real_sol_reserves": row["real_sol_reserves"],
+        "real_token_reserves": row["real_token_reserves"],
+        "fee_basis_points": int(row["fee_basis_points"]), "fee": row["fee"],
+        "creator": row["creator"],
+        "creator_fee_basis_points": int(row["creator_fee_basis_points"]),
+        "creator_fee": row["creator_fee"], "block0_fee": row["block0_fee"],
+        "quote_mint": row["quote_mint"], "ix_name": row["ix_name"],
+        "event_timestamp": int(row["event_timestamp"]), "provider_count": 2,
+        "slot_coverage_complete": row["slot_coverage_complete"],
+        "slot_coverage_gap_reason": row["slot_coverage_gap_reason"],
+    } for row in rows]
+    next_cursor = None
+    if len(events) == limit:
+        last = events[-1]
+        next_cursor = {
+            "after_slot": last["slot"],
+            "after_transaction_index": last["transaction_index"],
+            "after_event_index": last["event_index"],
+        }
+    if gap is not None and not events:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": gap["reason"], "blocking_gap": {
+                "slot": int(gap["slot"]),
+                "transaction_index": (
+                    int(gap["transaction_index"])
+                    if gap["transaction_index"] is not None else None
+                ),
+                "event_index": int(gap["event_index"]),
+                "reason": gap["reason"],
+            },
+            "provider_ids": provider_ids, "events": [], "next_cursor": None,
+            "execution_authorized": False,
+        })
+    return web.json_response({
+        "schema_version": 1, "status": "ok", "provider_ids": provider_ids,
+        "ordering": ["slot", "transaction_index", "event_index"],
+        "events": events, "next_cursor": next_cursor,
+        "blocking_gap": None if gap is None else {
+            "slot": int(gap["slot"]),
+            "transaction_index": (
+                int(gap["transaction_index"])
+                if gap["transaction_index"] is not None else None
+            ),
+            "event_index": int(gap["event_index"]),
+            "reason": gap["reason"],
+        },
+        "execution_authorized": False,
+    })
+
+
+
+async def internal_trade_event_journal_ingest(request: web.Request) -> web.Response:
+    """Atomically persist a corroborated feed page and advance its durable cursor.
+
+    The journal is the recovery source for CurveMirror: a daemon restart must
+    replay this append-only journal before consuming beyond the cursor.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id")
+        events = payload.get("events")
+        cursor = payload.get("cursor")
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or not isinstance(events, list) or not 1 <= len(events) <= 100
+                or not isinstance(cursor, dict)):
+            raise ValueError
+        last = tuple(cursor.get(key) for key in
+                     ("slot", "transaction_index", "event_index"))
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in last):
+            raise ValueError
+        previous = None
+        for event in events:
+            if not isinstance(event, dict):
+                raise ValueError
+            key = (event.get("slot"), event.get("transaction_index"), event.get("event_index"))
+            if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in key):
+                raise ValueError
+            required_fields = (
+                "mint", "user_wallet", "fee_recipient", "is_buy", "sol_amount",
+                "token_amount", "virtual_sol_reserves", "virtual_token_reserves",
+                "real_sol_reserves", "real_token_reserves", "fee_basis_points",
+                "fee", "creator", "creator_fee_basis_points", "creator_fee",
+                "block0_fee", "quote_mint", "ix_name", "event_timestamp",
+            )
+            if (event.get("provider_count") != 2
+                    or not isinstance(event.get("signature"), str)
+                    or not event["signature"]
+                    or any(field not in event for field in required_fields)
+                    or not isinstance(event.get("is_buy"), bool)
+                    or any(not isinstance(event.get(field), str) or not event[field]
+                           for field in ("mint", "user_wallet", "fee_recipient", "creator"))
+                    or any(isinstance(event.get(field), bool) or not isinstance(event.get(field), int)
+                           or event[field] < 0 for field in
+                           ("fee_basis_points", "creator_fee_basis_points", "event_timestamp"))):
+                raise ValueError
+            if previous is not None and key <= previous:
+                raise ValueError
+            if key > last:
+                raise ValueError
+            previous = key
+        if previous is None or previous != last:
+            raise ValueError
+        if len(raw) > 60 * 1024:
+            raise ValueError
+    except (ValueError, TypeError, json.JSONDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_batch")
+
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index)
+                   VALUES($1,0,0,0) ON CONFLICT(runtime_id) DO NOTHING""",
+                runtime_id,
+            )
+            current = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,
+                          epoch_anchor_slot,epoch_status,epoch_mint_scope_policy
+                   FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
+            )
+            if current["epoch_status"] == "active_research" and (
+                current["epoch_mint_scope_policy"] != "post_anchor_verified_launches"
+                or any(event["slot"] <= int(current["epoch_anchor_slot"]) for event in events)
+            ):
+                raise web.HTTPConflict(text="trade_event_outside_research_epoch_scope")
+            current_key = (current["last_slot"], current["last_transaction_index"],
+                           current["last_event_index"])
+            if last <= current_key:
+                # A retry behind or at the durable cursor is accepted only when
+                # every row already exists byte-for-byte; never backfill history.
+                for event in events:
+                    stored = await conn.fetchrow(
+                        """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                           WHERE runtime_id=$1 AND slot=$2
+                             AND transaction_index=$3 AND event_index=$4""",
+                        runtime_id, event["slot"], event["transaction_index"],
+                        event["event_index"],
+                    )
+                    if stored is None:
+                        raise web.HTTPConflict(text="trade_event_stale_batch_contains_new_rows")
+                    stored_payload = (json.loads(stored["event_payload"])
+                                      if isinstance(stored["event_payload"], str)
+                                      else stored["event_payload"])
+                    if stored["signature"] != event["signature"] or stored_payload != event:
+                        raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+            else:
+                first_key = (events[0]["slot"], events[0]["transaction_index"],
+                             events[0]["event_index"])
+                if first_key <= current_key:
+                    raise web.HTTPConflict(text="trade_event_batch_overlaps_cursor")
+                for event in events:
+                    event_payload = json.dumps(event, separators=(",", ":"), sort_keys=True)
+                    await conn.execute(
+                        """INSERT INTO collector_runtime_trade_event_journal
+                           (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                           VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                           ON CONFLICT(runtime_id,slot,transaction_index,event_index) DO NOTHING""",
+                        runtime_id, event["slot"], event["transaction_index"],
+                        event["event_index"], event["signature"], event_payload,
+                    )
+                    stored = await conn.fetchrow(
+                        """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                           WHERE runtime_id=$1 AND slot=$2 AND transaction_index=$3 AND event_index=$4""",
+                        runtime_id, event["slot"], event["transaction_index"], event["event_index"],
+                    )
+                    stored_payload = (json.loads(stored["event_payload"])
+                                      if isinstance(stored["event_payload"], str)
+                                      else stored["event_payload"])
+                    if stored["signature"] != event["signature"] or stored_payload != event:
+                        raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+                    # Preserve legacy append behavior while its checkpoint remains
+                    # consumer-unauthorized; invalidated epochs never mutate snapshots.
+                    epoch_mint_eligible = current["epoch_status"] != "invalidated"
+                    if current["epoch_status"] == "active_research":
+                        # A research epoch must never fall back to legacy
+                        # snapshot insertion when the provider quorum is absent.
+                        epoch_mint_eligible = False
+                        providers = configured_provider_ids()
+                        if len(providers) == 2:
+                            epoch_mint_eligible = bool(await conn.fetchval(
+                                """SELECT EXISTS(
+                                     SELECT 1
+                                     FROM token_launches l
+                                     JOIN collector_decoded_events d
+                                       ON d.mint=l.mint AND d.slot=l.created_slot
+                                      AND d.relation='created' AND d.program_id=$3
+                                     JOIN collector_global_finalized_slot_evidence e
+                                       ON e.slot=l.created_slot AND e.status='complete'
+                                     WHERE l.mint=$1 AND l.created_slot>$2
+                                       AND l.completeness='complete' AND l.program_id=$3
+                                       AND EXISTS (
+                                         SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                                         WHERE tx->>'signature'=d.signature
+                                       )
+                                       AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                                       AND cardinality(e.block_provider_ids)=2
+                                       AND cardinality(e.block_operator_ids)=2
+                                       AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                                       AND cardinality(e.block_endpoint_hosts)=2
+                                       AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                                       AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                                       AND cardinality(e.decode_provider_ids)=2
+                                       AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                                       AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
+                                       AND e.terminal_outcomes->d.signature->>$4='decoded'
+                                       AND e.terminal_outcomes->d.signature->>$5='decoded'
+                                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
+                                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
+                                       AND $6::bigint>=l.created_slot
+                                   )""",
+                                event["mint"], int(current["epoch_anchor_slot"]),
+                                PUMP_PROGRAM_ID, providers[0], providers[1], event["slot"],
+                            ))
+                    if epoch_mint_eligible:
+                        inserted = await conn.fetchval(
+                            """INSERT INTO collector_runtime_trade_event_mirror_state
+                               (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                               VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                               ON CONFLICT(runtime_id,mint) DO NOTHING
+                               RETURNING 1""",
+                            runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                            event["event_index"], event_payload,
+                        )
+                        if inserted:
+                            await conn.execute(
+                                """UPDATE collector_runtime_trade_event_cursors
+                                   SET mirror_state_count=mirror_state_count+1
+                                   WHERE runtime_id=$1""",
+                                runtime_id,
+                            )
+                        else:
+                            await conn.execute(
+                                """UPDATE collector_runtime_trade_event_mirror_state
+                                   SET slot=$3,transaction_index=$4,event_index=$5,
+                                       event_payload=$6::jsonb,updated_at=now()
+                                   WHERE runtime_id=$1 AND mint=$2
+                                     AND (slot,transaction_index,event_index)<($3,$4,$5)""",
+                                runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                                event["event_index"], event_payload,
+                            )
+                # Prune only when a newly-seen mint pushes the durable snapshot
+                # beyond 50k. The eviction index supplies the oldest excess keys.
+                state_count = await conn.fetchval(
+                    """SELECT mirror_state_count FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+                excess = max(0, int(state_count or 0) - 50_000)
+                if excess:
+                    oldest = await conn.fetch(
+                        """SELECT mint FROM collector_runtime_trade_event_mirror_state
+                           WHERE runtime_id=$1
+                           ORDER BY slot ASC,transaction_index ASC,event_index ASC,mint ASC
+                           LIMIT $2""",
+                        runtime_id, excess,
+                    )
+                    mints_to_prune = [row["mint"] for row in oldest]
+                    if len(mints_to_prune) != excess:
+                        raise web.HTTPInternalServerError(text="trade_event_mirror_state_count_mismatch")
+                    await conn.execute(
+                        """DELETE FROM collector_runtime_trade_event_mirror_state
+                           WHERE runtime_id=$1 AND mint=ANY($2::text[])""",
+                        runtime_id, mints_to_prune,
+                    )
+                    await conn.execute(
+                        """UPDATE collector_runtime_trade_event_cursors
+                           SET mirror_state_count=mirror_state_count-$2
+                           WHERE runtime_id=$1""",
+                        runtime_id, excess,
+                    )
+                await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
+                           updated_at=now()
+                       WHERE runtime_id=$1""",
+                    runtime_id, *last,
+                )
+    return web.json_response({"status": "persisted", "runtime_id": runtime_id,
+                              "cursor": {"slot": last[0], "transaction_index": last[1],
+                                         "event_index": last[2]},
+                              "event_count": len(events)})
+
+
+async def internal_trade_event_journal_read(request: web.Request) -> web.Response:
+    """Read the durable append-only journal in deterministic keyset order."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        runtime_id = request.query.get("runtime_id", "")
+        limit = int(request.query.get("limit", "100"))
+        after = tuple(int(request.query.get(key, "0")) for key in
+                      ("after_slot", "after_transaction_index", "after_event_index"))
+        if (not runtime_id or len(runtime_id) > 96 or not 1 <= limit <= 500
+                or min(after) < 0):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_cursor")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            rows = await conn.fetch(
+                """SELECT event_payload FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1 AND
+                     (slot,transaction_index,event_index)>($2,$3,$4)
+                   ORDER BY slot,transaction_index,event_index LIMIT $5""",
+                runtime_id, *after, limit,
+            )
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+    events = [json.loads(row["event_payload"]) if isinstance(row["event_payload"], str) else row["event_payload"] for row in rows]
+    next_cursor = None
+    if len(events) == limit:
+        last_event = events[-1]
+        next_cursor = {"after_slot": last_event["slot"],
+                       "after_transaction_index": last_event["transaction_index"],
+                       "after_event_index": last_event["event_index"]}
+    return web.json_response({
+        "status": "ok", "runtime_id": runtime_id, "events": events,
+        "next_cursor": next_cursor,
+        "ingest_cursor": None if cursor is None else {
+            "slot": cursor["last_slot"],
+            "transaction_index": cursor["last_transaction_index"],
+            "event_index": cursor["last_event_index"],
+        },
+    })
+
+
+async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Response:
+    """Read the bounded latest-per-mint snapshot using an authenticated body cursor."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id", "")
+        after_mint = payload.get("after_mint", "")
+        if after_mint is None:
+            after_mint = ""
+        limit = payload.get("limit", 500)
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or not isinstance(after_mint, str) or len(after_mint) > 44
+                or (after_mint and (
+                    not 32 <= len(after_mint) <= 44
+                    or any(char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+                           for char in after_mint)
+                ))
+                or isinstance(limit, bool) or not isinstance(limit, int)
+                or not 1 <= limit <= 500):
+            raise ValueError
+    except (TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_mirror_state_cursor")
+    pool = request.app[POOL_KEY]
+    snapshot_generation = None
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,mirror_state_count,
+                          checkpoint_version,snapshot_generation,safe_prefix_slot,
+                          safe_prefix_transaction_index,safe_prefix_event_index,
+                          safe_prefix_valid,checkpoint_invalidated,invalidation_reason,
+                          provider_quorum_state,slot_coverage_state,checkpoint_updated_at,
+                          active_epoch_id,epoch_anchor_slot,epoch_anchor_blockhash,
+                          epoch_mint_scope_policy,epoch_consumer_authorized,epoch_status
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            if cursor is not None and cursor["epoch_status"] == "active_research":
+                providers = configured_provider_ids()
+                if len(providers) != 2:
+                    providers = ("", "")
+                # The append-only journal is authoritative for recovery. A
+                # trade can be journaled before its launch/decode evidence is
+                # complete; when that evidence arrives later, derive the
+                # latest-per-mint snapshot from the journal instead of silently
+                # losing that earlier trade because no snapshot row existed.
+                eligible_latest = """
+                    WITH eligible_latest AS (
+                        SELECT DISTINCT ON (j.event_payload->>'mint')
+                               j.event_payload->>'mint' AS mint,
+                               j.slot,j.transaction_index,j.event_index,
+                               j.event_payload
+                        FROM collector_runtime_trade_event_journal j
+                        JOIN token_launches l
+                          ON l.mint=j.event_payload->>'mint'
+                        JOIN collector_decoded_events d
+                          ON d.mint=l.mint AND d.slot=l.created_slot
+                         AND d.relation='created' AND d.program_id=$2
+                        JOIN collector_global_finalized_slot_evidence e
+                          ON e.slot=l.created_slot AND e.status='complete'
+                        WHERE j.runtime_id=$1
+                          AND l.created_slot>$3
+                          AND l.completeness='complete' AND l.program_id=$2
+                          AND EXISTS (
+                              SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                              WHERE tx->>'signature'=d.signature
+                          )
+                          AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                          AND cardinality(e.block_provider_ids)=2
+                          AND cardinality(e.block_operator_ids)=2
+                          AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                          AND cardinality(e.block_endpoint_hosts)=2
+                          AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                          AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                          AND cardinality(e.decode_provider_ids)=2
+                          AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                          AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
+                          AND e.terminal_outcomes->d.signature->>$4='decoded'
+                          AND e.terminal_outcomes->d.signature->>$5='decoded'
+                          AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
+                          AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
+                          AND j.slot>=l.created_slot
+                        ORDER BY j.event_payload->>'mint',
+                                 j.slot DESC,j.transaction_index DESC,j.event_index DESC
+                    ),
+                    eligible_bounded AS (
+                        SELECT mint,slot,transaction_index,event_index,event_payload
+                        FROM eligible_latest
+                        ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
+                        LIMIT 50000
+                    )
+                """
+                rows = await conn.fetch(
+                    eligible_latest + """
+                    SELECT mint,event_payload FROM eligible_bounded
+                    WHERE mint>$6 ORDER BY mint LIMIT $7
+                    """,
+                    runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
+                    providers[0], providers[1], after_mint, limit,
+                )
+                snapshot_meta = await conn.fetchrow(
+                    eligible_latest + """
+                    SELECT COUNT(*) AS state_count,
+                           ('x'||substr(md5(COALESCE(
+                               string_agg(mint||':'||event_payload::text,E'\\n' ORDER BY mint), ''
+                           )),1,15))::bit(60)::bigint AS snapshot_generation
+                    FROM eligible_bounded
+                    """,
+                    runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
+                    providers[0], providers[1],
+                )
+                state_count = int(snapshot_meta["state_count"] or 0)
+                # Research snapshots are derived from journal + eligibility
+                # evidence. A finalized block-evidence insert can make an old
+                # journal row eligible without mutating launch/decode rows or
+                # the legacy materialized table, so fence page reads with a
+                # deterministic content generation over the complete snapshot.
+                snapshot_generation = int(snapshot_meta["snapshot_generation"] or 0)
+            elif cursor is not None and cursor["epoch_status"] == "invalidated":
+                rows = []
+                state_count = 0
+            else:
+                rows = await conn.fetch(
+                    """SELECT mint,event_payload
+                       FROM collector_runtime_trade_event_mirror_state
+                       WHERE runtime_id=$1 AND mint>$2
+                       ORDER BY mint LIMIT $3""",
+                    runtime_id, after_mint, limit,
+                )
+                state_count = 0 if cursor is None else int(cursor["mirror_state_count"])
+    events = [
+        json.loads(row["event_payload"]) if isinstance(row["event_payload"], str)
+        else row["event_payload"] for row in rows
+    ]
+    next_cursor = events[-1]["mint"] if len(events) == limit else None
+    return web.json_response({
+        "status": "ok", "runtime_id": runtime_id, "events": events,
+        "next_cursor": next_cursor, "state_count": int(state_count or 0),
+        "ingest_cursor": None if cursor is None else {
+            "slot": cursor["last_slot"],
+            "transaction_index": cursor["last_transaction_index"],
+            "event_index": cursor["last_event_index"],
+        },
+        "checkpoint": {
+            "version": 1 if cursor is None else int(cursor["checkpoint_version"]),
+            "snapshot_generation": (
+                0 if cursor is None else int(cursor["snapshot_generation"])
+            ) if snapshot_generation is None else snapshot_generation,
+            "safe_prefix": None if cursor is None else {
+                "slot": int(cursor["safe_prefix_slot"]),
+                "transaction_index": int(cursor["safe_prefix_transaction_index"]),
+                "event_index": int(cursor["safe_prefix_event_index"]),
+            },
+            "safe_prefix_valid": False if cursor is None else bool(cursor["safe_prefix_valid"]),
+            "invalidated": True if cursor is None else bool(cursor["checkpoint_invalidated"]),
+            "invalidation_reason": "checkpoint_missing" if cursor is None else cursor["invalidation_reason"],
+            "provider_quorum_state": {} if cursor is None else cursor["provider_quorum_state"],
+            "slot_coverage_state": {} if cursor is None else cursor["slot_coverage_state"],
+            "updated_at": None if cursor is None else cursor["checkpoint_updated_at"].isoformat(),
+            "epoch": None if cursor is None or cursor["active_epoch_id"] is None else {
+                "epoch_id": str(cursor["active_epoch_id"]),
+                "status": cursor["epoch_status"],
+                "anchor_slot": int(cursor["epoch_anchor_slot"]),
+                "anchor_blockhash": cursor["epoch_anchor_blockhash"],
+                "mint_scope_policy": cursor["epoch_mint_scope_policy"],
+                "consumer_authorized": bool(cursor["epoch_consumer_authorized"]),
+            },
+            "consumer_authorized": False if cursor is None else bool(cursor["epoch_consumer_authorized"]),
+        },
+    })
+
+
+async def internal_trade_event_mirror_state_invalidate(request: web.Request) -> web.Response:
+    """Fail closed on rollback, provider disagreement, late hydration or coverage revision."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id")
+        rollback_slot = payload.get("rollback_slot")
+        reason = payload.get("reason")
+        allowed = {"fork_rollback", "provider_disagreement", "late_hydration",
+                   "slot_coverage_revision", "operator_invalidation"}
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or isinstance(rollback_slot, bool) or not isinstance(rollback_slot, int)
+                or rollback_slot < 0 or reason not in allowed):
+            raise ValueError
+    except (TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_mirror_invalidation")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            cursor = await conn.fetchrow(
+                """SELECT runtime_id FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
+            )
+            if cursor is None:
+                raise web.HTTPNotFound(text="trade_event_mirror_checkpoint_missing")
+            deleted = await conn.fetchval(
+                """WITH removed AS (
+                     DELETE FROM collector_runtime_trade_event_mirror_state
+                     WHERE runtime_id=$1 AND slot >= $2 RETURNING 1
+                   ) SELECT count(*) FROM removed""",
+                runtime_id, rollback_slot,
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET checkpoint_invalidated=TRUE,safe_prefix_valid=FALSE,
+                       invalidation_reason=$2,
+                       mirror_state_count=mirror_state_count-$3,
+                       epoch_status=CASE WHEN active_epoch_id IS NULL
+                                         THEN epoch_status ELSE 'invalidated' END,
+                       epoch_consumer_authorized=FALSE,
+                       checkpoint_updated_at=now()
+                   WHERE runtime_id=$1""",
+                runtime_id, reason, int(deleted or 0),
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_epochs
+                   SET status='invalidated',consumer_authorized=FALSE,
+                       invalidated_at=now(),invalidation_reason=$2
+                   WHERE runtime_id=$1 AND status='active_research'""",
+                runtime_id, reason,
+            )
+    return web.json_response({
+        "status": "invalidated", "runtime_id": runtime_id,
+        "reason": reason, "rollback_slot": rollback_slot,
+        "removed_snapshot_mints": int(deleted or 0),
+        "safe_prefix_valid": False, "execution_authorized": False,
+    })
+
+
+def _holder_accounts_digest(first, second) -> str:
+    import hashlib
+    payload = json.dumps([_json_value(first), _json_value(second)],
+                         sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _census_revalidation(rows, now):
+    """Revalidate a persisted dual census before it may raise the bound.
+
+    The producer's status='available' is never trusted alone
+    (2026-12-19): both rows must carry distinct census witnesses,
+    fresh (<=120 s) observations, slot spread <=32, accounted
+    tolerance 0.50pp via census_agreement, and census_supply_raw
+    (migration 122) exactly equal to the sample supply on each row.
+    Anything else fails closed with a named reason and the top-20
+    arithmetic bound stays. Returns (ok, reason, accounted_raw).
+    """
+    rows = [dict(row) for row in rows]
+    if len(rows) != 2:
+        return False, "census_witness_count", None, None, None
+    witnesses = [row.get("census_provider_id") for row in rows]
+    if not all(isinstance(w, str) and w for w in witnesses):
+        return False, "census_witness_missing", None, None, None
+    if witnesses[0] == witnesses[1]:
+        return False, "census_witness_not_distinct", None, None, None
+    for row in rows:
+        if row.get("census_status") != "available":
+            return False, row.get("census_reason") or "census_unavailable", None, None, None
+        observed = row.get("census_observed_at")
+        if observed is None or not 0 <= (now - observed).total_seconds() <= 120:
+            return False, "census_stale", None, None, None
+        if row.get("census_accounted_raw") is None \
+                or row.get("census_slot") is None \
+                or row.get("census_supply_raw") is None:
+            return False, "census_fields_missing", None, None, None
+        if str(row["census_supply_raw"]) != str(row.get("supply_raw")):
+            return False, "census_supply_mismatch", None, None, None
+        try:
+            accounted = int(row["census_accounted_raw"])
+            supply = int(row["census_supply_raw"])
+        except (TypeError, ValueError):
+            return False, "census_fields_unparseable", None, None, None
+        if supply <= 0 or not 0 < accounted <= supply:
+            return False, "census_accounted_out_of_range", None, None, None
+    verdict = census_agreement(
+        {"slot": rows[0]["census_slot"],
+         "supply_raw": str(rows[0]["census_supply_raw"]),
+         "accounted_raw": str(rows[0]["census_accounted_raw"]),
+         "related_raw": rows[0].get("census_related_raw"),
+         "related_digest": rows[0].get("census_related_digest")},
+        {"slot": rows[1]["census_slot"],
+         "supply_raw": str(rows[1]["census_supply_raw"]),
+         "accounted_raw": str(rows[1]["census_accounted_raw"]),
+         "related_raw": rows[1].get("census_related_raw"),
+         "related_digest": rows[1].get("census_related_digest")})
+    if not verdict["agreement"]:
+        return False, verdict["reason"], None, None, None
+    return True, None, verdict["accounted_raw"], verdict["related_raw"], verdict["related_digest"]
+
+
+async def internal_candidate_queue(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        limit = max(1, min(int(request.query.get("limit", "50")), 200))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
+    async with request.app[POOL_KEY].acquire() as conn:
+        # Cheap queue read (batch 6): the graph counts come from the
+        # readiness_evidence snapshot discovery persisted (with its
+        # as_of_ms), labelled with explicit age/staleness, instead
+        # of a per-candidate lateral OR aggregate over
+        # wallet_graph_edges + evidence on every poll. This is the
+        # preselection snapshot only: the strategy-input envelope
+        # still computes graph evidence live and every freshness
+        # gate judges it there, so gate semantics are unchanged.
+        # Legacy rows without as_of_ms report age_ms=null and
+        # stale=true (unknown age never reads as fresh).
+        rows = await conn.fetch(
+            """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
+                      c.unique_buyers_5m,c.unique_sellers_5m,c.candles_1m_count,
+                      c.market_data_age_ms,c.missing_evidence,
+                      jsonb_set(c.readiness_evidence,'{onchain_graph}',
+                        COALESCE(c.readiness_evidence->'onchain_graph','{}'::jsonb)
+                        || jsonb_build_object(
+                          'age_ms',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN GREATEST(0,
+                              (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                              - (c.readiness_evidence->'onchain_graph'->>'as_of_ms')::BIGINT)
+                            ELSE NULL END,
+                          'age_basis',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN 'discovery_as_of_ms' ELSE 'unknown_legacy_row' END,
+                          'stale',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                              - (c.readiness_evidence->'onchain_graph'->>'as_of_ms')::BIGINT
+                              > 120000
+                            ELSE TRUE END,
+                          'snapshot_source','persisted_discovery_snapshot'
+                        ),TRUE) AS readiness_evidence,
+                      c.strategy_input_ready,c.entry_authorized,
+                      COALESCE((NEAR_GATE_SQL),FALSE) AS near_gate,
+                      (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
+                      q.curve_address,q.slot AS curve_slot,q.quote_size_lamports,
+                      q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
+                      q.sell_quote_lamports_gross::text AS sell_quote_lamports_gross,
+                      q.buy_impact_pct_gross::text AS buy_impact_pct_gross,
+                      q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
+                      q.provider_quorum AS curve_provider_quorum,
+                      q.fee_schedule_complete,q.execution_ready AS curve_execution_ready,
+                      q.net_quote_payload AS curve_net_quote_payload,
+                      (EXTRACT(EPOCH FROM q.observed_at)*1000)::BIGINT AS curve_observed_at_ms,
+                      ps.pool_address AS pumpswap_pool_address,ps.slot AS pumpswap_slot,
+                      ps.quote_input_raw::text AS pumpswap_quote_input_raw,
+                      ps.quote_payload AS pumpswap_quote_payload,
+                      ps.fee_provenance AS pumpswap_fee_provenance,
+                      (EXTRACT(EPOCH FROM ps.observed_at)*1000)::BIGINT AS pumpswap_observed_at_ms
+               FROM paper_candidate_queue c
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_curve_quotes WHERE mint=c.mint
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) q ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_pumpswap_quotes
+                 WHERE mint=c.mint
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) ps ON TRUE
+               WHERE c.candidate_state<>'expired'
+                 AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
+                 -- A mint with an active localnet intent must not be
+                 -- re-observed by the daemon: the new Watch observation
+                 -- superseded the intent before the worker could execute
+                 -- it (manifest + validator startup vs 15 s cycle).
+                 AND NOT EXISTS (
+                   SELECT 1 FROM paper_localnet_candidate_intents i
+                   WHERE i.mint=c.mint AND i.status IN ('queued','claimed')
+                 )
+               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,near_gate DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""".replace("NEAR_GATE_SQL", near_gate_sql("c")),
+            limit,
+        )
+        counts = await conn.fetchrow(
+            """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
+                      count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input,
+                      count(*) FILTER (WHERE candidate_state='blocked') AS blocked,
+                      count(*) FILTER (WHERE NEAR_GATE_SQL) AS near_gate
+               FROM paper_candidate_queue c WHERE c.candidate_state<>'expired'""".replace("NEAR_GATE_SQL", near_gate_sql("c"))
+        )
+    return web.json_response({
+        "source": "collector_autonomous_candidate_preselection",
+        "entry_authorization_supported": False,
+        "counts": dict(counts),
+        "candidates": [{
+            "mint": row["mint"], "state": row["candidate_state"],
+            "near_gate": row["near_gate"],
+            "preselection_score": row["preselection_score"],
+            "dual_provider_flow_events": row["dual_provider_flow_events"],
+            "unique_buyers_5m": row["unique_buyers_5m"],
+            "unique_sellers_5m": row["unique_sellers_5m"],
+            "candles_1m_count": row["candles_1m_count"],
+            "market_data_age_ms": row["market_data_age_ms"],
+            # asyncpg returns json/jsonb columns as strings unless a custom codec
+            # is installed. Emit native JSON values so the Rust candidate parser
+            # receives an object/array instead of a quoted JSON string.
+            "missing_evidence": _json_value(row["missing_evidence"]),
+            "readiness_evidence": _json_value(row["readiness_evidence"]),
+            "strategy_input_ready": row["strategy_input_ready"],
+            "entry_authorized": row["entry_authorized"],
+            "last_seen_at_ms": row["last_seen_at_ms"],
+            "pumpfun_curve_quote": ({
+                "source": "pumpfun_bonding_curve_onchain_rpc",
+                "curve_address": row["curve_address"],
+                "slot": row["curve_slot"],
+                "quote_size_lamports": row["quote_size_lamports"],
+                "buy_tokens_raw_gross": row["buy_tokens_raw_gross"],
+                "sell_quote_lamports_gross": row["sell_quote_lamports_gross"],
+                "buy_impact_pct_gross": row["buy_impact_pct_gross"],
+                "sell_impact_pct_gross": row["sell_impact_pct_gross"],
+                "provider_quorum": row["curve_provider_quorum"],
+                "fee_schedule_complete": row["fee_schedule_complete"],
+                "execution_ready": row["curve_execution_ready"],
+                "observed_at_ms": row["curve_observed_at_ms"],
+                "net_quote": _json_value(row["curve_net_quote_payload"]),
+            } if row["curve_address"] else None),
+            "pumpfun_pumpswap_quote": ({
+                "source": "pumpfun_pumpswap_dual_rpc",
+                "pool_address": row["pumpswap_pool_address"],
+                "slot": row["pumpswap_slot"],
+                "quote_input_raw": row["pumpswap_quote_input_raw"],
+                "quote": _json_value(row["pumpswap_quote_payload"]),
+                "fee_provenance": _json_value(row["pumpswap_fee_provenance"]),
+                "observed_at_ms": row["pumpswap_observed_at_ms"],
+                "execution_ready": False,
+            } if row["pumpswap_pool_address"] else None),
+        } for row in rows],
+    })
+
+
+async def internal_local_execution_evidence(request: web.Request) -> web.Response:
+    """Return only complete, reconciled localnet BUY/SELL pairs for one PAPER account."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.query.get("account_id", ""))
+        limit = max(1, min(int(request.query.get("limit", "10")), 10))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_local_execution_evidence_account_or_limit")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """WITH paired AS (
+                 SELECT regexp_replace(idempotency_key, ':(buy|sell)$', '') AS round_trip_id,
+                        count(*) FILTER (WHERE leg='buy') AS buy_count,
+                        count(*) FILTER (WHERE leg='sell') AS sell_count,
+                        max(reconciled_at) AS reconciled_at
+                 FROM paper_local_executions
+                 WHERE cluster='localnet' AND status='reconciled'
+                   AND signature IS NOT NULL AND reconciled_at IS NOT NULL
+                   AND request_evidence->>'paper_account_id'=$1
+                 GROUP BY regexp_replace(idempotency_key, ':(buy|sell)$', '')
+                 HAVING count(*) FILTER (WHERE leg='buy')=1
+                    AND count(*) FILTER (WHERE leg='sell')=1
+                 ORDER BY max(reconciled_at) DESC
+                 LIMIT $2
+               )
+               SELECT e.execution_id::text AS execution_id,e.idempotency_key,
+                      e.mint,e.quote_mint,e.leg,e.status,e.signature,
+                      e.final_evidence,e.request_evidence
+               FROM paper_local_executions e
+               JOIN paired p
+                 ON regexp_replace(e.idempotency_key, ':(buy|sell)$', '')=p.round_trip_id
+               WHERE e.cluster='localnet' AND e.status='reconciled'
+                 AND e.request_evidence->>'paper_account_id'=$1
+                 AND NOT (
+                   EXISTS (SELECT 1 FROM paper_order_requests b
+                           WHERE b.account_id=$1::uuid
+                             AND b.idempotency_key=p.round_trip_id || ':buy'
+                             AND b.status='filled')
+                   AND
+                   EXISTS (SELECT 1 FROM paper_order_requests x
+                           WHERE x.account_id=$1::uuid
+                             AND x.idempotency_key=p.round_trip_id || ':sell'
+                             AND x.status='filled')
+                 )
+               ORDER BY p.reconciled_at,e.leg""",
+            str(account_id), limit,
+        )
+    items = []
+    for row in rows:
+        final_evidence = _json_value(row["final_evidence"])
+        request_evidence = _json_value(row["request_evidence"])
+        if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
+            continue
+        envelope = request_evidence.get("strategy_input_envelope")
+        digest = request_evidence.get("decision_digest")
+        if not isinstance(envelope, str) or not isinstance(digest, str):
+            continue
+        items.append({
+            "execution_id": row["execution_id"],
+            "idempotency_key": row["idempotency_key"],
+            "mint": row["mint"], "quote_mint": row["quote_mint"],
+            "leg": row["leg"], "status": row["status"],
+            "signature": row["signature"], "decision_digest": digest,
+            "strategy_input_envelope": envelope,
+            "final_evidence": final_evidence,
+        })
+    return web.json_response({
+        "source": "postgresql_reconciled_localnet_execution_journal",
+        "cluster": "localnet", "items": items,
+    })
+
+
+async def internal_strategy_health(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_strategy_health_account")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'degraded' ELSE strategy_health_status END AS strategy_health_status,
+                      strategy_health_updated_at,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'strategy_health_monitor_stale' ELSE strategy_health_reason END AS strategy_health_reason,
+                      entries_frozen
+               FROM paper_accounts WHERE account_id=$1""",
+            account_id,
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        report = await conn.fetchrow(
+            """SELECT status,recent_trade_count,baseline_trade_count,
+                      recent_mean_return::text,baseline_mean_return::text,
+                      recent_profit_factor::text,baseline_profit_factor::text,
+                      recent_win_rate::text,recent_mean_profit_score::text,
+                      recent_max_drawdown::text,shadow_5m_count,shadow_5m_mean_return::text,
+                      shadow_15m_count,shadow_15m_mean_return::text,recommended_action,reasons,
+                      (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+               FROM paper_strategy_health_reports
+               WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+            account_id,
+        )
+    return web.json_response({
+        "account_id": str(account_id),
+        "status": account["strategy_health_status"],
+        "entries_frozen": account["entries_frozen"],
+        "updated_at": _json_time(account["strategy_health_updated_at"]),
+        "reason": account["strategy_health_reason"],
+        "report": dict(report) if report else None,
+    })
+
+
+async def internal_paper_trade_scores(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        offset = int(request.query.get("offset", "0"))
+        limit = int(request.query.get("limit", "500"))
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_trade_score_pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """SELECT position_id,net_pnl_sol::text,entry_notional_sol::text,
+                      net_return_fraction::text,profit_score,grade,scoring_version,
+                      onchain_evidence,(EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_trade_scores WHERE account_id=$1
+               ORDER BY closed_at,position_id OFFSET $2 LIMIT $3""",
+            account_id, offset, limit,
+        )
+        total = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1", account_id
+        )
+    return web.json_response({
+        "reconciliation": "passed",
+        "source": "postgresql_reconciled_paper_trade_scores",
+        "scoring_version": "profit-score-v1",
+        "offset": offset, "limit": limit, "total": total,
+        "has_more": offset + len(rows) < total,
+        "scores": [{
+            "position_id": row["position_id"],
+            "net_pnl_sol": row["net_pnl_sol"],
+            "entry_notional_sol": row["entry_notional_sol"],
+            "net_return_fraction": row["net_return_fraction"],
+            "profit_score": row["profit_score"],
+            "grade": row["grade"],
+            "scoring_version": row["scoring_version"],
+            "onchain_evidence": row["onchain_evidence"],
+            "closed_at_ms": row["closed_at_ms"],
+        } for row in rows],
+    })
+
+
+async def create_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    body = await _body(request)
+    mode = body.get("mode")
+    build_version = body.get("build_version", "unknown")
+    if not isinstance(mode, str) or mode not in {"synthetic", "paper_replay", "live_observation"}:
+        raise web.HTTPBadRequest(text="invalid lab mode")
+    if not isinstance(build_version, str) or not 1 <= len(build_version) <= 64:
+        raise web.HTTPBadRequest(text="invalid build_version")
+    if body.get("consented_to_share") is not True:
+        raise web.HTTPForbidden(text="explicit telemetry consent is required")
+    session_id = uuid.uuid4()
+    async with request.app[POOL_KEY].acquire() as conn:
+        await conn.execute(
+            """INSERT INTO lab_sessions
+               (session_id,app_instance_id,started_at,mode,build_version,consented_to_share)
+               VALUES($1,$2,now(),$3,$4,TRUE)""",
+            session_id, claims["sub"], mode, build_version,
+        )
+    return web.json_response({
+        "session_id": str(session_id),
+        "websocket_path": f"/v1/lab/sessions/{session_id}/ws",
+        "consented_to_share": True,
+    }, status=201)
+
+
+async def _owned_lab_session(pool, session_id: uuid.UUID, device_id: str):
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT session_id,app_instance_id,consented_to_share,ended_at
+               FROM lab_sessions WHERE session_id=$1""", session_id
+        )
+
+
+
+async def _close_lab_session(pool, session_id: uuid.UUID, device_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2""",
+            session_id, device_id,
+        )
+
+
+async def lab_events_socket(request: web.Request) -> web.StreamResponse:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    session = await _owned_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+    if (session is None or session["app_instance_id"] != claims["sub"]
+            or not session["consented_to_share"] or session["ended_at"] is not None):
+        raise web.HTTPForbidden(text="session unavailable or consent not active")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, autoping=True)
+    await ws.prepare(request)
+    try:
+        while not ws.closed:
+            try:
+                message = await asyncio.wait_for(
+                    ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
+                )
+            except asyncio.TimeoutError:
+                try:
+                    await authenticate(request, "lab:write")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                continue
+            if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
+                break
+            if message.type == WSMsgType.TEXT:
+                try:
+                    try:
+                        await authenticate(request, "lab:write")
+                    except web.HTTPException:
+                        await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                        await ws.close(code=1008, message=b"session authentication expired")
+                        break
+                    raw = json.loads(message.data)
+                    if not isinstance(raw, dict):
+                        raise ValueError("event message must be a JSON object")
+                    event = validate_lab_event(raw)
+                    async with request.app[POOL_KEY].acquire() as conn:
+                        async with conn.transaction():
+                            locked = await conn.fetchrow(
+                                """SELECT ended_at,consented_to_share FROM lab_sessions
+                                   WHERE session_id=$1 FOR UPDATE""", session_id
+                            )
+                            if locked is None or locked["ended_at"] is not None or not locked["consented_to_share"]:
+                                await ws.send_json({"type": "error", "error": "session_closed"})
+                                await ws.close()
+                                break
+                            last_sequence = await conn.fetchval(
+                                "SELECT COALESCE(MAX(sequence_no),-1) FROM lab_events WHERE session_id=$1",
+                                session_id,
+                            )
+                            sequence = event["sequence_no"]
+                            if sequence <= last_sequence:
+                                exists = await conn.fetchval(
+                                    "SELECT EXISTS(SELECT 1 FROM lab_events WHERE session_id=$1 AND sequence_no=$2)",
+                                    session_id, sequence,
+                                )
+                                if exists:
+                                    await ws.send_json({"type": "ack", "sequence_no": sequence, "status": "duplicate"})
+                                    continue
+                                await ws.send_json({"type": "error", "error": "sequence_conflict"})
+                                continue
+                            if sequence != last_sequence + 1:
+                                await ws.send_json({
+                                    "type": "error", "error": "sequence_gap",
+                                    "expected_sequence_no": last_sequence + 1,
+                                })
+                                continue
+                            await conn.execute(
+                                """INSERT INTO lab_events
+                                   (session_id,sequence_no,event_type,occurred_at,scenario,payload)
+                                   VALUES($1,$2,$3,$4,$5,$6::jsonb)""",
+                                session_id, sequence, event["event_type"],
+                                event["occurred_at"], event["scenario"],
+                                json.dumps(event["payload"]),
+                            )
+                            if event["event_type"] == "session_ended":
+                                await conn.execute(
+                                    "UPDATE lab_sessions SET ended_at=now() WHERE session_id=$1",
+                                    session_id,
+                                )
+                    await ws.send_json({"type": "ack", "sequence_no": event["sequence_no"], "status": "stored"})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    await ws.send_json({"type": "error", "error": str(exc)[:160]})
+            elif message.type == WSMsgType.ERROR:
+                break
+    finally:
+        # The HTTP server may cancel this handler as the peer disconnects. Run
+        # cleanup in its own task and shield it so cancellation cannot interrupt
+        # the database update halfway through.
+        cleanup_task = asyncio.create_task(
+            _close_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+        )
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await cleanup_task
+            finally:
+                raise
+    return ws
+
+
+
+async def end_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2 AND consented_to_share=TRUE""",
+            session_id, claims["sub"],
+        )
+    return web.json_response({"ended": result.endswith(" 1")})
+
+
+async def list_lab_events(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:read")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+        after = int(request.query.get("after_sequence", "-1"))
+        limit = max(1, min(int(request.query.get("limit", "200")), MAX_LAB_PAGE))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid session or pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        session = await conn.fetchrow(
+            "SELECT app_instance_id,consented_to_share FROM lab_sessions WHERE session_id=$1",
+            session_id,
+        )
+        if session is None or session["app_instance_id"] != claims["sub"] or not session["consented_to_share"]:
+            raise web.HTTPNotFound(text="lab session not found")
+        rows = await conn.fetch(
+            """SELECT sequence_no,event_type,occurred_at,received_at,scenario,payload
+               FROM lab_events WHERE session_id=$1 AND sequence_no>$2
+               ORDER BY sequence_no LIMIT $3""",
+            session_id, after, limit,
+        )
+    return web.json_response({"events": [{
+        "sequence_no": row["sequence_no"], "event_type": row["event_type"],
+        "occurred_at": _json_time(row["occurred_at"]),
+        "received_at": _json_time(row["received_at"]),
+        "scenario": row["scenario"], "payload": (json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]),
+    } for row in rows]})
+
+
+async def internal_devnet_pump_plan(request: web.Request) -> web.Response:
+    """HMAC-authenticated unsigned-only Pump/PumpSwap Devnet plan compiler.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
+    required = {"request", "accounts", "account_evidence", "venue", "leg", "recent_blockhash"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_request_shape")
+    if (not isinstance(body["request"], dict) or not isinstance(body["accounts"], dict)
+            or not isinstance(body["account_evidence"], dict)
+            or not isinstance(body["venue"], str) or not isinstance(body["leg"], str)
+            or not isinstance(body["recent_blockhash"], str)):
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_cluster_not_approved")
+    from .devnet_pump_runner import build_unsigned_devnet_pump_plan
+    try:
+        result = build_unsigned_devnet_pump_plan(
+            request=body["request"], accounts=body["accounts"],
+            account_evidence=body["account_evidence"], venue=body["venue"],
+            leg=body["leg"], recent_blockhash=body["recent_blockhash"],
+        )
+    except (ValueError, KeyError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from None
+    return web.json_response(result)
+
+
+async def internal_devnet_pump_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Pump/PumpSwap Devnet runner.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_two_independent_https_rpcs_required")
+    from .devnet_pump_runner import execute_devnet_pump_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_pump_swap(
+            conn, request=body["request"], unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id, rpc_a=rpc_a, rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_pump_recover(request: web.Request) -> web.Response:
+    """Read-only Pump Devnet journal/RPC recovery; it never signs or broadcasts.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3).
+    """
+    body = await _internal_devnet_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_pump_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_pump_execution_id_invalid") from None
+    from .devnet_pump_runner import recover_devnet_pump_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_pump_execution(conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b)
+    return web.json_response(result)
+
+
+async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    from .devnet_orca_runner import execute_devnet_orca_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_orca_swap(
+            conn,
+            request=body["request"],
+            unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id,
+            rpc_a=rpc_a,
+            rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
+    """Read-only journal/RPC recovery; it never broadcasts or signs.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3).
+    """
+    body = await _internal_devnet_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_orca_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_orca_execution_id_invalid") from None
+    from .devnet_orca_runner import recover_devnet_orca_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_orca_execution(
+            conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b,
+        )
+    return web.json_response(result)
+
+
+def _validate_internal_secrets(
+    internal_paper_secret: str, internal_devnet_secret: str, internal_live_secret: str,
+) -> None:
+    """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
+
+    Each configured secret must be at least 32 bytes, and no two configured
+    secrets may be equal: a leak of the PAPER secret must not authenticate
+    Devnet or LIVE requests. Unset secrets stay disabled (their routes answer
+    503) rather than falling back to another secret.
+    """
+    configured = [
+        ("PUMPPILOT_INTERNAL_PAPER_SECRET", internal_paper_secret),
+        ("PUMPPILOT_INTERNAL_DEVNET_SECRET", internal_devnet_secret),
+        ("PUMPPILOT_INTERNAL_LIVE_SECRET", internal_live_secret),
+    ]
+    present = [(name, value) for name, value in configured if value]
+    for name, value in present:
+        if len(value.encode("utf-8")) < 32:
+            raise ValueError(f"{name} must contain at least 32 bytes")
+    seen: dict[str, str] = {}
+    for name, value in present:
+        if value in seen:
+            raise ValueError(
+                f"{name} must differ from {seen[value]}: internal HMAC secrets "
+                "must be independent per execution surface"
+            )
+        seen[value] = name
+
+
+def create_app(
+    pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
+    internal_devnet_secret: str = "", internal_live_secret: str = "",
+) -> web.Application:
+    if len(jwt_secret.encode("utf-8")) < 32:
+        raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
+    _validate_internal_secrets(
+        internal_paper_secret, internal_devnet_secret, internal_live_secret,
+    )
+    app = web.Application(client_max_size=64 * 1024)
+    app[POOL_KEY] = pool
+    app[JWT_SECRET_KEY] = jwt_secret
+    app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
+    app[INTERNAL_DEVNET_SECRET_KEY] = internal_devnet_secret
+    app[INTERNAL_LIVE_SECRET_KEY] = internal_live_secret
+    app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_post("/v1/paper/control", paper_runtime_control)
+    app.router.add_post("/v1/runtime/first-open", runtime_first_open)
+    app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
+    app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
+    app.router.add_post("/v1/assistant/chat", assistant_chat)
+    app.router.add_post("/v1/device/pair", pair_device)
+    app.router.add_post("/v1/device/refresh", refresh_device)
+    app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_get("/v1/graph/cursor", graph_cursor)
+    app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
+    app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
+    app.router.add_get("/v1/wallet/funding-paths", wallet_funding_paths)
+    app.router.add_get("/v1/market/flow", market_flow_observation)
+    app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
+    app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
+    app.router.add_get("/internal/v1/wallet/{wallet}/capital-rotation", internal_wallet_capital_rotation)
+    app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
+    app.router.add_get("/internal/v1/market/{mint}/strategy-input-evidence", internal_strategy_input_evidence)
+    app.router.add_get("/internal/v1/market/{mint}/paper-round-trip-quote", internal_paper_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-curve-round-trip-quote", internal_paper_curve_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
+    app.router.add_get("/v1/graph/stream", graph_stream)
+    app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/pump/plan", internal_devnet_pump_plan)
+    app.router.add_post("/internal/v1/devnet/pump/swap", internal_devnet_pump_swap)
+    app.router.add_post("/internal/v1/devnet/pump/executions/{execution_id}/recover", internal_devnet_pump_recover)
+    app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
+    app.router.add_post("/internal/v1/paper/runtime-heartbeat", internal_paper_runtime_heartbeat)
+    app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
+    app.router.add_get("/internal/v1/paper/candidate-diagnostics", internal_paper_candidate_diagnostics)
+    app.router.add_get("/internal/v1/paper/latency-diagnostics", internal_paper_latency_diagnostics)
+    app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
+    app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-reliability", internal_paper_exit_reliability)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/learner-snapshot", internal_paper_learner_snapshot)
+    app.router.add_post("/internal/v1/paper/learner-snapshot", internal_paper_learner_snapshot_update)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
+    app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/runtime/trade-events", internal_confirmed_trade_events)
+    app.router.add_post("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_ingest)
+    app.router.add_get("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_read)
+    app.router.add_post("/internal/v1/runtime/trade-events/mirror-state/read", internal_trade_event_mirror_state_read)
+    app.router.add_post("/internal/v1/runtime/trade-events/mirror-state/invalidate", internal_trade_event_mirror_state_invalidate)
+    app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
+    app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
+    app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/exit-engine-state", internal_paper_exit_engine_state)
+    app.router.add_post("/internal/v1/paper/exit-engine-state", internal_paper_exit_engine_state_update)
+    app.router.add_post("/internal/v1/paper/exit-intents", internal_paper_exit_intent_create)
+    app.router.add_post("/internal/v1/paper/exit-intents/advance", internal_paper_exit_intent_advance)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-intents/open", internal_paper_exit_intents_open)
+    app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
+    app.router.add_post("/internal/v1/live/kill-switch/engage", internal_live_kill_switch_engage)
+    app.router.add_post("/internal/v1/live/kill-switch/release", internal_live_kill_switch_release)
+    app.router.add_get("/internal/v1/live/kill-switch/status", internal_live_kill_switch_status)
+    app.router.add_post("/v1/lab/sessions", create_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
+    app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    return app
+
+
+def api_bind_host() -> str:
+    """Bind host for a bare ``python -m collector.api`` run.
+
+    Audit §6 F8: the default is loopback-only. Inside Docker Compose the
+    service sets COLLECTOR_API_HOST=0.0.0.0 explicitly because the
+    paper-runtime and localnet containers reach the API over the Docker
+    network; the host port mapping stays loopback-only (see
+    deployment/docker-compose.yml).
+    """
+    return os.getenv("COLLECTOR_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+
+
+async def main() -> None:
+    from .database_url_guard import validated_database_url
+    from .turnkey_signer import describe_turnkey_credential_exposure
+
+    database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
+    jwt_secret = os.getenv("PUMPPILOT_JWT_SECRET", "")
+    internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
+    internal_devnet_secret = os.getenv("PUMPPILOT_INTERNAL_DEVNET_SECRET", "")
+    internal_live_secret = os.getenv("PUMPPILOT_INTERNAL_LIVE_SECRET", "")
+    # The api spends the same providers' free-tier budget as the
+    # collector (fresh decision-boundary quotes): validate the shared
+    # COLLECTOR_RPC_* pacing config and claim global PostgreSQL slots
+    # (migration 144) instead of pacing per process.
+    validate_provider_rate_limit_config()
+    pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
+    configure_global_rpc_pacing_pool(pool)
+    app = create_app(
+        pool, jwt_secret, internal_paper_secret,
+        internal_devnet_secret, internal_live_secret,
+    )
+    # Audit §6 F5: Turnkey signing credentials live in this container. Flag
+    # the exposure when they are configured but no Devnet signing path can
+    # use them, so an operator notices credentials loaded without benefit.
+    exposure = describe_turnkey_credential_exposure()
+    if exposure["unused_signing_credential"]:
+        LOG.warning(
+            "turnkey signing credentials are configured but no Devnet signing "
+            "path is enabled; remove TURNKEY_API_PRIVATE_KEY from this "
+            "container or enable the intended Devnet runner"
+        )
+
+    async def close_pool(_app):
+        configure_global_rpc_pacing_pool(None)
+        await pool.close()
+
+    app.on_cleanup.append(close_pool)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    host = api_bind_host()
+    if host == "0.0.0.0":
+        LOG.warning(
+            "collector api binding 0.0.0.0: reachable on all container "
+            "interfaces; host exposure must stay loopback-only"
+        )
+    site = web.TCPSite(
+        runner, host=host,
+        port=int(os.getenv("COLLECTOR_API_PORT", "8080")),
+    )
+    await site.start()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+                             THEN (d.evidence->'adaptive_edge'->>'regime')::INTEGER END AS regime,
+                        CASE WHEN d.evidence->'adaptive_edge'->>'setup' ~ '^[0-9]{1,5}
+    """Return the latest durable learner snapshot for the account (D6).
+
+    The runtime loads this on startup instead of replaying the whole
+    closed-trade history, then catches up from ``last_edge_outcome_id``
+    with the keyset edge-history refresh. A missing row is a 404, never
+    an empty snapshot: the caller falls back to the full replay.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot_account")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        row = await conn.fetchrow(
+            """SELECT snapshot,last_edge_outcome_id,recorded_count,updated_at
+               FROM paper_learner_snapshots WHERE account_id=$1""",
+            account_id,
+        )
+    if row is None:
+        raise web.HTTPNotFound(text="learner_snapshot_not_found")
+    snapshot = row["snapshot"]
+    if not isinstance(snapshot, str):
+        snapshot = json.dumps(snapshot)
+    return web.json_response({
+        "version": 1,
+        "snapshot_json": snapshot,
+        "last_edge_outcome_id": row["last_edge_outcome_id"],
+        "recorded_count": row["recorded_count"],
+        "updated_at": _json_time(row["updated_at"]),
+    })
+
+
+async def internal_paper_learner_snapshot_update(request: web.Request) -> web.Response:
+    """Persist the versioned learner snapshot for the account (D6).
+
+    The document is re-validated fail-closed before storage; a later
+    snapshot overwrites the row. The write is idempotent for an
+    identical document. This only ever stores learner state the runtime
+    built from reconciled closed trades; it invents no edge, fill or
+    outcome and never touches LIVE state.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {"account_id", "snapshot_json"}:
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot_fields")
+    try:
+        if not isinstance(body["account_id"], str) or not isinstance(body["snapshot_json"], str):
+            raise ValueError()
+        account_id = uuid.UUID(body["account_id"])
+        snapshot_json = body["snapshot_json"]
+        if not 1 <= len(snapshot_json) <= MAX_LEARNER_SNAPSHOT_BYTES:
+            raise ValueError()
+        document = json.loads(snapshot_json)
+        validated = validate_learner_snapshot(document)
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_learner_snapshot")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        await conn.execute(
+            """INSERT INTO paper_learner_snapshots
+               (account_id,version,snapshot,last_edge_outcome_id,recorded_count,updated_at)
+               VALUES($1,1,$2::jsonb,$3,$4,now())
+               ON CONFLICT(account_id) DO UPDATE SET
+                 version=EXCLUDED.version, snapshot=EXCLUDED.snapshot,
+                 last_edge_outcome_id=EXCLUDED.last_edge_outcome_id,
+                 recorded_count=EXCLUDED.recorded_count, updated_at=now()""",
+            account_id, snapshot_json,
+            validated["last_edge_outcome_id"], validated["recorded_count"],
+        )
+    return web.json_response({
+        "persisted": True,
+        "recorded_count": validated["recorded_count"],
+        "last_edge_outcome_id": validated["last_edge_outcome_id"],
+    })
+
+
+async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, pool=None) -> dict:
+    if start_if_missing:
+        await conn.execute(
+            """INSERT INTO runtime_learning_calibration(id,started_at)
+               VALUES(1,now()) ON CONFLICT(id) DO NOTHING"""
+        )
+    config = await conn.fetchrow(
+        """SELECT started_at,min_duration_seconds,required_decoded_events,
+                  required_graph_edges,required_curve_quotes,required_market_snapshots,
+                  completed_at
+           FROM runtime_learning_calibration WHERE id=1"""
+    )
+    if config is None:
+        return {
+            "started": False, "ready": False, "remaining_seconds": 86400,
+            "reason": "awaiting_first_app_open",
+            "counts": {"decoded_events": 0, "graph_edges": 0,
+                       "curve_quotes": 0, "market_snapshots": 0},
+            "requirements": {"duration_seconds": 86400, "decoded_events": 5000,
+                             "graph_edges": 500, "curve_quotes": 500,
+                             "market_snapshots": 100},
+        }
+    provider_ids = configured_provider_ids()
+    if len(provider_ids) != 2:
+        # Do not scan decoded history with an empty provider filter. The API
+        # process must be given the same stable provider IDs as the collector.
+        return unavailable_calibration(
+            "configured_provider_pair_missing",
+            started=True, started_at=_json_time(config["started_at"]),
+        )
+    # Once calibration has completed, the duration and evidence counts are
+    # proven historical facts recorded by completed_at; re-proving them on
+    # every poll only burns the 3 s probe budget against live evidence
+    # traffic and made ready oscillate false under load (2026-12-17) even
+    # though nothing about the proof had changed. The live gate that must
+    # be re-evaluated every poll is dual-feed health, checked below.
+    # Counts are reported at their requirements: that is exactly what
+    # completion proved, never an estimate of current table contents.
+    if config["completed_at"] is not None:
+        counts = {
+            "decoded_events": int(config["required_decoded_events"]),
+            "graph_edges": int(config["required_graph_edges"]),
+            "curve_quotes": int(config["required_curve_quotes"]),
+            "market_snapshots": int(config["required_market_snapshots"]),
+        }
+    else:
+        counts_started = time.monotonic()
+        try:
+            counts = await fetch_calibration_counts(
+                conn, config["started_at"], provider_ids,
+                decoded_cap=int(config["required_decoded_events"]) + 1,
+                graph_cap=int(config["required_graph_edges"]) + 1,
+                curve_cap=int(config["required_curve_quotes"]) + 1,
+                market_cap=int(config["required_market_snapshots"]) + 1,
+                pool=pool,
+            )
+        except (asyncio.TimeoutError, asyncpg.QueryCanceledError) as exc:
+            LOG.warning(
+                "calibration_counts_unavailable error=%s elapsed_ms=%d",
+                type(exc).__name__,
+                int((time.monotonic() - counts_started) * 1000),
+            )
+            counts = None
+        if counts is None:
+            LOG.warning(
+                "calibration_counts_unprovable elapsed_ms=%d",
+                int((time.monotonic() - counts_started) * 1000),
+            )
+            return unavailable_calibration(
+                "calibration_counts_unavailable",
+                started=True, started_at=_json_time(config["started_at"]),
+            )
+    provider_feeds = await conn.fetch(
+        """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
+           FROM collector_feeds
+           WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+           ORDER BY provider_id""",
+        list(provider_ids),
+    ) if provider_ids else []
+    calibration_now = datetime.now(timezone.utc)
+    # Healthy count reflects pair slot dispersion (2026-12-19):
+    # the old per-row sum reported 2 healthy feeds for two fresh
+    # heartbeats >32 slots apart, a pair provider_pair_healthy
+    # rightly rejects. healthy_provider_ids is the single
+    # definition (fresh + connected + dispersion-bounded).
+    healthy_feeds = len(healthy_provider_ids(
+        provider_feeds, provider_ids, now=calibration_now,
+        max_age_seconds=30))
+    slot_dispersion = pair_slot_dispersion(provider_feeds, provider_ids)
+    heartbeat_ages = {
+        row["provider_id"]: (
+            round((calibration_now
+                   - row["last_heartbeat_at"]).total_seconds(), 1)
+            if row["last_heartbeat_at"] is not None else None)
+        for row in provider_feeds
+    }
+    dual_feeds_healthy = provider_pair_healthy(
+        provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
+    )
+    elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
+    remaining = max(0, int(config["min_duration_seconds"])-elapsed)
+    checks = {
+        "duration": remaining == 0,
+        "decoded_events": int(counts["decoded_events"]) >= int(config["required_decoded_events"]),
+        "graph_edges": int(counts["graph_edges"]) >= int(config["required_graph_edges"]),
+        "curve_quotes": int(counts["curve_quotes"]) >= int(config["required_curve_quotes"]),
+        "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
+        "dual_feeds_healthy": dual_feeds_healthy,
+    }
+    ready = all(checks.values())
+    reasons = [name for name, passed in checks.items() if not passed]
+    if not ready:
+        LOG.warning(
+            "learning_calibration_not_ready reasons=%s healthy_feeds=%d "
+            "slot_dispersion=%s heartbeat_ages=%s counts=%s",
+            ",".join(reasons), healthy_feeds, slot_dispersion,
+            heartbeat_ages, counts,
+        )
+    if config["completed_at"] is not None:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
+        return {
+            "started": True, "ready": ready, "calibration_complete": True,
+            "started_at": _json_time(config["started_at"]),
+            "elapsed_seconds": elapsed, "remaining_seconds": remaining,
+            "completed_at": _json_time(config["completed_at"]),
+            "counts": {key: int(counts[key] or 0) for key in
+                       ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+            "requirements": {
+                "duration_seconds": int(config["min_duration_seconds"]),
+                "decoded_events": int(config["required_decoded_events"]),
+                "graph_edges": int(config["required_graph_edges"]),
+                "curve_quotes": int(config["required_curve_quotes"]),
+                "market_snapshots": int(config["required_market_snapshots"]),
+            },
+            "checks": checks, "blocking_reasons": reasons,
+            "healthy_solana_providers": healthy_feeds,
+        }
+    if ready and config["completed_at"] is None:
+        await conn.execute(
+            """UPDATE runtime_learning_calibration SET completed_at=now(),
+                      last_evaluated_at=now() WHERE id=1 AND completed_at IS NULL"""
+        )
+    else:
+        await conn.execute(
+            "UPDATE runtime_learning_calibration SET last_evaluated_at=now() WHERE id=1"
+        )
+    return {
+        "started": True, "ready": ready, "calibration_complete": ready,
+        "started_at": _json_time(config["started_at"]),
+        "elapsed_seconds": elapsed, "remaining_seconds": remaining,
+        "completed_at": _json_time(config["completed_at"]) if config["completed_at"] else (_json_time(datetime.now(timezone.utc)) if ready else None),
+        "counts": {key: int(counts[key] or 0) for key in
+                   ("decoded_events","graph_edges","curve_quotes","market_snapshots")},
+        "requirements": {
+            "duration_seconds": int(config["min_duration_seconds"]),
+            "decoded_events": int(config["required_decoded_events"]),
+            "graph_edges": int(config["required_graph_edges"]),
+            "curve_quotes": int(config["required_curve_quotes"]),
+            "market_snapshots": int(config["required_market_snapshots"]),
+        },
+        "checks": checks, "blocking_reasons": reasons,
+        "healthy_solana_providers": healthy_feeds,
+    }
+
+
+async def paper_runtime_control(request: web.Request) -> web.Response:
+    """Authenticated, audited PAPER account pause/resume; never controls LIVE or process lifecycle."""
+    await authenticate(request, "strategy:control")
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {"account_id", "action", "reason"}:
+            raise ValueError("invalid_control_fields")
+        account_id = uuid.UUID(body["account_id"])
+        action = body["action"]
+        reason = body["reason"]
+        if action not in {"pause", "resume"}:
+            raise ValueError("invalid_control_action")
+        if (not isinstance(reason, str) or not 8 <= len(reason) <= 160
+                or any(ch in reason for ch in "\r\n")):
+            raise ValueError("control_reason_required")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_paper_control_request") from None
+
+    pool = request.app[POOL_KEY]
+    if action == "pause":
+        async with pool.acquire() as conn:
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    """SELECT account_mode,paused,entries_frozen,entry_freeze_cause
+                       FROM paper_accounts WHERE account_id=$1 FOR UPDATE""",
+                    account_id,
+                )
+                if row is None:
+                    raise web.HTTPNotFound(text="paper_account_not_found")
+                if row["account_mode"] not in {"research", "validated"}:
+                    raise web.HTTPConflict(text="paper_account_mode_required")
+                if row["paused"]:
+                    status = "already_paused"
+                else:
+                    await conn.execute(
+                        """UPDATE paper_accounts
+                           SET paused=TRUE,entries_frozen=TRUE,
+                               entry_freeze_cause=CASE
+                                 WHEN entry_freeze_cause='risk_limit' THEN 'risk_limit'
+                                 ELSE 'integrity' END
+                           WHERE account_id=$1""",
+                        account_id,
+                    )
+                    await conn.execute(
+                        """INSERT INTO paper_integrity_events(account_id,event_type,reason)
+                           VALUES($1,'operator_pause',$2)""",
+                        account_id, reason,
+                    )
+                    status = "paused"
+    else:
+        # Resume is deliberately delegated to the existing audited recovery
+        # path: configured dual-provider quorum must be healthy, LIVE must be
+        # disabled, integrity freezes need an explicit reason, and risk-limit
+        # freezes require the separate reconciled risk-review workflow.
+        from .paper_account_unpause import unpause_account
+        try:
+            result = await unpause_account(pool, account_id, reason)
+        except ValueError as exc:
+            code = str(exc)
+            raise web.HTTPConflict(text=code[:160]) from None
+        status = result["status"]
+
+    async with pool.acquire() as conn:
+        account = await conn.fetchrow(
+            "SELECT account_mode,paused,entries_frozen,entry_freeze_cause FROM paper_accounts WHERE account_id=$1",
+            account_id,
+        )
+        snapshot = await _paper_account_summary(conn, account_id)
+    return web.json_response({
+        "status": status,
+        "account_id": str(account_id),
+        "account_mode": account["account_mode"],
+        "paused": bool(account["paused"]),
+        "entries_frozen": bool(account["entries_frozen"]),
+        "entry_freeze_cause": account["entry_freeze_cause"],
+        "paper_account": snapshot,
+        "execution_mode": "paper_only",
+        "live_enabled": False,
+    })
+
+
+async def runtime_first_open(request: web.Request) -> web.Response:
+    await authenticate(request, "strategy:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn, start_if_missing=True)
+    return web.json_response(status)
+
+
+async def internal_runtime_calibration_status(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    async with request.app[POOL_KEY].acquire() as conn:
+        status = await _runtime_calibration_status(conn, pool=request.app[POOL_KEY])
+        status["calibration_mode"] = await _calibration_mode_status(conn)
+    return web.json_response(status)
+
+
+async def _calibration_mode_status(conn) -> dict:
+    """Effective calibration-mode state for the runtime calibration payload.
+
+    Fail-closed: a missing table or row reports the mode as disabled; the
+    daemon only ever enters through an enabled row. The numbers are the
+    ledger's own counters, read here for the daemon's pre-check; the
+    authoritative enforcement lives in ``paper_ledger.record_entry``.
+    """
+    try:
+        row = await conn.fetchrow(
+            """SELECT enabled,enabled_at,enabled_by,enable_reason,expires_at,
+                      max_trades,trades_opened,max_notional_sol,notional_opened_sol,
+                      max_loss_sol,realized_loss_sol,disabled_at,disabled_reason
+               FROM paper_calibration_mode WHERE id=1"""
+        )
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        return {"enabled": False, "reason": "calibration_mode_schema_missing"}
+    if row is None:
+        return {"enabled": False, "reason": "calibration_mode_row_missing"}
+    now = datetime.now(timezone.utc)
+    return {
+        "enabled": calibration_mode_is_active(row, now=now),
+        "enabled_at": _json_time(row["enabled_at"]),
+        "expires_at": _json_time(row["expires_at"]),
+        "enabled_by": row["enabled_by"],
+        "enable_reason": row["enable_reason"],
+        "max_trades": int(row["max_trades"]),
+        "trades_opened": int(row["trades_opened"]),
+        "max_notional_sol": float(row["max_notional_sol"]),
+        "notional_opened_sol": float(row["notional_opened_sol"]),
+        "max_loss_sol": float(row["max_loss_sol"]),
+        "realized_loss_sol": float(row["realized_loss_sol"]),
+        "disabled_at": _json_time(row["disabled_at"]),
+        "disabled_reason": row["disabled_reason"],
+    }
+
+# Account risk is identical for every candidate of an account in a daemon
+# cycle, yet recovery re-reads every position, fill and order key per mint
+# (186 ms in the 2026-12-16 slow-section log, second only to candles).
+# Coalesce concurrent reads per account and cache briefly like the cohort:
+# 30 s of staleness cannot authorize anything the uncached read would not,
+# because record_entry re-checks paused/frozen/max-open-positions and the
+# calibration budgets atomically at the ledger. Failures are never cached.
+_ACCOUNT_RISK_CACHE_TTL_SECONDS = 30.0
+_account_risk_cache: dict = {}
+_account_risk_inflight: dict = {}
+
+
+async def _account_risk_snapshot(pool, account_id):
+    """Recovered PAPER account risk for the envelope; (data, missing_reason)."""
+    now = time.monotonic()
+    cached = _account_risk_cache.get(account_id)
+    if cached is not None and now - cached[0] < _ACCOUNT_RISK_CACHE_TTL_SECONDS:
+        return cached[1]
+    inflight = _account_risk_inflight.get(account_id)
+    if inflight is not None:
+        return await inflight
+    task = asyncio.ensure_future(_account_risk_snapshot_uncached(pool, account_id))
+    _account_risk_inflight[account_id] = task
+    try:
+        result = await task
+    finally:
+        _account_risk_inflight.pop(account_id, None)
+    if result[0] is not None:
+        _account_risk_cache[account_id] = (time.monotonic(), result)
+    return result
+
+
+async def _account_risk_snapshot_uncached(pool, account_id):
+    try:
+        recovered_account = await recover_account_snapshot(pool, account_id)
+        recovered_risk = recovered_account["risk"]
+        recovered_policy = recovered_account["account"]
+        equity = Decimal(recovered_risk["equity_realized_only_sol"])
+        daily_pnl = Decimal(recovered_risk["daily_realized_pnl_24h_sol"])
+        if not equity.is_finite() or equity <= 0:
+            raise ValueError("paper_account_equity_not_positive")
+        max_position = equity * Decimal(recovered_policy["max_single_position_fraction"])
+        max_exposure = equity * Decimal(recovered_policy["max_aggregate_exposure_fraction"])
+        daily_loss_fraction = max(Decimal(0), -daily_pnl / equity)
+        account_risk_data = {
+            "account_id": recovered_account["account"]["account_id"],
+            "account_mode": recovered_account["account"]["account_mode"],
+            "paused": recovered_account["account"]["paused"],
+            "entries_frozen": recovered_account["account"]["entries_frozen"],
+            "reconciliation": recovered_account["reconciliation"],
+            "source": recovered_account["source"],
+            **recovered_risk,
+            "equity_sol": str(equity),
+            "risk_fraction": recovered_risk["risk_fraction"],
+            "stop_distance_fraction": recovered_risk["stop_distance_fraction"],
+            "max_position_sol": str(max_position),
+            "current_exposure_sol": recovered_risk["open_cost_basis_exposure_sol"],
+            "max_exposure_sol": str(max_exposure),
+            "daily_loss_fraction": str(daily_loss_fraction),
+            "mark_to_market_available": False,
+            "snapshot_scope": "fictitious_paper_account_only",
+        }
+        return account_risk_data, "mark_to_market_and_executable_exit_quote_unavailable"
+    except (PaperLedgerCorruption, PaperAccountUnavailable, ValueError, InvalidOperation):
+        return None, "paper_ledger_recovery_or_risk_policy_invalid"
+
+# Singleflight for strategy-input envelopes (2026-12-19): two
+# runtimes ask for the same hot mints in the same cycle and each
+# assembly costs ~25 DB reads. Concurrent asks share one assembly;
+# no TTL cache, so freshness semantics are exactly as before.
+# Auth is verified per request before joining a flight.
+_strategy_input_inflight: dict = {}
+
+
+def _jupiter_quote_admissible(route_quote, now) -> tuple[bool, int | None]:
+    """(admissible, age_ms) for a Jupiter route quote as execution venue.
+
+    Single definition for the envelope venue selection and the
+    sell-depth ladder prewarm intention: a fresh (<=120 s),
+    fee-complete, positive-amount quote whose measured round-trip
+    cost and impacts are inside the entry bars. A quote that fails
+    here must not mask a complete curve/PumpSwap tuple, and must not
+    spend ladder turns prewarming a venue that will not be selected.
+    Thresholds are the existing entry bars, unchanged.
+    """
+    if route_quote is None:
+        return False, None
+    age_ms = max(0, int((now - route_quote["observed_at"]).total_seconds() * 1000))
+    fresh = (
+        age_ms <= 120_000
+        and bool(route_quote["network_fees_complete"])
+        and bool(route_quote["transfer_fee_complete"])
+        and str(route_quote["buy_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["buy_out_amount_raw"] or 0) > 0
+        and str(route_quote["sell_out_amount_raw"] or "0").isdigit()
+        and int(route_quote["sell_out_amount_raw"] or 0) > 0
+    )
+    if not fresh:
+        return False, age_ms
+    cost = jupiter_round_trip_cost_fraction(route_quote)
+
+    def _impact_ok(value, cap):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            return False
+        return value == value and 0.0 <= value <= cap
+
+    admissible = (
+        cost is not None and cost <= 0.20
+        and _impact_ok(route_quote["buy_price_impact_pct"], 3.0)
+        and _impact_ok(route_quote["sell_price_impact_pct"], 5.0)
+    )
+    return admissible, age_ms
+
+
+async def internal_strategy_input_evidence(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    mint = request.match_info.get("mint", "")
+    account_id = request.query.get("account_id", "")
+    key = (mint, account_id)
+    inflight = _strategy_input_inflight.get(key)
+    if inflight is not None:
+        body = await asyncio.shield(inflight)
+        return web.Response(body=body, content_type="application/json")
+    future = asyncio.get_running_loop().create_future()
+    _strategy_input_inflight[key] = future
+    try:
+        response = await _internal_strategy_input_evidence_uncached(
+            request, authenticated=True)
+        body = response.body
+        if not future.done():
+            future.set_result(body)
+        return response
+    except BaseException as exc:
+        if not future.done():
+            future.set_exception(exc)
+            # Avoid unretrieved-exception noise when no waiter joined.
+            future.exception()
+        raise
+    finally:
+        _strategy_input_inflight.pop(key, None)
+
+
+def launch_flow_sql() -> str:
+    """Strategy-envelope demand query (batch 37, 2026-12-26).
+
+    Built on the canonical demand_flow_ctes_sql chain shared
+    verbatim with candidate_discovery.demand_flow_lateral_sql
+    (router / hot-activity view), so the envelope the Rust gate
+    judges and the shadow/router view cannot drift apart. This
+    final SELECT only adds envelope telemetry (reconciled, raw
+    and excluded counts, creator_sold_60s, demand_as_of_ms) on
+    top of the same events CTE. Params: $1 mint, $2 creator,
+    $3 provider id array.
+    """
+    return f"""{demand_flow_ctes_sql(
+        "$1", "$2::text", "($3::text[])[1]", "($3::text[])[2]")}
+               SELECT
+                 COUNT(DISTINCT (e.signature,e.event_index,e.program_id))
+                   AS reconciled_events_5m,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.observed_at >= now()-interval '30 seconds'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
+                   ) END AS organic_buyers_30s,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
+                   ) END AS unique_buyers_5m,
+                 (SELECT known FROM related_known) AS demand_related_known,
+                 -- Demand attribution funnel (batch 9): every dual
+                 -- buyer is accounted raw -> excluded -> counted, so
+                 -- a non-pass reads as market vs unmeasurable.
+                 -- Telemetry only; gate counts above are unchanged.
+                 (EXTRACT(EPOCH FROM now())*1000)::bigint
+                   AS demand_as_of_ms,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought'
+                     AND e.observed_at >= now()-interval '30 seconds')
+                   AS raw_dual_buyers_30s,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought') AS raw_dual_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet=$2)
+                   AS excluded_creator_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM related_actors))
+                   AS excluded_related_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet NOT IN
+                       (SELECT actor_wallet FROM related_actors)
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM wash))
+                   AS excluded_wash_buyers_5m,
+                 BOOL_OR(
+                   e.relation='sold' AND e.actor_wallet=$2
+                   AND e.observed_at >= now()-interval '60 seconds'
+                 ) AS creator_sold_60s,
+                 MAX(e.observed_at) AS latest_observed_at
+               FROM events e"""
+
+
+async def _internal_strategy_input_evidence_uncached(
+        request: web.Request, *, authenticated: bool = False) -> web.Response:
+    """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
+    evidence_started = time.monotonic()
+    request_received_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    request_received_monotonic_ns = time.monotonic_ns()
+    trace_id = uuid.uuid4().hex
+    timings: dict[str, int] = {}
+    raw = await request.read()
+    if not authenticated:
+        # The singleflight wrapper already verified HMAC+nonce;
+        # verifying again would trip nonce replay protection.
+        await authenticate_internal_paper(request, raw)
+    timings["auth"] = round((time.monotonic() - evidence_started) * 1000)
+    mint = request.match_info.get("mint", "")
+    if not 32 <= len(mint) <= 44 or any(
+        char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for char in mint
+    ):
+        raise web.HTTPBadRequest(text="mint must be a base58 public key")
+
+    provider_ids = configured_provider_ids()
+    # Holder rows come from the external dual providers (Alchemy C +
+    # Helius D); ids only here, RPC URLs/keys stay on the collector.
+    holder_provider_ids = configured_holder_provider_ids()
+    # Validate the account before the heavy reads: a bad account_id must
+    # fail fast instead of after ~25 evidence queries.
+    raw_account_id = request.query.get("account_id", "")
+    try:
+        requested_account_id = uuid.UUID(raw_account_id)
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="valid account_id query parameter required")
+    pool = request.app[POOL_KEY]
+    slots = request.app[EVIDENCE_DB_SLOTS_KEY]
+    async with pool.acquire() as conn:
+        paper_account = await conn.fetchrow(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1",
+            requested_account_id,
+        )
+    if paper_account is None:
+        raise web.HTTPNotFound(text="paper account not found")
+
+    async def _sec_launch(conn):
+        return await conn.fetchrow(
+            """SELECT creator,created_at,created_slot,decoder_version,completeness
+               FROM token_launches WHERE mint=$1""", mint,
+        )
+        # Exact two-branch form of "prefer a fresh SOL-quoted snapshot, else
+        # the latest": the boolean-expression ORDER BY forced sorting every
+        # snapshot of the mint (6.1 GB table) per candidate. Each branch is
+        # a bounded newest-first index probe; branch priority preserves the
+        # original ordering semantics.
+    async def _sec_market(conn):
+        return await conn.fetchrow(
+            """WITH fresh AS (
+                 SELECT pair_address,target_is_base,quote_token_address,price_native::text,
+                        liquidity_quote::text,price_usd::text,liquidity_usd::text,
+                        volume_m5_usd::text,volume_h1_usd::text,
+                        buys_m5,sells_m5,observed_at,source,0 AS branch
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND quote_token_address='So11111111111111111111111111111111111111112'
+                   AND price_native IS NOT NULL AND liquidity_quote IS NOT NULL
+                   AND observed_at >= now()-interval '75 seconds'
+                   AND observed_at <= now()
+                 ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+               ), latest AS (
+                 SELECT pair_address,target_is_base,quote_token_address,price_native::text,
+                        liquidity_quote::text,price_usd::text,liquidity_usd::text,
+                        volume_m5_usd::text,volume_h1_usd::text,
+                        buys_m5,sells_m5,observed_at,source,1 AS branch
+                 FROM collector_market_snapshots
+                 WHERE token_mint=$1 AND target_is_base=TRUE
+                   AND observed_at <= now()
+                 ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+               )
+               SELECT pair_address,target_is_base,quote_token_address,price_native,
+                      liquidity_quote,price_usd,liquidity_usd,
+                      volume_m5_usd,volume_h1_usd,
+                      buys_m5,sells_m5,observed_at,source
+               FROM (SELECT * FROM fresh UNION ALL SELECT * FROM latest) ranked
+               -- Batch 20: a SOL-quoted snapshot up to 75 s old masked
+               -- a 1 s snapshot of another pair; no gate calls 75 s
+               -- fresh (2 s strategy lag, 120 s component). The SOL
+               -- branch only wins when it is within 2 s of the latest
+               -- snapshot overall; otherwise the newest wins.
+               ORDER BY (CASE WHEN branch=0 AND NOT EXISTS (
+                           SELECT 1 FROM latest
+                           WHERE latest.observed_at
+                                 > ranked.observed_at
+                                   + interval '2 seconds')
+                         THEN 0 ELSE 1 END),
+                        branch DESC LIMIT 1""", mint,
+        )
+    async def _sec_checkpoint(conn):
+        return await conn.fetchrow(
+            """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
+                      market_cap_quote::text,unique_buyers,unique_sellers,
+                      creator_sold_supply_pct::text,related_wallet_sold_supply_pct::text,
+                      top1_holder_pct::text,top5_holder_pct::text,top10_holder_pct::text,
+                      sell_quote_available,sell_quote_age_ms,sell_price_impact_pct::text,
+                      sell_depth_to_position_ratio::text,feed_coverage,completeness
+               FROM launch_checkpoints WHERE mint=$1
+               ORDER BY captured_at DESC LIMIT 1""", mint,
+        )
+    async def _sec_graph(conn):
+        return await conn.fetchrow(
+            """WITH graph AS (
+                 SELECT COUNT(*) AS edge_count,
+                        COUNT(DISTINCT CASE WHEN from_entity_id=$1 THEN to_entity_id
+                                            ELSE from_entity_id END) AS connected_wallets,
+                        COALESCE(SUM(event_count),0) AS event_count,
+                        COUNT(DISTINCT relation) AS relation_types,
+                        MAX(last_seen_at) AS latest_event_at
+                 FROM wallet_graph_edges
+                 WHERE from_entity_id=$1 OR to_entity_id=$1
+               ), evidence AS (
+                 SELECT COUNT(*) AS evidence_count,
+                        COUNT(*) FILTER (WHERE provider_count=2) AS provider_confirmed_evidence_count,
+                        -- Coverage over the last 30 minutes, not all history:
+                        -- one historical single-provider evidence (or purged
+                        -- sources) made 100% unreachable forever for a mint.
+                        CASE WHEN COUNT(*) FILTER (WHERE recent)=0 THEN 0
+                             ELSE COUNT(*) FILTER (WHERE recent AND provider_count=2)*100.0
+                                  / COUNT(*) FILTER (WHERE recent) END
+                          AS provider_agreement_coverage_pct
+                 FROM (
+                   SELECT e.signature,e.event_index,e.program_id,
+                          BOOL_OR(e.observed_at >= now()-interval '30 minutes') AS recent,
+                          CASE WHEN EXISTS (
+                            SELECT 1
+                            FROM collector_decoded_events de
+                            JOIN collector_decoded_event_sources s
+                              ON s.signature=de.signature AND s.event_index=de.event_index
+                             AND s.program_id=de.program_id AND s.provider_id=ANY($2::text[])
+                             AND s.slot=de.slot AND s.mint=de.mint AND s.actor_wallet=de.actor_wallet
+                             AND s.relation=de.relation AND s.instruction_name=de.instruction_name
+                            WHERE de.signature=e.signature AND de.event_index=e.event_index
+                            AND (e.program_id IS NULL OR de.program_id=e.program_id)
+                            GROUP BY de.program_id
+                            HAVING COUNT(DISTINCT s.provider_id)=2
+                          ) THEN 2 ELSE 0 END AS provider_count
+                   FROM wallet_graph_evidence e
+                   JOIN wallet_graph_edges ge ON ge.id=e.edge_id
+                   WHERE ge.from_entity_id=$1 OR ge.to_entity_id=$1
+                   GROUP BY e.signature,e.event_index,e.program_id
+                 ) verified
+               )
+               SELECT graph.*,evidence.evidence_count,evidence.provider_confirmed_evidence_count,
+                      evidence.provider_agreement_coverage_pct
+               FROM graph CROSS JOIN evidence""", mint, list(provider_ids),
+        )
+    async def _sec_candles(conn):
+        # Bounded probes only (2026-12-16: candles was 4,440 ms of a 4,509 ms
+        # envelope, most mints >15 s under contention). The sticky-pair
+        # selection is the shared SQL from collector/gecko_ohlcv.py
+        # (materialised 30-minute slice on idx_market_snapshots_recent_pair,
+        # migration 099; a pair with persisted candles wins over a
+        # liquidity flip so the envelope reads the pair the OHLCV
+        # claim actually polls), and the candle probe is pair-led so
+        # idx_ohlcv_candles_pair_covering (100) serves the newest 120
+        # closed candles index-only.
+        return await conn.fetch(
+            f"""SELECT c.candle_opened_at,c.open_usd::text,c.high_usd::text,
+                      c.low_usd::text,c.close_usd::text,c.volume_usd::text,
+                      c.fetched_at,c.provider,c.pair_address
+               FROM collector_ohlcv_candles c
+               WHERE c.pair_address=({sticky_best_pair_sql("$1")})
+                 AND c.token_mint=$1 AND c.timeframe_seconds=60
+                 AND c.candle_opened_at <= now()-interval '60 seconds'
+               ORDER BY c.candle_opened_at DESC LIMIT 120""", mint,
+        )
+    async def _sec_authority(conn):
+        return await conn.fetch(
+            """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
+                      latest.mint_authority,latest.freeze_authority,latest.supply_raw,
+                      latest.decimals,latest.initialized,
+                      latest.token_2022_extensions_present,latest.account_data_len,
+                      latest.permanent_delegate,latest.transfer_hook_present,
+                      latest.default_frozen,latest.non_transferable,
+                      latest.transfer_fee_bps,latest.extensions_parse_status
+               FROM unnest($2::text[]) AS wanted(provider_id)
+               JOIN LATERAL (
+                 SELECT provider_id,slot,observed_at,owner_program,mint_authority,
+                        freeze_authority,supply_raw::text AS supply_raw,decimals,initialized,
+                        token_2022_extensions_present,account_data_len,
+                        permanent_delegate,transfer_hook_present,default_frozen,
+                        non_transferable,transfer_fee_bps,extensions_parse_status
+                 FROM collector_mint_authority_observations
+                 WHERE mint=$1 AND provider_id=wanted.provider_id
+                 ORDER BY observed_at DESC LIMIT 1
+               ) latest ON TRUE
+               ORDER BY latest.provider_id""", mint, list(provider_ids),
+        )
+    async def _sec_holder(conn):
+        return await conn.fetch(
+            """SELECT latest.provider_id,latest.slot,latest.observed_at,latest.owner_program,
+                      latest.supply_raw,latest.account_count,latest.top10_account_balance_pct,
+                      latest.mapped_owner_count,latest.mapped_account_count,
+                      latest.owner_mapping_coverage_pct,latest.accounts,
+                      latest.census_accounted_raw,latest.census_account_count,
+                      latest.census_slot,latest.census_observed_at,
+                      latest.census_status,latest.census_reason,latest.census_provider_id,
+                      latest.census_supply_raw,latest.census_related_raw,
+                      latest.census_related_digest
+               FROM unnest($2::text[]) AS wanted(provider_id)
+               JOIN LATERAL (
+                 SELECT provider_id,slot,observed_at,owner_program,supply_raw::text AS supply_raw,
+                        account_count,top10_account_balance_pct::text AS top10_account_balance_pct,
+                        mapped_owner_count,mapped_account_count,
+                        owner_mapping_coverage_pct::text AS owner_mapping_coverage_pct,accounts,
+                        census_accounted_raw::text AS census_accounted_raw,
+                        census_account_count,census_slot,census_observed_at,
+                        census_status,census_reason,census_provider_id,
+                        census_supply_raw::text AS census_supply_raw,
+                        census_related_raw::text AS census_related_raw,
+                        census_related_digest
+                 FROM collector_holder_sample_observations
+                 WHERE mint=$1 AND provider_id=wanted.provider_id
+                 ORDER BY observed_at DESC LIMIT 1
+               ) latest ON TRUE
+               ORDER BY latest.provider_id""", mint, list(holder_provider_ids),
+        )
+    async def _sec_route_quote(conn):
+        # Batch 22: LIMIT 8 like curve/PumpSwap. LIMIT 1 took the
+        # newest row even when incomplete, masking an admissible
+        # quote seconds older inside the 120 s window (trio null
+        # with a valid quote in DB). Selection below picks the
+        # first admissible row, else the newest.
+        return await conn.fetch(
+            """SELECT quote_provider,observed_at,quote_size_lamports,
+                      buy_out_amount_raw::text,buy_router,buy_route_labels,
+                      buy_price_impact_pct::text,buy_fee_bps::text,buy_fee_mint,
+                      sell_out_amount_raw::text,sell_router,sell_route_labels,
+                      sell_price_impact_pct::text,sell_fee_bps::text,sell_fee_mint,
+                      round_trip_route_return_pct::text,quote_only,transaction_built,
+                      simulated,signature_fee_lamports,priority_fee_estimate_lamports,
+                      rent_and_ata_cost_lamports,network_fee_total_lamports,
+                      network_fees_complete,buy_network_fees,sell_network_fees,
+                      transfer_fee_complete,execution_ready,missing
+               FROM collector_jupiter_route_quotes
+               WHERE mint=$1 ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
+        )
+    async def _sec_curve_quote(conn):
+        # Latest dual-RPC bonding-curve quote: the execution producer
+        # for pre-graduation mints Jupiter cannot route. Indexed by
+        # pumpfun_curve_quotes_latest_idx (mint, observed_at DESC).
+        return await conn.fetch(
+            """SELECT mint,curve_address,slot,virtual_token_reserves::text,
+                      virtual_quote_reserves::text,real_token_reserves::text,
+                      real_quote_reserves::text,token_total_supply::text,
+                      curve_complete,creator,quote_mint,quote_size_lamports,
+                      buy_impact_pct_gross::text,sell_impact_pct_gross::text,
+                      provider_quorum,fee_schedule_complete,execution_ready,
+                      net_quote_payload,observed_at
+               FROM pumpfun_curve_quotes
+               WHERE mint=$1
+                 AND provider_quorum=TRUE AND fee_schedule_complete=TRUE
+                 AND curve_complete=FALSE AND quote_mint IS NULL
+                 AND net_quote_payload IS NOT NULL
+                 AND observed_at >= now() - interval '120 seconds'
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
+        )
+    async def _sec_pumpswap_quote(conn):
+        # Latest dual-RPC PumpSwap quotes: execution producer for
+        # graduated (boost) mints Jupiter cannot route. Exact 0.03 SOL
+        # size only; execution_venue recomputes the payload exactly.
+        return await conn.fetch(
+            """SELECT mint,pool_address,slot,quote_input_raw,
+                      quote_payload,fee_provenance,observed_at
+               FROM pumpfun_pumpswap_quotes
+               WHERE mint=$1 AND quote_input_raw=30000000
+                 AND observed_at >= now() - interval '120 seconds'
+                 AND observed_at <= now()
+               ORDER BY observed_at DESC,quote_id DESC LIMIT 8""", mint,
+        )
+    async def _sec_hot_candidate(conn):
+        # Hot-set membership read in phase 1 (parallel) so the
+        # sell-depth ladder prewarm intention can fire as soon as
+        # the route quote and account risk land, instead of after
+        # every component is built; also removes the old serial
+        # hot-check query from the ladder section.
+        return await conn.fetchval(
+            "SELECT candidate_state='awaiting_engine_input' "
+            "FROM paper_candidate_queue WHERE mint=$1", mint)
+    async def _sec_vault_identity(conn):
+        # Dual-RPC venue vault identity (migration 111): quorum curve
+        # state or quorum pool state (boost pools included, recorded
+        # on the quote-rejection path). Freshness/proof are judged in
+        # strategy_evidence; a missing table is simply not proven.
+        try:
+            return await conn.fetch(
+                """SELECT mint,venue,authority,vault_token_account,
+                          token_program,slot,provider_a_slot,
+                          provider_b_slot,source,observed_at
+                   FROM collector_venue_vault_observations
+                   WHERE mint=$1
+                   ORDER BY observed_at DESC LIMIT 2""", mint,
+            )
+        except asyncpg.UndefinedTableError:
+            return []
+    async def _sec_feeds(conn):
+        return await conn.fetch(
+            """SELECT provider_id,connected,integrity_blocked,last_heartbeat_at,last_slot
+               FROM collector_feeds
+               WHERE enabled=TRUE AND provider_id=ANY($1::text[])
+               ORDER BY provider_id""",
+            list(provider_ids),
+        )
+    async def _sec_event_trace(conn):
+        # Bounded provenance for the exact dual-provider events contributing to
+        # this mint's recent flow. UTC wall timestamps remain separate; Rust uses
+        # the explicit monotonic anchor only after verifying boot/time-namespace identity.
+        return await conn.fetch(
+            """WITH selected AS (
+                 SELECT e.signature,e.slot,
+                        array_agg(DISTINCT e.event_index ORDER BY e.event_index)
+                          AS event_indices,
+                        array_agg(DISTINCT e.program_id ORDER BY e.program_id)
+                          AS program_ids,
+                        array_agg(DISTINCT e.relation ORDER BY e.relation)
+                          AS relations,
+                        MAX(e.observed_at) AS event_observed_at,
+                        MAX(e.received_at) AS canonical_received_at
+                 FROM collector_decoded_events e
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND d.balance_status IN ('complete','quote_delta_missing')
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
+                 WHERE e.mint=$1 AND e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+                   AND EXISTS (
+                     SELECT 1 FROM collector_decoded_event_sources source
+                     WHERE source.signature=e.signature AND source.slot=e.slot
+                       AND source.event_index=e.event_index
+                       AND source.program_id=e.program_id
+                       AND source.mint=e.mint AND source.actor_wallet=e.actor_wallet
+                       AND source.relation=e.relation
+                       AND source.provider_id=ANY($2::text[])
+                     GROUP BY source.signature,source.slot,
+                              source.event_index,source.program_id
+                     HAVING COUNT(DISTINCT source.provider_id)=cardinality($2::text[])
+                   )
+                 GROUP BY e.signature,e.slot
+                 ORDER BY MAX(COALESCE(e.observed_at,e.received_at)) DESC,e.slot DESC
+                 LIMIT 12
+               )
+               SELECT e.signature,e.slot,e.event_indices,e.program_ids,e.relations,
+                      floor(extract(epoch FROM e.event_observed_at)*1000)::bigint
+                        AS event_observed_at_ms,
+                      floor(extract(epoch FROM e.canonical_received_at)*1000)::bigint
+                        AS canonical_received_at_ms,
+                      jsonb_agg(jsonb_build_object(
+                        'provider_id',p.provider_id,
+                        'source_observed_at_ms',
+                          floor(extract(epoch FROM p.source_observed_at)*1000)::bigint,
+                        'collector_received_at_ms',
+                          floor(extract(epoch FROM p.source_received_at)*1000)::bigint,
+                        'raw_notification_received_at_ms',
+                          floor(extract(epoch FROM p.raw_received_at)*1000)::bigint,
+                        'stream_received_monotonic_ns',p.stream_received_monotonic_ns,
+                        'host_boot_id',p.host_boot_id,
+                        'time_namespace_id',p.time_namespace_id,
+                        'transaction_fetched_at_ms',
+                          floor(extract(epoch FROM p.transaction_fetched_at)*1000)::bigint,
+                        'raw_notification_count',COALESCE(p.raw_notification_count,0),
+                        'decode_attempts_max',p.decode_attempts_max,
+                        'raw_persist_batch_us_max',p.raw_persist_batch_us_max,
+                        'raw_persist_batch_size_max',p.raw_persist_batch_size_max,
+                        'slot_offset_max',p.slot_offset_max,
+                        'queue_dispatch_us_max',p.queue_dispatch_us_max,
+                        'queue_wait_us_max',p.queue_wait_us_max,
+                        'decode_semaphore_wait_us_max',p.decode_semaphore_wait_us_max,
+                        'pre_hydration_setup_us_max',p.pre_hydration_setup_us_max,
+                        'hydration_us_max',p.hydration_us_max,
+                        'decode_persist_us_max',p.decode_persist_us_max,
+                        'decode_started_at_ms',
+                          floor(extract(epoch FROM p.decode_started_at)*1000)::bigint,
+                        'decode_completed_at_ms',
+                          floor(extract(epoch FROM p.decode_completed_at)*1000)::bigint,
+                        'decode_attempt_db_elapsed_ms_max',p.decode_attempt_db_elapsed_ms_max,
+                        'decode_statuses',COALESCE(p.decode_statuses,'[]'::jsonb)
+                      ) ORDER BY p.provider_id) AS provider_observations
+               FROM selected e
+               JOIN LATERAL (
+                 SELECT s.provider_id,
+                        MAX(s.observed_at) AS source_observed_at,
+                        MAX(s.received_at) AS source_received_at,
+                        r.raw_received_at,r.transaction_fetched_at,
+                        r.raw_notification_count,r.decode_attempts_max,
+                        r.stream_received_monotonic_ns,r.host_boot_id,
+                        r.time_namespace_id,r.raw_persist_batch_us_max,
+                        r.raw_persist_batch_size_max,r.slot_offset_max,
+                        r.queue_dispatch_us_max,r.queue_wait_us_max,
+                        r.decode_semaphore_wait_us_max,r.pre_hydration_setup_us_max,
+                        r.decode_attempt_db_elapsed_ms_max,r.hydration_us_max,
+                        r.decode_persist_us_max,r.decode_started_at,
+                        r.decode_completed_at,r.decode_statuses
+                 FROM collector_decoded_event_sources s
+                 LEFT JOIN LATERAL (
+                   SELECT MIN(received_at) AS raw_received_at,
+                          MAX(transaction_fetched_at) AS transaction_fetched_at,
+                          COUNT(*)::integer AS raw_notification_count,
+                          MAX(decode_attempts) AS decode_attempts_max,
+                          (array_agg(yellowstone_stream_received_monotonic_ns
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS stream_received_monotonic_ns,
+                          (array_agg(yellowstone_host_boot_id
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS host_boot_id,
+                          (array_agg(yellowstone_time_namespace_id
+                            ORDER BY received_at DESC,id DESC)
+                            FILTER (WHERE yellowstone_stream_received_monotonic_ns IS NOT NULL))[1]
+                            AS time_namespace_id,
+                          MAX(yellowstone_raw_persist_batch_us)
+                            AS raw_persist_batch_us_max,
+                          MAX(yellowstone_raw_persist_batch_size)
+                            AS raw_persist_batch_size_max,
+                          MAX(yellowstone_slot_offset) AS slot_offset_max,
+                          MAX(yellowstone_queue_dispatch_us)
+                            AS queue_dispatch_us_max,
+                          MAX(yellowstone_queue_wait_us) AS queue_wait_us_max,
+                          MAX(yellowstone_decode_semaphore_wait_us)
+                            AS decode_semaphore_wait_us_max,
+                          MAX(yellowstone_pre_hydration_setup_us)
+                            AS pre_hydration_setup_us_max,
+                          MAX(EXTRACT(EPOCH FROM (
+                            yellowstone_decode_completed_at-yellowstone_decode_started_at
+                          ))*1000.0) AS decode_attempt_db_elapsed_ms_max,
+                          MAX(yellowstone_hydration_us) AS hydration_us_max,
+                          MAX(yellowstone_decode_persist_us)
+                            AS decode_persist_us_max,
+                          MIN(yellowstone_decode_started_at) AS decode_started_at,
+                          MAX(yellowstone_decode_completed_at) AS decode_completed_at,
+                          to_jsonb(array_agg(DISTINCT decode_status))
+                            AS decode_statuses
+                   FROM collector_raw_notifications raw
+                   WHERE raw.signature=s.signature AND raw.slot=s.slot
+                     AND raw.provider_id=s.provider_id
+                 ) r ON TRUE
+                 WHERE s.signature=e.signature AND s.slot=e.slot
+                   AND s.mint=$1 AND s.provider_id=ANY($2::text[])
+                 GROUP BY s.provider_id,r.raw_received_at,r.transaction_fetched_at,
+                          r.raw_notification_count,r.decode_attempts_max,
+                          r.stream_received_monotonic_ns,r.host_boot_id,
+                          r.time_namespace_id,r.raw_persist_batch_us_max,
+                          r.raw_persist_batch_size_max,r.slot_offset_max,
+                          r.queue_dispatch_us_max,r.queue_wait_us_max,
+                          r.decode_semaphore_wait_us_max,r.pre_hydration_setup_us_max,
+                          r.decode_attempt_db_elapsed_ms_max,r.hydration_us_max,
+                          r.decode_persist_us_max,r.decode_started_at,
+                          r.decode_completed_at,r.decode_statuses
+               ) p ON TRUE
+               GROUP BY e.signature,e.slot,e.event_indices,e.program_ids,e.relations,
+                        e.event_observed_at,e.canonical_received_at
+               HAVING COUNT(DISTINCT p.provider_id)=cardinality($2::text[])
+               ORDER BY COALESCE(e.canonical_received_at,e.event_observed_at) DESC,e.slot DESC""",
+            mint, list(provider_ids),
+        )
+
+    async def _sec_launch_flow(conn):
+        # Demand gate counts (organic 30s / unique 5m, thresholds
+        # 8/20 unchanged) from dual-provider decoded events with
+        # direction-consistent token deltas, not quote-notional
+        # reconciliation: native-SOL PumpSwap quote legs never appear
+        # in token balances, so reconciled-only counting made
+        # unique_buyers_5m/organic_buyers_30s structurally 0 for
+        # graduated pools with real activity (2026-12-18 production:
+        # quote_delta_missing 322/349).
+        #
+        # Organic demand excludes the creator, creator-related
+        # wallets (dual-agreement funding links creator->dest and
+        # funder-of-creator->dest, plus provider-confirmed graph
+        # edges funded_by/cluster_candidate involving the creator;
+        # same definition as strategy_evidence._related_set and
+        # holder_samples._load_related_set, venue wallets not
+        # excluded so exclusion may overstate, never understate),
+        # and current-window wash round-trippers (sold >=80% of
+        # bought in the 5m window, inventory-matched like
+        # strategy_evidence._wash_trade). If the creator is unknown
+        # or the funding (>2000) / graph (>500) related fetch would
+        # truncate, the related set is unknown and both counts are
+        # NULL (missing evidence, fail-closed), never a partial
+        # count and never 0.
+        # Related membership, not enumeration (2026-12-23 batch
+        # 8): enumeration truncated permanently for hyperactive
+        # creators (>2000 funding pairs / >500 graph edges, table
+        # only grows), reading demand NULL forever. Membership
+        # classifies each distinct observed buyer exactly; unknown
+        # means only an unknown creator. Batch 37: the SQL itself
+        # is launch_flow_sql(), built on the canonical
+        # demand_flow_ctes_sql chain shared with the router /
+        # hot-activity lateral.
+        return await conn.fetchrow(
+            launch_flow_sql(),
+            mint, launch["creator"] if launch else None,
+            list(provider_ids),
+        )
+
+    # Phase 1: independent sections concurrently, slot-bounded globally.
+    (launch, market, checkpoint, graph, candles, authority_rows,
+     holder_rows, cohort_result, route_quote_rows, curve_quote_rows, feed_rows,
+     account_risk, vault_identity_rows, pumpswap_quote_rows,
+     hot_candidate) = await asyncio.gather(
+        _evidence_section(pool, slots, timings, "launch", _sec_launch),
+        _evidence_section(pool, slots, timings, "market", _sec_market),
+        _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
+        _evidence_section(pool, slots, timings, "graph", _sec_graph),
+        _evidence_section(pool, slots, timings, "candles", _sec_candles),
+        _evidence_section(pool, slots, timings, "authority", _sec_authority),
+        _evidence_section(pool, slots, timings, "holder", _sec_holder),
+        _evidence_section(pool, slots, timings, "cohort",
+                          lambda conn: _fetch_cohort_rows(conn, requested_account_id)),
+        _evidence_section(pool, slots, timings, "route_quote", _sec_route_quote),
+        _evidence_section(pool, slots, timings, "curve_quote", _sec_curve_quote),
+        _evidence_section(pool, slots, timings, "feeds", _sec_feeds),
+        _evidence_timed(slots, timings, "account_risk",
+                        lambda: _account_risk_snapshot(pool, paper_account["account_id"])),
+        _evidence_section(pool, slots, timings, "vault_identity",
+                          _sec_vault_identity),
+        _evidence_section(pool, slots, timings, "pumpswap_quote",
+                          _sec_pumpswap_quote),
+        _evidence_section(pool, slots, timings, "hot_candidate",
+                          _sec_hot_candidate),
+    )
+    # Graduation is terminal: a fresh pool identity wins over a curve
+    # identity from before migration; otherwise the freshest row.
+    vault_identity = None
+    if vault_identity_rows:
+        _now = datetime.now(timezone.utc)
+        fresh_rows = [
+            dict(row) for row in vault_identity_rows
+            if row["observed_at"] is not None
+            and 0 <= (_now - row["observed_at"]).total_seconds() <= 120
+        ]
+        pool_rows = [row for row in fresh_rows
+                     if row["venue"] == "pumpswap_pool"]
+        vault_identity = (pool_rows[0] if pool_rows
+                          else fresh_rows[0] if fresh_rows
+                          else dict(vault_identity_rows[0]))
+    account_risk_data, account_risk_missing_reason = account_risk
+    # Batch 22 route-quote selection: first admissible row wins;
+    # newest row is the fallback so age/no-spend telemetry still
+    # names the latest observation. Same admissibility bars.
+    route_quote = None
+    _route_now = datetime.now(timezone.utc)
+    for _row in route_quote_rows or []:
+        if _jupiter_quote_admissible(_row, _route_now)[0]:
+            route_quote = _row
+            break
+    if route_quote is None and route_quote_rows:
+        route_quote = route_quote_rows[0]
+    is_hot_candidate = bool(hot_candidate)
+    position_lamports = intended_position_lamports(account_risk_data)
+    # Sell-depth ladder prewarm intention (2026-12-22 batch 2): for a
+    # hot mint whose execution venue will be Jupiter (same
+    # admissibility definition as venue selection below), register
+    # ladder interest now, before phase 2 and component assembly,
+    # instead of only after every component is built. wait_seconds=0
+    # never blocks the envelope: it starts/queues the one ladder
+    # (cache, inflight coalescing and the 45 s refire throttle in
+    # sell_depth dedupe it, so no extra Jupiter turns are spent) and
+    # the bounded-wait call in the sell-depth section joins that
+    # same fetch or its cache entry. Curve/PumpSwap venues keep
+    # their deterministic reserve depth and never prewarm; an
+    # inadmissible Jupiter quote does not spend ladder turns either.
+    if is_hot_candidate and position_lamports is not None:
+        _prewarm_now = datetime.now(timezone.utc)
+        _jupiter_admissible, _ = _jupiter_quote_admissible(
+            route_quote, _prewarm_now)
+        if _jupiter_admissible:
+            _prewarm_started = time.monotonic()
+            try:
+                from .jupiter_gateway import JupiterGateway
+                await quote_sell_depth_ladder(
+                    mint, position_lamports,
+                    int(_prewarm_now.timestamp() * 1000),
+                    wait_seconds=0,
+                    gateway=JupiterGateway(request.app[POOL_KEY]),
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            timings["sell_depth_prewarm"] = round(
+                (time.monotonic() - _prewarm_started) * 1000)
+    holder_owners = []
+    for holder_row in holder_rows:
+        holder_accounts = holder_row["accounts"]
+        if isinstance(holder_accounts, str):
+            holder_accounts = _json_value(holder_accounts)
+        if isinstance(holder_accounts, list):
+            holder_owners.extend(
+                item.get("owner") for item in holder_accounts if isinstance(item, dict)
+            )
+    # Phase 2: reads that depend on launch/market/holder rows.
+    async def _evidence_rows_timed():
+        started = time.monotonic()
+        try:
+            return await fetch_strategy_evidence_rows(
+                mint=mint, creator=launch["creator"] if launch else None,
+                created_at=launch["created_at"] if launch else None,
+                created_slot=int(launch["created_slot"]) if launch and launch["created_slot"] is not None else None,
+                provider_ids=list(provider_ids), holder_owners=holder_owners,
+                pair_address=market["pair_address"] if market else None,
+                quote_mint=market["quote_token_address"] if market else None,
+                now=datetime.now(timezone.utc),
+                pool=pool, db_slots=slots, timings=timings,
+            )
+        finally:
+            timings["evidence_rows"] = round((time.monotonic() - started) * 1000)
+
+    launch_flow, evidence_rows, event_trace_rows = await asyncio.gather(
+        _evidence_section(pool, slots, timings, "launch_flow", _sec_launch_flow),
+        _evidence_rows_timed(),
+        _evidence_section(pool, slots, timings, "event_trace", _sec_event_trace),
+    )
+    # Feed health is judged on one fresh single-statement read of
+    # both provider rows taken at component-build time, not on the
+    # phase-1 read that may be seconds old under load (2026-12-19:
+    # a stale phase-1 heartbeat made healthy feeds look gapped and
+    # stale_component masked the real blocker). A failed re-read
+    # keeps the older phase-1 rows: fail-closed, never fresher.
+    try:
+        feed_rows = await _evidence_section(
+            pool, slots, timings, "feeds_final", _sec_feeds)
+    except Exception:
+        pass
+
+    now = datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    # Healthy = fresh heartbeat (<=30 s) AND, for the pair, slot
+    # dispersion <=32 (provider_pair); count and pair verdict agree.
+    healthy_ids = set(healthy_provider_ids(
+        feed_rows, provider_ids, now=now, max_age_seconds=30))
+    healthy_feeds = [
+        row for row in feed_rows if row["provider_id"] in healthy_ids
+    ]
+    feed_healthy = provider_pair_healthy(
+        feed_rows, provider_ids, now=now, max_age_seconds=30
+    )
+    components = {}
+    holder_data = None
+    holder_data_raw = None
+    authority_agreement = False
+    authority_fresh = False
+    authority_data = None
+    if len(authority_rows) == 2 and authority_rows[0]["provider_id"] != authority_rows[1]["provider_id"]:
+        first, second = authority_rows
+        fields = ("owner_program", "mint_authority", "freeze_authority", "supply_raw", "decimals", "initialized")
+        authority_agreement = all(first[field] == second[field] for field in fields)
+        slot_spread = abs(int(first["slot"]) - int(second["slot"]))
+        authority_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in authority_rows)
+        if authority_agreement and slot_spread <= 32 and authority_fresh:
+            authority_data = {
+                "provider_ids": [first["provider_id"], second["provider_id"]],
+                "provider_agreement_count": 2, "slot_spread": slot_spread,
+                "owner_program": first["owner_program"],
+                "mint_authority": first["mint_authority"],
+                "freeze_authority": first["freeze_authority"],
+                "mint_authority_active": first["mint_authority"] is not None,
+                "freeze_authority_active": first["freeze_authority"] is not None,
+                "supply_raw": first["supply_raw"], "decimals": int(first["decimals"]),
+                "initialized": bool(first["initialized"]),
+                "token_2022_extensions_present": any(row["token_2022_extensions_present"] for row in authority_rows),
+                "feed_gap_detected": not feed_healthy,
+                "top10_holder_pct": None,
+                "top10_account_balance_pct": holder_data["top10_account_balance_pct"] if holder_data else None,
+                "holder_sample": holder_data,
+                "ownership_distribution_status": "partial_top20_token_account_sample" if holder_data else "missing",
+            }
+
+    holder_gap_reason = None
+    if len(holder_provider_ids) != 2:
+        holder_gap_reason = "holder_provider_not_configured"
+    elif len(holder_rows) != 2:
+        holder_gap_reason = "holders_dual_sample_missing"
+    if len(holder_rows) == 2 and holder_rows[0]["provider_id"] != holder_rows[1]["provider_id"]:
+        first_holder, second_holder = holder_rows
+        verdict = holder_agreement(dict(first_holder), dict(second_holder))
+        holder_slot_spread = verdict["slot_spread"]
+        holder_fresh = all(0 <= (now - row["observed_at"]).total_seconds() <= 120 for row in holder_rows)
+        if not verdict["agreement"]:
+            holder_gap_reason = verdict["reason"]
+        elif not holder_fresh:
+            holder_gap_reason = "holders_dual_sample_stale"
+        if verdict["agreement"] and holder_fresh:
+            holder_data = {
+                "provider_ids": [first_holder["provider_id"], second_holder["provider_id"]],
+                "provider_agreement_count": 2, "slot_spread": holder_slot_spread,
+                "account_count": int(first_holder["account_count"]),
+                "top10_account_balance_pct": verdict["top10_account_balance_pct"],
+                "mapped_owner_count": int(first_holder["mapped_owner_count"]),
+                "mapped_account_count": int(first_holder["mapped_account_count"]),
+                "owner_mapping_coverage_pct": first_holder["owner_mapping_coverage_pct"],
+                "sample_scope": "top_20_token_accounts_only_not_complete_holder_distribution",
+                "owner_program": first_holder["owner_program"],
+                "supply_raw": first_holder["supply_raw"],
+                # Raw top-20 accounts stay internal (build_evidence_input
+                # receives holder_data_raw): embedding them here, twice
+                # more via token_snapshot/authority duplicates, pushed
+                # the daemon decision evidence past 48 KiB and depth 8,
+                # so exactly the hot mints with fresh dual holders
+                # failed to persist. Digest + counts keep provenance.
+                "accounts_digest": _holder_accounts_digest(
+                    first_holder["accounts"], second_holder["accounts"]),
+                "accounts_by_provider_count": [
+                    len(_json_value(first_holder["accounts"]) or []),
+                    len(_json_value(second_holder["accounts"]) or [])],
+            }
+            census_rows = [first_holder, second_holder]
+            # Full revalidation (distinct witnesses, spread <=32,
+            # accounted tolerance 0.50pp, census_supply_raw = sample
+            # supply, freshness <=120 s): status alone never raises
+            # the accounted bound.
+            census_ok, census_reason, census_accounted, \
+                census_related, census_digest = \
+                _census_revalidation(census_rows, now)
+            if census_ok:
+                holder_data["census"] = {
+                    "status": "available",
+                    "accounted_raw": census_accounted,
+                    "account_counts": [row.get("census_account_count")
+                                       for row in census_rows],
+                    "provider_ids": [row.get("census_provider_id")
+                                     for row in census_rows],
+                    "slot_spread": abs(int(first_holder["census_slot"])
+                                       - int(second_holder["census_slot"])),
+                }
+            elif any(row.get("census_status") for row in census_rows):
+                holder_data["census"] = {
+                    "status": "failed",
+                    "reason": census_reason or next(
+                        (row.get("census_reason") for row in census_rows
+                         if row.get("census_reason")), "census_unavailable"),
+                }
+            holder_data_raw = {
+                **holder_data,
+                "census_accounted_raw": census_accounted,
+                "census_related_raw": census_related,
+                "census_related_digest": census_digest,
+                "accounts": first_holder["accounts"],
+                "accounts_by_provider": [
+                    first_holder["accounts"], second_holder["accounts"]],
+            }
+    if authority_data is not None:
+        authority_data["top10_account_balance_pct"] = holder_data["top10_account_balance_pct"] if holder_data else None
+        authority_data["holder_sample"] = holder_data
+        authority_data["holder_gap_reason"] = holder_gap_reason
+        authority_data["ownership_distribution_status"] = (
+            "partial_top20_token_account_sample" if holder_data else "missing"
+        )
+
+    if market is not None:
+        observed_ms = int(market["observed_at"].timestamp() * 1000)
+        sol_metrics = _sol_market_metrics(dict(market), authority_data)
+        buy_sell_ratio = None
+        if market["sells_m5"] is not None and int(market["sells_m5"]) > 0:
+            buy_sell_ratio = str(Decimal(int(market["buys_m5"] or 0)) / Decimal(int(market["sells_m5"])))
+        components["token_snapshot"] = {
+            "status": "partial",
+            "source": market["source"],
+            "observed_at_ms": observed_ms,
+            "field_path": "token_snapshot",
+            "data": {
+                "age_seconds": max(0, (now_ms - observed_ms) // 1000),
+                "price_usd": market["price_usd"],
+                "liquidity_usd": market["liquidity_usd"],
+                "volume_m5_usd": market["volume_m5_usd"],
+                "volume_h1_usd": market["volume_h1_usd"],
+                "price_sol": sol_metrics["price_sol"],
+                "liquidity_sol": sol_metrics["liquidity_sol"],
+                "market_cap_sol": sol_metrics["market_cap_sol"],
+                "market_quote_mint": market["quote_token_address"],
+                "buy_sell_ratio": buy_sell_ratio,
+                "buys_m5": market["buys_m5"],
+                "sells_m5": market["sells_m5"],
+                "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
+                "freeze_authority_active": authority_data["freeze_authority_active"] if authority_data else None,
+                # Dual-agreement maximum; apply_strategy_evidence
+                # only replaces it with a computed value, never None.
+                "top10_holder_pct": (
+                    float(holder_data["top10_account_balance_pct"])
+                    if holder_data and holder_data.get("top10_account_balance_pct") is not None
+                    else None),
+                "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
+                "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
+                "holder_gap_reason": authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason,
+                "creator_rug_rate": None,
+                "source_lag_ms": max(0, now_ms - observed_ms),
+                "pair_address": market["pair_address"],
+                "liquidity_semantics": (
+                    "wrapped_sol_quote_side_reserve_not_executable_depth"
+                    if sol_metrics["liquidity_sol"] is not None
+                    else "displayed_market_liquidity_not_executable_depth"
+                ),
+            },
+        }
+    else:
+        components["token_snapshot"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "token_snapshot", "data": None,
+            "missing_reason": "no_market_snapshot",
+        }
+
+    if graph is not None and int(graph["evidence_count"] or 0) > 0:
+        # Provenance is when this cumulative graph state was observed, not
+        # when its newest event happened: a quiet mint has no new edges, so
+        # timestamping by latest event made every candidate without a trade
+        # in the last 120 s permanently stale in the Rust adapter even
+        # though the graph was just evaluated against healthy dual feeds
+        # (2026-12-17 funnel: stale_component-onchain_graph on 13-14 of 20).
+        # Event recency stays explicit in latest_event_age_ms for the
+        # strategy to judge. Provenance is the live evaluation time
+        # even when feeds are unhealthy (2026-12-19): falling back
+        # to the latest event/checkpoint made stale_component mask
+        # the real blockers. A feed gap still hard-blocks entry via
+        # launch_behaviour/token_control feed_gap_detected and the
+        # None live-flow fields; freshness here authorizes nothing.
+        latest_event_ms = int(graph["latest_event_at"].timestamp() * 1000) if graph["latest_event_at"] else None
+        observed_ms = now_ms
+        components["onchain_graph"] = {
+            "status": "partial",
+            "source": "wallet_graph_edges+wallet_graph_evidence",
+            "observed_at_ms": observed_ms,
+            "field_path": "onchain_graph",
+            "data": {
+                "edge_count": int(graph["edge_count"] or 0),
+                "connected_wallets": int(graph["connected_wallets"] or 0),
+                "event_count": int(graph["event_count"] or 0),
+                "evidence_count": int(graph["evidence_count"] or 0),
+                "provider_confirmed_evidence_count": int(graph["provider_confirmed_evidence_count"] or 0),
+                "provider_agreement_coverage_pct": float(graph["provider_agreement_coverage_pct"] or 0),
+                "relation_types": int(graph["relation_types"] or 0),
+                "latest_event_age_ms": max(0, now_ms - latest_event_ms) if latest_event_ms else None,
+                "latest_event_at_ms": latest_event_ms,
+                "scope": "direct_wallet_token_edges_only",
+            },
+        }
+    else:
+        components["onchain_graph"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "onchain_graph", "data": None,
+            "missing_reason": "no_wallet_graph_evidence",
+        }
+
+    if launch is not None or checkpoint is not None or feed_rows:
+        # Same provenance rule as onchain_graph: checkpoints are captured
+        # only at 1m/5m/15m milestones, so min(checkpoint, heartbeat) made
+        # launch_behaviour stale 120 s after the last milestone forever,
+        # while the live parts (dual-provider flow windows, feed health)
+        # are evaluated at query time. Provenance follows the live feed
+        # observation; the checkpoint keeps its own captured_at
+        # inside data. When feeds are unhealthy the component is
+        # still observed live (2026-12-19): falling back to the
+        # old checkpoint made stale_component-launch_behaviour mask
+        # feed_gap_detected and the None organic/unique/reconciled
+        # fields, which are the real, hard-blocking reasons. Live
+        # provenance authorizes nothing while feed_gap is true.
+        observed_ms = now_ms
+        components["launch_behaviour"] = {
+            "status": "partial",
+            "source": "collector_feeds+dual_provider_capital_flow+token_launches+launch_checkpoints",
+            "observed_at_ms": observed_ms,
+            "field_path": "launch_behaviour",
+            "data": {
+                "creator": launch["creator"] if launch else None,
+                "created_at_ms": int(launch["created_at"].timestamp() * 1000)
+                    if launch and launch["created_at"] else None,
+                "created_slot": launch["created_slot"] if launch else None,
+                "decoder_version": launch["decoder_version"] if launch else None,
+                "launch_completeness": launch["completeness"] if launch else None,
+                "feed_gap_detected": not feed_healthy,
+                "healthy_provider_count": len(healthy_feeds),
+                "reconciled_flow_events_5m": int(launch_flow["reconciled_events_5m"] or 0) if feed_healthy else None,
+                # NULL demand counts (related set unknown) stay
+                # None: missing evidence, never coerced to 0.
+                "organic_buyers_30s": int(launch_flow["organic_buyers_30s"]) if feed_healthy and launch_flow["organic_buyers_30s"] is not None else None,
+                "unique_buyers_5m": int(launch_flow["unique_buyers_5m"]) if feed_healthy and launch_flow["unique_buyers_5m"] is not None else None,
+                "demand_related_known": bool(launch_flow["demand_related_known"]),
+                "demand_as_of_ms": int(launch_flow["demand_as_of_ms"])
+                    if launch_flow["demand_as_of_ms"] is not None else None,
+                "demand_unknown_reason": (
+                    None if launch_flow["demand_related_known"]
+                    else "creator_unknown"),
+                "demand_diagnostics": {
+                    "raw_dual_buyers_30s": int(
+                        launch_flow["raw_dual_buyers_30s"] or 0),
+                    "raw_dual_buyers_5m": int(
+                        launch_flow["raw_dual_buyers_5m"] or 0),
+                    "excluded_creator_buyers_5m": int(
+                        launch_flow["excluded_creator_buyers_5m"] or 0),
+                    "excluded_related_buyers_5m": int(
+                        launch_flow["excluded_related_buyers_5m"] or 0),
+                    "excluded_wash_buyers_5m": int(
+                        launch_flow["excluded_wash_buyers_5m"] or 0),
+                },
+                "creator_sold_within_60s": True if launch_flow["creator_sold_60s"] is True else None,
+                "checkpoint": _json_safe(dict(checkpoint)) if checkpoint else None,
+            },
+            "missing_reason": (
+                "partial_checkpoint_is_not_complete_launch_behaviour"
+                if launch is not None or checkpoint is not None
+                else "launch_metadata_unavailable_feed_health_only"
+            ),
+        }
+    else:
+        components["launch_behaviour"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "launch_behaviour", "data": None,
+            "missing_reason": "no_launch_or_checkpoint_or_feed_health",
+        }
+
+    # The Rust StrategyInput decoder accepts at most 300 contiguous one-minute candles.
+    # Keep the newest bounded window; never let a long-lived token history invalidate
+    # the entire evidence envelope merely because the collector retains more history.
+    # Newest contiguous mono-provider suffix (batch 20): mixed
+    # provenance from an older provider prefix invalidated 238/314
+    # hot OHLCV components in production while a complete recent
+    # single-provider window sat behind it.
+    ordered_candles = _mono_provider_candle_suffix(
+        list(reversed(candles))[-300:])
+    # Trim a stale-fetched prefix: one old fetch must not poison an
+    # otherwise fresh >=35 window (Rust rejects per-row fetch >900 s).
+    while len(ordered_candles) > 35 and (now - ordered_candles[0]["fetched_at"]).total_seconds() > 900:
+        ordered_candles = ordered_candles[1:]
+    # Component provenance must describe when the source data was observed,
+    # not when the newest candle interval opened: the newest fetch in the
+    # window is when this candle set was last observed. Using the oldest
+    # fetch aged the component out whenever any closed (immutable) candle
+    # had been fetched earlier, even with a fresh poll. This does not mask
+    # stale rows: candle_fetches_fresh below still requires every fetch
+    # <=900 s and the newest opened_at <=240 s for status=available, and
+    # the Rust decoder independently rejects any per-row fetch >900 s.
+    candle_observed_ms = (
+        max(int(row["fetched_at"].timestamp() * 1000) for row in ordered_candles)
+        if ordered_candles else None
+    )
+    candle_gaps = [
+        int((b["candle_opened_at"] - a["candle_opened_at"]).total_seconds())
+        for a, b in zip(ordered_candles, ordered_candles[1:])
+    ]
+    candle_providers = sorted({
+        row["provider"] for row in ordered_candles
+        if isinstance(row["provider"], str) and row["provider"].strip()
+    })
+    candle_provider_consistent = (
+        len(candle_providers) == 1
+        and all(row["provider"] == candle_providers[0] for row in ordered_candles)
+    )
+    # A recently fetched database row is not enough: every candle used by the
+    # indicator window must itself have fresh provider provenance. Otherwise the
+    # Rust decoder would reject the entire envelope instead of treating OHLCV as
+    # an explicitly partial component.
+    # Closed candles are immutable; per-row fetch age <=120 s was
+    # provenance excess no free-tier cadence can sustain for 20 mints.
+    # Recency is proven by the newest candle's opened_at; fetch age is
+    # bounded at 900 s so a dead poller still fails closed.
+    candle_fetches_fresh = bool(ordered_candles) and all(
+        0 <= (now - row["fetched_at"]).total_seconds() <= 900
+        for row in ordered_candles
+    ) and 0 <= (now - ordered_candles[-1]["candle_opened_at"]).total_seconds() <= 240
+    candle_history_complete = (
+        len(ordered_candles) >= 35 and all(gap == 60 for gap in candle_gaps)
+        and candle_provider_consistent and candle_fetches_fresh
+    )
+    components["ohlcv_history"] = {
+        "status": "available" if candle_history_complete else "partial",
+        "source": "collector_ohlcv_candles",
+        "observed_at_ms": candle_observed_ms,
+        "field_path": "ohlcv_history",
+        "data": {
+            "timeframe_seconds": 60,
+            "provider_ids": candle_providers,
+            "provider_consistent": candle_provider_consistent,
+            "pair_address": ordered_candles[-1]["pair_address"] if ordered_candles else None,
+            "count": len(ordered_candles),
+            "max_gap_seconds": max(candle_gaps, default=0),
+            "candles": [{
+                "opened_at_ms": int(row["candle_opened_at"].timestamp() * 1000),
+                "open": row["open_usd"], "high": row["high_usd"],
+                "low": row["low_usd"], "close": row["close_usd"],
+                "volume": row["volume_usd"], "provider": row["provider"],
+                "fetched_at_ms": int(row["fetched_at"].timestamp() * 1000),
+            } for row in ordered_candles],
+        },
+        "missing_reason": (
+            "mixed_or_missing_candle_provider_provenance"
+            if not candle_provider_consistent else
+            "stale_candle_provider_provenance"
+            if not candle_fetches_fresh else
+            "insufficient_or_gapped_closed_candles"
+            if not candle_history_complete else None
+        ),
+    }
+
+    if authority_data is not None:
+        authority_observed_ms = int(min(row["observed_at"] for row in authority_rows).timestamp() * 1000)
+        components["token_control_and_ownership_risk"] = {
+            "status": "partial",
+            "source": "collector_mint_authority_observations",
+            "observed_at_ms": authority_observed_ms,
+            "field_path": "token_control_and_ownership_risk",
+            "data": authority_data,
+            "missing_reason": "complete_holder_census_beneficial_owner_clusters_and_full_rug_snapshot_unavailable",
+        }
+    else:
+        components["token_control_and_ownership_risk"] = {
+            "status": "missing", "source": None, "observed_at_ms": None,
+            "field_path": "token_control_and_ownership_risk", "data": None,
+            "missing_reason": "two_provider_fresh_mint_authority_quorum_unavailable",
+        }
+
+    # Execution venue semantics (collector/execution_venue.py): a fresh
+    # Jupiter route quote proves executability for graduated/PumpSwap
+    # mints; a pre-graduation bonding-curve mint is proven by the
+    # dual-RPC curve net quote instead, because Jupiter does not route
+    # it (jupiter_no_route_or_quote_error, hot blockers 2026-12-17).
+    # Same thresholds either way; neither producer builds or simulates
+    # a transaction, so the component stays partial, execution_ready
+    # false. No fresh quote from either venue = missing, fail-closed.
+    # Tuple admissibility (2026-12-22): a fresh Jupiter quote whose
+    # measured cost is uncomputable/>0.20 or whose impacts exceed
+    # the entry bars must not mask a complete curve/PumpSwap tuple
+    # already fetched in parallel. Depth is ladder-derived later
+    # and cannot be judged here. Same definition as the prewarm
+    # intention above (_jupiter_quote_admissible).
+    quote_is_fresh, quote_age_ms = _jupiter_quote_admissible(route_quote, now)
+    graph_coverage_pct = (
+        float(graph["provider_agreement_coverage_pct"])
+        if graph is not None and int(graph["evidence_count"] or 0) > 0
+        else None
+    )
+    execution_data = None
+    curve_quote = dict(curve_quote_rows[0]) if curve_quote_rows else None
+    pumpswap_quote = (
+        dict(pumpswap_quote_rows[0]) if pumpswap_quote_rows else None)
+    execution_venue = None
+    execution_observed_at = None
+    # Batch 21 complete-tuple venue choice: judge curve/PumpSwap
+    # tuples (with deterministic reserve depth) even when Jupiter
+    # is admissible. Jupiter admissible but with no cached ladder
+    # depth used to mask a complete local tuple, leaving
+    # sell_depth None for the whole envelope. Jupiter still wins
+    # when its ladder depth is already cached (no extra turns) or
+    # when no local tuple is complete.
+    _quorum = execution_quorum_and_costs(
+        feed_rows=feed_rows, provider_ids=provider_ids,
+        authority_rows=authority_rows,
+        graph_coverage_pct=graph_coverage_pct,
+        route_quote=None, quote_fresh=False, now=now)
+    curve_quote, curve_data = select_valid_curve_quote(
+        [dict(row) for row in (curve_quote_rows or [])],
+        now=now, quorum_fields=_quorum)
+    pumpswap_quote, pumpswap_data = select_valid_pumpswap_quote(
+        [dict(row) for row in (pumpswap_quote_rows or [])],
+        now=now, quorum_fields=_quorum)
+    local_venue = local_data = local_quote = None
+    if curve_data is not None and position_lamports is not None \
+            and curve_sell_depth_ratio(
+                dict(curve_quote), position_lamports) is not None:
+        local_venue, local_data, local_quote = (
+            VENUE_PUMP_BONDING_CURVE, curve_data, curve_quote)
+    elif pumpswap_data is not None and position_lamports is not None \
+            and pumpswap_sell_depth_ratio(
+                dict(pumpswap_quote), position_lamports) is not None:
+        local_venue, local_data, local_quote = (
+            VENUE_PUMPSWAP, pumpswap_data, pumpswap_quote)
+    jupiter_depth_cached = (
+        position_lamports is not None
+        and cached_sell_depth_ratio(mint, position_lamports, now_ms)
+        is not None)
+    if quote_is_fresh and (local_data is None or jupiter_depth_cached):
+        # Provider quorum and measured all-in round-trip cost (Fix #1):
+        # without these the Rust decoder applies fail-closed fallbacks and
+        # every candidate fails the execution gates. Gross edge stays None by
+        # design (uncalibrated, no closed cohort); see execution_quorum_and_costs.
+        # Graph coverage is passed only when graph evidence exists: the
+        # aggregate graph row is always present, so a 0.0 there would be a guess.
+        execution_data = {
+            **execution_quorum_and_costs(
+                feed_rows=feed_rows,
+                provider_ids=provider_ids,
+                authority_rows=authority_rows,
+                graph_coverage_pct=graph_coverage_pct,
+                route_quote=route_quote,
+                quote_fresh=True,
+                now=now,
+            ),
+            "venue": VENUE_JUPITER,
+            "quote_provider": route_quote["quote_provider"],
+            "quote_age_ms": quote_age_ms,
+            "quote_size_sol": str(Decimal(route_quote["quote_size_lamports"]) / Decimal(1_000_000_000)),
+            "buy_out_amount_raw": route_quote["buy_out_amount_raw"],
+            "buy_router": route_quote["buy_router"],
+            "buy_route_labels": _json_value(route_quote["buy_route_labels"]),
+            "buy_price_impact_pct": route_quote["buy_price_impact_pct"],
+            "buy_fee_bps": route_quote["buy_fee_bps"],
+            "buy_fee_mint": route_quote["buy_fee_mint"],
+            "sell_out_amount_lamports": route_quote["sell_out_amount_raw"],
+            "sell_router": route_quote["sell_router"],
+            "sell_route_labels": _json_value(route_quote["sell_route_labels"]),
+            "sell_price_impact_pct": route_quote["sell_price_impact_pct"],
+            "sell_fee_bps": route_quote["sell_fee_bps"],
+            "sell_fee_mint": route_quote["sell_fee_mint"],
+            "round_trip_route_return_pct": route_quote["round_trip_route_return_pct"],
+            "quote_only": bool(route_quote["quote_only"]),
+            "transaction_built": bool(route_quote["transaction_built"]),
+            "simulated": bool(route_quote["simulated"]),
+            "signature_fee_lamports": route_quote["signature_fee_lamports"],
+            "priority_fee_estimate_lamports": route_quote["priority_fee_estimate_lamports"],
+            "rent_and_ata_cost_lamports": route_quote["rent_and_ata_cost_lamports"],
+            "network_fee_total_lamports": route_quote["network_fee_total_lamports"],
+            "network_fees_complete": bool(route_quote["network_fees_complete"]),
+            "buy_network_fees": _json_value(route_quote["buy_network_fees"]),
+            "sell_network_fees": _json_value(route_quote["sell_network_fees"]),
+            "transfer_fee_complete": bool(route_quote["transfer_fee_complete"]),
+            "execution_ready": bool(route_quote["execution_ready"]),
+            "missing": _json_value(route_quote["missing"]),
+            "scope": "jupiter_route_quote_not_simulated_or_fill_guarantee",
+        }
+        execution_venue = VENUE_JUPITER
+        execution_observed_at = route_quote["observed_at"]
+    elif curve_data is not None:
+        execution_data = curve_data
+        execution_venue = VENUE_PUMP_BONDING_CURVE
+        execution_observed_at = curve_quote["observed_at"]
+    elif pumpswap_data is not None:
+        # Graduated (boost) mints: Jupiter cannot route them and
+        # the curve is complete, so the dual-RPC PumpSwap producer
+        # is the execution venue (2026-12-18). Same thresholds;
+        # component stays partial, execution_ready false.
+        execution_data = pumpswap_data
+        execution_venue = VENUE_PUMPSWAP
+        execution_observed_at = pumpswap_quote["observed_at"]
+    components["execution_readiness"] = {
+        "status": "partial" if execution_data is not None else "missing",
+        "source": (
+            "jupiter_swap_v2_order" if execution_venue == VENUE_JUPITER
+            else CURVE_QUOTE_SOURCE if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else PUMPSWAP_QUOTE_SOURCE if execution_venue == VENUE_PUMPSWAP
+            else None
+        ),
+        "observed_at_ms": (
+            int(execution_observed_at.timestamp() * 1000)
+            if execution_data is not None else None
+        ),
+        "field_path": "execution_readiness",
+        "data": execution_data,
+        "missing_reason": (
+            "curve_quote_simulation_and_landing_incomplete"
+            if execution_venue == VENUE_PUMP_BONDING_CURVE
+            else "pumpswap_quote_simulation_and_landing_incomplete"
+            if execution_venue == VENUE_PUMPSWAP
+            else "transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None and execution_data["network_fees_complete"]
+            else "network_fee_transfer_fee_simulation_and_landing_incomplete"
+            if execution_data is not None
+            else "no_fresh_size_specific_buy_sell_quote_any_venue"
+        ),
+    }
+    account_risk_has_mark_to_market = bool(
+        account_risk_data and account_risk_data.get("mark_to_market_available")
+    )
+    account_risk_has_open_positions = bool(
+        account_risk_data and int(account_risk_data.get("open_position_count", 0)) > 0
+    )
+    account_risk_status = (
+        "available" if account_risk_data is not None
+        and (not account_risk_has_open_positions or account_risk_has_mark_to_market)
+        else "partial" if account_risk_data is not None else "missing"
+    )
+    account_risk_reason = (
+        "mark_to_market_required_for_open_exposure"
+        if account_risk_status == "partial" else
+        None if account_risk_data is not None else account_risk_missing_reason
+    )
+    components["account_risk_snapshot"] = {
+        "status": account_risk_status,
+        "source": "postgresql_reconciled_paper_fill_ledger" if account_risk_data is not None else None,
+        "observed_at_ms": now_ms if account_risk_data is not None else None,
+        "field_path": "account_risk_snapshot",
+        "data": account_risk_data,
+        "missing_reason": account_risk_reason,
+    }
+    sell_depth_quotes = None
+    sell_depth_started = time.monotonic()
+    # Sell-depth ladders only for the hot set: a ladder is 5 Jupiter
+    # turns and the daemon evaluates 20 candidates/cycle, so laddering
+    # everyone demanded ~100 turns/cycle from a ~28/min keyless
+    # gateway and starved hot route quotes (2026-12-17). Non-hot
+    # candidates cannot validate simultaneous freshness anyway; their
+    # depth ratio stays None (fail-closed) until promoted.
+    # is_hot_candidate and position_lamports were resolved in phase 1
+    # for the ladder prewarm intention; this bounded-wait call joins
+    # that same fetch/cache instead of starting a second ladder.
+    # Bonding-curve depth is deterministic from the quorum reserves
+    # (same multiples/impact cap as the ladder); spending 5 Jupiter
+    # turns on a mint Jupiter cannot route only burns the keyless
+    # gateway. The ladder remains the depth producer for Jupiter venue
+    # (and for unknown venue, where a route may exist).
+    curve_depth_ratio = None
+    venue_depth_source = None
+    if (execution_venue == VENUE_PUMP_BONDING_CURVE
+            and position_lamports is not None and curve_quote is not None):
+        curve_depth_ratio = curve_sell_depth_ratio(
+            dict(curve_quote), position_lamports)
+        venue_depth_source = (
+            "pump_bonding_curve_quorum_reserves_at_1x_2x_3x_5x_position")
+    elif (execution_venue == VENUE_PUMPSWAP
+            and position_lamports is not None and pumpswap_quote is not None):
+        # Same reserves as the quote, real-reserve payout check
+        # included; no Jupiter ladder turns burned on an unroutable
+        # boost pool.
+        curve_depth_ratio = pumpswap_sell_depth_ratio(
+            dict(pumpswap_quote), position_lamports)
+        venue_depth_source = (
+            "pumpswap_quorum_reserves_at_1x_2x_3x_5x_position")
+    if (position_lamports is not None and is_hot_candidate
+            and execution_venue not in (VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP)):
+        # Bounded wait: whatever of the envelope budget the database
+        # sections left, capped short. Missing depth is fail-closed
+        # (ratio None); queueing unbounded behind other mints' serialized
+        # ladders degraded every candidate on the daemon's client
+        # timeout, and waiting the full budget still cost ~65 s/cycle
+        # (2026-12-17) because each batch waited for ladders that
+        # keyless Jupiter completes at ~1 per 11 s. The fetch continues
+        # in the background (FIFO interest = candidate score order) and
+        # populates the cache for a later cycle; no cycle pays ladder
+        # latency beyond the cap.
+        wait_seconds = min(
+            LADDER_WAIT_CAP_SECONDS,
+            max(
+                0.0,
+                EVIDENCE_ENVELOPE_BUDGET_SECONDS
+                - (sell_depth_started - evidence_started),
+            ),
+        )
+        try:
+            from .jupiter_gateway import JupiterGateway
+            sell_depth_quotes = await quote_sell_depth_ladder(
+                mint, position_lamports, now_ms, wait_seconds=wait_seconds,
+                gateway=JupiterGateway(request.app[POOL_KEY]),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            sell_depth_quotes = None
+    timings["sell_depth"] = round((time.monotonic() - sell_depth_started) * 1000)
+    # Final market re-read (batch 20): the snapshot was read in
+    # phase 1, then phase 2 + ladder + assembly consumed the
+    # strategy's 2 s source-lag window, so hot snapshots were born
+    # stale although the DexScreener poller refreshes hot mints
+    # every ~2 s (snapshot stale was the #1 funnel blocker,
+    # 1065/2100). One bounded DB re-read at the end; a newer row
+    # replaces the market-derived fields and feeds evidence
+    # computation. A failed re-read keeps the phase-1 row:
+    # fail-closed, never fresher than observed.
+    try:
+        market_final = await _evidence_section(
+            pool, slots, timings, "market_final", _sec_market)
+    except Exception:
+        market_final = None
+    if (market_final is not None and market_final["observed_at"] is not None
+            and (market is None or market["observed_at"] is None
+                 or market_final["observed_at"] > market["observed_at"])):
+        market = market_final
+        observed_ms = int(market["observed_at"].timestamp() * 1000)
+        sol_metrics = _sol_market_metrics(dict(market), authority_data)
+        buy_sell_ratio = None
+        if market["sells_m5"] is not None and int(market["sells_m5"]) > 0:
+            buy_sell_ratio = str(Decimal(int(market["buys_m5"] or 0))
+                                 / Decimal(int(market["sells_m5"])))
+        snapshot_component = components.get("token_snapshot") or {}
+        snapshot_data = snapshot_component.get("data")
+        if not isinstance(snapshot_data, dict):
+            snapshot_data = {}
+            snapshot_component["data"] = snapshot_data
+            snapshot_component["field_path"] = "token_snapshot"
+            components["token_snapshot"] = snapshot_component
+        snapshot_component["status"] = "partial"
+        snapshot_component["source"] = market["source"]
+        snapshot_component["observed_at_ms"] = observed_ms
+        snapshot_component.pop("missing_reason", None)
+        snapshot_data.update({
+            "price_usd": market["price_usd"],
+            "liquidity_usd": market["liquidity_usd"],
+            "volume_m5_usd": market["volume_m5_usd"],
+            "volume_h1_usd": market["volume_h1_usd"],
+            "price_sol": sol_metrics["price_sol"],
+            "liquidity_sol": sol_metrics["liquidity_sol"],
+            "market_cap_sol": sol_metrics["market_cap_sol"],
+            "market_quote_mint": market["quote_token_address"],
+            "buy_sell_ratio": buy_sell_ratio,
+            "buys_m5": market["buys_m5"],
+            "sells_m5": market["sells_m5"],
+            "pair_address": market["pair_address"],
+            "liquidity_semantics": (
+                "wrapped_sol_quote_side_reserve_not_executable_depth"
+                if sol_metrics["liquidity_sol"] is not None
+                else "displayed_market_liquidity_not_executable_depth"),
+        })
+        # Batch 31: a snapshot rescued by this re-read (phase 1 had
+        # no market row) was created with market fields only, so
+        # authority/top10/holder fields stayed absent and the
+        # builder blocked on complete_token_snapshot_controls_and_
+        # market in exactly the cycle the re-read rescued. Fill
+        # them from the same authority/holder evidence phase 1
+        # uses; never overwrite a present value, never invent one.
+        for _key, _value in (
+            ("mint_authority_active",
+             authority_data["mint_authority_active"] if authority_data else None),
+            ("freeze_authority_active",
+             authority_data["freeze_authority_active"] if authority_data else None),
+            ("top10_holder_pct",
+             float(holder_data["top10_account_balance_pct"])
+             if holder_data and holder_data.get("top10_account_balance_pct") is not None
+             else None),
+            ("top10_account_balance_pct",
+             authority_data["top10_account_balance_pct"] if authority_data else None),
+            ("holder_sample_scope",
+             authority_data["ownership_distribution_status"] if authority_data else "missing"),
+            ("holder_gap_reason",
+             authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason),
+            ("creator_rug_rate", None),
+        ):
+            if snapshot_data.get(_key) is None:
+                snapshot_data[_key] = _value
+    # Batch 21 single evidence clock: market_final is re-read
+    # after `now` was fixed, so judging the newer snapshot
+    # against the older clock made market_age negative and
+    # nulled liquidity_quote/liquidity_60s_ago/drawdown in
+    # exactly the hot envelopes batch 20 meant to rescue.
+    evidence_now = datetime.now(timezone.utc)
+    evidence_fields = compute_strategy_evidence(build_evidence_input(
+        now=evidence_now, launch=launch, feed_healthy=feed_healthy, provider_ids=list(provider_ids),
+        authority_rows=authority_rows, authority_quorum=authority_data is not None,
+        holder_data=holder_data_raw, market=market, route_quote=route_quote,
+        launch_flow=launch_flow, fetched=evidence_rows,
+        sell_depth_quotes=sell_depth_quotes,
+        curve_quote=dict(curve_quote) if curve_quote is not None else None,
+        pumpswap_quote=(
+            dict(pumpswap_quote) if pumpswap_quote is not None else None),
+        sell_depth_ratio=curve_depth_ratio,
+        sell_depth_source=venue_depth_source,
+        mint=mint, vault_identity=vault_identity,
+        # Batch 22: checkpoint sell-quote trio from the same venue
+        # tuple as execution/depth, never a fresher-looking other
+        # venue with a staler quote.
+        preferred_venue=execution_venue,
+    ))
+    apply_strategy_evidence(components, evidence_fields)
+    # Unified execution assessment (layer 5): per-component origin so
+    # policy-zero (Jito not routed in PAPER) is distinct from unknown.
+    # Batch 27: fee/rent/depth values come from an unsimulated quote
+    # payload (priority fee is an estimate, rent is a reserve/deposit
+    # figure, depth is ladder/reserve math), so they are estimated,
+    # never observed; a complete set is partially_verified, not
+    # executable, while simulated=False. Rust recomputes the state
+    # from origins and blocks on InsufficientEvidence; entry_allowed
+    # here is advisory only. Numbers and gates unchanged.
+    _exec = components.get("execution_readiness", {}).get("data")
+    if isinstance(_exec, dict):
+        from .execution_assessment import assess_execution as _assess
+        def _jito_policy(fees):
+            return fees.get("jito_policy") if isinstance(fees, dict) else None
+        _jito_ok = (_jito_policy(_exec.get("buy_network_fees")) == "not_routed_in_paper"
+                    and _jito_policy(_exec.get("sell_network_fees")) == "not_routed_in_paper")
+        _quorum_ok = (
+            (_exec.get("provider_count") or 0) >= 2
+            and (_exec.get("matching_provider_count") or 0) >= 2
+            and (_exec.get("mismatched_provider_count") or 0) == 0
+            and _exec.get("provider_agreement_coverage_pct") == 100.0)
+        from .all_in_cost_model import DECLARED_FAILURE_PRIOR as _prior
+        _exec["failure_cost_prior"] = dict(_prior)
+        _exec["assessment"] = _assess({
+            "route_quote": "observed",
+            "network_fees": "estimated" if _exec.get("network_fees_complete") else "unknown",
+            "transfer_fee": "observed" if _exec.get("transfer_fee_complete") else "unknown",
+            "sell_depth": "estimated" if _exec.get("sell_depth_to_position_ratio") is not None else "unknown",
+            "provider_quorum": "observed" if _quorum_ok else "unknown",
+            "slot_continuity": "observed" if (_quorum_ok and _exec.get("slot_gap_detected") is False) else "unknown",
+            "jito_tip": ({"origin": "policy_zero", "policy_id": "not_routed_in_paper"}
+                         if _jito_ok else "unknown"),
+            "rent": "estimated" if _exec.get("rent_and_ata_cost_lamports") is not None else "unknown",
+        })
+        # Batch 27: label the venue rent divergence instead of
+        # unifying it (unifying would move costs): Jupiter folds
+        # rent into the round-trip cost with no recoverable credit,
+        # curve/PumpSwap exclude it as recoverable cash deposit.
+        _exec["rent_treatment"] = (
+            "included_in_round_trip_cost_not_credited_recoverable"
+            if _exec.get("venue") == VENUE_JUPITER
+            else "recoverable_cash_deposit_excluded_from_cost"
+            if _exec.get("venue") in (
+                VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP)
+            else "unknown_venue_rent_treatment")
+    cohort_rows, cohort_excluded_unverified = cohort_result
+    cohort_data = _derive_paper_strategy_cohort(
+        [dict(row) for row in cohort_rows],
+        excluded_unverified=cohort_excluded_unverified)
+    components["strategy_cohort"] = {
+        "status": "available",
+        "source": "postgresql_reconciled_paper_edge_outcomes",
+        "observed_at_ms": now_ms,
+        "field_path": "strategy_cohort",
+        "data": cohort_data,
+    }
+
+    # The envelope timestamp is taken here, after the sell-depth ladder and
+    # evidence assembly, not at the start of the handler. The ladder alone
+    # takes ~8-11 s of paced Jupiter quotes, so a timestamp taken up front
+    # arrives stale against the Rust decoder's 10 s envelope window. The
+    # component observed_at_ms values keep the earlier evidence-collection
+    # time; they are honestly older and are allowed 120 s.
+    generated_at_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+    # source_lag_ms recalculated at generation (2026-12-22 batch 2):
+    # it was computed when the token_snapshot component was built,
+    # before phase-2 reads, the ladder wait and evidence assembly,
+    # so the strategy's 2 s lag gate judged a younger snapshot than
+    # the one actually delivered. Recompute from the component's
+    # observed_at_ms against generated_at_ms, before canonicalising
+    # so the digest binds the delivered value. Threshold unchanged.
+    _snapshot_component = components.get("token_snapshot") or {}
+    _snapshot_data = _snapshot_component.get("data")
+    _snapshot_observed_ms = _snapshot_component.get("observed_at_ms")
+    if isinstance(_snapshot_data, dict) and isinstance(_snapshot_observed_ms, int):
+        _source_lag_ms = max(0, generated_at_ms - _snapshot_observed_ms)
+        _snapshot_data["source_lag_ms"] = _source_lag_ms
+        _snapshot_data["age_seconds"] = _source_lag_ms // 1000
+
+    # Content-address every component and its provenance. Downstream Rust
+    # decisions can persist this digest to bind outcomes to the exact evidence set.
+    canonical_components = _json_value(components)
+    canonical_bytes = json.dumps(
+        canonical_components, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+    evidence_digest = hashlib.sha256(canonical_bytes).hexdigest()
+    component_statuses = {
+        name: value.get("status", "missing")
+        for name, value in canonical_components.items()
+        if isinstance(value, dict)
+    }
+    missing_components = sorted(
+        name for name, status in component_statuses.items() if status != "available"
+    )
+    # Field-level diagnostic for the Rust decoder: which typed fields would
+    # still fail its is_some()/type checks for this mint. Diagnostic only; it
+    # never changes the envelope, the digest, or any gate.
+    rust_completeness_gaps = missing_rust_completeness_fields(canonical_components)
+
+    # Slow-envelope attribution at the end of the handler, after the
+    # sell-depth ladder: the previous log sat before the ladder, so the
+    # section that actually hung envelopes never appeared in it.
+    evidence_total_ms = round((time.monotonic() - evidence_started) * 1000)
+    launch_slot_coverage = build_launch_slot_coverage(
+        int(launch["created_slot"])
+        if launch and launch["created_slot"] is not None else None,
+        evidence_rows.get("slot_rows") or [],
+    )
+    event_trace = [{
+        "signature": row["signature"],
+        "slot": int(row["slot"]),
+        "event_indices": _json_value(row["event_indices"]),
+        "program_ids": _json_value(row["program_ids"]),
+        "relations": _json_value(row["relations"]),
+        "event_observed_at_ms": (
+            int(row["event_observed_at_ms"])
+            if row["event_observed_at_ms"] is not None else None),
+        "canonical_received_at_ms": (
+            int(row["canonical_received_at_ms"])
+            if row["canonical_received_at_ms"] is not None else None),
+        "provider_observations": (
+            _json_value(row["provider_observations"])
+            if row["provider_observations"] is not None else []),
+    } for row in event_trace_rows]
+    LOG.debug(
+        "strategy_input_trace trace_id=%s mint=%s total_ms=%s event_trace_count=%s",
+        trace_id, mint[:8], evidence_total_ms, len(event_trace),
+    )
+    event_trace_digest = hashlib.sha256(json.dumps(
+        event_trace, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+    if evidence_total_ms > EVIDENCE_SLOW_LOG_MS:
+        LOG.warning(
+            "strategy_input_evidence_slow mint=%s total_ms=%s sections=%s pending=%s",
+            mint[:8], evidence_total_ms,
+            " ".join(f"{k}={v}" for k, v in sorted(timings.items(), key=lambda kv: -kv[1])),
+            ",".join(name for name in EVIDENCE_SECTIONS if name not in timings) or "-",
+        )
+
+    # Hot coincidence ledger (batch 6, observability only): per
+    # decision cycle, which component is stale/missing for this hot
+    # mint, which producer owns it, and the due->fresh latency when
+    # it recovers, reusing the funnel blockers below. Logged for
+    # every hot envelope, including a fully fresh one (recovery
+    # samples only exist if the fresh cycle is observed).
+    if is_hot_candidate:
+        _typed_complete = typed_complete_components(
+            canonical_components, generated_at_ms=generated_at_ms,
+            typed_gaps=rust_completeness_gaps)
+        _ledger = component_ledger(
+            canonical_components, generated_at_ms=generated_at_ms)
+        _recoveries = _HOT_COINCIDENCE_TRACKER.observe(
+            mint, _ledger, generated_at_ms=generated_at_ms)
+        # Batch 22: api logs at WARNING, so the INFO line never
+        # appeared in production. WARNING only count>=5, gated
+        # against per-cycle spam, with the missing component,
+        # demand and recoveries folded in.
+        _emit, _suppressed = _TYPED_COMPLETE_LOG_GATE.observe(
+            mint, _typed_complete, generated_at_ms=generated_at_ms)
+        if _emit:
+            LOG.warning(
+                "hot_typed_complete mint=%s count=%d/6 components=%s "
+                "missing=%s organic=%s unique=%s gaps=%d "
+                "suppressed=%d recovered=%s",
+                mint[:8], len(_typed_complete),
+                ",".join(_typed_complete) or "-",
+                ",".join(name for name in TYPED_COMPONENTS
+                         if name not in _typed_complete) or "-",
+                evidence_fields.get("organic_buyers_30s"),
+                evidence_fields.get("unique_buyers_5m"),
+                len(rust_completeness_gaps), _suppressed,
+                ",".join(
+                    f"{r['component']}:due_to_fresh_ms="
+                    f"{r['due_to_fresh_ms']}"
+                    for r in _recoveries) or "-")
+
+    # Hot-set field-level attribution: the daemon funnel only counts
+    # component blockers, so production could not name which typed
+    # field or component age kept a hot mint from validating
+    # (2026-12-17: hot=2, evidence_validated=0, no field named).
+    # One line per hot envelope with gaps; ages are honest component
+    # observed_at ages at envelope generation.
+    if is_hot_candidate and (rust_completeness_gaps or missing_components):
+        ages = {}
+        reasons = {}
+        for name, value in canonical_components.items():
+            if not isinstance(value, dict):
+                continue
+            observed = value.get("observed_at_ms")
+            if isinstance(observed, int) and observed > 0:
+                ages[name] = max(0, generated_at_ms - observed)
+            if value.get("missing_reason"):
+                reasons[name] = value["missing_reason"]
+        holder_age_ms = (
+            max(0, int((now - min(
+                row["observed_at"] for row in holder_rows
+            )).total_seconds() * 1000))
+            if holder_rows and all(
+                row["observed_at"] is not None for row in holder_rows)
+            else None
+        )
+        coverage_gap_reason = "-"
+        created_slot = launch["created_slot"] if launch else None
+        if created_slot is not None:
+            by_slot = {}
+            for row in (evidence_rows.get("slot_rows") or []):
+                slot = int(row["slot"])
+                # Mint-scoped row wins over the global row for the
+                # same slot when it is complete or names a reason.
+                if slot not in by_slot or row.get("complete") or row.get("gap_reason"):
+                    by_slot[slot] = row
+            parts = []
+            for offset in (0, 1, 2):
+                slot = int(created_slot) + offset
+                row = by_slot.get(slot)
+                if row is None:
+                    parts.append(f"+{offset}:no_coverage_row")
+                elif not row.get("complete"):
+                    parts.append(f"+{offset}:{row.get('gap_reason') or 'incomplete'}")
+            coverage_gap_reason = ",".join(parts) or "complete"
+        mint_age_ms = (
+            max(0, int((now - launch["created_at"]).total_seconds() * 1000))
+            if launch and launch["created_at"] is not None else None
+        )
+        age_gated = age_gated_missing_fields(
+            rust_completeness_gaps, mint_age_ms)
+        LOG.warning(
+            "hot_evidence_gaps mint=%s missing_components=%s "
+            "component_statuses=%s "
+            "missing_fields=%s component_age_ms=%s missing_reasons=%s "
+            "holder_gap_reason=%s holder_age_ms=%s "
+            "holder_top20_accounted_pct=%s "
+            "related_observed_pct=%s related_bound_pct=%s "
+            "top1_pct=%s top5_pct=%s top10_pct=%s "
+            "vault_exclusion=%s coverage_gap_reason=%s "
+            "creator_rug_rate=%s creator_prior_count=%s "
+            "creator_prior_detail_examined=%s permanent_delegate=%s "
+            "unique_buyers_5m=%s organic_buyers_30s=%s "
+            "dual_flow_events_5m=%s execution_venue=%s "
+            "execution_quote_age_ms=%s mint_age_ms=%s "
+            "age_gated_missing_fields=%s",
+            mint[:8],
+            ",".join(missing_components) or "-",
+            ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
+            ",".join(rust_completeness_gaps) or "-",
+            ",".join(f"{k}={v}" for k, v in sorted(ages.items())) or "-",
+            ",".join(f"{k}:{v}" for k, v in sorted(reasons.items())) or "-",
+            holder_gap_reason or "-",
+            holder_age_ms if holder_age_ms is not None else "-",
+            evidence_fields.get("holder_top20_accounted_pct"),
+            evidence_fields.get("related_wallet_observed_supply_pct"),
+            evidence_fields.get("related_wallet_residual_bound_pct"),
+            evidence_fields.get("top1_holder_pct"),
+            evidence_fields.get("top5_holder_pct"),
+            evidence_fields.get("top10_holder_pct"),
+            (
+                lambda v: (
+                    f"{v.get('venue')}:vault_pct={v.get('vault_supply_pct')}"
+                    f":top10_incl={v.get('top10_incl_vault_pct')}"
+                    if v.get("status") == "excluded_proven_dual_rpc"
+                    else f"not_proven:{v.get('reason')}"
+                )
+            )(evidence_fields.get("holder_vault_exclusion") or {}),
+            coverage_gap_reason,
+            evidence_fields.get("creator_rug_rate"),
+            evidence_fields.get("creator_prior_count"),
+            evidence_fields.get("creator_prior_detail_examined"),
+            evidence_fields.get("permanent_delegate"),
+            evidence_fields.get("unique_buyers"),
+            evidence_fields.get("organic_buyers_30s"),
+            (int(launch_flow["reconciled_events_5m"] or 0)
+             if launch_flow else None),
+            execution_venue,
+            (max(0, int((now - execution_observed_at).total_seconds() * 1000))
+             if execution_observed_at is not None else None),
+            mint_age_ms if mint_age_ms is not None else "-",
+            ",".join(age_gated) or "-",
+        )
+
+    return web.json_response({
+        "schema_version": 1,
+        "contract_id": "pumppilot.strategy-input.v1",
+        "mint": mint,
+        "trace_id": trace_id,
+        "trace_clock_domain": "collector_process_monotonic_for_durations_utc_wall_for_timestamps",
+        "monotonic_clock_host_boot_id": API_HOST_BOOT_ID,
+        "monotonic_clock_time_namespace_id": API_TIME_NAMESPACE_ID,
+        "request_received_monotonic_ns": request_received_monotonic_ns,
+        "trace_timestamp_clock_domains": {
+            "request_received_at_ms": "collector_host_utc_wall",
+            "request_received_monotonic_ns": "collector_linux_clock_monotonic",
+            "monotonic_clock_host_boot_id": "linux_boot_id",
+            "monotonic_clock_time_namespace_id": "linux_time_namespace_id",
+            "generated_at_ms": "collector_host_utc_wall",
+            "event_observed_at_ms": "chain_observed_utc",
+            "canonical_received_at_ms": "collector_host_utc_wall",
+            "source_observed_at_ms": "chain_observed_utc",
+            "collector_received_at_ms": "collector_host_utc_wall",
+            "raw_notification_received_at_ms": "collector_host_utc_wall",
+            "stream_received_monotonic_ns": "collector_linux_clock_monotonic",
+            "host_boot_id": "linux_boot_id",
+            "time_namespace_id": "linux_time_namespace_id",
+            "transaction_fetched_at_ms": "postgres_utc_wall",
+            "decode_started_at_ms": "postgres_utc_wall",
+            "decode_completed_at_ms": "postgres_utc_wall",
+        },
+        "request_received_at_ms": request_received_at_ms,
+        "server_duration_ms": evidence_total_ms,
+        "server_timings_ms": timings,
+        "event_trace_status": "available" if event_trace else "unknown",
+        "event_trace_window_seconds": 300,
+        "event_trace_limit": 12,
+        "event_trace_digest": event_trace_digest,
+        "event_trace": event_trace,
+        "launch_slot_coverage": launch_slot_coverage,
+        "generated_at_ms": generated_at_ms,
+        "evidence_digest": evidence_digest,
+        "component_statuses": component_statuses,
+        "missing_components": missing_components,
+        "missing_rust_completeness_fields": rust_completeness_gaps,
+        "components": canonical_components,
+        "entry_authorization_supported": False,
+        "decision": "WATCH_ONLY_UNTIL_ALL_TYPED_COMPONENTS_AND_PROVENANCE_VALIDATE",
+        "limitations": {
+            "displayed_liquidity_is_not_executable_depth": True,
+            # Venue semantics: the bonding-curve net quote IS a
+            # size-specific sell quote (dual-RPC quorum reserves + fee
+            # schedule); it is still not a simulated/fill-guaranteed
+            # execution, and neither is the Jupiter route quote.
+            "bonding_curve_quote_is_not_a_size_specific_sell_quote": False,
+            "execution_quote_is_not_simulated_or_fill_guarantee": True,
+            "partial_launch_checkpoint_is_not_complete_behaviour": True,
+            "absent_values_are_null_not_defaults": True,
+            "sell_depth_to_position_ratio_from_quoted_multiples": True,
+        },
+    })
+
+
+async def internal_confirmed_trade_events(request: web.Request) -> web.Response:
+    """Read-only, keyset-paginated Pump TradeEvents corroborated by both active RPC providers.
+
+    This endpoint is an observation feed only. It never authorizes StrategyInput,
+    PAPER fills, quotes, or execution. Events without a deterministic transaction
+    index or exact cross-provider field agreement are deliberately withheld.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        limit = int(request.query.get("limit", "100"))
+        if not 1 <= limit <= 500:
+            raise ValueError
+        cursor_values = [
+            request.query.get("after_slot"),
+            request.query.get("after_transaction_index"),
+            request.query.get("after_event_index"),
+        ]
+        if any(value is not None for value in cursor_values):
+            if any(value is None for value in cursor_values):
+                raise ValueError
+            after_slot, after_tx, after_event = (
+                int(cursor_values[0]), int(cursor_values[1]), int(cursor_values[2])
+            )
+            if min(after_slot, after_tx, after_event) < 0:
+                raise ValueError
+        else:
+            after_slot = after_tx = after_event = 0
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_cursor_or_limit")
+
+    provider_ids = list(configured_provider_ids())
+    if len(provider_ids) != 2 or provider_ids[0] == provider_ids[1]:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": "two_configured_independent_providers_required",
+            "provider_ids": [], "events": [], "next_cursor": None,
+        })
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        providers = await conn.fetch(
+            """SELECT provider_id, last_heartbeat_at
+               FROM collector_feeds
+               WHERE provider_id=ANY($1::text[]) AND enabled=TRUE
+                 AND connected=TRUE AND integrity_blocked=FALSE
+                 AND last_heartbeat_at >= now()-interval '30 seconds'
+               ORDER BY provider_id""",
+            provider_ids,
+        )
+        if len(providers) != 2:
+            return web.json_response({
+                "schema_version": 1, "status": "degraded",
+                "reason": "two_fresh_independent_providers_required",
+                "provider_ids": provider_ids, "events": [], "next_cursor": None,
+            })
+        # The block transaction index is ordering metadata observed by the
+        # Yellowstone transport for provider A; provider B's HTTP view does
+        # not carry it. Require exact dual-provider payload agreement plus at
+        # least one index, and reject conflicting non-null indexes. Copying
+        # A's index onto B's row would falsify provenance, while requiring it
+        # on both rows makes the real worker output permanently unusable.
+        gap = await conn.fetchrow(
+            """WITH grouped AS (
+                 SELECT signature,event_index,MIN(slot) AS slot,
+                        COUNT(DISTINCT slot) AS slot_variants,
+                        MIN(transaction_index) AS transaction_index,
+                        COUNT(DISTINCT transaction_index) AS index_variants,
+                        COUNT(DISTINCT provider_id) AS provider_count,
+                        COUNT(DISTINCT ROW(
+                          mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                          virtual_sol_reserves,virtual_token_reserves,
+                          real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                          creator,creator_fee_basis_points,creator_fee,block0_fee,
+                          quote_mint,ix_name,event_timestamp
+                        )) AS payload_variants
+                 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND fee_recipient IS NOT NULL
+                   AND slot >= $2
+                 GROUP BY signature,event_index
+               ), provider_gaps AS (
+                 SELECT slot,transaction_index,event_index,
+                        CASE
+                          WHEN index_variants = 0
+                            THEN 'recent_trade_event_missing_transaction_index'
+                          WHEN index_variants <> 1
+                            THEN 'provider_transaction_index_mismatch'
+                          WHEN slot_variants <> 1 THEN 'provider_slot_mismatch'
+                          WHEN provider_count <> 2
+                            THEN 'provider_observation_missing'
+                          ELSE 'provider_payload_mismatch' END AS reason
+                 FROM grouped
+                 WHERE (slot > $2 OR transaction_index IS NULL
+                        OR (transaction_index,event_index) > ($3::bigint,$4::integer))
+                   AND (provider_count <> 2 OR payload_variants <> 1
+                        OR slot_variants <> 1 OR index_variants <> 1)
+               ), coverage_gaps AS (
+                 SELECT g.slot,g.transaction_index,g.event_index,
+                        'slot_coverage_incomplete'::text AS reason
+                 FROM grouped g
+                 JOIN collector_slot_coverage sc ON sc.slot=g.slot
+                 WHERE g.transaction_index IS NOT NULL AND sc.complete IS FALSE
+                   AND (g.slot,g.transaction_index,g.event_index)>
+                       ($2::bigint,$3::bigint,$4::integer)
+               )
+               SELECT slot,transaction_index,event_index,reason
+               FROM (
+                 SELECT * FROM provider_gaps
+                 UNION ALL
+                 SELECT * FROM coverage_gaps
+               ) unresolved
+               ORDER BY slot,transaction_index NULLS FIRST,event_index
+               LIMIT 1""",
+            provider_ids, after_slot, after_tx, after_event,
+        )
+        rows = await conn.fetch(
+            """WITH corroborated AS (
+                 SELECT signature,event_index,MIN(slot) AS slot,
+                        MIN(transaction_index) AS transaction_index,
+                        MIN(mint) AS mint, MIN(user_wallet) AS user_wallet,
+                        MIN(fee_recipient) AS fee_recipient,
+                        BOOL_AND(is_buy) AS is_buy,
+                        MIN(sol_amount)::text AS sol_amount,
+                        MIN(token_amount)::text AS token_amount,
+                        MIN(virtual_sol_reserves)::text AS virtual_sol_reserves,
+                        MIN(virtual_token_reserves)::text AS virtual_token_reserves,
+                        MIN(real_sol_reserves)::text AS real_sol_reserves,
+                        MIN(real_token_reserves)::text AS real_token_reserves,
+                        MIN(fee_basis_points) AS fee_basis_points,
+                        MIN(fee)::text AS fee, MIN(creator) AS creator,
+                        MIN(creator_fee_basis_points) AS creator_fee_basis_points,
+                        MIN(creator_fee)::text AS creator_fee,
+                        MIN(block0_fee)::text AS block0_fee,
+                        MIN(quote_mint) AS quote_mint, MIN(ix_name) AS ix_name,
+                        MIN(event_timestamp) AS event_timestamp,
+                        COUNT(DISTINCT provider_id) AS provider_count,
+                        COUNT(DISTINCT slot) AS slot_variants,
+                        COUNT(DISTINCT transaction_index) AS index_variants,
+                        COUNT(DISTINCT ROW(
+                          mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                          virtual_sol_reserves,virtual_token_reserves,
+                          real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                          creator,creator_fee_basis_points,creator_fee,block0_fee,
+                          quote_mint,ix_name,event_timestamp
+                        )) AS payload_variants
+                 FROM collector_pump_trade_events
+                 WHERE provider_id=ANY($1::text[]) AND fee_recipient IS NOT NULL
+                   AND slot >= $2
+                 GROUP BY signature,event_index
+                 HAVING COUNT(DISTINCT provider_id)=2
+                    AND COUNT(DISTINCT slot)=1
+                    AND COUNT(DISTINCT transaction_index)=1
+                    AND COUNT(DISTINCT ROW(
+                      mint,user_wallet,fee_recipient,is_buy,sol_amount,token_amount,
+                      virtual_sol_reserves,virtual_token_reserves,
+                      real_sol_reserves,real_token_reserves,fee_basis_points,fee,
+                      creator,creator_fee_basis_points,creator_fee,block0_fee,
+                      quote_mint,ix_name,event_timestamp
+                    ))=1
+               )
+               SELECT c.*, sc.complete AS slot_coverage_complete,
+                      sc.gap_reason AS slot_coverage_gap_reason
+               FROM corroborated c
+               LEFT JOIN collector_slot_coverage sc ON sc.slot=c.slot
+               WHERE (c.slot,c.transaction_index,c.event_index)>($2::bigint,$3::bigint,$4::integer)
+                 AND ($6::bigint IS NULL OR c.slot < $6::bigint OR
+                      ($7::bigint IS NOT NULL AND
+                       (c.slot,c.transaction_index,c.event_index)<($6::bigint,$7::bigint,$8::integer)))
+               ORDER BY c.slot,c.transaction_index,c.event_index
+               LIMIT $5""",
+            provider_ids, after_slot, after_tx, after_event, limit,
+            gap["slot"] if gap else None, gap["transaction_index"] if gap else None,
+            gap["event_index"] if gap else None,
+        )
+    events = [{
+        "signature": row["signature"], "event_index": int(row["event_index"]),
+        "slot": int(row["slot"]), "transaction_index": int(row["transaction_index"]),
+        "mint": row["mint"], "user_wallet": row["user_wallet"],
+        "fee_recipient": row["fee_recipient"], "is_buy": row["is_buy"],
+        "sol_amount": row["sol_amount"], "token_amount": row["token_amount"],
+        "virtual_sol_reserves": row["virtual_sol_reserves"],
+        "virtual_token_reserves": row["virtual_token_reserves"],
+        "real_sol_reserves": row["real_sol_reserves"],
+        "real_token_reserves": row["real_token_reserves"],
+        "fee_basis_points": int(row["fee_basis_points"]), "fee": row["fee"],
+        "creator": row["creator"],
+        "creator_fee_basis_points": int(row["creator_fee_basis_points"]),
+        "creator_fee": row["creator_fee"], "block0_fee": row["block0_fee"],
+        "quote_mint": row["quote_mint"], "ix_name": row["ix_name"],
+        "event_timestamp": int(row["event_timestamp"]), "provider_count": 2,
+        "slot_coverage_complete": row["slot_coverage_complete"],
+        "slot_coverage_gap_reason": row["slot_coverage_gap_reason"],
+    } for row in rows]
+    next_cursor = None
+    if len(events) == limit:
+        last = events[-1]
+        next_cursor = {
+            "after_slot": last["slot"],
+            "after_transaction_index": last["transaction_index"],
+            "after_event_index": last["event_index"],
+        }
+    if gap is not None and not events:
+        return web.json_response({
+            "schema_version": 1, "status": "degraded",
+            "reason": gap["reason"], "blocking_gap": {
+                "slot": int(gap["slot"]),
+                "transaction_index": (
+                    int(gap["transaction_index"])
+                    if gap["transaction_index"] is not None else None
+                ),
+                "event_index": int(gap["event_index"]),
+                "reason": gap["reason"],
+            },
+            "provider_ids": provider_ids, "events": [], "next_cursor": None,
+            "execution_authorized": False,
+        })
+    return web.json_response({
+        "schema_version": 1, "status": "ok", "provider_ids": provider_ids,
+        "ordering": ["slot", "transaction_index", "event_index"],
+        "events": events, "next_cursor": next_cursor,
+        "blocking_gap": None if gap is None else {
+            "slot": int(gap["slot"]),
+            "transaction_index": (
+                int(gap["transaction_index"])
+                if gap["transaction_index"] is not None else None
+            ),
+            "event_index": int(gap["event_index"]),
+            "reason": gap["reason"],
+        },
+        "execution_authorized": False,
+    })
+
+
+
+async def internal_trade_event_journal_ingest(request: web.Request) -> web.Response:
+    """Atomically persist a corroborated feed page and advance its durable cursor.
+
+    The journal is the recovery source for CurveMirror: a daemon restart must
+    replay this append-only journal before consuming beyond the cursor.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id")
+        events = payload.get("events")
+        cursor = payload.get("cursor")
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or not isinstance(events, list) or not 1 <= len(events) <= 100
+                or not isinstance(cursor, dict)):
+            raise ValueError
+        last = tuple(cursor.get(key) for key in
+                     ("slot", "transaction_index", "event_index"))
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in last):
+            raise ValueError
+        previous = None
+        for event in events:
+            if not isinstance(event, dict):
+                raise ValueError
+            key = (event.get("slot"), event.get("transaction_index"), event.get("event_index"))
+            if any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in key):
+                raise ValueError
+            required_fields = (
+                "mint", "user_wallet", "fee_recipient", "is_buy", "sol_amount",
+                "token_amount", "virtual_sol_reserves", "virtual_token_reserves",
+                "real_sol_reserves", "real_token_reserves", "fee_basis_points",
+                "fee", "creator", "creator_fee_basis_points", "creator_fee",
+                "block0_fee", "quote_mint", "ix_name", "event_timestamp",
+            )
+            if (event.get("provider_count") != 2
+                    or not isinstance(event.get("signature"), str)
+                    or not event["signature"]
+                    or any(field not in event for field in required_fields)
+                    or not isinstance(event.get("is_buy"), bool)
+                    or any(not isinstance(event.get(field), str) or not event[field]
+                           for field in ("mint", "user_wallet", "fee_recipient", "creator"))
+                    or any(isinstance(event.get(field), bool) or not isinstance(event.get(field), int)
+                           or event[field] < 0 for field in
+                           ("fee_basis_points", "creator_fee_basis_points", "event_timestamp"))):
+                raise ValueError
+            if previous is not None and key <= previous:
+                raise ValueError
+            if key > last:
+                raise ValueError
+            previous = key
+        if previous is None or previous != last:
+            raise ValueError
+        if len(raw) > 60 * 1024:
+            raise ValueError
+    except (ValueError, TypeError, json.JSONDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_batch")
+
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO collector_runtime_trade_event_cursors
+                   (runtime_id,last_slot,last_transaction_index,last_event_index)
+                   VALUES($1,0,0,0) ON CONFLICT(runtime_id) DO NOTHING""",
+                runtime_id,
+            )
+            current = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,
+                          epoch_anchor_slot,epoch_status,epoch_mint_scope_policy
+                   FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
+            )
+            if current["epoch_status"] == "active_research" and (
+                current["epoch_mint_scope_policy"] != "post_anchor_verified_launches"
+                or any(event["slot"] <= int(current["epoch_anchor_slot"]) for event in events)
+            ):
+                raise web.HTTPConflict(text="trade_event_outside_research_epoch_scope")
+            current_key = (current["last_slot"], current["last_transaction_index"],
+                           current["last_event_index"])
+            if last <= current_key:
+                # A retry behind or at the durable cursor is accepted only when
+                # every row already exists byte-for-byte; never backfill history.
+                for event in events:
+                    stored = await conn.fetchrow(
+                        """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                           WHERE runtime_id=$1 AND slot=$2
+                             AND transaction_index=$3 AND event_index=$4""",
+                        runtime_id, event["slot"], event["transaction_index"],
+                        event["event_index"],
+                    )
+                    if stored is None:
+                        raise web.HTTPConflict(text="trade_event_stale_batch_contains_new_rows")
+                    stored_payload = (json.loads(stored["event_payload"])
+                                      if isinstance(stored["event_payload"], str)
+                                      else stored["event_payload"])
+                    if stored["signature"] != event["signature"] or stored_payload != event:
+                        raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+            else:
+                first_key = (events[0]["slot"], events[0]["transaction_index"],
+                             events[0]["event_index"])
+                if first_key <= current_key:
+                    raise web.HTTPConflict(text="trade_event_batch_overlaps_cursor")
+                for event in events:
+                    event_payload = json.dumps(event, separators=(",", ":"), sort_keys=True)
+                    await conn.execute(
+                        """INSERT INTO collector_runtime_trade_event_journal
+                           (runtime_id,slot,transaction_index,event_index,signature,event_payload)
+                           VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                           ON CONFLICT(runtime_id,slot,transaction_index,event_index) DO NOTHING""",
+                        runtime_id, event["slot"], event["transaction_index"],
+                        event["event_index"], event["signature"], event_payload,
+                    )
+                    stored = await conn.fetchrow(
+                        """SELECT signature,event_payload FROM collector_runtime_trade_event_journal
+                           WHERE runtime_id=$1 AND slot=$2 AND transaction_index=$3 AND event_index=$4""",
+                        runtime_id, event["slot"], event["transaction_index"], event["event_index"],
+                    )
+                    stored_payload = (json.loads(stored["event_payload"])
+                                      if isinstance(stored["event_payload"], str)
+                                      else stored["event_payload"])
+                    if stored["signature"] != event["signature"] or stored_payload != event:
+                        raise web.HTTPConflict(text="trade_event_journal_idempotency_conflict")
+                    # Preserve legacy append behavior while its checkpoint remains
+                    # consumer-unauthorized; invalidated epochs never mutate snapshots.
+                    epoch_mint_eligible = current["epoch_status"] != "invalidated"
+                    if current["epoch_status"] == "active_research":
+                        # A research epoch must never fall back to legacy
+                        # snapshot insertion when the provider quorum is absent.
+                        epoch_mint_eligible = False
+                        providers = configured_provider_ids()
+                        if len(providers) == 2:
+                            epoch_mint_eligible = bool(await conn.fetchval(
+                                """SELECT EXISTS(
+                                     SELECT 1
+                                     FROM token_launches l
+                                     JOIN collector_decoded_events d
+                                       ON d.mint=l.mint AND d.slot=l.created_slot
+                                      AND d.relation='created' AND d.program_id=$3
+                                     JOIN collector_global_finalized_slot_evidence e
+                                       ON e.slot=l.created_slot AND e.status='complete'
+                                     WHERE l.mint=$1 AND l.created_slot>$2
+                                       AND l.completeness='complete' AND l.program_id=$3
+                                       AND EXISTS (
+                                         SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                                         WHERE tx->>'signature'=d.signature
+                                       )
+                                       AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                                       AND cardinality(e.block_provider_ids)=2
+                                       AND cardinality(e.block_operator_ids)=2
+                                       AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                                       AND cardinality(e.block_endpoint_hosts)=2
+                                       AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                                       AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                                       AND cardinality(e.decode_provider_ids)=2
+                                       AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                                       AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
+                                       AND e.terminal_outcomes->d.signature->>$4='decoded'
+                                       AND e.terminal_outcomes->d.signature->>$5='decoded'
+                                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
+                                       AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
+                                       AND $6::bigint>=l.created_slot
+                                   )""",
+                                event["mint"], int(current["epoch_anchor_slot"]),
+                                PUMP_PROGRAM_ID, providers[0], providers[1], event["slot"],
+                            ))
+                    if epoch_mint_eligible:
+                        inserted = await conn.fetchval(
+                            """INSERT INTO collector_runtime_trade_event_mirror_state
+                               (runtime_id,mint,slot,transaction_index,event_index,event_payload)
+                               VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                               ON CONFLICT(runtime_id,mint) DO NOTHING
+                               RETURNING 1""",
+                            runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                            event["event_index"], event_payload,
+                        )
+                        if inserted:
+                            await conn.execute(
+                                """UPDATE collector_runtime_trade_event_cursors
+                                   SET mirror_state_count=mirror_state_count+1
+                                   WHERE runtime_id=$1""",
+                                runtime_id,
+                            )
+                        else:
+                            await conn.execute(
+                                """UPDATE collector_runtime_trade_event_mirror_state
+                                   SET slot=$3,transaction_index=$4,event_index=$5,
+                                       event_payload=$6::jsonb,updated_at=now()
+                                   WHERE runtime_id=$1 AND mint=$2
+                                     AND (slot,transaction_index,event_index)<($3,$4,$5)""",
+                                runtime_id, event["mint"], event["slot"], event["transaction_index"],
+                                event["event_index"], event_payload,
+                            )
+                # Prune only when a newly-seen mint pushes the durable snapshot
+                # beyond 50k. The eviction index supplies the oldest excess keys.
+                state_count = await conn.fetchval(
+                    """SELECT mirror_state_count FROM collector_runtime_trade_event_cursors
+                       WHERE runtime_id=$1""",
+                    runtime_id,
+                )
+                excess = max(0, int(state_count or 0) - 50_000)
+                if excess:
+                    oldest = await conn.fetch(
+                        """SELECT mint FROM collector_runtime_trade_event_mirror_state
+                           WHERE runtime_id=$1
+                           ORDER BY slot ASC,transaction_index ASC,event_index ASC,mint ASC
+                           LIMIT $2""",
+                        runtime_id, excess,
+                    )
+                    mints_to_prune = [row["mint"] for row in oldest]
+                    if len(mints_to_prune) != excess:
+                        raise web.HTTPInternalServerError(text="trade_event_mirror_state_count_mismatch")
+                    await conn.execute(
+                        """DELETE FROM collector_runtime_trade_event_mirror_state
+                           WHERE runtime_id=$1 AND mint=ANY($2::text[])""",
+                        runtime_id, mints_to_prune,
+                    )
+                    await conn.execute(
+                        """UPDATE collector_runtime_trade_event_cursors
+                           SET mirror_state_count=mirror_state_count-$2
+                           WHERE runtime_id=$1""",
+                        runtime_id, excess,
+                    )
+                await conn.execute(
+                    """UPDATE collector_runtime_trade_event_cursors
+                       SET last_slot=$2,last_transaction_index=$3,last_event_index=$4,
+                           updated_at=now()
+                       WHERE runtime_id=$1""",
+                    runtime_id, *last,
+                )
+    return web.json_response({"status": "persisted", "runtime_id": runtime_id,
+                              "cursor": {"slot": last[0], "transaction_index": last[1],
+                                         "event_index": last[2]},
+                              "event_count": len(events)})
+
+
+async def internal_trade_event_journal_read(request: web.Request) -> web.Response:
+    """Read the durable append-only journal in deterministic keyset order."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        runtime_id = request.query.get("runtime_id", "")
+        limit = int(request.query.get("limit", "100"))
+        after = tuple(int(request.query.get(key, "0")) for key in
+                      ("after_slot", "after_transaction_index", "after_event_index"))
+        if (not runtime_id or len(runtime_id) > 96 or not 1 <= limit <= 500
+                or min(after) < 0):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_journal_cursor")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            rows = await conn.fetch(
+                """SELECT event_payload FROM collector_runtime_trade_event_journal
+                   WHERE runtime_id=$1 AND
+                     (slot,transaction_index,event_index)>($2,$3,$4)
+                   ORDER BY slot,transaction_index,event_index LIMIT $5""",
+                runtime_id, *after, limit,
+            )
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+    events = [json.loads(row["event_payload"]) if isinstance(row["event_payload"], str) else row["event_payload"] for row in rows]
+    next_cursor = None
+    if len(events) == limit:
+        last_event = events[-1]
+        next_cursor = {"after_slot": last_event["slot"],
+                       "after_transaction_index": last_event["transaction_index"],
+                       "after_event_index": last_event["event_index"]}
+    return web.json_response({
+        "status": "ok", "runtime_id": runtime_id, "events": events,
+        "next_cursor": next_cursor,
+        "ingest_cursor": None if cursor is None else {
+            "slot": cursor["last_slot"],
+            "transaction_index": cursor["last_transaction_index"],
+            "event_index": cursor["last_event_index"],
+        },
+    })
+
+
+async def internal_trade_event_mirror_state_read(request: web.Request) -> web.Response:
+    """Read the bounded latest-per-mint snapshot using an authenticated body cursor."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id", "")
+        after_mint = payload.get("after_mint", "")
+        if after_mint is None:
+            after_mint = ""
+        limit = payload.get("limit", 500)
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or not isinstance(after_mint, str) or len(after_mint) > 44
+                or (after_mint and (
+                    not 32 <= len(after_mint) <= 44
+                    or any(char not in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+                           for char in after_mint)
+                ))
+                or isinstance(limit, bool) or not isinstance(limit, int)
+                or not 1 <= limit <= 500):
+            raise ValueError
+    except (TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_mirror_state_cursor")
+    pool = request.app[POOL_KEY]
+    snapshot_generation = None
+    async with pool.acquire() as conn:
+        async with conn.transaction(isolation="repeatable_read"):
+            cursor = await conn.fetchrow(
+                """SELECT last_slot,last_transaction_index,last_event_index,mirror_state_count,
+                          checkpoint_version,snapshot_generation,safe_prefix_slot,
+                          safe_prefix_transaction_index,safe_prefix_event_index,
+                          safe_prefix_valid,checkpoint_invalidated,invalidation_reason,
+                          provider_quorum_state,slot_coverage_state,checkpoint_updated_at,
+                          active_epoch_id,epoch_anchor_slot,epoch_anchor_blockhash,
+                          epoch_mint_scope_policy,epoch_consumer_authorized,epoch_status
+                   FROM collector_runtime_trade_event_cursors WHERE runtime_id=$1""",
+                runtime_id,
+            )
+            if cursor is not None and cursor["epoch_status"] == "active_research":
+                providers = configured_provider_ids()
+                if len(providers) != 2:
+                    providers = ("", "")
+                # The append-only journal is authoritative for recovery. A
+                # trade can be journaled before its launch/decode evidence is
+                # complete; when that evidence arrives later, derive the
+                # latest-per-mint snapshot from the journal instead of silently
+                # losing that earlier trade because no snapshot row existed.
+                eligible_latest = """
+                    WITH eligible_latest AS (
+                        SELECT DISTINCT ON (j.event_payload->>'mint')
+                               j.event_payload->>'mint' AS mint,
+                               j.slot,j.transaction_index,j.event_index,
+                               j.event_payload
+                        FROM collector_runtime_trade_event_journal j
+                        JOIN token_launches l
+                          ON l.mint=j.event_payload->>'mint'
+                        JOIN collector_decoded_events d
+                          ON d.mint=l.mint AND d.slot=l.created_slot
+                         AND d.relation='created' AND d.program_id=$2
+                        JOIN collector_global_finalized_slot_evidence e
+                          ON e.slot=l.created_slot AND e.status='complete'
+                        WHERE j.runtime_id=$1
+                          AND l.created_slot>$3
+                          AND l.completeness='complete' AND l.program_id=$2
+                          AND EXISTS (
+                              SELECT 1 FROM jsonb_array_elements(e.pump_transactions) tx
+                              WHERE tx->>'signature'=d.signature
+                          )
+                          AND e.block_provider_ids @> ARRAY[$4::text,$5::text]
+                          AND cardinality(e.block_provider_ids)=2
+                          AND cardinality(e.block_operator_ids)=2
+                          AND e.block_operator_ids[1]<>e.block_operator_ids[2]
+                          AND cardinality(e.block_endpoint_hosts)=2
+                          AND e.block_endpoint_hosts[1]<>e.block_endpoint_hosts[2]
+                          AND e.decode_provider_ids @> ARRAY[$4::text,$5::text]
+                          AND cardinality(e.decode_provider_ids)=2
+                          AND (e.provider_finalized_slots->>$4)::bigint>=l.created_slot
+                          AND (e.provider_finalized_slots->>$5)::bigint>=l.created_slot
+                          AND e.terminal_outcomes->d.signature->>$4='decoded'
+                          AND e.terminal_outcomes->d.signature->>$5='decoded'
+                          AND jsonb_extract_path(e.provider_event_sets,d.signature,$4::text)='[]'::jsonb
+                          AND jsonb_extract_path(e.provider_event_sets,d.signature,$5::text)='[]'::jsonb
+                          AND j.slot>=l.created_slot
+                        ORDER BY j.event_payload->>'mint',
+                                 j.slot DESC,j.transaction_index DESC,j.event_index DESC
+                    ),
+                    eligible_bounded AS (
+                        SELECT mint,slot,transaction_index,event_index,event_payload
+                        FROM eligible_latest
+                        ORDER BY slot DESC,transaction_index DESC,event_index DESC,mint DESC
+                        LIMIT 50000
+                    )
+                """
+                rows = await conn.fetch(
+                    eligible_latest + """
+                    SELECT mint,event_payload FROM eligible_bounded
+                    WHERE mint>$6 ORDER BY mint LIMIT $7
+                    """,
+                    runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
+                    providers[0], providers[1], after_mint, limit,
+                )
+                snapshot_meta = await conn.fetchrow(
+                    eligible_latest + """
+                    SELECT COUNT(*) AS state_count,
+                           ('x'||substr(md5(COALESCE(
+                               string_agg(mint||':'||event_payload::text,E'\\n' ORDER BY mint), ''
+                           )),1,15))::bit(60)::bigint AS snapshot_generation
+                    FROM eligible_bounded
+                    """,
+                    runtime_id, PUMP_PROGRAM_ID, int(cursor["epoch_anchor_slot"]),
+                    providers[0], providers[1],
+                )
+                state_count = int(snapshot_meta["state_count"] or 0)
+                # Research snapshots are derived from journal + eligibility
+                # evidence. A finalized block-evidence insert can make an old
+                # journal row eligible without mutating launch/decode rows or
+                # the legacy materialized table, so fence page reads with a
+                # deterministic content generation over the complete snapshot.
+                snapshot_generation = int(snapshot_meta["snapshot_generation"] or 0)
+            elif cursor is not None and cursor["epoch_status"] == "invalidated":
+                rows = []
+                state_count = 0
+            else:
+                rows = await conn.fetch(
+                    """SELECT mint,event_payload
+                       FROM collector_runtime_trade_event_mirror_state
+                       WHERE runtime_id=$1 AND mint>$2
+                       ORDER BY mint LIMIT $3""",
+                    runtime_id, after_mint, limit,
+                )
+                state_count = 0 if cursor is None else int(cursor["mirror_state_count"])
+    events = [
+        json.loads(row["event_payload"]) if isinstance(row["event_payload"], str)
+        else row["event_payload"] for row in rows
+    ]
+    next_cursor = events[-1]["mint"] if len(events) == limit else None
+    return web.json_response({
+        "status": "ok", "runtime_id": runtime_id, "events": events,
+        "next_cursor": next_cursor, "state_count": int(state_count or 0),
+        "ingest_cursor": None if cursor is None else {
+            "slot": cursor["last_slot"],
+            "transaction_index": cursor["last_transaction_index"],
+            "event_index": cursor["last_event_index"],
+        },
+        "checkpoint": {
+            "version": 1 if cursor is None else int(cursor["checkpoint_version"]),
+            "snapshot_generation": (
+                0 if cursor is None else int(cursor["snapshot_generation"])
+            ) if snapshot_generation is None else snapshot_generation,
+            "safe_prefix": None if cursor is None else {
+                "slot": int(cursor["safe_prefix_slot"]),
+                "transaction_index": int(cursor["safe_prefix_transaction_index"]),
+                "event_index": int(cursor["safe_prefix_event_index"]),
+            },
+            "safe_prefix_valid": False if cursor is None else bool(cursor["safe_prefix_valid"]),
+            "invalidated": True if cursor is None else bool(cursor["checkpoint_invalidated"]),
+            "invalidation_reason": "checkpoint_missing" if cursor is None else cursor["invalidation_reason"],
+            "provider_quorum_state": {} if cursor is None else cursor["provider_quorum_state"],
+            "slot_coverage_state": {} if cursor is None else cursor["slot_coverage_state"],
+            "updated_at": None if cursor is None else cursor["checkpoint_updated_at"].isoformat(),
+            "epoch": None if cursor is None or cursor["active_epoch_id"] is None else {
+                "epoch_id": str(cursor["active_epoch_id"]),
+                "status": cursor["epoch_status"],
+                "anchor_slot": int(cursor["epoch_anchor_slot"]),
+                "anchor_blockhash": cursor["epoch_anchor_blockhash"],
+                "mint_scope_policy": cursor["epoch_mint_scope_policy"],
+                "consumer_authorized": bool(cursor["epoch_consumer_authorized"]),
+            },
+            "consumer_authorized": False if cursor is None else bool(cursor["epoch_consumer_authorized"]),
+        },
+    })
+
+
+async def internal_trade_event_mirror_state_invalidate(request: web.Request) -> web.Response:
+    """Fail closed on rollback, provider disagreement, late hydration or coverage revision."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        payload = json.loads(raw or b"{}")
+        if not isinstance(payload, dict):
+            raise ValueError
+        runtime_id = payload.get("runtime_id")
+        rollback_slot = payload.get("rollback_slot")
+        reason = payload.get("reason")
+        allowed = {"fork_rollback", "provider_disagreement", "late_hydration",
+                   "slot_coverage_revision", "operator_invalidation"}
+        if (not isinstance(runtime_id, str) or not runtime_id or len(runtime_id) > 96
+                or isinstance(rollback_slot, bool) or not isinstance(rollback_slot, int)
+                or rollback_slot < 0 or reason not in allowed):
+            raise ValueError
+    except (TypeError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
+        raise web.HTTPBadRequest(text="invalid_trade_event_mirror_invalidation")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            cursor = await conn.fetchrow(
+                """SELECT runtime_id FROM collector_runtime_trade_event_cursors
+                   WHERE runtime_id=$1 FOR UPDATE""", runtime_id,
+            )
+            if cursor is None:
+                raise web.HTTPNotFound(text="trade_event_mirror_checkpoint_missing")
+            deleted = await conn.fetchval(
+                """WITH removed AS (
+                     DELETE FROM collector_runtime_trade_event_mirror_state
+                     WHERE runtime_id=$1 AND slot >= $2 RETURNING 1
+                   ) SELECT count(*) FROM removed""",
+                runtime_id, rollback_slot,
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_cursors
+                   SET checkpoint_invalidated=TRUE,safe_prefix_valid=FALSE,
+                       invalidation_reason=$2,
+                       mirror_state_count=mirror_state_count-$3,
+                       epoch_status=CASE WHEN active_epoch_id IS NULL
+                                         THEN epoch_status ELSE 'invalidated' END,
+                       epoch_consumer_authorized=FALSE,
+                       checkpoint_updated_at=now()
+                   WHERE runtime_id=$1""",
+                runtime_id, reason, int(deleted or 0),
+            )
+            await conn.execute(
+                """UPDATE collector_runtime_trade_event_epochs
+                   SET status='invalidated',consumer_authorized=FALSE,
+                       invalidated_at=now(),invalidation_reason=$2
+                   WHERE runtime_id=$1 AND status='active_research'""",
+                runtime_id, reason,
+            )
+    return web.json_response({
+        "status": "invalidated", "runtime_id": runtime_id,
+        "reason": reason, "rollback_slot": rollback_slot,
+        "removed_snapshot_mints": int(deleted or 0),
+        "safe_prefix_valid": False, "execution_authorized": False,
+    })
+
+
+def _holder_accounts_digest(first, second) -> str:
+    import hashlib
+    payload = json.dumps([_json_value(first), _json_value(second)],
+                         sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _census_revalidation(rows, now):
+    """Revalidate a persisted dual census before it may raise the bound.
+
+    The producer's status='available' is never trusted alone
+    (2026-12-19): both rows must carry distinct census witnesses,
+    fresh (<=120 s) observations, slot spread <=32, accounted
+    tolerance 0.50pp via census_agreement, and census_supply_raw
+    (migration 122) exactly equal to the sample supply on each row.
+    Anything else fails closed with a named reason and the top-20
+    arithmetic bound stays. Returns (ok, reason, accounted_raw).
+    """
+    rows = [dict(row) for row in rows]
+    if len(rows) != 2:
+        return False, "census_witness_count", None, None, None
+    witnesses = [row.get("census_provider_id") for row in rows]
+    if not all(isinstance(w, str) and w for w in witnesses):
+        return False, "census_witness_missing", None, None, None
+    if witnesses[0] == witnesses[1]:
+        return False, "census_witness_not_distinct", None, None, None
+    for row in rows:
+        if row.get("census_status") != "available":
+            return False, row.get("census_reason") or "census_unavailable", None, None, None
+        observed = row.get("census_observed_at")
+        if observed is None or not 0 <= (now - observed).total_seconds() <= 120:
+            return False, "census_stale", None, None, None
+        if row.get("census_accounted_raw") is None \
+                or row.get("census_slot") is None \
+                or row.get("census_supply_raw") is None:
+            return False, "census_fields_missing", None, None, None
+        if str(row["census_supply_raw"]) != str(row.get("supply_raw")):
+            return False, "census_supply_mismatch", None, None, None
+        try:
+            accounted = int(row["census_accounted_raw"])
+            supply = int(row["census_supply_raw"])
+        except (TypeError, ValueError):
+            return False, "census_fields_unparseable", None, None, None
+        if supply <= 0 or not 0 < accounted <= supply:
+            return False, "census_accounted_out_of_range", None, None, None
+    verdict = census_agreement(
+        {"slot": rows[0]["census_slot"],
+         "supply_raw": str(rows[0]["census_supply_raw"]),
+         "accounted_raw": str(rows[0]["census_accounted_raw"]),
+         "related_raw": rows[0].get("census_related_raw"),
+         "related_digest": rows[0].get("census_related_digest")},
+        {"slot": rows[1]["census_slot"],
+         "supply_raw": str(rows[1]["census_supply_raw"]),
+         "accounted_raw": str(rows[1]["census_accounted_raw"]),
+         "related_raw": rows[1].get("census_related_raw"),
+         "related_digest": rows[1].get("census_related_digest")})
+    if not verdict["agreement"]:
+        return False, verdict["reason"], None, None, None
+    return True, None, verdict["accounted_raw"], verdict["related_raw"], verdict["related_digest"]
+
+
+async def internal_candidate_queue(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        limit = max(1, min(int(request.query.get("limit", "50")), 200))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_candidate_queue_limit")
+    async with request.app[POOL_KEY].acquire() as conn:
+        # Cheap queue read (batch 6): the graph counts come from the
+        # readiness_evidence snapshot discovery persisted (with its
+        # as_of_ms), labelled with explicit age/staleness, instead
+        # of a per-candidate lateral OR aggregate over
+        # wallet_graph_edges + evidence on every poll. This is the
+        # preselection snapshot only: the strategy-input envelope
+        # still computes graph evidence live and every freshness
+        # gate judges it there, so gate semantics are unchanged.
+        # Legacy rows without as_of_ms report age_ms=null and
+        # stale=true (unknown age never reads as fresh).
+        rows = await conn.fetch(
+            """SELECT c.mint,c.candidate_state,c.preselection_score,c.dual_provider_flow_events,
+                      c.unique_buyers_5m,c.unique_sellers_5m,c.candles_1m_count,
+                      c.market_data_age_ms,c.missing_evidence,
+                      jsonb_set(c.readiness_evidence,'{onchain_graph}',
+                        COALESCE(c.readiness_evidence->'onchain_graph','{}'::jsonb)
+                        || jsonb_build_object(
+                          'age_ms',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN GREATEST(0,
+                              (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                              - (c.readiness_evidence->'onchain_graph'->>'as_of_ms')::BIGINT)
+                            ELSE NULL END,
+                          'age_basis',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN 'discovery_as_of_ms' ELSE 'unknown_legacy_row' END,
+                          'stale',CASE
+                            WHEN (c.readiness_evidence->'onchain_graph'->>'as_of_ms')
+                                   ~ '^[0-9]+$'
+                            THEN (EXTRACT(EPOCH FROM now())*1000)::BIGINT
+                              - (c.readiness_evidence->'onchain_graph'->>'as_of_ms')::BIGINT
+                              > 120000
+                            ELSE TRUE END,
+                          'snapshot_source','persisted_discovery_snapshot'
+                        ),TRUE) AS readiness_evidence,
+                      c.strategy_input_ready,c.entry_authorized,
+                      COALESCE((NEAR_GATE_SQL),FALSE) AS near_gate,
+                      (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
+                      q.curve_address,q.slot AS curve_slot,q.quote_size_lamports,
+                      q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
+                      q.sell_quote_lamports_gross::text AS sell_quote_lamports_gross,
+                      q.buy_impact_pct_gross::text AS buy_impact_pct_gross,
+                      q.sell_impact_pct_gross::text AS sell_impact_pct_gross,
+                      q.provider_quorum AS curve_provider_quorum,
+                      q.fee_schedule_complete,q.execution_ready AS curve_execution_ready,
+                      q.net_quote_payload AS curve_net_quote_payload,
+                      (EXTRACT(EPOCH FROM q.observed_at)*1000)::BIGINT AS curve_observed_at_ms,
+                      ps.pool_address AS pumpswap_pool_address,ps.slot AS pumpswap_slot,
+                      ps.quote_input_raw::text AS pumpswap_quote_input_raw,
+                      ps.quote_payload AS pumpswap_quote_payload,
+                      ps.fee_provenance AS pumpswap_fee_provenance,
+                      (EXTRACT(EPOCH FROM ps.observed_at)*1000)::BIGINT AS pumpswap_observed_at_ms
+               FROM paper_candidate_queue c
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_curve_quotes WHERE mint=c.mint
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) q ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT * FROM pumpfun_pumpswap_quotes
+                 WHERE mint=c.mint
+                 ORDER BY observed_at DESC,quote_id DESC LIMIT 1
+               ) ps ON TRUE
+               WHERE c.candidate_state<>'expired'
+                 AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
+                 -- A mint with an active localnet intent must not be
+                 -- re-observed by the daemon: the new Watch observation
+                 -- superseded the intent before the worker could execute
+                 -- it (manifest + validator startup vs 15 s cycle).
+                 AND NOT EXISTS (
+                   SELECT 1 FROM paper_localnet_candidate_intents i
+                   WHERE i.mint=c.mint AND i.status IN ('queued','claimed')
+                 )
+               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,near_gate DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""".replace("NEAR_GATE_SQL", near_gate_sql("c")),
+            limit,
+        )
+        counts = await conn.fetchrow(
+            """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
+                      count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input,
+                      count(*) FILTER (WHERE candidate_state='blocked') AS blocked,
+                      count(*) FILTER (WHERE NEAR_GATE_SQL) AS near_gate
+               FROM paper_candidate_queue c WHERE c.candidate_state<>'expired'""".replace("NEAR_GATE_SQL", near_gate_sql("c"))
+        )
+    return web.json_response({
+        "source": "collector_autonomous_candidate_preselection",
+        "entry_authorization_supported": False,
+        "counts": dict(counts),
+        "candidates": [{
+            "mint": row["mint"], "state": row["candidate_state"],
+            "near_gate": row["near_gate"],
+            "preselection_score": row["preselection_score"],
+            "dual_provider_flow_events": row["dual_provider_flow_events"],
+            "unique_buyers_5m": row["unique_buyers_5m"],
+            "unique_sellers_5m": row["unique_sellers_5m"],
+            "candles_1m_count": row["candles_1m_count"],
+            "market_data_age_ms": row["market_data_age_ms"],
+            # asyncpg returns json/jsonb columns as strings unless a custom codec
+            # is installed. Emit native JSON values so the Rust candidate parser
+            # receives an object/array instead of a quoted JSON string.
+            "missing_evidence": _json_value(row["missing_evidence"]),
+            "readiness_evidence": _json_value(row["readiness_evidence"]),
+            "strategy_input_ready": row["strategy_input_ready"],
+            "entry_authorized": row["entry_authorized"],
+            "last_seen_at_ms": row["last_seen_at_ms"],
+            "pumpfun_curve_quote": ({
+                "source": "pumpfun_bonding_curve_onchain_rpc",
+                "curve_address": row["curve_address"],
+                "slot": row["curve_slot"],
+                "quote_size_lamports": row["quote_size_lamports"],
+                "buy_tokens_raw_gross": row["buy_tokens_raw_gross"],
+                "sell_quote_lamports_gross": row["sell_quote_lamports_gross"],
+                "buy_impact_pct_gross": row["buy_impact_pct_gross"],
+                "sell_impact_pct_gross": row["sell_impact_pct_gross"],
+                "provider_quorum": row["curve_provider_quorum"],
+                "fee_schedule_complete": row["fee_schedule_complete"],
+                "execution_ready": row["curve_execution_ready"],
+                "observed_at_ms": row["curve_observed_at_ms"],
+                "net_quote": _json_value(row["curve_net_quote_payload"]),
+            } if row["curve_address"] else None),
+            "pumpfun_pumpswap_quote": ({
+                "source": "pumpfun_pumpswap_dual_rpc",
+                "pool_address": row["pumpswap_pool_address"],
+                "slot": row["pumpswap_slot"],
+                "quote_input_raw": row["pumpswap_quote_input_raw"],
+                "quote": _json_value(row["pumpswap_quote_payload"]),
+                "fee_provenance": _json_value(row["pumpswap_fee_provenance"]),
+                "observed_at_ms": row["pumpswap_observed_at_ms"],
+                "execution_ready": False,
+            } if row["pumpswap_pool_address"] else None),
+        } for row in rows],
+    })
+
+
+async def internal_local_execution_evidence(request: web.Request) -> web.Response:
+    """Return only complete, reconciled localnet BUY/SELL pairs for one PAPER account."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.query.get("account_id", ""))
+        limit = max(1, min(int(request.query.get("limit", "10")), 10))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_local_execution_evidence_account_or_limit")
+    async with request.app[POOL_KEY].acquire() as conn:
+        rows = await conn.fetch(
+            """WITH paired AS (
+                 SELECT regexp_replace(idempotency_key, ':(buy|sell)$', '') AS round_trip_id,
+                        count(*) FILTER (WHERE leg='buy') AS buy_count,
+                        count(*) FILTER (WHERE leg='sell') AS sell_count,
+                        max(reconciled_at) AS reconciled_at
+                 FROM paper_local_executions
+                 WHERE cluster='localnet' AND status='reconciled'
+                   AND signature IS NOT NULL AND reconciled_at IS NOT NULL
+                   AND request_evidence->>'paper_account_id'=$1
+                 GROUP BY regexp_replace(idempotency_key, ':(buy|sell)$', '')
+                 HAVING count(*) FILTER (WHERE leg='buy')=1
+                    AND count(*) FILTER (WHERE leg='sell')=1
+                 ORDER BY max(reconciled_at) DESC
+                 LIMIT $2
+               )
+               SELECT e.execution_id::text AS execution_id,e.idempotency_key,
+                      e.mint,e.quote_mint,e.leg,e.status,e.signature,
+                      e.final_evidence,e.request_evidence
+               FROM paper_local_executions e
+               JOIN paired p
+                 ON regexp_replace(e.idempotency_key, ':(buy|sell)$', '')=p.round_trip_id
+               WHERE e.cluster='localnet' AND e.status='reconciled'
+                 AND e.request_evidence->>'paper_account_id'=$1
+                 AND NOT (
+                   EXISTS (SELECT 1 FROM paper_order_requests b
+                           WHERE b.account_id=$1::uuid
+                             AND b.idempotency_key=p.round_trip_id || ':buy'
+                             AND b.status='filled')
+                   AND
+                   EXISTS (SELECT 1 FROM paper_order_requests x
+                           WHERE x.account_id=$1::uuid
+                             AND x.idempotency_key=p.round_trip_id || ':sell'
+                             AND x.status='filled')
+                 )
+               ORDER BY p.reconciled_at,e.leg""",
+            str(account_id), limit,
+        )
+    items = []
+    for row in rows:
+        final_evidence = _json_value(row["final_evidence"])
+        request_evidence = _json_value(row["request_evidence"])
+        if not isinstance(final_evidence, dict) or not isinstance(request_evidence, dict):
+            continue
+        envelope = request_evidence.get("strategy_input_envelope")
+        digest = request_evidence.get("decision_digest")
+        if not isinstance(envelope, str) or not isinstance(digest, str):
+            continue
+        items.append({
+            "execution_id": row["execution_id"],
+            "idempotency_key": row["idempotency_key"],
+            "mint": row["mint"], "quote_mint": row["quote_mint"],
+            "leg": row["leg"], "status": row["status"],
+            "signature": row["signature"], "decision_digest": digest,
+            "strategy_input_envelope": envelope,
+            "final_evidence": final_evidence,
+        })
+    return web.json_response({
+        "source": "postgresql_reconciled_localnet_execution_journal",
+        "cluster": "localnet", "items": items,
+    })
+
+
+async def internal_strategy_health(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_strategy_health_account")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchrow(
+            """SELECT CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'degraded' ELSE strategy_health_status END AS strategy_health_status,
+                      strategy_health_updated_at,
+                      CASE WHEN strategy_health_updated_at IS NULL
+                                  OR strategy_health_updated_at < now()-interval '120 seconds'
+                             THEN 'strategy_health_monitor_stale' ELSE strategy_health_reason END AS strategy_health_reason,
+                      entries_frozen
+               FROM paper_accounts WHERE account_id=$1""",
+            account_id,
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        report = await conn.fetchrow(
+            """SELECT status,recent_trade_count,baseline_trade_count,
+                      recent_mean_return::text,baseline_mean_return::text,
+                      recent_profit_factor::text,baseline_profit_factor::text,
+                      recent_win_rate::text,recent_mean_profit_score::text,
+                      recent_max_drawdown::text,shadow_5m_count,shadow_5m_mean_return::text,
+                      shadow_15m_count,shadow_15m_mean_return::text,recommended_action,reasons,
+                      (EXTRACT(EPOCH FROM evaluated_at)*1000)::BIGINT AS evaluated_at_ms
+               FROM paper_strategy_health_reports
+               WHERE account_id=$1 ORDER BY evaluated_at DESC,report_id DESC LIMIT 1""",
+            account_id,
+        )
+    return web.json_response({
+        "account_id": str(account_id),
+        "status": account["strategy_health_status"],
+        "entries_frozen": account["entries_frozen"],
+        "updated_at": _json_time(account["strategy_health_updated_at"]),
+        "reason": account["strategy_health_reason"],
+        "report": dict(report) if report else None,
+    })
+
+
+async def internal_paper_trade_scores(request: web.Request) -> web.Response:
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        offset = int(request.query.get("offset", "0"))
+        limit = int(request.query.get("limit", "500"))
+        if offset < 0 or not 1 <= limit <= 1000:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_trade_score_pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """SELECT position_id,net_pnl_sol::text,entry_notional_sol::text,
+                      net_return_fraction::text,profit_score,grade,scoring_version,
+                      onchain_evidence,(EXTRACT(EPOCH FROM closed_at)*1000)::BIGINT AS closed_at_ms
+               FROM paper_trade_scores WHERE account_id=$1
+               ORDER BY closed_at,position_id OFFSET $2 LIMIT $3""",
+            account_id, offset, limit,
+        )
+        total = await conn.fetchval(
+            "SELECT count(*) FROM paper_trade_scores WHERE account_id=$1", account_id
+        )
+    return web.json_response({
+        "reconciliation": "passed",
+        "source": "postgresql_reconciled_paper_trade_scores",
+        "scoring_version": "profit-score-v1",
+        "offset": offset, "limit": limit, "total": total,
+        "has_more": offset + len(rows) < total,
+        "scores": [{
+            "position_id": row["position_id"],
+            "net_pnl_sol": row["net_pnl_sol"],
+            "entry_notional_sol": row["entry_notional_sol"],
+            "net_return_fraction": row["net_return_fraction"],
+            "profit_score": row["profit_score"],
+            "grade": row["grade"],
+            "scoring_version": row["scoring_version"],
+            "onchain_evidence": row["onchain_evidence"],
+            "closed_at_ms": row["closed_at_ms"],
+        } for row in rows],
+    })
+
+
+async def create_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    body = await _body(request)
+    mode = body.get("mode")
+    build_version = body.get("build_version", "unknown")
+    if not isinstance(mode, str) or mode not in {"synthetic", "paper_replay", "live_observation"}:
+        raise web.HTTPBadRequest(text="invalid lab mode")
+    if not isinstance(build_version, str) or not 1 <= len(build_version) <= 64:
+        raise web.HTTPBadRequest(text="invalid build_version")
+    if body.get("consented_to_share") is not True:
+        raise web.HTTPForbidden(text="explicit telemetry consent is required")
+    session_id = uuid.uuid4()
+    async with request.app[POOL_KEY].acquire() as conn:
+        await conn.execute(
+            """INSERT INTO lab_sessions
+               (session_id,app_instance_id,started_at,mode,build_version,consented_to_share)
+               VALUES($1,$2,now(),$3,$4,TRUE)""",
+            session_id, claims["sub"], mode, build_version,
+        )
+    return web.json_response({
+        "session_id": str(session_id),
+        "websocket_path": f"/v1/lab/sessions/{session_id}/ws",
+        "consented_to_share": True,
+    }, status=201)
+
+
+async def _owned_lab_session(pool, session_id: uuid.UUID, device_id: str):
+    async with pool.acquire() as conn:
+        return await conn.fetchrow(
+            """SELECT session_id,app_instance_id,consented_to_share,ended_at
+               FROM lab_sessions WHERE session_id=$1""", session_id
+        )
+
+
+
+async def _close_lab_session(pool, session_id: uuid.UUID, device_id: str) -> None:
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2""",
+            session_id, device_id,
+        )
+
+
+async def lab_events_socket(request: web.Request) -> web.StreamResponse:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    session = await _owned_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+    if (session is None or session["app_instance_id"] != claims["sub"]
+            or not session["consented_to_share"] or session["ended_at"] is not None):
+        raise web.HTTPForbidden(text="session unavailable or consent not active")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=64 * 1024, autoping=True)
+    await ws.prepare(request)
+    try:
+        while not ws.closed:
+            try:
+                message = await asyncio.wait_for(
+                    ws.receive(), timeout=LAB_AUTH_RECHECK_SECONDS
+                )
+            except asyncio.TimeoutError:
+                try:
+                    await authenticate(request, "lab:write")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                continue
+            if message.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING}:
+                break
+            if message.type == WSMsgType.TEXT:
+                try:
+                    try:
+                        await authenticate(request, "lab:write")
+                    except web.HTTPException:
+                        await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                        await ws.close(code=1008, message=b"session authentication expired")
+                        break
+                    raw = json.loads(message.data)
+                    if not isinstance(raw, dict):
+                        raise ValueError("event message must be a JSON object")
+                    event = validate_lab_event(raw)
+                    async with request.app[POOL_KEY].acquire() as conn:
+                        async with conn.transaction():
+                            locked = await conn.fetchrow(
+                                """SELECT ended_at,consented_to_share FROM lab_sessions
+                                   WHERE session_id=$1 FOR UPDATE""", session_id
+                            )
+                            if locked is None or locked["ended_at"] is not None or not locked["consented_to_share"]:
+                                await ws.send_json({"type": "error", "error": "session_closed"})
+                                await ws.close()
+                                break
+                            last_sequence = await conn.fetchval(
+                                "SELECT COALESCE(MAX(sequence_no),-1) FROM lab_events WHERE session_id=$1",
+                                session_id,
+                            )
+                            sequence = event["sequence_no"]
+                            if sequence <= last_sequence:
+                                exists = await conn.fetchval(
+                                    "SELECT EXISTS(SELECT 1 FROM lab_events WHERE session_id=$1 AND sequence_no=$2)",
+                                    session_id, sequence,
+                                )
+                                if exists:
+                                    await ws.send_json({"type": "ack", "sequence_no": sequence, "status": "duplicate"})
+                                    continue
+                                await ws.send_json({"type": "error", "error": "sequence_conflict"})
+                                continue
+                            if sequence != last_sequence + 1:
+                                await ws.send_json({
+                                    "type": "error", "error": "sequence_gap",
+                                    "expected_sequence_no": last_sequence + 1,
+                                })
+                                continue
+                            await conn.execute(
+                                """INSERT INTO lab_events
+                                   (session_id,sequence_no,event_type,occurred_at,scenario,payload)
+                                   VALUES($1,$2,$3,$4,$5,$6::jsonb)""",
+                                session_id, sequence, event["event_type"],
+                                event["occurred_at"], event["scenario"],
+                                json.dumps(event["payload"]),
+                            )
+                            if event["event_type"] == "session_ended":
+                                await conn.execute(
+                                    "UPDATE lab_sessions SET ended_at=now() WHERE session_id=$1",
+                                    session_id,
+                                )
+                    await ws.send_json({"type": "ack", "sequence_no": event["sequence_no"], "status": "stored"})
+                except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                    await ws.send_json({"type": "error", "error": str(exc)[:160]})
+            elif message.type == WSMsgType.ERROR:
+                break
+    finally:
+        # The HTTP server may cancel this handler as the peer disconnects. Run
+        # cleanup in its own task and shield it so cancellation cannot interrupt
+        # the database update halfway through.
+        cleanup_task = asyncio.create_task(
+            _close_lab_session(request.app[POOL_KEY], session_id, claims["sub"])
+        )
+        try:
+            await asyncio.shield(cleanup_task)
+        except asyncio.CancelledError:
+            try:
+                await cleanup_task
+            finally:
+                raise
+    return ws
+
+
+
+async def end_lab_session(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:write")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid session_id")
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await conn.execute(
+            """UPDATE lab_sessions SET ended_at=COALESCE(ended_at,now())
+               WHERE session_id=$1 AND app_instance_id=$2 AND consented_to_share=TRUE""",
+            session_id, claims["sub"],
+        )
+    return web.json_response({"ended": result.endswith(" 1")})
+
+
+async def list_lab_events(request: web.Request) -> web.Response:
+    claims = await authenticate(request, "lab:read")
+    try:
+        session_id = uuid.UUID(request.match_info["session_id"])
+        after = int(request.query.get("after_sequence", "-1"))
+        limit = max(1, min(int(request.query.get("limit", "200")), MAX_LAB_PAGE))
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid session or pagination")
+    async with request.app[POOL_KEY].acquire() as conn:
+        session = await conn.fetchrow(
+            "SELECT app_instance_id,consented_to_share FROM lab_sessions WHERE session_id=$1",
+            session_id,
+        )
+        if session is None or session["app_instance_id"] != claims["sub"] or not session["consented_to_share"]:
+            raise web.HTTPNotFound(text="lab session not found")
+        rows = await conn.fetch(
+            """SELECT sequence_no,event_type,occurred_at,received_at,scenario,payload
+               FROM lab_events WHERE session_id=$1 AND sequence_no>$2
+               ORDER BY sequence_no LIMIT $3""",
+            session_id, after, limit,
+        )
+    return web.json_response({"events": [{
+        "sequence_no": row["sequence_no"], "event_type": row["event_type"],
+        "occurred_at": _json_time(row["occurred_at"]),
+        "received_at": _json_time(row["received_at"]),
+        "scenario": row["scenario"], "payload": (json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]),
+    } for row in rows]})
+
+
+async def internal_devnet_pump_plan(request: web.Request) -> web.Response:
+    """HMAC-authenticated unsigned-only Pump/PumpSwap Devnet plan compiler.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
+    required = {"request", "accounts", "account_evidence", "venue", "leg", "recent_blockhash"}
+    if set(body) != required:
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_request_shape")
+    if (not isinstance(body["request"], dict) or not isinstance(body["accounts"], dict)
+            or not isinstance(body["account_evidence"], dict)
+            or not isinstance(body["venue"], str) or not isinstance(body["leg"], str)
+            or not isinstance(body["recent_blockhash"], str)):
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_plan_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    if os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_cluster_not_approved")
+    from .devnet_pump_runner import build_unsigned_devnet_pump_plan
+    try:
+        result = build_unsigned_devnet_pump_plan(
+            request=body["request"], accounts=body["accounts"],
+            account_evidence=body["account_evidence"], venue=body["venue"],
+            leg=body["leg"], recent_blockhash=body["recent_blockhash"],
+        )
+    except (ValueError, KeyError) as exc:
+        raise web.HTTPBadRequest(text=str(exc)) from None
+    return web.json_response(result)
+
+
+async def internal_devnet_pump_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Pump/PumpSwap Devnet runner.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_pump_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_two_independent_https_rpcs_required")
+    from .devnet_pump_runner import execute_devnet_pump_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_pump_swap(
+            conn, request=body["request"], unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id, rpc_a=rpc_a, rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_pump_recover(request: web.Request) -> web.Response:
+    """Read-only Pump Devnet journal/RPC recovery; it never signs or broadcasts.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3).
+    """
+    body = await _internal_devnet_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_pump_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_PUMP_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_pump_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_pump_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_pump_execution_id_invalid") from None
+    from .devnet_pump_runner import recover_devnet_pump_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_pump_execution(conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b)
+    return web.json_response(result)
+
+
+async def internal_devnet_orca_swap(request: web.Request) -> web.Response:
+    """HMAC-authenticated server-only Devnet Orca runner; never callable by Android clients.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3); the PAPER
+    secret cannot call this route.
+    """
+    body = await _internal_devnet_json_body(request)
+    if set(body) != {"request", "unsigned_plan", "confirm_devnet_execution"}:
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_shape")
+    if (not isinstance(body["request"], dict)
+            or not isinstance(body["unsigned_plan"], dict)
+            or not isinstance(body["confirm_devnet_execution"], bool)):
+        raise web.HTTPBadRequest(text="invalid_devnet_orca_request_types")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    if (os.getenv("PUMPPILOT_EXECUTION_CLUSTER", "").strip().lower() != "devnet"
+            or os.getenv("PUMPPILOT_DEVNET_SIGNING_APPROVED", "").strip().lower() != "true"):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_signing_not_approved")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    account_id = os.getenv("TURNKEY_DEVNET_PUMP_ACCOUNT_ID", "").strip()
+    if not rpc_a or not rpc_b or not account_id:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    from .devnet_orca_runner import execute_devnet_orca_swap
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await execute_devnet_orca_swap(
+            conn,
+            request=body["request"],
+            unsigned_plan=body["unsigned_plan"],
+            expected_account_id=account_id,
+            rpc_a=rpc_a,
+            rpc_b=rpc_b,
+            confirm_devnet_execution=body["confirm_devnet_execution"],
+        )
+    return web.json_response(result)
+
+
+async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
+    """Read-only journal/RPC recovery; it never broadcasts or signs.
+
+    Authenticated with the Devnet-only HMAC secret (audit §6 F3).
+    """
+    body = await _internal_devnet_json_body(request)
+    if body:
+        raise web.HTTPBadRequest(text="devnet_orca_recovery_body_must_be_empty")
+    if os.getenv("PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED", "").strip().lower() != "true":
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runner_disabled")
+    rpc_a = os.getenv("PUMPPILOT_DEVNET_RPC_URL_A", "").strip()
+    rpc_b = os.getenv("PUMPPILOT_DEVNET_RPC_URL_B", "").strip()
+    if not rpc_a or not rpc_b:
+        raise web.HTTPServiceUnavailable(text="devnet_orca_runtime_configuration_missing")
+    from urllib.parse import urlparse
+    parsed_a, parsed_b = urlparse(rpc_a), urlparse(rpc_b)
+    if (parsed_a.scheme != "https" or parsed_b.scheme != "https"
+            or not parsed_a.hostname or not parsed_b.hostname
+            or parsed_a.hostname == parsed_b.hostname):
+        raise web.HTTPServiceUnavailable(text="devnet_orca_two_independent_https_rpcs_required")
+    try:
+        from uuid import UUID
+        execution_id = UUID(request.match_info["execution_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="devnet_orca_execution_id_invalid") from None
+    from .devnet_orca_runner import recover_devnet_orca_execution
+    async with request.app[POOL_KEY].acquire() as conn:
+        result = await recover_devnet_orca_execution(
+            conn, execution_id, rpc_a=rpc_a, rpc_b=rpc_b,
+        )
+    return web.json_response(result)
+
+
+def _validate_internal_secrets(
+    internal_paper_secret: str, internal_devnet_secret: str, internal_live_secret: str,
+) -> None:
+    """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
+
+    Each configured secret must be at least 32 bytes, and no two configured
+    secrets may be equal: a leak of the PAPER secret must not authenticate
+    Devnet or LIVE requests. Unset secrets stay disabled (their routes answer
+    503) rather than falling back to another secret.
+    """
+    configured = [
+        ("PUMPPILOT_INTERNAL_PAPER_SECRET", internal_paper_secret),
+        ("PUMPPILOT_INTERNAL_DEVNET_SECRET", internal_devnet_secret),
+        ("PUMPPILOT_INTERNAL_LIVE_SECRET", internal_live_secret),
+    ]
+    present = [(name, value) for name, value in configured if value]
+    for name, value in present:
+        if len(value.encode("utf-8")) < 32:
+            raise ValueError(f"{name} must contain at least 32 bytes")
+    seen: dict[str, str] = {}
+    for name, value in present:
+        if value in seen:
+            raise ValueError(
+                f"{name} must differ from {seen[value]}: internal HMAC secrets "
+                "must be independent per execution surface"
+            )
+        seen[value] = name
+
+
+def create_app(
+    pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
+    internal_devnet_secret: str = "", internal_live_secret: str = "",
+) -> web.Application:
+    if len(jwt_secret.encode("utf-8")) < 32:
+        raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
+    _validate_internal_secrets(
+        internal_paper_secret, internal_devnet_secret, internal_live_secret,
+    )
+    app = web.Application(client_max_size=64 * 1024)
+    app[POOL_KEY] = pool
+    app[JWT_SECRET_KEY] = jwt_secret
+    app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
+    app[INTERNAL_DEVNET_SECRET_KEY] = internal_devnet_secret
+    app[INTERNAL_LIVE_SECRET_KEY] = internal_live_secret
+    app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
+    app.router.add_get("/health", health)
+    app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_post("/v1/paper/control", paper_runtime_control)
+    app.router.add_post("/v1/runtime/first-open", runtime_first_open)
+    app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
+    app.router.add_get("/v1/wallet/turnkey/status", turnkey_wallet_status)
+    app.router.add_post("/v1/assistant/chat", assistant_chat)
+    app.router.add_post("/v1/device/pair", pair_device)
+    app.router.add_post("/v1/device/refresh", refresh_device)
+    app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_get("/v1/graph/cursor", graph_cursor)
+    app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
+    app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
+    app.router.add_get("/v1/wallet/funding-paths", wallet_funding_paths)
+    app.router.add_get("/v1/market/flow", market_flow_observation)
+    app.router.add_get("/internal/v1/market/{mint}/context", internal_market_context)
+    app.router.add_get("/internal/v1/market/{mint}/capital-flows", internal_capital_flows)
+    app.router.add_get("/internal/v1/wallet/{wallet}/capital-rotation", internal_wallet_capital_rotation)
+    app.router.add_get("/internal/v1/market/{mint}/ohlcv", internal_ohlcv_candles)
+    app.router.add_get("/internal/v1/market/{mint}/strategy-input-evidence", internal_strategy_input_evidence)
+    app.router.add_get("/internal/v1/market/{mint}/paper-round-trip-quote", internal_paper_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-curve-round-trip-quote", internal_paper_curve_round_trip_quote)
+    app.router.add_get("/internal/v1/market/{mint}/paper-position-exit-quote", internal_paper_position_exit_quote)
+    app.router.add_get("/v1/graph/stream", graph_stream)
+    app.router.add_post("/internal/v1/devnet/orca/swap", internal_devnet_orca_swap)
+    app.router.add_post("/internal/v1/devnet/pump/plan", internal_devnet_pump_plan)
+    app.router.add_post("/internal/v1/devnet/pump/swap", internal_devnet_pump_swap)
+    app.router.add_post("/internal/v1/devnet/pump/executions/{execution_id}/recover", internal_devnet_pump_recover)
+    app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
+    app.router.add_post("/internal/v1/paper/runtime-heartbeat", internal_paper_runtime_heartbeat)
+    app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
+    app.router.add_get("/internal/v1/paper/candidate-diagnostics", internal_paper_candidate_diagnostics)
+    app.router.add_get("/internal/v1/paper/latency-diagnostics", internal_paper_latency_diagnostics)
+    app.router.add_post("/internal/v1/paper/entry", internal_paper_entry)
+    app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/learner-snapshot", internal_paper_learner_snapshot)
+    app.router.add_post("/internal/v1/paper/learner-snapshot", internal_paper_learner_snapshot_update)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/strategy-health", internal_strategy_health)
+    app.router.add_get("/internal/v1/candidates/queue", internal_candidate_queue)
+    app.router.add_get("/internal/v1/runtime/trade-events", internal_confirmed_trade_events)
+    app.router.add_post("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_ingest)
+    app.router.add_get("/internal/v1/runtime/trade-events/journal", internal_trade_event_journal_read)
+    app.router.add_post("/internal/v1/runtime/trade-events/mirror-state/read", internal_trade_event_mirror_state_read)
+    app.router.add_post("/internal/v1/runtime/trade-events/mirror-state/invalidate", internal_trade_event_mirror_state_invalidate)
+    app.router.add_get("/internal/v1/paper/local-executions/reconciled", internal_local_execution_evidence)
+    app.router.add_post("/internal/v1/paper/position-directive", internal_paper_position_directive)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/controller-state", internal_paper_controller_state)
+    app.router.add_post("/internal/v1/paper/controller-state", internal_paper_controller_state_update)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/positions/{position_id}/exit-engine-state", internal_paper_exit_engine_state)
+    app.router.add_post("/internal/v1/paper/exit-engine-state", internal_paper_exit_engine_state_update)
+    app.router.add_post("/internal/v1/paper/exit-intents", internal_paper_exit_intent_create)
+    app.router.add_post("/internal/v1/paper/exit-intents/advance", internal_paper_exit_intent_advance)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-intents/open", internal_paper_exit_intents_open)
+    app.router.add_post("/internal/v1/paper/freeze", internal_paper_freeze)
+    app.router.add_post("/internal/v1/paper/entry-freeze", internal_paper_entry_freeze)
+    app.router.add_post("/internal/v1/live/kill-switch/engage", internal_live_kill_switch_engage)
+    app.router.add_post("/internal/v1/live/kill-switch/release", internal_live_kill_switch_release)
+    app.router.add_get("/internal/v1/live/kill-switch/status", internal_live_kill_switch_status)
+    app.router.add_post("/v1/lab/sessions", create_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
+    app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
+    app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    return app
+
+
+def api_bind_host() -> str:
+    """Bind host for a bare ``python -m collector.api`` run.
+
+    Audit §6 F8: the default is loopback-only. Inside Docker Compose the
+    service sets COLLECTOR_API_HOST=0.0.0.0 explicitly because the
+    paper-runtime and localnet containers reach the API over the Docker
+    network; the host port mapping stays loopback-only (see
+    deployment/docker-compose.yml).
+    """
+    return os.getenv("COLLECTOR_API_HOST", "127.0.0.1").strip() or "127.0.0.1"
+
+
+async def main() -> None:
+    from .database_url_guard import validated_database_url
+    from .turnkey_signer import describe_turnkey_credential_exposure
+
+    database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
+    jwt_secret = os.getenv("PUMPPILOT_JWT_SECRET", "")
+    internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
+    internal_devnet_secret = os.getenv("PUMPPILOT_INTERNAL_DEVNET_SECRET", "")
+    internal_live_secret = os.getenv("PUMPPILOT_INTERNAL_LIVE_SECRET", "")
+    # The api spends the same providers' free-tier budget as the
+    # collector (fresh decision-boundary quotes): validate the shared
+    # COLLECTOR_RPC_* pacing config and claim global PostgreSQL slots
+    # (migration 144) instead of pacing per process.
+    validate_provider_rate_limit_config()
+    pool = await asyncpg.create_pool(database_url, min_size=2, max_size=12, command_timeout=15)
+    configure_global_rpc_pacing_pool(pool)
+    app = create_app(
+        pool, jwt_secret, internal_paper_secret,
+        internal_devnet_secret, internal_live_secret,
+    )
+    # Audit §6 F5: Turnkey signing credentials live in this container. Flag
+    # the exposure when they are configured but no Devnet signing path can
+    # use them, so an operator notices credentials loaded without benefit.
+    exposure = describe_turnkey_credential_exposure()
+    if exposure["unused_signing_credential"]:
+        LOG.warning(
+            "turnkey signing credentials are configured but no Devnet signing "
+            "path is enabled; remove TURNKEY_API_PRIVATE_KEY from this "
+            "container or enable the intended Devnet runner"
+        )
+
+    async def close_pool(_app):
+        configure_global_rpc_pacing_pool(None)
+        await pool.close()
+
+    app.on_cleanup.append(close_pool)
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    host = api_bind_host()
+    if host == "0.0.0.0":
+        LOG.warning(
+            "collector api binding 0.0.0.0: reachable on all container "
+            "interfaces; host exposure must stay loopback-only"
+        )
+    site = web.TCPSite(
+        runner, host=host,
+        port=int(os.getenv("COLLECTOR_API_PORT", "8080")),
+    )
+    await site.start()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+                             THEN (d.evidence->'adaptive_edge'->>'setup')::INTEGER END AS setup,
+                        BOOL_OR(i.state='reconciled') AS has_reconciled,
+                        BOOL_OR(i.state='failed') AS has_failed,
+                        COUNT(i.exit_intent_id)::BIGINT AS intent_count,
+                        MAX(i.updated_at) AS latest_intent_at
+                 FROM paper_positions p
+                 JOIN paper_decisions d
+                   ON d.decision_id=p.decision_id AND d.account_id=p.account_id
+                 JOIN paper_exit_intents i
+                   ON i.position_id=p.position_id AND i.account_id=p.account_id
+                 WHERE p.account_id=$1
+                 GROUP BY p.position_id,p.status,d.evidence
+               ), classified AS (
+                 SELECT *,
+                        CASE
+                          WHEN status='closed' AND has_reconciled THEN 'success'
+                          WHEN status='open' AND has_failed AND NOT has_reconciled THEN 'failure'
+                          ELSE 'censored'
+                        END AS outcome
+                 FROM per_position
+                 WHERE regime IS NOT NULL AND setup IS NOT NULL
+               )
+               SELECT regime,setup,
+                      COUNT(*) FILTER (WHERE outcome='success')::BIGINT AS successful_positions,
+                      COUNT(*) FILTER (WHERE outcome='failure')::BIGINT AS failed_positions,
+                      COUNT(*) FILTER (WHERE outcome='censored')::BIGINT AS censored_positions,
+                      SUM(intent_count)::BIGINT AS exit_intent_count,
+                      MAX(latest_intent_at) AS latest_observed_at
+               FROM classified
+               GROUP BY regime,setup
+               ORDER BY regime,setup""",
+            account_id,
+        )
+    return web.json_response({
+        "source": "postgresql_paper_exit_intents",
+        "scope": "position_level_terminal_intent_outcomes",
+        "execution_semantics": "paper_model_intent_not_onchain_fill_probability",
+        "items": [{
+            "regime": row["regime"],
+            "setup": row["setup"],
+            "successful_positions": row["successful_positions"],
+            "failed_positions": row["failed_positions"],
+            "censored_positions": row["censored_positions"],
+            "exit_intent_count": row["exit_intent_count"],
+            "latest_observed_at": row["latest_observed_at"].isoformat()
+                if row["latest_observed_at"] else None,
+        } for row in rows],
+    })
+
+
 async def internal_paper_learner_snapshot(request: web.Request) -> web.Response:
     """Return the latest durable learner snapshot for the account (D6).
 
