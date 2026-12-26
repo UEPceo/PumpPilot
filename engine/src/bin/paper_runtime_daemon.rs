@@ -1851,7 +1851,9 @@ fn open_candidate_paper_position(
     // terminal position-level PAPER exit intents, with censored positions
     // retained in the denominator. This is not a prediction of landed
     // on-chain fills; it is an additional conservative PAPER risk screen.
-    let exit_reliability_rows = client.exit_reliability(account_id).unwrap_or_default();
+    let exit_reliability_rows = client.exit_reliability(account_id)
+        .map(|snapshot| snapshot.items)
+        .unwrap_or_default();
     let exit_reliability = exit_reliability_rows.iter().find(|row|
         row.regime == regime && row.setup == setup
     );
@@ -2778,7 +2780,10 @@ fn process_candidate_preselection(
     let cycle_account_snapshot =
         std::cell::RefCell::new(CycleAccountSnapshot::new());
     let cycle_exit_reliability = std::cell::RefCell::new(
-        None::<Result<Vec<pumppilot_engine::paper_snapshot::ExitReliabilityEvidence>, String>>
+        None::<Result<pumppilot_engine::paper_snapshot::ExitReliabilitySnapshot, String>>
+    );
+    let cycle_oos_exit_reliability = std::cell::RefCell::new(
+        None::<Result<pumppilot_engine::paper_snapshot::ExitReliabilitySnapshot, String>>
     );
     let cycle_quant_research = std::cell::RefCell::new(
         None::<Result<QuantResearchEvidence, String>>
