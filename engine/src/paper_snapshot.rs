@@ -1961,6 +1961,28 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
 mod tests {
     use super::*;
     const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true,"entry_regime":1,"entry_setup":3}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+    #[test]
+    fn exit_reliability_parser_requires_paper_terminal_source_and_preserves_censoring() {
+        let json = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","items":[{"regime":2,"setup":17,"successful_positions":55,"failed_positions":5,"censored_positions":10,"exit_intent_count":74,"latest_observed_at":"2026-12-26T12:00:00+00:00"}]}"#;
+        let rows = parse_exit_reliability(json).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].regime, 2);
+        assert_eq!(rows[0].setup, 17);
+        assert_eq!(rows[0].successful_positions, 55);
+        assert_eq!(rows[0].failed_positions, 5);
+        assert_eq!(rows[0].censored_positions, 10);
+        assert_eq!(rows[0].exit_intent_count, 74);
+        assert!(rows[0].latest_observed_at.is_some());
+    }
+
+    #[test]
+    fn exit_reliability_parser_rejects_wrong_semantics_and_negative_counts() {
+        let wrong = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"onchain_fill_probability","items":[]}"#;
+        assert!(parse_exit_reliability(wrong).is_err());
+        let negative = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","items":[{"regime":2,"setup":17,"successful_positions":-1,"failed_positions":0,"censored_positions":0,"exit_intent_count":1,"latest_observed_at":null}]}"#;
+        assert!(parse_exit_reliability(negative).is_err());
+    }
+
 
     #[test]
     fn round_trip_quote_requires_fresh_complete_simulated_execution_for_paper() {
