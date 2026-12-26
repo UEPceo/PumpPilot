@@ -14,7 +14,7 @@ from collector.research_bridge_client import fetch_json, signed_headers
 
 class ResearchBridgeUnitTests(unittest.TestCase):
     def test_cursor_round_trip_is_stable(self):
-        value = [1766700000000, str(uuid.uuid4())]
+        value = [1766700000000, "obs-id-0123456789"]
         self.assertEqual(_decode_cursor(_encode_cursor(value), 2), value)
 
     def test_cursor_rejects_bad_shape_and_oversized_input(self):
