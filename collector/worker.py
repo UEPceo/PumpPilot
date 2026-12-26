@@ -6381,6 +6381,60 @@ def hot_activity_allocation(total: int, primary_meets: bool,
     return (total, 0) if focus_primary else (0, total)
 
 
+# Batch 36: graph coverage is judged over every decoded event of
+# the mint in the last 5 minutes, so one single-source event keeps
+# provider_agreement_coverage_pct below 100 and the decision quote
+# is never spent (coverage_cannot_unblock). Finalizing one event
+# per cycle could not close a gap of dozens on an active mint.
+# Near the demand gate the cycle now reserves up to this many of
+# the SAME per-cycle slots for graph finalization; the total, the
+# 30/min hot cap and the 40/min/provider ceiling are unchanged.
+HOT_GRAPH_FINALIZATION_MAX_SLOTS = 3
+
+
+def hot_graph_distinct_candidates(rows, limit: int) -> list:
+    """Best-ranked candidate per signature, capped at ``limit``.
+
+    Finalizing a signature decodes its whole transaction, which
+    persists every event of that signature, so a second event of
+    the same signature in the same batch would spend a second
+    grant for coverage the first decode already bought.
+    """
+    chosen = []
+    seen = set()
+    for row in rows or ():
+        signature = row["signature"]
+        if signature in seen:
+            continue
+        seen.add(signature)
+        chosen.append(row)
+        if len(chosen) >= max(0, int(limit)):
+            break
+    return chosen
+
+
+def hot_graph_reserved_slots(num_candidates: int, *,
+                             any_meets: bool,
+                             max_proximity: float,
+                             primary_fresh: bool) -> int:
+    """Graph-finalization slots reserved inside the cycle total.
+
+    A fresh candidate keeps the historical single reserved slot.
+    When a hot mint meets the demand gate or is a near-miss
+    (proximity >= HOT_NEAR_MISS_PROXIMITY), coverage is the only
+    thing standing between the coincidence and a decision quote,
+    so up to HOT_GRAPH_FINALIZATION_MAX_SLOTS slots are reserved.
+    Stale candidates with no demand reserve nothing; the caller
+    still finalizes them from truly unused budget. Allocation
+    only: thresholds, quorum and caps unchanged.
+    """
+    if num_candidates <= 0:
+        return 0
+    if any_meets or max_proximity >= HOT_NEAR_MISS_PROXIMITY:
+        return min(num_candidates, HOT_GRAPH_FINALIZATION_MAX_SLOTS)
+    return 1 if primary_fresh else 0
+
+
 def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int, float]]:
     """Merge A/B getSignaturesForAddress pages, fail-closed.
 
@@ -6429,18 +6483,21 @@ def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int, float
             if sig not in excluded]
 
 
-async def _hot_graph_finalization_candidate(pool, mints, provider_ids):
-    """One recent hot-mint event missing exactly one A/B source.
+async def _hot_graph_finalization_candidate(pool, mints, provider_ids,
+                                            limit: int = 1):
+    """Recent hot-mint events missing exactly one A/B source.
 
     Only candidates whose present view is durably prehydrated
     (raw_transaction) qualify, so finalization spends RPC solely
     on the missing provider. Terminal missing-provider rows are
-    excluded (they can never start a decode).
+    excluded (they can never start a decode). Batch 36: returns
+    up to ``limit`` candidates with distinct signatures (best
+    ranked first); the historical default stays one.
     """
     if not mints or len(provider_ids) != 2:
-        return None
+        return []
     async with pool.acquire() as conn:
-        return await conn.fetchrow(
+        rows = await conn.fetch(
             """SELECT de.signature,de.slot,de.program_id,de.mint,
                       de.relation,
                       COALESCE(de.observed_at,de.received_at)
@@ -6511,8 +6568,10 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids):
                       WHEN de.relation='bought' THEN 3
                       ELSE 4 END,
                  COALESCE(de.observed_at,de.received_at) DESC
-               LIMIT 1""",
-            list(mints), list(provider_ids))
+               LIMIT $3""",
+            list(mints), list(provider_ids),
+            max(1, int(limit)) * 2)
+    return hot_graph_distinct_candidates(rows, limit)
 
 
 async def _hot_graph_finalize_one(pool, session, provider_map, registry,
@@ -6689,8 +6748,14 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     provider_ids[0], provider_ids[1])
             if rows:
                 mints = [row["mint"] for row in rows]
-                graph_candidate = await _hot_graph_finalization_candidate(
-                    pool, mints, list(provider_map))
+                # Batch 36: fetch a batch of finalization
+                # candidates; how many slots they reserve is
+                # decided below once demand is known.
+                graph_candidates = await _hot_graph_finalization_candidate(
+                    pool, mints, list(provider_map),
+                    limit=HOT_GRAPH_FINALIZATION_MAX_SLOTS)
+                graph_candidate = (graph_candidates[0]
+                                   if graph_candidates else None)
                 meets = [hot_activity_meets_gate(
                     int(row["organic_buyers_30s"] or 0),
                     int(row["unique_buyers_5m"] or 0)) for row in rows]
@@ -6709,12 +6774,26 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                         graph_age_seconds = (
                             datetime.now(timezone.utc)
                             - observed).total_seconds()
-                graph_reserved = graph_candidate is not None and (
-                    graph_age_seconds is None
-                    or graph_age_seconds <= 300 or any(meets))
-                # Graph slot inside the same total budget.
-                activity_total = HOT_ACTIVITY_SIGNATURES_PER_CYCLE - (
-                    1 if graph_reserved else 0)
+                # Batch 36: near the gate, coverage completion
+                # reserves up to HOT_GRAPH_FINALIZATION_MAX_SLOTS
+                # of the same cycle total instead of one, because
+                # a single single-source event keeps coverage
+                # below 100 and the decision quote unspent while
+                # the 30 s organic window decays.
+                graph_reserved_count = hot_graph_reserved_slots(
+                    len(graph_candidates),
+                    any_meets=any(meets),
+                    max_proximity=max(hot_gate_proximity(
+                        int(row["organic_buyers_30s"] or 0),
+                        int(row["unique_buyers_5m"] or 0))
+                        for row in rows),
+                    primary_fresh=(graph_age_seconds is None
+                                   or graph_age_seconds <= 300))
+                graph_reserved = graph_reserved_count > 0
+                graph_batch = graph_candidates[:graph_reserved_count]
+                # Graph slots inside the same total budget.
+                activity_total = (HOT_ACTIVITY_SIGNATURES_PER_CYCLE
+                                  - graph_reserved_count)
                 if focus_mint not in mints:
                     focus_mint = mints[0]
                     focus_cycles = 0
@@ -6765,9 +6844,10 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     unique_buyers_5m=int(
                         focus_row["unique_buyers_5m"] or 0))]
                 if graph_reserved:
-                    jobs.append(_hot_graph_finalize_one(
-                        pool, session, provider_map, registry,
-                        graph_candidate))
+                    for candidate in graph_batch:
+                        jobs.append(_hot_graph_finalize_one(
+                            pool, session, provider_map, registry,
+                            candidate))
                 results = await asyncio.gather(
                     *jobs, return_exceptions=True)
                 for result in results:
@@ -6783,11 +6863,21 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     if isinstance(focus_result, dict) else 0)
                 total_attempts = focus_attempts
                 unused = activity_total - focus_attempts
-                # A reserved graph slot that finalized nothing
-                # (lease_held) returns to the other mint.
-                if graph_reserved and len(results) > 1 \
-                        and results[1] is False:
-                    unused += 1
+                # Reserved graph slots that finalized nothing
+                # (lease_held) return to the other mint.
+                graph_completed = 0
+                if graph_reserved and len(results) > 1:
+                    graph_completed = sum(
+                        1 for result in results[1:]
+                        if result is True)
+                    unused += graph_reserved_count - graph_completed
+                    total_attempts += graph_completed
+                    if graph_batch:
+                        LOG.info(
+                            "hot_graph_finalization_batch candidates=%d "
+                            "reserved=%d completed=%d",
+                            len(graph_candidates),
+                            graph_reserved_count, graph_completed)
                 if len(rows) > 1 and unused > 0:
                     other_index = 1 - focus_index
                     other_row = rows[other_index]
@@ -6828,14 +6918,21 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                             focus_row["mint"][:8],
                             other_row["mint"][:8],
                             activity_total, other_attempts)
-                # Surplus graph repair (batch 21): an unreserved
-                # >5 m candidate runs only on truly unused budget.
-                if (graph_candidate is not None and not graph_reserved
+                # Surplus graph repair (batch 21): unreserved
+                # candidates run only on truly unused budget.
+                # Batch 36: up to the unused count, not just one.
+                if (graph_candidates and not graph_reserved
                         and unused > 0):
                     try:
-                        await _hot_graph_finalize_one(
-                            pool, session, provider_map, registry,
-                            graph_candidate)
+                        surplus = await asyncio.gather(*[
+                            _hot_graph_finalize_one(
+                                pool, session, provider_map, registry,
+                                candidate)
+                            for candidate
+                            in graph_candidates[:unused]],
+                            return_exceptions=True)
+                        unused -= sum(
+                            1 for result in surplus if result is True)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
