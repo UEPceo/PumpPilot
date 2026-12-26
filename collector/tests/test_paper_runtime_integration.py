@@ -1450,6 +1450,23 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     [provider_a, provider_b, stale_provider],
                 )
 
+    async def test_exit_reliability_counts_open_positions_without_intents_as_censored(self):
+        entry_path = "/internal/v1/paper/entry"
+        entry = self.entry_body()
+        entry["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 7}
+        response, _, _ = await self.post_signed_json(entry_path, entry)
+        self.assertEqual(response.status, 200)
+
+        path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability"
+        result = await self.client.get(path, headers=self.signed_headers("GET", path))
+        self.assertEqual(result.status, 200)
+        payload = await result.json()
+        row = next(item for item in payload["items"] if item["regime"] == 2 and item["setup"] == 7)
+        self.assertEqual(row["successful_positions"], 0)
+        self.assertEqual(row["failed_positions"], 0)
+        self.assertEqual(row["censored_positions"], 1)
+        self.assertEqual(row["exit_intent_count"], 0)
+
     async def test_quant_research_endpoint_returns_bounded_empty_oos_without_inventing_edge(self):
         path = f"/internal/v1/paper/accounts/{self.account_id}/quant-research-evidence"
         denied = await self.client.get(path)
