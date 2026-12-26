@@ -237,6 +237,7 @@ def normalize_ledger_row(row):
         "opened_at": opened.astimezone(timezone.utc),
         "closed_at": closed.astimezone(timezone.utc),
         "regime": regime,
+        "setup": setup,
         "bucket": f"regime={regime}/setup={setup}",
         "net_return_fraction": net,
         "gross_lamports": gross_lamports,
@@ -541,7 +542,9 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
         "selected_oos_series": [{
             "position_id": row["position_id"],
             "regime": row["regime"],
+            "setup": row["setup"],
             "bucket": row["bucket"],
+            "closed_at": row["closed_at"].isoformat(),
             "net_return_fraction": row["net_return_fraction"],
             "gross_return_fraction": (
                 row["gross_lamports"] / row["entry_notional_lamports"]
