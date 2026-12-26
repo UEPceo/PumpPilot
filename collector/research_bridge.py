@@ -225,7 +225,9 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
         if cursor:
             try:
                 cursor_ms = int(cursor[0])
-                cursor_id = uuid.UUID(str(cursor[1]))
+                cursor_id = str(cursor[1])
+                if not cursor_id or len(cursor_id) > 128:
+                    raise ValueError("invalid observation cursor id")
             except (ValueError, TypeError):
                 raise web.HTTPBadRequest(text="invalid_cursor") from None
         pool = request.app[pool_key]
@@ -238,7 +240,7 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
                            FROM paper_strategy_observations
                            WHERE account_id=$1 AND observed_at_ms BETWEEN $2 AND $3
                              AND ($4::bigint IS NULL OR
-                                  (observed_at_ms,observation_id)>($4,$5::uuid))
+                                  (observed_at_ms,observation_id)>($4,$5::text))
                            ORDER BY observed_at_ms,observation_id LIMIT $6""",
                         account_id, start_ms, end_ms, cursor_ms, cursor_id, limit + 1,
                     )
