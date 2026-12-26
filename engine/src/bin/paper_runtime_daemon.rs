@@ -2895,7 +2895,7 @@ fn process_candidate_preselection(
         let mut collector_launch_slot_coverage_json =
             "{\"status\":\"unavailable_missing_envelope_field\"}".to_string();
         let candidate_compute_started = Instant::now();
-        let evaluation = (|| -> Result<(String, String, String, String, String, Option<(String, String)>), String> {
+        let evaluation = (|| -> Result<(String, String, String, String, String, String, Option<(String, String)>), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
                 .unwrap_or_else(|| TimedStrategyInputFetch {
                     result: Err("candidate_strategy_input_prefetch_missing".into()),
