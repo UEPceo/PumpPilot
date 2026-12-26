@@ -6711,9 +6711,16 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids,
                                             limit: int = 1):
     """Recent hot-mint events missing exactly one A/B source.
 
-    Only candidates whose present view is durably prehydrated
-    (raw_transaction) qualify, so finalization spends RPC solely
-    on the missing provider. Terminal missing-provider rows are
+    Batch 45: the anchor is the present provider's persisted
+    decoded source row itself, not a raw payload. Groups whose
+    present side was decoded from a stream (no raw row at all)
+    or whose retained payload was already pruned to NULL blocked
+    coverage exactly like raw-anchored groups, yet were invisible
+    here, so finalization found zero candidates while coverage
+    sat below 100. The decoded source row is the evidence the
+    builder counts, and finalization still spends RPC solely on
+    the missing provider (its own raw stub + decode via the
+    normal limiter path). Terminal missing-provider rows are
     excluded (they can never start a decode). Batch 36: returns
     up to ``limit`` candidates with distinct signatures (best
     ranked first); the historical default stays one.
@@ -6749,11 +6756,6 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids,
                               AND s.slot=de.slot AND s.mint=de.mint
                               AND s.actor_wallet=de.actor_wallet
                               AND s.relation=de.relation)
-               JOIN collector_raw_notifications raw_present
-                 ON raw_present.provider_id=present.provider_id
-                AND raw_present.signature=de.signature
-                AND raw_present.slot=de.slot
-                AND raw_present.raw_transaction IS NOT NULL
                LEFT JOIN collector_raw_notifications raw_missing
                  ON raw_missing.provider_id=missing.provider_id
                 AND raw_missing.signature=de.signature
