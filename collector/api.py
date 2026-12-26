@@ -4640,6 +4640,55 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+async def internal_paper_quant_research_evidence(request: web.Request) -> web.Response:
+    """Bounded, read-only chronological OOS evidence for the Rust PAPER allocator."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_quant_research_account")
+    from collector.closed_trade_walk_forward import (
+        FETCH_CLOSED_LEDGER_SQL, build_report,
+    )
+    # Keep the runtime response bounded. If the account exceeds this
+    # cap, return no partial series: a truncated OOS cohort is not a
+    # valid capital-allocation input.
+    max_rows = 5_000
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            FETCH_CLOSED_LEDGER_SQL, account_id, None, None, max_rows + 1
+        )
+    if len(rows) > max_rows:
+        return web.json_response({
+            "source": "postgresql_reconciled_paper_fill_ledger",
+            "method": "expanding_walk_forward_realized_closed_paper_ledger",
+            "status": "row_cap_exceeded",
+            "eligible_closed_trades": None,
+            "oos_selected_closed_trades": None,
+            "graduation_passed": False,
+            "graduation_failures": ["quant_research_row_cap_exceeded"],
+            "selected_oos_series": [],
+        })
+    report = build_report([dict(row) for row in rows])
+    series = report.get("selected_oos_series", [])
+    return web.json_response({
+        "source": "postgresql_reconciled_paper_fill_ledger",
+        "method": report.get("method"),
+        "status": report.get("status", "insufficient_data"),
+        "eligible_closed_trades": report.get("eligible_closed_trades", 0),
+        "oos_selected_closed_trades": report.get("oos_selected_closed_trades", 0),
+        "graduation_passed": bool(report.get("graduation", {}).get("passed", False)),
+        "graduation_failures": report.get("graduation", {}).get("failures", []),
+        "selected_oos_series": series,
+    })
+
+
 async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
     """Read-only empirical PAPER exit-intent reliability by entry setup bucket.
 
@@ -8546,6 +8595,7 @@ def create_app(
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/quant-research-evidence", internal_paper_quant_research_evidence)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-reliability", internal_paper_exit_reliability)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/learner-snapshot", internal_paper_learner_snapshot)
     app.router.add_post("/internal/v1/paper/learner-snapshot", internal_paper_learner_snapshot_update)
