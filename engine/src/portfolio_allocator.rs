@@ -1010,6 +1010,27 @@ mod tests {
     }
 
     #[test]
+    fn per_trade_exit_failure_probability_is_included_in_oos_stress() {
+        let mut candidate = input("selective_launch", MIN_OOS_TRADES);
+        candidate.exit_success_probabilities = vec![0.95; MIN_OOS_TRADES];
+        let state = allocate_portfolio(&[candidate], &context(MarketRegime::Expansion));
+        let report = only(&state);
+        assert!(!report.gates_passed);
+        assert!(report.reasons.contains(&"oos_expectancy_lcb95_not_positive_after_cost_stress")
+            || report.reasons.contains(&"profit_factor_below_policy"));
+    }
+
+    #[test]
+    fn misaligned_exit_probability_series_fails_closed() {
+        let mut candidate = input("selective_launch", MIN_OOS_TRADES);
+        candidate.exit_success_probabilities = vec![0.99; MIN_OOS_TRADES - 1];
+        let state = allocate_portfolio(&[candidate], &context(MarketRegime::Expansion));
+        let report = only(&state);
+        assert!(!report.gates_passed);
+        assert!(report.reasons.contains(&"exit_probability_length_mismatch"));
+    }
+
+    #[test]
     fn registry_has_five_families_and_stricter_ceilings() {
         let policies = strategy_policies();
         assert_eq!(policies.len(), 5);
