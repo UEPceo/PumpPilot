@@ -99,6 +99,22 @@ PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS = max(
 PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 45
 PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS = 15
 PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS = 60
+# Batch 49: a pool account missing on BOTH providers in the same
+# dual batch (rpc_account_confirmed_missing) is a proven
+# nonexistence, not a transient failure: the derived pool does not
+# exist (unmigrated mint, closed pool, or a DexScreener pair the
+# canonical derivation cannot name). Retrying it on the failure
+# cadence burned ~13 % of all PumpSwap poll attempts on a single
+# dead mint (30/239 in 60 min, 2026-12-26). Park it instead: the
+# generic park is long, the hot park shorter, and the candidate
+# SQL voids the park the moment any PumpSwap quote for the mint
+# lands after the verdict (the pool appeared and another producer
+# proved it), so a live mint always has a way back.
+PUMPSWAP_POOL_MISSING_PARK_SECONDS = max(
+    600, int(os.getenv("PUMPSWAP_POOL_MISSING_PARK_SECONDS", "3600")))
+PUMPSWAP_HOT_POOL_MISSING_PARK_SECONDS = max(
+    60, min(600, int(os.getenv(
+        "PUMPSWAP_HOT_POOL_MISSING_PARK_SECONDS", "300"))))
 # Use the protocol maximum CU limit as a conservative cost ceiling until the
 # exact transaction builder supplies a simulation-derived limit.
 PUMPSWAP_PRIORITY_FEE_CU_LIMIT = 1_400_000
@@ -1069,6 +1085,12 @@ def _pumpswap_quote_retry_delay(result: str, failures: int,
     if result == "ok":
         return (PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS if hot
                 else PUMPSWAP_QUOTE_REFRESH_SECONDS)
+    if result == "rpc_account_confirmed_missing":
+        # Batch 49: dual-proven pool nonexistence parks the mint
+        # (see constants). It is not counted into the exponential
+        # failure ladder; the park IS the schedule.
+        return (PUMPSWAP_HOT_POOL_MISSING_PARK_SECONDS if hot
+                else PUMPSWAP_POOL_MISSING_PARK_SECONDS)
     if hot:
         # Batch 43: the transient slot-timing class (fee-account
         # state conflicts, slot gaps, limiter deadline expiries) is
@@ -1202,11 +1224,23 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
           OR s.last_attempt_source IS DISTINCT FROM 'decision_endpoint'
           OR s.next_attempt_at<=now())
      AND (p.mint IS NULL OR p.next_attempt_at<=now()
+      -- Batch 49 return path: a quote that landed after a
+      -- confirmed-missing verdict proves the pool now exists
+      -- (e.g. graduation discovered by the curve producer), so
+      -- the park is void and this poller resumes at once.
+      OR EXISTS (SELECT 1 FROM pumpfun_pumpswap_quotes pq3
+                 WHERE pq3.mint=p.mint
+                   AND pq3.observed_at>p.last_attempt_at)
       OR ((cand.is_hot
            -- Batch 27 near-gate pre-warm shares hot due override.
            OR ({near_gate_sql('c')}))
           AND p.last_attempt_at
-            <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
+            <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'
+          -- Batch 49: the hot due override must not defeat the
+          -- confirmed-missing park; a dual-proven nonexistent
+          -- pool gains nothing from a 45 s re-check.
+          AND p.last_result IS DISTINCT FROM
+            'rpc_account_confirmed_missing'))
    ORDER BY CASE
               WHEN cand.is_hot THEN 0
               WHEN {near_gate_sql('c')} THEN 1

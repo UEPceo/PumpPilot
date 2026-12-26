@@ -240,8 +240,19 @@ async def _rpc_multiple_accounts(
         if value is None and address in allow_missing:
             rows.append(None)
             continue
+        if value is None:
+            # Batch 49: a missing non-candidate account is NOT
+            # raised here. Existence is a dual-provider judgement:
+            # both sides missing is a confirmed nonexistence, one
+            # side missing is an existence disagreement. The batch
+            # caller judges the pair together; raising inside one
+            # provider's read made every rpc_account_missing
+            # unattributable (which account, which side) and
+            # indistinguishable from a single lagging provider.
+            rows.append(None)
+            continue
         if not isinstance(value, dict):
-            raise PumpFeeEvidenceError("rpc_account_missing")
+            raise PumpFeeEvidenceError("rpc_account_encoding_invalid")
         owner, data = value.get("owner"), value.get("data")
         if not isinstance(owner, str) or not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
             raise PumpFeeEvidenceError("rpc_account_encoding_invalid")
@@ -320,6 +331,55 @@ async def fetch_dual_rpc_account_batch(
                                min_context_slot, priority=priority,
                                allow_missing=allow_missing),
     )
+
+    def _missing_indexes():
+        both, one = [], []
+        for i, address in enumerate(addresses):
+            if address in allow_missing:
+                continue
+            if rows_a[i] is None and rows_b[i] is None:
+                both.append(i)
+            elif rows_a[i] is None or rows_b[i] is None:
+                one.append(i)
+        return both, one
+
+    def _raise_confirmed_missing(indexes):
+        classes = ",".join(
+            account_classes[i] if account_classes else "unknown"
+            for i in indexes)
+        first = account_classes[indexes[0]] if account_classes else "unknown"
+        LOG.warning(
+            "rpc_account_batch_confirmed_missing classes=%s priority=%s",
+            classes, priority)
+        raise PumpFeeEvidenceError(
+            f"rpc_account_confirmed_missing:{first}"
+            f":classes={classes}")
+
+    def _raise_existence_conflict(index):
+        # One provider holds the primary account and the other
+        # reports it missing: existence disagreement, judged with
+        # the same state-conflict token as byte disagreement.
+        account_class = account_classes[index] if account_classes else "unknown"
+        address = addresses[index]
+        account_a, account_b = rows_a[index], rows_b[index]
+        raise PumpFeeEvidenceError(
+            f"fee_account_provider_state_conflict_{account_class}"
+            f":{address[:10]}:classes={account_class}"
+            f":slots={account_a.slot if account_a else None}"
+            f"/{account_b.slot if account_b else None}"
+            f":rereads=0")
+
+    # Batch 49: existence is judged on the pair before any
+    # alignment chase. Both providers missing a required account
+    # in the same batch is the only confirmed-nonexistence proof
+    # (a single provider's None can be lag or a just-closed
+    # account and stays a disagreement). No extra grants are spent
+    # aligning a batch whose required account does not exist.
+    _both, _one = _missing_indexes()
+    if _both:
+        _raise_confirmed_missing(_both)
+    if 0 in _one:
+        _raise_existence_conflict(0)
     # Volatile accounts (pool/vault/supply) change between reads:
     # differing bytes at differing slots is timing, not disagreement.
     # Re-read the lagging side aligned (evidence cap 2 rounds,
@@ -330,6 +390,8 @@ async def fetch_dual_rpc_account_batch(
     # concurrently pinned at the leading slot instead of chasing
     # one side past the other (see cap comment above).
     while rounds < reread_cap:
+        if rows_a[0] is None or rows_b[0] is None:
+            break
         identical = all(
             (account_a is None and account_b is None)
             or (account_a is not None and account_b is not None
@@ -375,6 +437,14 @@ async def fetch_dual_rpc_account_batch(
                     priority=priority, aged=True,
                     allow_missing=allow_missing),
                 "rpc_account_batch_provider_slot_gap")
+    # A re-read can itself land on a just-closed account: re-judge
+    # existence on the final pair before the conflict accounting
+    # below dereferences slots.
+    _both, _one = _missing_indexes()
+    if _both:
+        _raise_confirmed_missing(_both)
+    if 0 in _one:
+        _raise_existence_conflict(0)
     # Batch 19: record every conflicting account class. The
     # primary class rides in the error token before the first
     # colon so existing sanitizers keep it and poll-state /
