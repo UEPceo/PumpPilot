@@ -309,7 +309,8 @@ def parse_token_account(mint: str, expected_program: str, account_address: str, 
     return {"token_account": account_address, "owner": owner, "amount_raw": str(amount)}
 
 
-async def _rpc(session, provider, method: str, params: list) -> dict:
+async def _rpc(session, provider, method: str, params: list,
+               aged: bool = False) -> dict:
     now = time.monotonic()
     denied_until = (
         _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
@@ -337,6 +338,7 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
         await wait_for_provider_slot(
             provider.provider_id, priority="evidence",
             caller="holder_samples", cu_cost=cu_cost, method=method,
+            aged=aged,
             deadline_seconds=HOLDER_EVIDENCE_DEADLINE_SECONDS)
     except TimeoutError as exc:
         # A grant that cannot land inside the evidence deadline is a
@@ -495,11 +497,31 @@ async def _fetch_holder_sample_locked(session, provider, mint: str, owner_progra
     addresses = [row["address"] for row in rows]
     if len(set(addresses)) != len(addresses):
         raise HolderSampleError("duplicate_largest_account")
+    # Batch 46: the mapping call is the second leg of THIS sample, an
+    # aligned re-read of the largest snapshot -- the same logical
+    # operation that already waited in the limiter queue. Born aged
+    # (like mint_authorities / pump_fee_evidence / curve quotes) it
+    # is granted next instead of queueing a full evidence wait behind
+    # unrelated callers. Measured in production: a fresh queue wait
+    # between the two legs lands the mapping 21-26 slots after the
+    # largest snapshot (tolerance 32), so any single interposed call
+    # pushed the pair past tolerance, the whole dual sample was
+    # discarded and the mint fell into backoff while its holder
+    # evidence aged past the 120 s bound. Pacing ceiling and the
+    # 32-slot tolerance itself are unchanged.
     mapped = await _rpc(session, provider, "getMultipleAccounts",
-                        [addresses, {"encoding": "base64", "commitment": "confirmed"}])
+                        [addresses, {"encoding": "base64", "commitment": "confirmed"}],
+                        aged=True)
     mapped_slot = mapped["context"].get("slot")
     accounts = mapped.get("value")
     if not isinstance(mapped_slot, int) or abs(mapped_slot - slot) > 32:
+        LOG.warning(
+            "holders_mapping_slot_mismatch provider=%s largest_slot=%s "
+            "mapped_slot=%s diff=%s",
+            provider.provider_id, slot, mapped_slot,
+            (abs(mapped_slot - slot)
+             if isinstance(mapped_slot, int) and isinstance(slot, int)
+             else None))
         raise HolderSampleError("holder_mapping_slot_mismatch")
     if not isinstance(accounts, list) or len(accounts) != len(rows):
         raise HolderSampleError("holder_mapping_count_mismatch")
@@ -622,6 +644,38 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
             failures.append({"provider_id": provider.provider_id, "reason": reason})
             continue
         samples.append(result)
+    if (len(samples) == 1 and charge_retry is not None
+            and len(failures) == 1
+            and failures[0]["reason"] == "holder_mapping_slot_mismatch"):
+        # Batch 46: a mapping slot mismatch is a timing artifact of
+        # one provider's own two legs (see _fetch_holder_sample_locked),
+        # not evidence about holders: the surviving sample proves
+        # nothing alone and the failed provider may simply have lost
+        # its inter-leg race against the limiter queue. Re-read the
+        # failed provider once, charged against the same monthly caps
+        # exactly like the slot-spread/overlap retry below, and judge
+        # the completed pair by the unchanged agreement bar. Any
+        # other failure class keeps the fail-closed partial.
+        failed_provider = next(
+            p for p in providers
+            if p.provider_id == failures[0]["provider_id"])
+        if await charge_retry(failed_provider):
+            try:
+                retry = await fetch_holder_sample(
+                    session, failed_provider, mint, owner_program,
+                    supply_raw)
+            except Exception as exc:
+                failures.append({
+                    "provider_id": failed_provider.provider_id,
+                    "reason": _safe_failure_reason(exc),
+                })
+            else:
+                samples.append(retry)
+                failures = []
+                LOG.info(
+                    "holders_mapping_retry mint=%s provider=%s "
+                    "recovered=true",
+                    mint[:10], failed_provider.provider_id)
     if len(samples) != 2:
         # Partial failure persists NEITHER side (2026-12-19): the
         # previous coherent pair stays intact for the API instead of
