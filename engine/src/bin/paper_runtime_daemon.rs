@@ -3535,10 +3535,9 @@ fn process_candidate_preselection(
                                 if let Some(row) = snapshot.items.iter().find(|row|
                                     row.regime == regime && row.setup == setup
                                 ) {
-                                    let calibration_fresh = row.latest_observed_at_ms
-                                        .and_then(|observed_at| now_ms().checked_sub(observed_at))
-                                        .map(|age_ms| age_ms <= pumppilot_engine::cost_model::MAX_EXIT_RELIABILITY_AGE_MS)
-                                        .unwrap_or(false);
+                                    let calibration_fresh =
+                                        pumppilot_engine::cost_model::exit_reliability_is_fresh(
+                                            row.latest_observed_at_ms, now_ms());
                                     let calibration = if calibration_fresh {
                                         calibrate_exit_reliability(
                                             row.successful_positions,
