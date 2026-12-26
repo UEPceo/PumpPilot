@@ -1552,6 +1552,7 @@ pub struct ExitReliabilityEvidence {
     pub censored_positions: u64,
     pub exit_intent_count: u64,
     pub latest_observed_at: Option<String>,
+    pub latest_observed_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1742,6 +1743,11 @@ pub fn parse_exit_reliability(input: &str) -> Result<ExitReliabilitySnapshot, St
             Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
             _ => return Err("exit_reliability_timestamp_invalid".into()),
         };
+        let latest_observed_at_ms =
+            optional_integer_field(row, "latest_observed_at_ms")?;
+        if latest_observed_at_ms.map(|value| value > i64::MAX as u64).unwrap_or(false) {
+            return Err("exit_reliability_timestamp_out_of_range".into());
+        }
         out.push(ExitReliabilityEvidence {
             regime: regime as u8,
             setup: setup as u16,
@@ -1750,6 +1756,7 @@ pub fn parse_exit_reliability(input: &str) -> Result<ExitReliabilitySnapshot, St
             censored_positions: censored_positions as u64,
             exit_intent_count: exit_intent_count as u64,
             latest_observed_at,
+            latest_observed_at_ms,
         });
     }
     Ok(ExitReliabilitySnapshot { as_of_before_ms, items: out })
@@ -2150,7 +2157,7 @@ mod tests {
 
     #[test]
     fn exit_reliability_parser_requires_paper_terminal_source_and_preserves_censoring() {
-        let json = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","as_of_before_ms":null,"items":[{"regime":2,"setup":17,"successful_positions":55,"failed_positions":5,"censored_positions":10,"exit_intent_count":74,"latest_observed_at":"2026-12-26T12:00:00+00:00"}]}"#;
+        let json = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","as_of_before_ms":null,"items":[{"regime":2,"setup":17,"successful_positions":55,"failed_positions":5,"censored_positions":10,"exit_intent_count":74,"latest_observed_at":"2026-12-26T12:00:00+00:00","latest_observed_at_ms":1798372800000}]}"#;
         let snapshot = parse_exit_reliability(json).unwrap();
         assert_eq!(snapshot.as_of_before_ms, None);
         assert_eq!(snapshot.items.len(), 1);
