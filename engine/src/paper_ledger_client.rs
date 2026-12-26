@@ -443,7 +443,7 @@ impl PaperLedgerClient {
     pub fn exit_reliability_before(
         &self, account_id: &str, before_ms: u64,
     ) -> Result<ExitReliabilitySnapshot, PaperLedgerClientError> {
-        if account_id.is_empty() || account_id.len() > 64 || before_ms == 0 {
+        if account_id.is_empty() || account_id.len() > 64 || before_ms == 0 || before_ms > i64::MAX as u64 {
             return Err(PaperLedgerClientError("invalid pre-OOS exit reliability request".into()));
         }
         let safe_id = escape_path_segment(account_id);
