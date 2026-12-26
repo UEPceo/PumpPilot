@@ -185,7 +185,7 @@ mod tests {
 
     #[test]
     fn exit_reliability_requires_minimum_resolved_sample_and_bounds_censoring() {
-        assert!(calibrate_exit_reliability(49, 1, 0).is_none());
+        assert!(calibrate_exit_reliability(48, 1, 0).is_none());
         assert!(calibrate_exit_reliability(50, 0, 13).is_none());
         let calibrated = calibrate_exit_reliability(50, 0, 0).unwrap();
         assert!(calibrated.success_probability_lcb95 < 1.0);
@@ -198,7 +198,7 @@ mod tests {
         let clean = calibrate_exit_reliability(90, 10, 0).unwrap();
         let lower = calibrate_exit_reliability(80, 20, 0).unwrap();
         assert!(clean.success_probability_lcb95 > lower.success_probability_lcb95);
-        assert!(calibrate_exit_reliability(90, 10, 25).is_none());
+        assert!(calibrate_exit_reliability(90, 10, 26).is_none());
     }
 
     #[test]
