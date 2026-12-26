@@ -413,6 +413,24 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      -- under the ~5/min provider ceiling (2026-12-18).
                      SELECT q.mint,s.pair_address,
                             CASE WHEN q.candidate_state='awaiting_engine_input' THEN 1
+                                 -- Hot-lease class (batch 42): a mint
+                                 -- the router holds in the hot set
+                                 -- (hot_since_at inside the 8-minute
+                                 -- lease, candidate_discovery
+                                 -- HOT_LEASE_MINUTES) shares the hot
+                                 -- OHLCV class even while its queue
+                                 -- state flaps back to
+                                 -- awaiting_evidence between discovery
+                                 -- refreshes; without it those mints
+                                 -- sat in tier 2/3 with zero polls
+                                 -- while the envelope judged them hot
+                                 -- (measured 2026-12-26: fresh market
+                                 -- pair, no ohlcv_poll_state row at
+                                 -- all). Sub-tier 1 below keeps it
+                                 -- behind real awaiting_engine_input
+                                 -- pairs and inside the same rank cap,
+                                 -- so the free-tier pacing is unchanged.
+                                 WHEN q.hot_since_at >= now()-interval '8 minutes' THEN 1
                                  -- Near-gate class (batch 20): a mature
                                  -- awaiting mint with fresh unique>=20
                                  -- is one organic spike from hot; its
@@ -446,7 +464,7 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input')
                        AND (q.last_seen_at>=now()-interval '2 hours'
                             OR q.candidate_state='awaiting_engine_input')
-                     GROUP BY q.mint,s.pair_address,q.candidate_state,q.candles_1m_count,q.unique_buyers_5m,q.unique_buyers_as_of
+                     GROUP BY q.mint,s.pair_address,q.candidate_state,q.candles_1m_count,q.unique_buyers_5m,q.unique_buyers_as_of,q.hot_since_at
                      UNION ALL
                      -- Newly decoded launches/swaps are queued for market history
                      -- even before the strategy has emitted a paper decision.

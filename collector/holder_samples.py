@@ -149,8 +149,9 @@ def holder_agreement(first: dict, second: dict) -> dict:
         return {"agreement": False, "reason": "holders_top10_unparseable",
                 "slot_spread": slot_spread, "top10_account_balance_pct": None,
                 "account_overlap": 0}
-    overlap = len(_account_addresses(first.get("accounts"))
-                  & _account_addresses(second.get("accounts")))
+    first_accounts = _account_addresses(first.get("accounts"))
+    second_accounts = _account_addresses(second.get("accounts"))
+    overlap = len(first_accounts & second_accounts)
     reasons = []
     if first.get("owner_program") != second.get("owner_program"):
         reasons.append("owner_program")
@@ -160,7 +161,24 @@ def holder_agreement(first: dict, second: dict) -> dict:
         reasons.append("slot_spread")
     if abs(top10_first - top10_second) > HOLDER_TOP10_TOLERANCE_PCT:
         reasons.append("top10_tolerance")
-    if overlap < HOLDER_ACCOUNT_OVERLAP_MIN:
+    # Small complete sets (batch 42, 2026-12-26): when both providers
+    # return the same number of accounts below the top-20 overlap
+    # floor, the samples enumerate the ENTIRE holder set (a mint with
+    # fewer than 18 token accounts in total), so the absolute floor
+    # is unreachable by construction and holder evidence stayed
+    # missing for the whole class (248/360 hot envelopes in one
+    # measured hour, every one a 1-account mint whose two samples
+    # were identical). Full-set equality is the strongest agreement
+    # possible there -- stricter than the 18/20 boundary-churn
+    # tolerance -- so it satisfies the overlap check; differing
+    # counts or any missing account still disagrees.
+    small_complete_set = (
+        0 < len(first_accounts) == len(second_accounts)
+        < HOLDER_ACCOUNT_OVERLAP_MIN)
+    if small_complete_set:
+        if overlap != len(first_accounts):
+            reasons.append("account_overlap")
+    elif overlap < HOLDER_ACCOUNT_OVERLAP_MIN:
         reasons.append("account_overlap")
     agreement = not reasons
     return {
