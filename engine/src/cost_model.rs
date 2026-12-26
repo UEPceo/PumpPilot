@@ -66,6 +66,10 @@ pub fn net_edge_clears(
 
 pub const MIN_EXIT_RELIABILITY_RESOLVED_POSITIONS: u64 = 50;
 pub const MAX_EXIT_RELIABILITY_CENSOR_RATE: f64 = 0.20;
+/// Current PAPER exit calibration is rejected when its newest supporting
+/// intent outcome is older than seven days. Historical pre-OOS snapshots
+/// are exempt because their cutoff is part of the walk-forward design.
+pub const MAX_EXIT_RELIABILITY_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// Conservative lower confidence bound from terminal PAPER exit-intent outcomes.
 /// Pending/unknown positions remain censored and excessive censoring invalidates
