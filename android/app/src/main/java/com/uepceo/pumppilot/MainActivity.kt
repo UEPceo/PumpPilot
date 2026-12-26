@@ -360,7 +360,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab { HOME, RADAR, MAP, WALLET, LAB, SETTINGS }
+private enum class Tab { HOME, RADAR, MAP, TRADING, WALLET, LAB, SETTINGS }
 
 private data class LabScenario(val name:String,val expected:String,val dangerous:Boolean)
 
@@ -960,9 +960,9 @@ fun PumpPilotScreen() {
             bottomBar = {
                 NavigationBar(containerColor = Panel) {
                     NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Icon(Icons.Default.Home, "Inicio") }, label = { Text("Inicio") })
-                    NavigationBarItem(selected = tab == Tab.RADAR, onClick = { tab = Tab.RADAR }, icon = { Icon(Icons.Default.Search, "Radar") }, label = { Text("Radar") })
-                    NavigationBarItem(selected = tab == Tab.MAP, onClick = { tab = Tab.MAP }, icon = { Icon(Icons.Default.Science, "On-chain") }, label = { Text("On-chain") })
-                    NavigationBarItem(selected = tab == Tab.WALLET, onClick = { tab = Tab.WALLET }, icon = { Icon(Icons.Default.AccountBalanceWallet, "Cartera") }, label = { Text("Cartera") })
+                    NavigationBarItem(selected = tab == Tab.MAP, onClick = { tab = Tab.MAP }, icon = { Icon(Icons.Default.Search, "On-chain") }, label = { Text("On-chain") })
+                    NavigationBarItem(selected = tab == Tab.TRADING, onClick = { tab = Tab.TRADING }, icon = { Icon(Icons.Default.AccountBalanceWallet, "Trading") }, label = { Text("Trading") })
+                    NavigationBarItem(selected = tab == Tab.WALLET, onClick = { tab = Tab.WALLET }, icon = { Icon(Icons.Default.AccountBalanceWallet, "Wallet") }, label = { Text("Wallet") })
                     NavigationBarItem(selected = tab == Tab.LAB, onClick = { tab = Tab.LAB }, icon = { Icon(Icons.Default.Science, "Lab") }, label = { Text("Lab") })
                     NavigationBarItem(selected = tab == Tab.SETTINGS, onClick = { tab = Tab.SETTINGS }, icon = { Icon(Icons.Default.Settings, "Ajustes") }, label = { Text("Ajustes") })
                 }
@@ -970,14 +970,17 @@ fun PumpPilotScreen() {
         ) { padding ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-                    Text("PUMPPILOT", style=MaterialTheme.typography.headlineSmall, color=Color.White)
+                    Column(verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                        Text("PUMPPILOT", style=MaterialTheme.typography.titleLarge, color=Color.White)
+                        Text("TRADING CONTROL CENTER", style=MaterialTheme.typography.labelSmall, color=Muted)
+                    }
                     Surface(color=Cyan.copy(alpha=.12f), shape=RoundedCornerShape(50)) {
-                        Text("PAPER", color=Cyan, modifier=Modifier.padding(horizontal=12.dp, vertical=6.dp), style=MaterialTheme.typography.labelMedium)
+                        Text("PAPER · LIVE LOCKED", color=Cyan, modifier=Modifier.padding(horizontal=10.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall)
                     }
                 }
                 Text("SOLANA  /  PUMP.FUN  /  RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
                 when (tab) {
-                    Tab.HOME -> DashboardScreen(
+                    Tab.HOME -> ProfessionalDashboardScreen(
                         running, connected, accessToken != null, paperAccount, brainHealth,
                         brainEntriesFrozen, brainActions, paperRuntimeAlive, paperRuntimeCycle, paperRuntimeAgeSeconds,
                         paperControlBusy, paperControlMessage, paperControlError,
@@ -1010,7 +1013,8 @@ fun PumpPilotScreen() {
                                 }
                             }
                         },
-                        onOpenRadar={tab=Tab.RADAR}, onOpenSettings={tab=Tab.SETTINGS}, onOpenLab={tab=Tab.LAB},
+                        onOpenRadar={tab=Tab.RADAR}, onOpenTrading={tab=Tab.TRADING},
+                        onOpenSettings={tab=Tab.SETTINGS}, onOpenLab={tab=Tab.LAB},
                     )
                     Tab.RADAR -> RadarScreen(
                         running, connected, status, pairingCode, authStatus, accessToken != null,
@@ -1036,6 +1040,7 @@ fun PumpPilotScreen() {
                         addGraphEvents(events)
                         setGraphCursor(GraphFeedState.advanceCursor(graphCursor, cursor))
                     }
+                    Tab.TRADING -> TradingOverviewScreen(paperAccount, brainActions)
                     Tab.WALLET -> WalletManagementScreen(paperAccount)
                     Tab.LAB -> BrainConsole(
                         expanded=true, onExpandedChange={},
