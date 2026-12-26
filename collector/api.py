@@ -4697,7 +4697,7 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
                  WHERE p.account_id=$1
                    AND ($2::BIGINT IS NULL
                         OR p.opened_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))
-                 GROUP BY p.position_id,p.status,p.closed_at,p.created_at,d.evidence
+                 GROUP BY p.position_id,p.status,p.closed_at,p.opened_at,d.evidence
                ), classified AS (
                  SELECT *,
                         CASE
