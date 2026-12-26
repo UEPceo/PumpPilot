@@ -1450,6 +1450,25 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     [provider_a, provider_b, stale_provider],
                 )
 
+    async def test_quant_research_endpoint_returns_bounded_empty_oos_without_inventing_edge(self):
+        path = f"/internal/v1/paper/accounts/{self.account_id}/quant-research-evidence"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+
+        response = await self.client.get(
+            path, headers=self.signed_headers("GET", path)
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "postgresql_reconciled_paper_fill_ledger")
+        self.assertEqual(
+            payload["method"],
+            "expanding_walk_forward_realized_closed_paper_ledger",
+        )
+        self.assertEqual(payload["status"], "insufficient_data")
+        self.assertFalse(payload["graduation_passed"])
+        self.assertEqual(payload["selected_oos_series"], [])
+
     async def test_exit_reliability_endpoint_is_authenticated_and_keeps_empty_evidence_unknown(self):
         path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability"
         denied = await self.client.get(path)
