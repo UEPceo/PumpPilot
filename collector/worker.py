@@ -2298,7 +2298,20 @@ _SIGNATURE_HYDRATION_TASKS: dict[tuple, asyncio.Task] = {}
 # Partial results are never cached: missing provider evidence must be retried.
 _SIGNATURE_HYDRATION_CACHE: dict[tuple, tuple[float, list[tuple[Provider, dict]]]] = {}
 _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS = 300.0
-_SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
+# Batch 38 (collector cgroup OOM, 2026-12-25 23:47 UTC and 2026-12-26
+# 05:53 UTC): the entry caps below used to be 10_000 / 20_000 while
+# expiry was lazy -- an expired entry was only dropped when its own
+# key was re-read or an insert happened at the cap. At production
+# hydration rates (~40 signatures/min x 2 providers) the dicts grew
+# toward the caps instead of the 300 s TTL window, retaining full
+# getTransaction payloads (~14 KB of JSON, ~60-85 KB as Python
+# objects) for hours: ~14k provider entries x ~70 KB ~= 1 GB, and
+# the kernel OOM-killed the worker at the 1.5 GiB cgroup limit after
+# ~3 h of uptime. The legitimate 300 s working set is only a few
+# hundred entries; the caps are now sized to that window with
+# headroom, and expired entries are swept proactively on insert and
+# from the diagnostics loop (see _sweep_expired_transaction_caches).
+_SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 1_024
 _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
 # Batch 33: per-provider partial hydration cache. A signature is
 # immutable, so a provider view already fetched stays valid for the
@@ -2307,7 +2320,58 @@ _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
 # of re-fetching both sides of the quorum pair. Provenance is kept
 # per provider; a cached view never substitutes the other provider.
 _PROVIDER_TRANSACTION_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
-_PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES = 20_000
+_PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES = 2_048
+
+
+def _sweep_expired_transaction_caches(now: float) -> dict[str, int]:
+    """Drop every expired hydration-cache entry; return removal counts.
+
+    Synchronous on purpose: callers hold no await between the sweep
+    and the insert that follows it, so single-threaded asyncio keeps
+    the caches bounded by the TTL window instead of by their caps.
+    """
+    removed_provider = 0
+    for key, (expiry, _tx) in list(_PROVIDER_TRANSACTION_CACHE.items()):
+        if expiry <= now:
+            _PROVIDER_TRANSACTION_CACHE.pop(key, None)
+            removed_provider += 1
+    removed_hydration = 0
+    for key, (expiry, _txs) in list(_SIGNATURE_HYDRATION_CACHE.items()):
+        if expiry <= now:
+            _SIGNATURE_HYDRATION_CACHE.pop(key, None)
+            removed_hydration += 1
+    return {
+        "provider_entries_removed": removed_provider,
+        "hydration_entries_removed": removed_hydration,
+    }
+
+
+def _process_rss_bytes() -> int | None:
+    """Current process RSS from /proc/self/status (Linux), else None."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _transaction_cache_metrics_snapshot() -> dict[str, int | None]:
+    return {
+        "rss_bytes": _process_rss_bytes(),
+        "provider_transaction_cache_entries": len(_PROVIDER_TRANSACTION_CACHE),
+        "provider_transaction_cache_max_entries":
+            _PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES,
+        "hydration_cache_entries": len(_SIGNATURE_HYDRATION_CACHE),
+        "hydration_cache_max_entries": _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES,
+        "hydration_tasks": len(_SIGNATURE_HYDRATION_TASKS),
+        "decode_queue_active_ids": len(_DECODE_QUEUE_ACTIVE_IDS),
+        "decode_queue_active_signatures":
+            len(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+        "active_decode_signatures": len(_ACTIVE_DECODE_SIGNATURES),
+    }
 
 
 async def load_prehydrated_provider_transactions(
@@ -2423,16 +2487,17 @@ async def fetch_transactions_from_providers(
                     )
                     if transaction is not None:
                         cache_now = loop.time()
-                        if len(_PROVIDER_TRANSACTION_CACHE) >= \
+                        # Batch 38: sweep expired entries on every
+                        # insert, not only at the cap -- with lazy
+                        # expiry this dict grew to the cap (20_000
+                        # full transactions) and OOM-killed the
+                        # worker. FIFO eviction at the cap remains as
+                        # the backstop for bursts inside the TTL.
+                        _sweep_expired_transaction_caches(cache_now)
+                        while len(_PROVIDER_TRANSACTION_CACHE) >= \
                                 _PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES:
-                            for key, (expiry, _) in list(
-                                    _PROVIDER_TRANSACTION_CACHE.items()):
-                                if expiry <= cache_now:
-                                    _PROVIDER_TRANSACTION_CACHE.pop(key, None)
-                            if len(_PROVIDER_TRANSACTION_CACHE) >= \
-                                    _PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES:
-                                _PROVIDER_TRANSACTION_CACHE.pop(
-                                    next(iter(_PROVIDER_TRANSACTION_CACHE)))
+                            _PROVIDER_TRANSACTION_CACHE.pop(
+                                next(iter(_PROVIDER_TRANSACTION_CACHE)))
                         _PROVIDER_TRANSACTION_CACHE[provider_key] = (
                             cache_now + _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS,
                             transaction,
@@ -2444,10 +2509,11 @@ async def fetch_transactions_from_providers(
                             if transaction is not None]
                 if only_provider_ids is None and len(ordered) >= 2 and len(hydrated) == len(ordered):
                     cache_now = loop.time()
-                    for key, (expiry, _) in list(_SIGNATURE_HYDRATION_CACHE.items()):
-                        if expiry <= cache_now:
-                            _SIGNATURE_HYDRATION_CACHE.pop(key, None)
-                    if len(_SIGNATURE_HYDRATION_CACHE) >= _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES:
+                    # Batch 38: same proactive sweep as the provider
+                    # cache (this loop already swept this dict; the
+                    # shared helper now sweeps both atomically).
+                    _sweep_expired_transaction_caches(cache_now)
+                    while len(_SIGNATURE_HYDRATION_CACHE) >= _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES:
                         _SIGNATURE_HYDRATION_CACHE.pop(next(iter(_SIGNATURE_HYDRATION_CACHE)))
                     _SIGNATURE_HYDRATION_CACHE[cache_key] = (
                         cache_now + _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS, hydrated,
@@ -7687,6 +7753,39 @@ async def rpc_capacity_diagnostics_loop() -> None:
         LOG.warning("invalid COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS; using 60")
     while True:
         await asyncio.sleep(interval)
+        # Batch 38: memory observability + proactive cache expiry.
+        # The 2026-12-25/26 cgroup OOM kills were invisible beforehand
+        # (Docker reported OOMKilled=false and RSS was never logged);
+        # this line makes any future unbounded growth visible in the
+        # collector logs tens of minutes before the kernel acts, and
+        # the sweep keeps the hydration caches at their TTL window
+        # even in periods with no new inserts.
+        _sweep_expired_transaction_caches(asyncio.get_running_loop().time())
+        memory = _transaction_cache_metrics_snapshot()
+        rss_mb = (memory["rss_bytes"] or 0) / (1024 * 1024)
+        LOG.info(
+            "collector_memory rss_mb=%.1f provider_tx_cache=%s/%s "
+            "hydration_cache=%s/%s hydration_tasks=%s "
+            "decode_active_ids=%s decode_active_signatures=%s "
+            "active_decode_signatures=%s",
+            rss_mb,
+            memory["provider_transaction_cache_entries"],
+            memory["provider_transaction_cache_max_entries"],
+            memory["hydration_cache_entries"],
+            memory["hydration_cache_max_entries"],
+            memory["hydration_tasks"],
+            memory["decode_queue_active_ids"],
+            memory["decode_queue_active_signatures"],
+            memory["active_decode_signatures"],
+        )
+        if memory["rss_bytes"] is not None and memory["rss_bytes"] >= 1_073_741_824:
+            LOG.warning(
+                "collector_memory_high rss_mb=%.1f limit_mb=1536 "
+                "provider_tx_cache=%s hydration_cache=%s",
+                rss_mb,
+                memory["provider_transaction_cache_entries"],
+                memory["hydration_cache_entries"],
+            )
         for item in _provider_rate_metrics_snapshot(reset=True):
             if (item["slot_grants"] == 0 and item["cooldown_remaining_seconds"] == 0
                     and item["decode_waiters"] == 0
