@@ -3370,7 +3370,10 @@ def _decision_quote_throttle_age(mint: str, now_mono: float):
         return None
     served_mono, window = entry
     age = now_mono - served_mono
-    return age if age < window else None
+    # Floating-point subtraction can represent an exact monotonic deadline
+    # (served_mono + window) a few ulps below window. Treat sub-nanosecond
+    # representation error as the deadline, not as a remaining throttle.
+    return age if age + 1e-9 < window else None
 
 
 def _decision_quote_execution_tuple(venue: str, row: dict,
