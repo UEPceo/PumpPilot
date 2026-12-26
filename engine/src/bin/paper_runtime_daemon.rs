@@ -1607,9 +1607,10 @@ fn evaluate_quant_oos_allocator(
     }
     (
         format!(
-            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"exit_risk_buckets\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"live_execution_authorized\":false}}",
+            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"exit_risk_buckets\":{},\"exit_calibration_before_ms\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"live_execution_authorized\":false}}",
             evidence.selected_oos_series.len(), weight, cap_sol,
             exit_reliability_rows.len(),
+            evidence.oos_start_at_ms.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
             report.and_then(|value| value.stressed_lcb_95)
                 .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
             report.and_then(|value| value.profit_factor)
