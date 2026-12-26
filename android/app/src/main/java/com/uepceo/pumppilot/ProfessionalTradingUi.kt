@@ -56,7 +56,7 @@ fun ProfessionalDashboardScreen(
     val account = paperAccount
     val known = account != null
     val paused = account?.paused == true
-    val frozen = account?.entriesFrozen == true
+    val frozen = account?.entriesFrozen == true || entriesFrozen
     val runtimeConfirmed = paperRuntimeAlive == true
     val state = when {
         !known -> "SIN SINCRONIZAR"
@@ -88,7 +88,7 @@ fun ProfessionalDashboardScreen(
                     StatusPill(state, stateColor)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SignalChip("VPS", if (hasSession) "VINCULADO" else "SIN SESIÓN", hasSession, Modifier.weight(1f))
+                    SignalChip("SESIÓN", if (hasSession) "VINCULADA" else "SIN VINCULAR", hasSession, Modifier.weight(1f))
                     SignalChip("FEED", if (connected) "CONECTADO" else if (running) "CONECTANDO" else "DETENIDO", connected, Modifier.weight(1f))
                     SignalChip("LIVE", "BLOQUEADO", false, Modifier.weight(1f))
                 }
@@ -133,7 +133,7 @@ fun ProfessionalDashboardScreen(
 
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TradingMetric("DISPONIBLE ESTIMADO", account?.estimatedAvailableCapitalSol?.let { PaperAccountSnapshot.formatSol(it) + " SOL" } ?: "—", "Sin mark-to-market", Modifier.weight(1f))
-            TradingMetric("PNL NETO REALIZADO", account?.realizedNetPnlTotalSol?.let { PaperAccountSnapshot.formatSol(it) + " SOL" } ?: "—", "Tras reconciliación reportada", Modifier.weight(1f))
+            TradingMetric("PNL NETO REALIZADO", account?.realizedNetPnlTotalSol?.let { PaperAccountSnapshot.formatSol(it) + " SOL" } ?: "—", "Acumulado reportado", Modifier.weight(1f))
         }
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             TradingMetric("POSICIONES ABIERTAS", account?.openPositionCount?.toString() ?: "—", "Exposición en curso", Modifier.weight(1f))
@@ -162,7 +162,7 @@ fun ProfessionalDashboardScreen(
                 HealthLine("Sesión Android", if (hasSession) "VINCULADA" else "SIN VINCULAR", hasSession)
                 HealthLine("Feed on-chain", if (connected) "CONECTADO" else if (running) "CONECTANDO" else "DETENIDO", connected)
                 HealthLine("Estrategia", brainHealth.uppercase(), brainHealth == "healthy")
-                HealthLine("Nuevas entradas", if (entriesFrozen || frozen) "BLOQUEADAS" else "ESTADO NO CONFIRMADO", false)
+                HealthLine("Nuevas entradas", if (entriesFrozen || frozen) "BLOQUEADAS" else "SUJETAS A GATES", false)
                 HealthLine("Runtime PAPER", if (runtimeConfirmed) "HEARTBEAT OK" else "NO CONFIRMADO", runtimeConfirmed)
             }
         }
