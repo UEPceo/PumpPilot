@@ -148,6 +148,10 @@ def test_walk_forward_uses_only_training_selected_buckets_and_disjoint_oos():
     assert all(fold["selected_buckets"] == ["regime=1/setup=7", "regime=2/setup=7"]
                for fold in report["folds"])
     assert report["pooled_selected_oos"]["regime_count"] == 2
+    assert report["oos_calibration_before_ms"] == int(
+        rows[300]["opened_at"].timestamp() * 1000)
+    assert report["selected_oos_series"][0]["opened_at_ms"] == int(
+        rows[300]["opened_at"].timestamp() * 1000)
     assert report["pooled_selected_oos"]["fee_drag_fraction"] <= 0.40
     assert sum(fold["selected_bucket_oos"]["n"] for fold in report["folds"]) == 300
     assert report["pooled_selected_oos"]["mean_net_return"] > 0
