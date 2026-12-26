@@ -89,6 +89,22 @@ def test_closed_trade_requires_exact_fill_reconciliation_and_outcome():
     assert reason == "position_not_closed"
 
 
+def test_walk_forward_purges_positions_opened_before_training_cutoff():
+    rows = []
+    for index in range(600):
+        row, reason = normalize_ledger_row(ledger_row(index, net="0.09"))
+        assert reason is None
+        rows.append(row)
+    # First OOS row closes after the cutoff but opened before training
+    # selection was possible. It must not enter any OOS return series.
+    rows[300]["opened_at"] = rows[299]["closed_at"]
+    report = analyze(rows)
+    assert report["folds"][0]["purged_overlapping_positions"] == 1
+    assert report["folds"][0]["test_n_after_purge"] == 89
+    assert report["oos_selected_closed_trades"] == 299
+    assert "purging_rule" in report
+
+
 def test_database_study_requires_explicit_paper_account_scope(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["closed_trade_walk_forward.py"])
     with pytest.raises(SystemExit) as error:
