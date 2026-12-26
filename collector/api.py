@@ -4668,14 +4668,14 @@ async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
                              THEN (d.evidence->'adaptive_edge'->>'regime')::INTEGER END AS regime,
                         CASE WHEN d.evidence->'adaptive_edge'->>'setup' ~ '^[0-9]{1,5}$'
                              THEN (d.evidence->'adaptive_edge'->>'setup')::INTEGER END AS setup,
-                        BOOL_OR(i.state='reconciled') AS has_reconciled,
-                        BOOL_OR(i.state='failed') AS has_failed,
+                        COALESCE(BOOL_OR(i.state='reconciled'),FALSE) AS has_reconciled,
+                        COALESCE(BOOL_OR(i.state='failed'),FALSE) AS has_failed,
                         COUNT(i.exit_intent_id)::BIGINT AS intent_count,
                         MAX(i.updated_at) AS latest_intent_at
                  FROM paper_positions p
                  JOIN paper_decisions d
                    ON d.decision_id=p.decision_id AND d.account_id=p.account_id
-                 JOIN paper_exit_intents i
+                 LEFT JOIN paper_exit_intents i
                    ON i.position_id=p.position_id AND i.account_id=p.account_id
                  WHERE p.account_id=$1
                  GROUP BY p.position_id,p.status,d.evidence
