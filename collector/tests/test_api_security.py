@@ -211,6 +211,7 @@ class InternalSecretSeparationTests(unittest.IsolatedAsyncioTestCase):
         self.paper_secret = "p" * 48
         self.devnet_secret = "d" * 48
         self.live_secret = "l" * 48
+        self.research_secret = "r" * 48
 
     def _signed_request(self, signing_secret, path, app_secret, secret_key):
         now = int(time.time())
@@ -231,26 +232,36 @@ class InternalSecretSeparationTests(unittest.IsolatedAsyncioTestCase):
             path=path,
         ), body
 
-    def test_create_app_accepts_distinct_paper_devnet_and_live_secrets(self):
+    def test_create_app_accepts_distinct_internal_and_research_secrets(self):
         app = create_app(
             object(), self.jwt_secret, self.paper_secret,
-            self.devnet_secret, self.live_secret,
+            self.devnet_secret, self.live_secret, self.research_secret,
+            "11111111-1111-4111-8111-111111111111",
         )
         self.assertEqual(app[INTERNAL_PAPER_SECRET_KEY], self.paper_secret)
         self.assertEqual(app[INTERNAL_DEVNET_SECRET_KEY], self.devnet_secret)
 
     def test_create_app_rejects_shared_secrets(self):
-        for devnet_secret, live_secret in (
-            (self.paper_secret, ""),
-            ("", self.paper_secret),
-            (self.devnet_secret, self.devnet_secret),
+        for devnet_secret, live_secret, research_secret in (
+            (self.paper_secret, "", ""),
+            ("", self.paper_secret, ""),
+            (self.devnet_secret, self.devnet_secret, ""),
+            ("", "", self.paper_secret),
+            ("", "", self.devnet_secret),
+            ("", "", self.live_secret),
         ):
-            with self.subTest(devnet_secret=bool(devnet_secret), live_secret=bool(live_secret)):
+            with self.subTest(devnet_secret=bool(devnet_secret),
+                              live_secret=bool(live_secret),
+                              research_secret=bool(research_secret)):
                 with self.assertRaisesRegex(ValueError, "must differ"):
                     create_app(
                         object(), self.jwt_secret, self.paper_secret,
-                        devnet_secret, live_secret,
+                        devnet_secret, live_secret, research_secret,
                     )
+
+    def test_create_app_rejects_short_research_secret(self):
+        with self.assertRaisesRegex(ValueError, "at least 32 bytes"):
+            create_app(object(), self.jwt_secret, self.paper_secret, "", "", "short")
 
     def test_create_app_rejects_short_devnet_or_live_secret(self):
         with self.assertRaisesRegex(ValueError, "at least 32 bytes"):
