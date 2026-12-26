@@ -70,6 +70,7 @@ from .strategy_evidence import (
     jupiter_round_trip_cost_fraction,
     missing_rust_completeness_fields,
 )
+from .research_bridge import register_routes as register_research_bridge_routes
 from .execution_venue import (
     CURVE_QUOTE_SOURCE, PUMPSWAP_QUOTE_SOURCE, VENUE_JUPITER,
     VENUE_PUMP_BONDING_CURVE, VENUE_PUMPSWAP,
@@ -3369,7 +3370,10 @@ def _decision_quote_throttle_age(mint: str, now_mono: float):
         return None
     served_mono, window = entry
     age = now_mono - served_mono
-    return age if age < window else None
+    # Floating-point subtraction can represent an exact monotonic deadline
+    # (served_mono + window) a few ulps below window. Treat sub-nanosecond
+    # representation error as the deadline, not as a remaining throttle.
+    return age if age + 1e-9 < window else None
 
 
 def _decision_quote_execution_tuple(venue: str, row: dict,
@@ -8581,19 +8585,21 @@ async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
 
 
 def _validate_internal_secrets(
-    internal_paper_secret: str, internal_devnet_secret: str, internal_live_secret: str,
+    internal_paper_secret: str, internal_devnet_secret: str,
+    internal_live_secret: str, research_bridge_secret: str = "",
 ) -> None:
     """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
 
     Each configured secret must be at least 32 bytes, and no two configured
-    secrets may be equal: a leak of the PAPER secret must not authenticate
-    Devnet or LIVE requests. Unset secrets stay disabled (their routes answer
+    secrets may be equal: a leak of any execution secret must not authenticate another
+    execution surface or the Research Bridge. Unset secrets stay disabled (their routes answer
     503) rather than falling back to another secret.
     """
     configured = [
         ("PUMPPILOT_INTERNAL_PAPER_SECRET", internal_paper_secret),
         ("PUMPPILOT_INTERNAL_DEVNET_SECRET", internal_devnet_secret),
         ("PUMPPILOT_INTERNAL_LIVE_SECRET", internal_live_secret),
+        ("PUMPPILOT_RESEARCH_BRIDGE_SECRET", research_bridge_secret),
     ]
     present = [(name, value) for name, value in configured if value]
     for name, value in present:
@@ -8612,11 +8618,13 @@ def _validate_internal_secrets(
 def create_app(
     pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
     internal_devnet_secret: str = "", internal_live_secret: str = "",
+    research_bridge_secret: str = "", research_bridge_account_ids: str = "",
 ) -> web.Application:
     if len(jwt_secret.encode("utf-8")) < 32:
         raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
     _validate_internal_secrets(
         internal_paper_secret, internal_devnet_secret, internal_live_secret,
+        research_bridge_secret,
     )
     app = web.Application(client_max_size=64 * 1024)
     app[POOL_KEY] = pool
@@ -8695,6 +8703,9 @@ def create_app(
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    register_research_bridge_routes(
+        app, POOL_KEY, research_bridge_secret, research_bridge_account_ids,
+    )
     return app
 
 
@@ -8719,6 +8730,8 @@ async def main() -> None:
     internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
     internal_devnet_secret = os.getenv("PUMPPILOT_INTERNAL_DEVNET_SECRET", "")
     internal_live_secret = os.getenv("PUMPPILOT_INTERNAL_LIVE_SECRET", "")
+    research_bridge_secret = os.getenv("PUMPPILOT_RESEARCH_BRIDGE_SECRET", "")
+    research_bridge_account_ids = os.getenv("PUMPPILOT_RESEARCH_BRIDGE_ACCOUNT_IDS", "")
     # The api spends the same providers' free-tier budget as the
     # collector (fresh decision-boundary quotes): validate the shared
     # COLLECTOR_RPC_* pacing config and claim global PostgreSQL slots
@@ -8729,6 +8742,7 @@ async def main() -> None:
     app = create_app(
         pool, jwt_secret, internal_paper_secret,
         internal_devnet_secret, internal_live_secret,
+        research_bridge_secret, research_bridge_account_ids,
     )
     # Audit §6 F5: Turnkey signing credentials live in this container. Flag
     # the exposure when they are configured but no Devnet signing path can

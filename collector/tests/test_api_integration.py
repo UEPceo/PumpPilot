@@ -2518,3 +2518,106 @@ class ApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class MuseResearchBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    """The bridge uses its own HMAC secret and serves bounded read-only views."""
+
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=3)
+        self.account_id = uuid.uuid4()
+        self.paper_secret = "paper-bridge-test-secret-" + ("p" * 40)
+        self.research_secret = "research-bridge-test-secret-" + ("r" * 40)
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO paper_accounts(account_id,account_mode,label)
+                   VALUES($1,'research','Muse bridge integration test')""",
+                self.account_id,
+            )
+        app = create_app(
+            self.pool, JWT_SECRET, self.paper_secret, "", "",
+            self.research_secret, str(self.account_id),
+        )
+        self.client = TestClient(TestServer(app))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        if hasattr(self, "client"):
+            await self.client.close()
+        if hasattr(self, "pool"):
+            async with self.pool.acquire() as conn:
+                # The account bootstrap trigger creates a LIVE control row;
+                # remove this test-owned child before deleting the account.
+                await conn.execute(
+                    "DELETE FROM live_execution_controls WHERE account_id=$1",
+                    self.account_id,
+                )
+                await conn.execute(
+                    "DELETE FROM paper_accounts WHERE account_id=$1", self.account_id,
+                )
+            await self.pool.close()
+
+    def _headers(self, signed_path, nonce=None):
+        timestamp = str(int(datetime.now(timezone.utc).timestamp()))
+        nonce = nonce or uuid.uuid4().hex
+        signature = internal_request_signature(
+            self.research_secret, timestamp, nonce, "GET", signed_path, b"",
+        )
+        return {
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        }
+
+    async def test_authenticated_research_endpoints_return_only_scoped_data(self):
+        account = str(self.account_id)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        query = f"account_id={account}&from_ms={now_ms - 60000}&to_ms={now_ms}"
+        for endpoint in ("health", "capabilities"):
+            response = await self.client.get(
+                f"/research/v1/{endpoint}",
+                headers=self._headers(f"/research/v1/{endpoint}"),
+            )
+            self.assertEqual(response.status, 200)
+        for endpoint in ("metrics", "opportunities", "trades", "data-quality"):
+            path = f"/research/v1/{endpoint}?{query}"
+            response = await self.client.get(path, headers=self._headers(path))
+            self.assertEqual(response.status, 200, await response.text())
+            payload = await response.json()
+            self.assertEqual(payload["chain_id"], "solana-mainnet")
+            self.assertEqual(payload["account_id"], account)
+
+    async def test_bridge_rejects_non_allow_listed_account(self):
+        other = str(uuid.uuid4())
+        path = f"/research/v1/metrics?account_id={other}"
+        response = await self.client.get(path, headers=self._headers(path))
+        self.assertEqual(response.status, 403)
+
+    async def test_bridge_binds_query_string_to_hmac(self):
+        allowed_path = f"/research/v1/metrics?account_id={self.account_id}"
+        altered_path = f"/research/v1/metrics?account_id={uuid.uuid4()}"
+        response = await self.client.get(
+            altered_path, headers=self._headers(allowed_path),
+        )
+        self.assertEqual(response.status, 401)
+
+    async def test_bridge_rejects_replayed_nonce(self):
+        path = "/research/v1/health"
+        headers = self._headers(path)
+        first = await self.client.get(path, headers=headers)
+        second = await self.client.get(path, headers=headers)
+        self.assertEqual(first.status, 200)
+        self.assertEqual(second.status, 401)
+
+    async def test_bridge_is_disabled_without_a_separate_allow_listed_identity(self):
+        disabled_app = create_app(self.pool, JWT_SECRET)
+        disabled_client = TestClient(TestServer(disabled_app))
+        await disabled_client.start_server()
+        try:
+            response = await disabled_client.get("/research/v1/health")
+            self.assertEqual(response.status, 503)
+        finally:
+            await disabled_client.close()

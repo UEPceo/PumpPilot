@@ -173,6 +173,10 @@ services:
       COLLECTOR_RPC_429_COOLDOWN_SECONDS: ${COLLECTOR_RPC_429_COOLDOWN_SECONDS:-60}
       PUMPPILOT_JWT_SECRET: ${PUMPPILOT_JWT_SECRET:?Set PUMPPILOT_JWT_SECRET}
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
+      # Muse Research Bridge: dedicated read-only HMAC identity and explicit PAPER account allow-list.
+      # Disabled unless both values are configured; never reuse PAPER/Devnet/LIVE secrets.
+      PUMPPILOT_RESEARCH_BRIDGE_SECRET: ${PUMPPILOT_RESEARCH_BRIDGE_SECRET:-}
+      PUMPPILOT_RESEARCH_BRIDGE_ACCOUNT_IDS: ${PUMPPILOT_RESEARCH_BRIDGE_ACCOUNT_IDS:-}
       # Audit §6 F3: one HMAC secret per execution surface. The Devnet secret
       # authenticates the Devnet runner routes; the PAPER secret cannot call
       # them. The LIVE secret authenticates nothing yet (no LIVE endpoint
