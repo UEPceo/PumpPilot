@@ -141,6 +141,43 @@ EVIDENCE_SECTIONS = (
 
 LOG = logging.getLogger(__name__)
 
+# Batch 42: typed fields whose producer window is physically
+# age-gated -- the value is a full-window measurement, so before
+# the window elapses the field is None by construction, not by a
+# producer omission (strategy_evidence: wash/related-sold need the
+# full first 5 minutes plus launch coverage; the 60 s family needs
+# a full minute of market/launch history). hot_evidence_gaps
+# attributes those gaps to mint age so a young mint's incompleteness
+# is measured as physics, and only gaps older than their window
+# count as producer failures. Observability only.
+_AGE_GATED_5M_FIELDS = frozenset({
+    "launch_behaviour.wash_trade_suspected",
+    "token_control.wash_trade_suspected",
+    "token_control.related_wallet_sold_supply_pct_5m",
+    "token_control.creator_sold_supply_pct_5m",
+})
+_AGE_GATED_60S_FIELDS = frozenset({
+    "launch_behaviour.creator_sold_within_60s",
+    "token_control.creator_sold_supply_pct_60s",
+    "token_control.liquidity_60s_ago_quote",
+    "token_control.price_drawdown_60s_pct",
+})
+
+
+def age_gated_missing_fields(missing_fields, mint_age_ms) -> list[str]:
+    """Subset of missing typed fields explained by mint age alone."""
+    if mint_age_ms is None or mint_age_ms < 0:
+        return []
+    age_seconds = mint_age_ms // 1000
+    gated = []
+    for field in missing_fields or ():
+        if age_seconds < 300 and field in _AGE_GATED_5M_FIELDS:
+            gated.append(field)
+        elif age_seconds < 60 and field in _AGE_GATED_60S_FIELDS:
+            gated.append(field)
+    return sorted(gated)
+
+
 # Batch 6 hot coincidence ledger state (observability only).
 _HOT_COINCIDENCE_TRACKER = HotCoincidenceTracker()
 # Batch 22: WARNING gate for hot_typed_complete count>=5.
@@ -6788,6 +6825,12 @@ async def _internal_strategy_input_evidence_uncached(
                 elif not row.get("complete"):
                     parts.append(f"+{offset}:{row.get('gap_reason') or 'incomplete'}")
             coverage_gap_reason = ",".join(parts) or "complete"
+        mint_age_ms = (
+            max(0, int((now - launch["created_at"]).total_seconds() * 1000))
+            if launch and launch["created_at"] is not None else None
+        )
+        age_gated = age_gated_missing_fields(
+            rust_completeness_gaps, mint_age_ms)
         LOG.warning(
             "hot_evidence_gaps mint=%s missing_components=%s "
             "component_statuses=%s "
@@ -6801,7 +6844,8 @@ async def _internal_strategy_input_evidence_uncached(
             "creator_prior_detail_examined=%s permanent_delegate=%s "
             "unique_buyers_5m=%s organic_buyers_30s=%s "
             "dual_flow_events_5m=%s execution_venue=%s "
-            "execution_quote_age_ms=%s",
+            "execution_quote_age_ms=%s mint_age_ms=%s "
+            "age_gated_missing_fields=%s",
             mint[:8],
             ",".join(missing_components) or "-",
             ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
@@ -6836,6 +6880,8 @@ async def _internal_strategy_input_evidence_uncached(
             execution_venue,
             (max(0, int((now - execution_observed_at).total_seconds() * 1000))
              if execution_observed_at is not None else None),
+            mint_age_ms if mint_age_ms is not None else "-",
+            ",".join(age_gated) or "-",
         )
 
     return web.json_response({
