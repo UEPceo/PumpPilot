@@ -1617,6 +1617,9 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
     let eligible_closed_trades = optional_integer_field(root, "eligible_closed_trades")?;
     let oos_selected_closed_trades = optional_integer_field(root, "oos_selected_closed_trades")?;
     let oos_start_at_ms = optional_integer_field(root, "oos_start_at_ms")?;
+    if oos_start_at_ms.map(|value| value > i64::MAX as u64).unwrap_or(false) {
+        return Err("quant_research_oos_start_timestamp_out_of_range".into());
+    }
     let graduation_passed = boolean(root, "graduation_passed")?;
     let mut graduation_failures = Vec::new();
     for raw in array(field(root, "graduation_failures")?)? {
@@ -1628,6 +1631,7 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
     }
     let mut selected_oos_series = Vec::new();
     let mut previous_closed_at: Option<String> = None;
+    let mut previous_closed_at_ms: Option<u64> = None;
     for raw in array(field(root, "selected_oos_series")?)? {
         let row = object(raw)?;
         let position_id = string(row, "position_id")?;
@@ -1655,10 +1659,12 @@ pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidenc
                 return Err("quant_research_oos_trade_cost_reconciliation_failed".into());
             }
         }
-        if previous_closed_at.as_ref().map(|previous| closed_at < *previous).unwrap_or(false) {
+        if previous_closed_at.as_ref().map(|previous| closed_at < *previous).unwrap_or(false)
+            || previous_closed_at_ms.map(|previous| closed_at_ms as u64 < previous).unwrap_or(false) {
             return Err("quant_research_oos_series_not_chronological".into());
         }
         previous_closed_at = Some(closed_at.clone());
+        previous_closed_at_ms = Some(closed_at_ms as u64);
         selected_oos_series.push(OosTradeEvidence {
             position_id, regime: regime as u8, setup: setup as u16,
             bucket, closed_at, closed_at_ms: closed_at_ms as u64, net_return_fraction,
