@@ -6521,6 +6521,27 @@ def hot_activity_allocation(total: int, primary_meets: bool,
 # 30/min hot cap and the 40/min/provider ceiling are unchanged.
 HOT_GRAPH_FINALIZATION_MAX_SLOTS = 3
 
+# Batch 44: finalization is coverage repair, not freshness work.
+# Its transactions are already minutes old and their value is the
+# 30-minute graph coverage window, yet the fetch inherited the
+# 10 s hot-activity grant-wait deadline -- a freshness budget sized
+# for the 30 s organic window. Production 2026-12-26, post-batch
+# 43: every getTransaction failure in the window (710/710) was
+# rpc_slot_deadline_expired, single-provider graph evidence groups
+# aged 7-29 minutes never completed (their missing-provider fetch
+# was shed grant-free by the limiter on every attempt), and the
+# dominant hot mint's graph coverage sat at 98.71% against the
+# exact-100 builder bar while reserved finalization slots
+# reported "completed" for attempts that never landed. The repair
+# deadline is 30 s: inside the limiter's rank-0 EDF it sorts
+# behind every fresh hot buy (deadlines <=26 s) and ahead of the
+# background ranks, so it waits out a lull instead of being shed
+# at 10 s, and it bounds the hot cycle's gather stall to the
+# order of one decode burst. Grant count is unchanged: a served
+# finalization spends exactly the one grant its reserved slot
+# already accounted for; thresholds, quorum and caps unchanged.
+HOT_GRAPH_FINALIZATION_DEADLINE_SECONDS = 30.0
+
 
 def hot_graph_distinct_candidates(rows, limit: int) -> list:
     """Best-ranked candidate per signature, capped at ``limit``.
@@ -6629,6 +6650,7 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids,
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT de.signature,de.slot,de.program_id,de.mint,
+                      de.event_index,
                       de.relation,
                       COALESCE(de.observed_at,de.received_at)
                         AS event_observed_at,
@@ -6739,11 +6761,34 @@ async def _hot_graph_finalize_registered(pool, session, provider_map,
         pool, session, missing, int(raw_id), candidate["signature"],
         int(candidate["slot"]), datetime.now(timezone.utc), registry,
         provider_map, caller="hot_activity_decode",
-        only_provider_ids={missing_id})
+        only_provider_ids={missing_id},
+        deadline_seconds=HOT_GRAPH_FINALIZATION_DEADLINE_SECONDS)
     if result == "lease_held":
         # Another producer is decoding this signature; that decode
         # is the finalization, this attempt spent nothing.
         LOG.info("hot_graph_finalization_lease_held mint=%s "
+                 "missing_provider=%s",
+                 candidate["mint"][:8], missing_id)
+        return False
+    # Batch 44: "attempted" is not "finalized". When the missing
+    # provider's fetch was shed by the limiter (deadline expiry) or
+    # returned nothing, no source row exists for the candidate
+    # event and coverage did not move; reporting True spent the
+    # reserved slot's budget on a grant-free expiry and hid the
+    # failure behind the batch's completed count. Verify the
+    # exact event source landed and report False otherwise, so
+    # the caller returns the slot's unused budget to the other
+    # mint in the same cycle.
+    async with pool.acquire() as conn:
+        completed = await conn.fetchval(
+            """SELECT EXISTS (SELECT 1
+               FROM collector_decoded_event_sources
+               WHERE signature=$1 AND event_index=$2
+                 AND program_id=$3 AND provider_id=$4)""",
+            candidate["signature"], int(candidate["event_index"]),
+            candidate["program_id"], missing_id)
+    if not completed:
+        LOG.info("hot_graph_finalization_incomplete mint=%s "
                  "missing_provider=%s",
                  candidate["mint"][:8], missing_id)
         return False
