@@ -35,7 +35,7 @@ The five workstreams now converge in the Rust candidate-preselection path. The c
 
 - `collector/closed_trade_walk_forward.py` now exports the chronological, disjoint-fold selected OOS series with position identity, regime/setup, close timestamp, realized net return, sealed gross return and sealed all-in cost fractions.
 - Gross minus all-in cost is checked against realized net return. Rows without verified sealed manifest values carry missing cost fields; the Rust allocator rejects incomplete series.
-- Added authenticated read-only API `GET /internal/v1/paper/accounts/{account_id}/quant-research-evidence`.
+- Added authenticated read-only API `GET /internal/v1/paper/accounts/{account_id}/quant-research-evidence`, including the earliest selected OOS timestamp.
 - The API is bounded to 3,000 eligible ledger rows. If the limit is exceeded, it returns `row_cap_exceeded` with no partial series; truncated OOS samples are never allocated.
 - Existing walk-forward graduation gates remain authoritative: reconciled OOS sample, profit factor, drawdown, HAC LCB, fee drag and regime coverage. Sample size alone never graduates.
 
@@ -44,7 +44,7 @@ The five workstreams now converge in the Rust candidate-preselection path. The c
 - The Rust candidate path fetches the OOS series, per-bucket exit-reliability cohorts and strategy-health status at most once per candidate cycle.
 - Before walk-forward graduation, the allocator is explicitly `shadow_only_not_graduated`. This avoids a circular freeze that would prevent PAPER from collecting the evidence required for graduation; existing hard per-trade/account risk caps continue to apply.
 - Once the OOS report is `reported` and graduation passes, the Rust allocator recomputes stressed OOS returns, HAC edge, drawdown, loss streak and positive-regime count, then applies current health, regime, provider agreement, feed gap, volatility, indicator conflict, daily loss and risk constraints.
-- Each OOS trade must have a calibrated exit-probability LCB for its own regime/setup bucket. The allocator adjusts every OOS outcome for the probability of successful exit and a full-notional loss plus quoted-cost proxy on failure, then applies the 1.5x cost stress. Missing bucket calibration blocks allocation rather than silently treating failed exits as zero loss.
+- Each OOS trade must have a calibrated exit-probability LCB for its own regime/setup bucket, computed from an authenticated exit-reliability snapshot strictly before the first OOS timestamp. The cutoff is part of the signed request path; positions created after the cutoff and exit-intent state changes after the cutoff are excluded or treated as censored. This prevents using OOS outcomes to calibrate their own failure probability. The allocator adjusts every OOS outcome for the probability of successful exit and a full-notional loss plus quoted-cost proxy on failure, then applies the 1.5x cost stress. Missing bucket calibration blocks allocation rather than silently treating failed exits as zero loss.
 - A positive allocation produces a strategy-level SOL cap that is applied to candidate sizing. If the graduated allocator blocks or the evidence is inconsistent, the candidate is rejected.
 - This remains PAPER-only. It does not relax account risk limits or authorize LIVE.
 
