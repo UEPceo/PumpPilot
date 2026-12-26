@@ -4654,7 +4654,7 @@ async def internal_paper_quant_research_evidence(request: web.Request) -> web.Re
     # Keep the runtime response bounded. If the account exceeds this
     # cap, return no partial series: a truncated OOS cohort is not a
     # valid capital-allocation input.
-    max_rows = 5_000
+    max_rows = 3_000
     async with request.app[POOL_KEY].acquire() as conn:
         account = await conn.fetchval(
             "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
