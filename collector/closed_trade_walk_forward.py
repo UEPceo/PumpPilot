@@ -476,18 +476,32 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
         testing = ordered[train_end:test_end]
         if test_end <= train_end or not testing:
             continue
+        # Purge positions whose holding period overlaps the information
+        # cutoff. A trade that opened before the last training close was
+        # already exposed to the market before bucket selection could have
+        # been made; assigning its later close to OOS would leak that overlap.
+        train_cutoff = training[-1]["closed_at"]
+        purged = [row for row in testing if row["opened_at"] <= train_cutoff]
+        post_purge_testing = [row for row in testing if row["opened_at"] > train_cutoff]
         selected, training_metrics = _bucket_selection(training)
         selected_set = set(selected)
-        oos = [row for row in testing if row["bucket"] in selected_set]
+        oos = [row for row in post_purge_testing if row["bucket"] in selected_set]
         all_oos.extend(oos)
         values = [row["net_return_fraction"] for row in oos]
         folds.append({
             "fold": fold_index,
-            "train_closed_at_max": training[-1]["closed_at"].isoformat(),
-            "oos_closed_at_min": testing[0]["closed_at"].isoformat(),
-            "oos_closed_at_max": testing[-1]["closed_at"].isoformat(),
+            "train_closed_at_max": train_cutoff.isoformat(),
+            "oos_closed_at_min": (
+                post_purge_testing[0]["closed_at"].isoformat()
+                if post_purge_testing else None),
+            "oos_closed_at_max": (
+                post_purge_testing[-1]["closed_at"].isoformat()
+                if post_purge_testing else None),
             "training_n": len(training),
             "test_n": len(testing),
+            "test_n_after_purge": len(post_purge_testing),
+            "purged_overlapping_positions": len(purged),
+            "purge_cutoff_closed_at": train_cutoff.isoformat(),
             "selected_buckets": selected,
             "training_bucket_metrics": training_metrics,
             "selected_bucket_oos": _metrics(values),
@@ -535,6 +549,7 @@ def analyze(rows, *, excluded=None, candidate_rows=None):
         "method": "expanding_walk_forward_realized_closed_paper_ledger",
         "sample_unit": "one fully reconciled closed position",
         "selection_rule": "training-only bucket with n>=30, mean net return>0 and Newey-West/Bartlett HAC LCB95>0",
+        "purging_rule": "OOS positions must open strictly after the last training position closes; overlapping holding periods are purged",
         "hac_order": "chronological closed-trade event time; folds are disjoint",
         "eligible_closed_trades": len(ordered),
         "oos_selected_closed_trades": metrics["n"],
