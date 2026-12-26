@@ -333,7 +333,7 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
 
     async def data_quality(request: web.Request) -> web.Response:
         await authenticate(request)
-        _account_id(request, allowed_accounts)
+        account_id = _account_id(request, allowed_accounts)
         pool = request.app[pool_key]
         async with slots:
             async with pool.acquire() as conn:
@@ -349,6 +349,7 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
                     )
         return _response({
             "schema_version": 1, "chain_id": "solana-mainnet",
+            "account_id": str(account_id),
             "providers": [dict(row) for row in rows],
             "provider_rows_are_current_database_observations": True,
         })
