@@ -52,6 +52,19 @@ pub struct GraphEdge {
     pub evidence: Vec<Evidence>,
 }
 
+impl GraphEdge {
+    /// Number of distinct provider attestations for the canonical chain event.
+    /// This is provenance coverage, not an assertion that providers are statistically independent.
+    pub fn provider_count(&self) -> usize {
+        self.evidence.iter().map(|item| item.provider_id.as_str())
+            .collect::<BTreeSet<_>>().len()
+    }
+
+    pub fn has_provider_quorum(&self, minimum: usize) -> bool {
+        minimum > 0 && self.provider_count() >= minimum
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WalletGraph {
     nodes: BTreeMap<EntityId, GraphNode>,
@@ -64,7 +77,7 @@ pub struct WalletGraph {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum GraphError { EmptyId, EmptyProvider, EmptySignature, InvalidConfidence, InvalidAmount, ConflictingDuplicateEvent }
+pub enum GraphError { EmptyId, EmptyProvider, EmptySignature, InvalidConfidence, InvalidAmount, ConflictingDuplicateEvent, ConflictingProviderAttestation }
 
 impl WalletGraph {
     pub fn upsert_node(&mut self, node: GraphNode) -> Result<(), GraphError> {
@@ -108,9 +121,23 @@ impl WalletGraph {
             if existing_key != &edge_key {
                 return Err(GraphError::ConflictingDuplicateEvent);
             }
-            if !self.seen_provider_events.insert(provider_event_id) {
+            if self.seen_provider_events.contains(&provider_event_id) {
+                let edge = self.edges.get(existing_key)
+                    .ok_or(GraphError::ConflictingDuplicateEvent)?;
+                let prior = edge.evidence.iter()
+                    .find(|item| item.provider_id == evidence.provider_id)
+                    .ok_or(GraphError::ConflictingDuplicateEvent)?;
+                // Re-delivery from one provider is idempotent only when the
+                // canonical slot, amount and confidence agree. A provider
+                // cannot silently rewrite an already accepted attestation.
+                if prior.slot != evidence.slot
+                    || prior.amount_quote != evidence.amount_quote
+                    || prior.confidence != evidence.confidence {
+                    return Err(GraphError::ConflictingProviderAttestation);
+                }
                 return Ok(false);
             }
+            self.seen_provider_events.insert(provider_event_id);
             let edge = self.edges.get_mut(existing_key)
                 .ok_or(GraphError::ConflictingDuplicateEvent)?;
             edge.first_seen_ms = edge.first_seen_ms.min(evidence.observed_at_ms);
@@ -174,6 +201,38 @@ mod tests {
         assert_eq!(edge.evidence.len(),2);
         assert_eq!(edge.evidence.iter().map(|e|e.provider_id.as_str()).collect::<BTreeSet<_>>(),
                    BTreeSet::from(["rpc-a","rpc-b"]));
+    }
+
+    #[test] fn same_provider_cannot_rewrite_canonical_attestation() {
+        let mut g=WalletGraph::default();
+        let from=EntityId("wallet:a".into());
+        let to=EntityId("token:x".into());
+        assert!(g.observe(from.clone(),to.clone(),Relation::Bought,3,ev("same-tx",100,2.0)).unwrap());
+        let mut conflict=ev("same-tx",101,3.0);
+        conflict.slot=11;
+        assert_eq!(
+            g.observe(from,to,Relation::Bought,3,conflict),
+            Err(GraphError::ConflictingProviderAttestation)
+        );
+        assert_eq!(g.edges()[0].event_count,1);
+        assert_eq!(g.edges()[0].evidence.len(),1);
+    }
+
+    #[test] fn provider_quorum_counts_distinct_attesters_not_duplicate_events() {
+        let mut g=WalletGraph::default();
+        let from=EntityId("wallet:a".into());
+        let to=EntityId("token:x".into());
+        let mut first=ev("same-tx",100,2.0);
+        first.provider_id="rpc-a".into();
+        let mut second=ev("same-tx",100,2.0);
+        second.provider_id="rpc-b".into();
+        g.observe(from.clone(),to.clone(),Relation::Bought,3,first).unwrap();
+        g.observe(from,to,Relation::Bought,3,second).unwrap();
+        let edge=g.edges()[0];
+        assert_eq!(edge.provider_count(),2);
+        assert!(edge.has_provider_quorum(2));
+        assert!(!edge.has_provider_quorum(3));
+        assert!(!edge.has_provider_quorum(0));
     }
 
     #[test] fn duplicate_event_with_conflicting_relationship_fails_closed() {
