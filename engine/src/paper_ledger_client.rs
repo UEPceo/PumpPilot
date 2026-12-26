@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_exit_engine_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_curve_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, PaperExitEngineState, OhlcvHistory, JupiterRoundTripQuote, CurveRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_exit_engine_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_curve_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, parse_exit_reliability, ExitReliabilityEvidence, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, PaperExitEngineState, OhlcvHistory, JupiterRoundTripQuote, CurveRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -400,6 +400,23 @@ impl PaperLedgerClient {
     pub fn recovery_snapshot(&self, account_id: &str) -> Result<PaperRecoverySnapshot, PaperLedgerClientError> {
         let body = self.account_snapshot(account_id)?;
         parse_recovery_snapshot(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Read the account's position-level terminal PAPER exit-intent outcomes.
+    /// This is empirical model-intent reliability only, never on-chain fill probability.
+    pub fn exit_reliability(
+        &self, account_id: &str,
+    ) -> Result<Vec<ExitReliabilityEvidence>, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid exit reliability account id".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid exit reliability account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/exit-reliability", safe_id);
+        let body = self.send("GET", &path, b"")?;
+        parse_exit_reliability(&body).map_err(PaperLedgerClientError)
     }
 
     /// Persist an account-wide integrity pause. This latch survives process restarts.
