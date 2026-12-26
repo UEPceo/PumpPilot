@@ -1541,6 +1541,203 @@ pub fn parse_jupiter_position_exit_quote(input: &str) -> Result<JupiterPositionE
     Ok(quote)
 }
 
+/// Position-level terminal exit-intent outcomes grouped by the entry learner bucket.
+/// These are PAPER-model outcomes, not landed-chain execution probabilities.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitReliabilityEvidence {
+    pub regime: u8,
+    pub setup: u16,
+    pub successful_positions: u64,
+    pub failed_positions: u64,
+    pub censored_positions: u64,
+    pub exit_intent_count: u64,
+    pub latest_observed_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OosTradeEvidence {
+    pub position_id: String,
+    pub regime: u8,
+    pub setup: u16,
+    pub bucket: String,
+    pub closed_at: String,
+    pub closed_at_ms: u64,
+    pub net_return_fraction: f64,
+    pub gross_return_fraction: Option<f64>,
+    pub all_in_cost_fraction: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuantResearchEvidence {
+    pub status: String,
+    pub eligible_closed_trades: Option<u64>,
+    pub oos_selected_closed_trades: Option<u64>,
+    pub oos_start_at_ms: Option<u64>,
+    pub graduation_passed: bool,
+    pub graduation_failures: Vec<String>,
+    pub selected_oos_series: Vec<OosTradeEvidence>,
+}
+
+fn optional_integer_field(
+    map: &HashMap<String, Value>, key: &str,
+) -> Result<Option<u64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => {
+            let value = integer_field(map, key)?;
+            if value < 0 { return Err(format!("quant_research_negative_integer:{key}")); }
+            Ok(Some(value as u64))
+        }
+    }
+}
+
+fn optional_finite_number(
+    map: &HashMap<String, Value>, key: &str,
+) -> Result<Option<f64>, String> {
+    match map.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => {
+            let value = number(map, key)?;
+            Ok(Some(value))
+        }
+    }
+}
+
+pub fn parse_quant_research_evidence(input: &str) -> Result<QuantResearchEvidence, String> {
+    let root = Parser::new_large(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "postgresql_reconciled_paper_fill_ledger"
+        || string(root, "method")? != "expanding_walk_forward_realized_closed_paper_ledger" {
+        return Err("quant_research_source_or_method_invalid".into());
+    }
+    let status = string(root, "status")?;
+    if !matches!(status.as_str(), "reported" | "failed" | "insufficient_data" | "row_cap_exceeded") {
+        return Err("quant_research_status_invalid".into());
+    }
+    let eligible_closed_trades = optional_integer_field(root, "eligible_closed_trades")?;
+    let oos_selected_closed_trades = optional_integer_field(root, "oos_selected_closed_trades")?;
+    let oos_start_at_ms = optional_integer_field(root, "oos_start_at_ms")?;
+    if oos_start_at_ms.map(|value| value > i64::MAX as u64).unwrap_or(false) {
+        return Err("quant_research_oos_start_timestamp_out_of_range".into());
+    }
+    let graduation_passed = boolean(root, "graduation_passed")?;
+    let mut graduation_failures = Vec::new();
+    for raw in array(field(root, "graduation_failures")?)? {
+        match raw {
+            Value::String(value) if !value.is_empty() && value.len() <= 128 =>
+                graduation_failures.push(value.clone()),
+            _ => return Err("quant_research_graduation_failure_invalid".into()),
+        }
+    }
+    let mut selected_oos_series = Vec::new();
+    let mut previous_closed_at: Option<String> = None;
+    let mut previous_closed_at_ms: Option<u64> = None;
+    for raw in array(field(root, "selected_oos_series")?)? {
+        let row = object(raw)?;
+        let position_id = string(row, "position_id")?;
+        let regime = integer_field(row, "regime")?;
+        let setup = integer_field(row, "setup")?;
+        let bucket = string(row, "bucket")?;
+        let closed_at = string(row, "closed_at")?;
+        let closed_at_ms = integer_field(row, "closed_at_ms")?;
+        let net_return_fraction = number(row, "net_return_fraction")?;
+        let gross_return_fraction = optional_finite_number(row, "gross_return_fraction")?;
+        let all_in_cost_fraction = optional_finite_number(row, "all_in_cost_fraction")?;
+        if position_id.is_empty() || position_id.len() > 128
+            || !(0..=u8::MAX as i64).contains(&regime)
+            || !(0..=u16::MAX as i64).contains(&setup)
+            || bucket != format!("regime={}/setup={}", regime, setup)
+            || closed_at.is_empty() || closed_at.len() > 64
+            || closed_at_ms <= 0
+            || net_return_fraction < -1.0 || net_return_fraction > 10.0
+            || gross_return_fraction.map(|v| !(-1.0..=10.0).contains(&v)).unwrap_or(false)
+            || all_in_cost_fraction.map(|v| !(0.0..=5.0).contains(&v)).unwrap_or(false) {
+            return Err("quant_research_oos_trade_invalid".into());
+        }
+        if let (Some(gross), Some(cost)) = (gross_return_fraction, all_in_cost_fraction) {
+            if (gross - cost - net_return_fraction).abs() > 1e-8 {
+                return Err("quant_research_oos_trade_cost_reconciliation_failed".into());
+            }
+        }
+        if previous_closed_at.as_ref().map(|previous| closed_at < *previous).unwrap_or(false)
+            || previous_closed_at_ms.map(|previous| (closed_at_ms as u64) < previous).unwrap_or(false) {
+            return Err("quant_research_oos_series_not_chronological".into());
+        }
+        previous_closed_at = Some(closed_at.clone());
+        previous_closed_at_ms = Some(closed_at_ms as u64);
+        selected_oos_series.push(OosTradeEvidence {
+            position_id, regime: regime as u8, setup: setup as u16,
+            bucket, closed_at, closed_at_ms: closed_at_ms as u64, net_return_fraction,
+            gross_return_fraction, all_in_cost_fraction,
+        });
+    }
+    if status == "row_cap_exceeded" && !selected_oos_series.is_empty() {
+        return Err("quant_research_truncated_series_forbidden".into());
+    }
+    if let Some(first) = selected_oos_series.first() {
+        if oos_start_at_ms != Some(first.closed_at_ms) {
+            return Err("quant_research_oos_start_timestamp_mismatch".into());
+        }
+    } else if oos_start_at_ms.is_some() {
+        return Err("quant_research_oos_start_without_series".into());
+    }
+    if graduation_passed && (status != "reported" || oos_start_at_ms.is_none()) {
+        return Err("quant_research_graduation_status_incoherent".into());
+    }
+    Ok(QuantResearchEvidence {
+        status, eligible_closed_trades, oos_selected_closed_trades, oos_start_at_ms,
+        graduation_passed, graduation_failures, selected_oos_series,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExitReliabilitySnapshot {
+    pub as_of_before_ms: Option<u64>,
+    pub items: Vec<ExitReliabilityEvidence>,
+}
+
+pub fn parse_exit_reliability(input: &str) -> Result<ExitReliabilitySnapshot, String> {
+    let root = Parser::new(input).finish()?;
+    let root = object(&root)?;
+    if string(root, "source")? != "postgresql_paper_exit_intents"
+        || string(root, "scope")? != "position_level_terminal_intent_outcomes"
+        || string(root, "execution_semantics")? != "paper_model_intent_not_onchain_fill_probability" {
+        return Err("exit_reliability_source_or_scope_invalid".into());
+    }
+    let as_of_before_ms = optional_integer_field(root, "as_of_before_ms")?;
+    let mut out = Vec::new();
+    for raw in array(field(root, "items")?)? {
+        let row = object(raw)?;
+        let regime = integer_field(row, "regime")?;
+        let setup = integer_field(row, "setup")?;
+        let successful_positions = integer_field(row, "successful_positions")?;
+        let failed_positions = integer_field(row, "failed_positions")?;
+        let censored_positions = integer_field(row, "censored_positions")?;
+        let exit_intent_count = integer_field(row, "exit_intent_count")?;
+        if !(0..=u8::MAX as i64).contains(&regime)
+            || !(0..=u16::MAX as i64).contains(&setup)
+            || successful_positions < 0 || failed_positions < 0
+            || censored_positions < 0 || exit_intent_count < 0 {
+            return Err("exit_reliability_numeric_range_invalid".into());
+        }
+        let latest_observed_at = match row.get("latest_observed_at") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(value)) if !value.is_empty() => Some(value.clone()),
+            _ => return Err("exit_reliability_timestamp_invalid".into()),
+        };
+        out.push(ExitReliabilityEvidence {
+            regime: regime as u8,
+            setup: setup as u16,
+            successful_positions: successful_positions as u64,
+            failed_positions: failed_positions as u64,
+            censored_positions: censored_positions as u64,
+            exit_intent_count: exit_intent_count as u64,
+            latest_observed_at,
+        });
+    }
+    Ok(ExitReliabilitySnapshot { as_of_before_ms, items: out })
+}
+
 pub fn parse_market_context(input: &str) -> Result<MarketContextSnapshot, String> {
     let root = Parser::new(input).finish()?;
     let root = object(&root)?;
@@ -1907,6 +2104,58 @@ pub fn parse_recovery_snapshot(input: &str) -> Result<PaperRecoverySnapshot, Str
 mod tests {
     use super::*;
     const SNAPSHOT: &str = r#"{"account":{"account_mode":"validated","paused":false,"entries_frozen":true},"positions":[{"position_id":"p-1","mint":"mint-1","position_mode":"validated","status":"open","remaining_token_quantity":"1.25","remaining_cost_basis_sol":"0.2","realized_net_pnl_sol":"-0.01","requested_reduction_bps":2500,"exit_review_required":true,"entry_regime":1,"entry_setup":3}],"seen_idempotency_keys":["entry-1","exit-1"],"reconciliation":"passed","source":"postgresql_fill_ledger"}"#;
+    #[test]
+    fn quant_research_parser_validates_chronological_reconciled_oos_series() {
+        let json = r#"{"source":"postgresql_reconciled_paper_fill_ledger","method":"expanding_walk_forward_realized_closed_paper_ledger","status":"reported","eligible_closed_trades":600,"oos_selected_closed_trades":300,"oos_start_at_ms":1767225600000,"graduation_passed":true,"graduation_failures":[],"selected_oos_series":[{"position_id":"p-1","regime":1,"setup":7,"bucket":"regime=1/setup=7","closed_at":"2026-01-01T00:00:00+00:00","closed_at_ms":1767225600000,"net_return_fraction":0.08,"gross_return_fraction":0.10,"all_in_cost_fraction":0.02}]}"#;
+        let evidence = parse_quant_research_evidence(json).unwrap();
+        assert_eq!(evidence.status, "reported");
+        assert!(evidence.graduation_passed);
+        assert_eq!(evidence.selected_oos_series.len(), 1);
+        assert_eq!(evidence.selected_oos_series[0].gross_return_fraction, Some(0.10));
+        assert_eq!(evidence.selected_oos_series[0].all_in_cost_fraction, Some(0.02));
+    }
+
+    #[test]
+    fn quant_research_parser_rejects_non_reconciled_or_truncated_series() {
+        let bad_cost = r#"{"source":"postgresql_reconciled_paper_fill_ledger","method":"expanding_walk_forward_realized_closed_paper_ledger","status":"reported","eligible_closed_trades":600,"oos_selected_closed_trades":300,"oos_start_at_ms":1767225600000,"graduation_passed":true,"graduation_failures":[],"selected_oos_series":[{"position_id":"p-1","regime":1,"setup":7,"bucket":"regime=1/setup=7","closed_at":"2026-01-01T00:00:00+00:00","closed_at_ms":1767225600000,"net_return_fraction":0.08,"gross_return_fraction":0.11,"all_in_cost_fraction":0.02}]}"#;
+        assert!(parse_quant_research_evidence(bad_cost).is_err());
+        let truncated = r#"{"source":"postgresql_reconciled_paper_fill_ledger","method":"expanding_walk_forward_realized_closed_paper_ledger","status":"row_cap_exceeded","eligible_closed_trades":null,"oos_selected_closed_trades":null,"oos_start_at_ms":null,"graduation_passed":false,"graduation_failures":["quant_research_row_cap_exceeded"],"selected_oos_series":[]}"#;
+        let truncated = parse_quant_research_evidence(truncated).unwrap();
+        assert_eq!(truncated.status, "row_cap_exceeded");
+        assert!(truncated.selected_oos_series.is_empty());
+    }
+
+    #[test]
+    fn exit_reliability_parser_requires_paper_terminal_source_and_preserves_censoring() {
+        let json = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","as_of_before_ms":null,"items":[{"regime":2,"setup":17,"successful_positions":55,"failed_positions":5,"censored_positions":10,"exit_intent_count":74,"latest_observed_at":"2026-12-26T12:00:00+00:00"}]}"#;
+        let snapshot = parse_exit_reliability(json).unwrap();
+        assert_eq!(snapshot.as_of_before_ms, None);
+        assert_eq!(snapshot.items.len(), 1);
+        assert_eq!(snapshot.items[0].regime, 2);
+        assert_eq!(snapshot.items[0].setup, 17);
+        assert_eq!(snapshot.items[0].successful_positions, 55);
+        assert_eq!(snapshot.items[0].failed_positions, 5);
+        assert_eq!(snapshot.items[0].censored_positions, 10);
+        assert_eq!(snapshot.items[0].exit_intent_count, 74);
+        assert!(snapshot.items[0].latest_observed_at.is_some());
+    }
+
+    #[test]
+    fn exit_reliability_parser_preserves_pre_oos_cutoff() {
+        let json = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","as_of_before_ms":1767225600000,"items":[]}"#;
+        let snapshot = parse_exit_reliability(json).unwrap();
+        assert_eq!(snapshot.as_of_before_ms, Some(1_767_225_600_000));
+        assert!(snapshot.items.is_empty());
+    }
+
+    #[test]
+    fn exit_reliability_parser_rejects_wrong_semantics_and_negative_counts() {
+        let wrong = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"onchain_fill_probability","as_of_before_ms":null,"items":[]}"#;
+        assert!(parse_exit_reliability(wrong).is_err());
+        let negative = r#"{"source":"postgresql_paper_exit_intents","scope":"position_level_terminal_intent_outcomes","execution_semantics":"paper_model_intent_not_onchain_fill_probability","as_of_before_ms":null,"items":[{"regime":2,"setup":17,"successful_positions":-1,"failed_positions":0,"censored_positions":0,"exit_intent_count":1,"latest_observed_at":null}]}"#;
+        assert!(parse_exit_reliability(negative).is_err());
+    }
+
 
     #[test]
     fn round_trip_quote_requires_fresh_complete_simulated_execution_for_paper() {

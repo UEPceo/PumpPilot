@@ -9,8 +9,8 @@ use pumppilot_engine::paper_ledger_client::PaperLedgerClient;
 use pumppilot_engine::curve_mirror::{CurveEvent, CurveMirror};
 use pumppilot_engine::pump_trade_event::PumpTradeEvent;
 use pumppilot_engine::collector_strategy_input::{adapt_collector_strategy_input, adapt_collector_strategy_input_with_max_age, decode_collector_strategy_input_json, CollectorAdapterError, MAX_LOCALNET_INTENT_ENVELOPE_AGE_MS};
-use pumppilot_engine::adaptive::{PositionAction, RegimeObservation};
-use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, pumpswap_round_trip_cost_components, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
+use pumppilot_engine::adaptive::{MarketRegime, PositionAction, RegimeObservation};
+use pumppilot_engine::paper_snapshot::{MarketContextSnapshot, OhlcvHistory, QuantResearchEvidence, assess_jupiter_round_trip_quote, assess_jupiter_round_trip_quote_model, assess_pumpswap_round_trip_quote_model, jupiter_round_trip_cost_fraction, paper_exit_quote_fee_fraction, paper_exit_quote_model_eligible, paper_round_trip_cost_admits_entry, paper_round_trip_cost_is_admissible, pumpswap_round_trip_cost_components, PumpswapRoundTripQuote, MAX_PUMPSWAP_ROUTE_QUOTE_AGE_MS};
 use pumppilot_engine::indicator_intelligence::{analyze as analyze_indicators, IndicatorAlignment};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, UdpSocket};
@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use pumppilot_engine::strategy_runtime::{diagnose_onchain_flow_gate, AdaptiveNetEdgeRuntime, OnchainFlowEvidence};
 use pumppilot_engine::edge_optimizer::SetupKey;
+use pumppilot_engine::cost_model::{calibrate_exit_reliability, expected_net_outcome, ExitOutcomeEstimate};
 use pumppilot_engine::decision_funnel::{DecisionFunnel, FunnelStage};
 use pumppilot_engine::latency::{PipelineLatency, Stage as LatencyStage};
 use pumppilot_engine::strategy::{diagnose_entry_gates, CurveMirrorObservation, EntryAction, GateState};
@@ -1388,6 +1389,242 @@ fn pumpswap_quote_matches_entry_size(
 }
 
 #[allow(dead_code)] // Retained for the separately gated model-only research path; localnet intents never call it.
+fn evaluate_quant_oos_allocator(
+    evidence: &QuantResearchEvidence,
+    exit_reliability_rows: &[pumppilot_engine::paper_snapshot::ExitReliabilityEvidence],
+    health: &str,
+    regime: MarketRegime,
+    account: &pumppilot_engine::strategy::AccountRisk,
+    provider_agreement_pct: Option<f64>,
+    feed_gap_ms: Option<u64>,
+    volatility_ratio: Option<f64>,
+    indicator_conflict_ratio: Option<f64>,
+) -> (String, Option<f64>, bool) {
+    // Before graduation the allocator remains shadow-only so PAPER research
+    // can accumulate evidence. Once the walk-forward gate graduates, any
+    // missing exit-risk bucket or allocator rejection blocks the candidate.
+    if evidence.status != "reported" || !evidence.graduation_passed {
+        return (
+            format!(
+                "{{\"status\":\"shadow_only_not_graduated\",\"walk_forward_status\":\"{}\",\"oos_trades\":{},\"graduation_failures\":[{}],\"live_execution_authorized\":false}}",
+                evidence.status,
+                evidence.oos_selected_closed_trades.unwrap_or(0),
+                evidence.graduation_failures.iter()
+                    .map(|value| format!("\"{}\"", value))
+                    .collect::<Vec<_>>().join(","),
+            ),
+            None,
+            false,
+        );
+    }
+
+    let expected_count = evidence.oos_selected_closed_trades.unwrap_or(0) as usize;
+    if evidence.selected_oos_series.len() < pumppilot_engine::portfolio_allocator::MIN_OOS_TRADES
+        || evidence.selected_oos_series.len() != expected_count
+        || !account.equity_sol.is_finite() || account.equity_sol <= 0.0 {
+        return (
+            "{{\"status\":\"graduated_evidence_inconsistent\",\"live_execution_authorized\":false}}".into(),
+            None,
+            true,
+        );
+    }
+
+    let mut gross_returns = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut costs = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut exit_success_probabilities = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut expected_nets = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut stressed_nets = Vec::with_capacity(evidence.selected_oos_series.len());
+    let mut by_regime: HashMap<u8, Vec<f64>> = HashMap::new();
+    for row in &evidence.selected_oos_series {
+        let (Some(gross), Some(cost)) =
+            (row.gross_return_fraction, row.all_in_cost_fraction) else {
+                return (
+                    "{{\"status\":\"graduated_oos_cost_evidence_incomplete\",\"live_execution_authorized\":false}}".into(),
+                    None,
+                    true,
+                );
+            };
+        if !gross.is_finite() || !cost.is_finite() || cost < 0.0
+            || (gross - cost - row.net_return_fraction).abs() > 1e-8 {
+            return (
+                "{{\"status\":\"graduated_oos_cost_reconciliation_failed\",\"live_execution_authorized\":false}}".into(),
+                None,
+                true,
+            );
+        }
+        let reliability = exit_reliability_rows.iter().find(|item|
+            item.regime == row.regime && item.setup == row.setup
+        );
+        let Some(reliability) = reliability else {
+            return (
+                "{{\"status\":\"graduated_oos_exit_reliability_bucket_missing\",\"live_execution_authorized\":false}}".into(),
+                None,
+                true,
+            );
+        };
+        let Some(calibration) = calibrate_exit_reliability(
+            reliability.successful_positions,
+            reliability.failed_positions,
+            reliability.censored_positions,
+        ) else {
+            return (
+                "{{\"status\":\"graduated_oos_exit_reliability_uncalibrated\",\"live_execution_authorized\":false}}".into(),
+                None,
+                true,
+            );
+        };
+        let probability = calibration.success_probability_lcb95;
+        let failure_net = -1.0 - cost;
+        let expected = probability * row.net_return_fraction
+            + (1.0 - probability) * failure_net;
+        let stressed = probability
+            * (gross - pumppilot_engine::portfolio_allocator::COST_STRESS_MULTIPLIER * cost)
+            + (1.0 - probability) * failure_net;
+        if !expected.is_finite() || !stressed.is_finite() {
+            return (
+                "{{\"status\":\"graduated_oos_exit_adjusted_return_non_finite\",\"live_execution_authorized\":false}}".into(),
+                None,
+                true,
+            );
+        }
+        gross_returns.push(gross);
+        costs.push(cost);
+        exit_success_probabilities.push(probability);
+        expected_nets.push(expected);
+        stressed_nets.push(stressed);
+        by_regime.entry(row.regime).or_default().push(stressed);
+    }
+
+    let mean_net = expected_nets.iter().sum::<f64>() / expected_nets.len() as f64;
+    let edge_lcb = pumppilot_engine::statistics::mean_hac_lower_bound_95(&expected_nets)
+        .map(|estimate| estimate.lower_bound_95);
+    let edge_validated = mean_net.is_finite()
+        && mean_net > 0.0
+        && edge_lcb.map(|value| value.is_finite() && value > 0.0).unwrap_or(false);
+    let edge = pumppilot_engine::edge_optimizer::EdgeAssessment {
+        action: if edge_validated {
+            pumppilot_engine::edge_optimizer::EdgeAction::AllowValidated
+        } else {
+            pumppilot_engine::edge_optimizer::EdgeAction::Block
+        },
+        sample_count: expected_nets.len(),
+        mean_net_return: Some(mean_net),
+        mean_profit_score: None,
+        lower_confidence_bound: edge_lcb,
+        risk_multiplier: if edge_validated { 1.0 } else { 0.0 },
+        reason: if edge_validated {
+            "walk_forward_oos_exit_adjusted_net_edge_positive"
+        } else {
+            "walk_forward_oos_exit_adjusted_net_edge_not_positive"
+        },
+    };
+
+    let regimes_with_positive_lcb = by_regime.values().filter(|values| {
+        values.len() >= 30
+            && pumppilot_engine::statistics::mean_hac_lower_bound_95(values)
+                .map(|estimate| estimate.lower_bound_95.is_finite()
+                    && estimate.lower_bound_95 > 0.0)
+                .unwrap_or(false)
+    }).count();
+
+    let mut equity = 1.0f64;
+    let mut peak = 1.0f64;
+    let mut max_drawdown = 0.0f64;
+    let mut consecutive_losses = 0u32;
+    let mut max_consecutive_losses = 0u32;
+    for value in &stressed_nets {
+        equity *= (1.0 + value).max(0.0);
+        peak = peak.max(equity);
+        if peak > 0.0 {
+            max_drawdown = max_drawdown.max(1.0 - equity / peak);
+        }
+        if *value < 0.0 {
+            consecutive_losses = consecutive_losses.saturating_add(1);
+            max_consecutive_losses = max_consecutive_losses.max(consecutive_losses);
+        } else {
+            consecutive_losses = 0;
+        }
+    }
+
+    let strategy_input = pumppilot_engine::portfolio_allocator::StrategyInput {
+        key: "selective_launch".to_string(),
+        gross_returns,
+        all_in_cost_fractions: costs,
+        exit_success_probabilities,
+        max_drawdown_fraction: max_drawdown,
+        max_consecutive_losses,
+        health: health.to_string(),
+        edge: Some(edge),
+        regimes_with_positive_lcb: Some(regimes_with_positive_lcb),
+        wallet: None,
+    };
+    let health_score = match health {
+        "healthy" => 100.0,
+        "degraded" => 60.0,
+        _ => 0.0,
+    };
+    let context = pumppilot_engine::portfolio_allocator::AllocationContext {
+        regime,
+        daily_loss_fraction: account.daily_loss_fraction,
+        health_score,
+        trade_risk_fraction: account.risk_fraction,
+        fractional_kelly: pumppilot_engine::portfolio_allocator::KELLY_FRACTION,
+        provider_agreement_pct,
+        feed_gap_ms,
+        volatility_ratio,
+        indicator_conflict_ratio,
+    };
+    let state = pumppilot_engine::portfolio_allocator::allocate_portfolio(
+        &[strategy_input], &context,
+    );
+    let weight = pumppilot_engine::portfolio_allocator::paper_allocation_fraction(
+        &state, "selective_launch",
+    );
+    let report = state.allocations.first();
+    let reasons = report.map(|value| value.reasons.iter()
+        .map(|reason| format!("\"{}\"", reason))
+        .collect::<Vec<_>>().join(",")).unwrap_or_default();
+    if state.frozen || !weight.is_finite() || weight <= 0.0 {
+        return (
+            format!(
+                "{{\"status\":\"graduated_but_allocator_blocked\",\"oos_trades\":{},\"weight\":0.0,\"freeze_reasons\":[{}],\"strategy_reasons\":[{}],\"live_execution_authorized\":false}}",
+                evidence.selected_oos_series.len(),
+                state.freeze_reasons.iter().map(|reason| format!("\"{}\"", reason))
+                    .collect::<Vec<_>>().join(","),
+                reasons,
+            ),
+            None,
+            true,
+        );
+    }
+    let cap_sol = account.equity_sol * weight;
+    if !cap_sol.is_finite() || cap_sol <= 0.0 {
+        return (
+            "{{\"status\":\"allocator_cap_invalid\",\"live_execution_authorized\":false}}".into(),
+            None,
+            true,
+        );
+    }
+    (
+        format!(
+            "{{\"status\":\"validated_cap_applied\",\"strategy_key\":\"selective_launch\",\"oos_trades\":{},\"weight\":{},\"cap_sol\":{},\"exit_risk_buckets\":{},\"exit_calibration_before_ms\":{},\"stressed_lcb95\":{},\"profit_factor\":{},\"profit_factor_infinite\":{},\"live_execution_authorized\":false}}",
+            evidence.selected_oos_series.len(), weight, cap_sol,
+            exit_reliability_rows.len(),
+            evidence.oos_start_at_ms.map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+            report.and_then(|value| value.stressed_lcb_95)
+                .filter(|value| value.is_finite())
+                .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+            report.and_then(|value| value.profit_factor)
+                .filter(|value| value.is_finite())
+                .map(|value| value.to_string()).unwrap_or_else(|| "null".into()),
+            report.and_then(|value| value.profit_factor)
+                .map(|value| value.is_infinite()).unwrap_or(false),
+        ),
+        Some(cap_sol),
+        false,
+    )
+}
+
 fn open_candidate_paper_position(
     client: &PaperLedgerClient,
     account_id: &str,
@@ -1614,6 +1851,73 @@ fn open_candidate_paper_position(
     if !pumpswap_assessment.paper_model_eligible {
         return Ok(None);
     }
+
+    // Quantitative exit-risk overlay. Reliability is calibrated only from
+    // terminal position-level PAPER exit intents, with censored positions
+    // retained in the denominator. This is not a prediction of landed
+    // on-chain fills; it is an additional conservative PAPER risk screen.
+    let exit_reliability_rows = client.exit_reliability(account_id)
+        .map(|snapshot| snapshot.items)
+        .unwrap_or_default();
+    let exit_reliability = exit_reliability_rows.iter().find(|row|
+        row.regime == regime && row.setup == setup
+    );
+    let mut quant_status = "exit_reliability_bucket_missing";
+    let mut quant_probability = None;
+    let mut quant_successes = 0u64;
+    let mut quant_failures = 0u64;
+    let mut quant_censored = 0u64;
+    let mut quant_expected = None;
+    let quant_cost = match (resized_cost, pumpswap_assessment.round_trip_cost_fraction) {
+        (Some(jupiter), Some(pumpswap)) if jupiter.is_finite() && pumpswap.is_finite() =>
+            Some(jupiter.max(pumpswap)),
+        _ => None,
+    };
+    if let Some(reliability) = exit_reliability {
+        quant_successes = reliability.successful_positions;
+        quant_failures = reliability.failed_positions;
+        quant_censored = reliability.censored_positions;
+        if let Some(calibration) = calibrate_exit_reliability(
+            quant_successes, quant_failures, quant_censored,
+        ) {
+            quant_probability = Some(calibration.success_probability_lcb95);
+            match (
+                build.input.execution.expected_gross_edge_fraction,
+                quant_cost,
+                build.input.execution.minimum_net_edge_fraction,
+            ) {
+                (Some(gross), Some(cost), Some(buffer)) => {
+                    let outcome = expected_net_outcome(ExitOutcomeEstimate {
+                        successful_exit_probability: calibration.success_probability_lcb95,
+                        gross_return_if_exited_fraction: gross,
+                        all_in_cost_fraction: cost,
+                        failure_net_return_fraction: -1.0 - cost,
+                        uncertainty_buffer_fraction: buffer,
+                    });
+                    quant_expected = outcome.map(|value| value.expected_net_return_fraction);
+                    quant_status = if quant_expected.is_some() {
+                        "calibrated"
+                    } else {
+                        "invalid_expected_net_inputs"
+                    };
+                }
+                _ => quant_status = "validated_gross_edge_or_cost_buffer_missing",
+            }
+        } else {
+            quant_status = "exit_reliability_insufficient_or_censored";
+        }
+    }
+    let quant_pipeline_json = format!(
+        "{{\"status\":\"{}\",\"model\":\"paper_terminal_exit_intent_wilson_lcb95\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"success_probability_lcb95\":{},\"gross_edge_fraction\":{},\"all_in_cost_fraction\":{},\"failure_net_return_fraction\":-1.0,\"failure_cost_fraction\":{},\"modeled_failure_net_return_fraction\":{},\"uncertainty_buffer_fraction\":{},\"expected_net_return_fraction\":{},\"execution_semantics\":\"paper_model_intent_not_onchain_fill_probability\",\"live_execution_authorized\":false}}",
+        quant_status, quant_successes, quant_failures, quant_censored,
+        quant_probability.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        build.input.execution.expected_gross_edge_fraction.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        quant_cost.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        quant_cost.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        quant_cost.map(|v| (-1.0 - v).to_string()).unwrap_or_else(|| "null".into()),
+        build.input.execution.minimum_net_edge_fraction.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+        quant_expected.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
+    );
     let pumpswap_cost = pumpswap_assessment
         .round_trip_cost_fraction
         .map(|value| value.to_string())
@@ -1662,15 +1966,15 @@ fn open_candidate_paper_position(
     );
     let route_binding_json = pumpswap_route_binding_json(&route_binding);
     let evidence = format!(
-        "{{\"source\":\"conservative_dual_quote_paper_model\",\"fill_quote_venue\":\"jupiter\",\"pumpswap_quote_role\":\"independent_economic_gate_only\",\"calibration_mode\":{},\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"execution_route\":{},\"strategy_route\":{}}}",
+        "{{\"source\":\"conservative_dual_quote_paper_model\",\"fill_quote_venue\":\"jupiter\",\"pumpswap_quote_role\":\"independent_economic_gate_only\",\"calibration_mode\":{},\"candidate_observation_id\":\"{}\",\"quote_id\":{},\"quote_age_ms\":{},\"quote_size_lamports\":{},\"buy_output_raw\":{},\"sell_output_lamports\":{},\"network_fees_complete\":true,\"transfer_fee_complete\":true,\"quote_only\":true,\"indicative_only\":true,\"transaction_built\":false,\"simulated\":false,\"execution_ready\":false,\"model_only\":true,\"live_execution_authorized\":false,\"slippage_reserve_bps_per_leg\":50,\"round_trip_cost_fraction\":{},\"stressed_net_return_pct\":{},\"pumpswap_round_trip_quote_assessment\":{},\"quant_pipeline\":{},\"execution_route\":{},\"strategy_route\":{}}}",
         build.input.calibration_mode_allowed, candidate_observation_id, quote.quote_id, quote.age_ms, quote.quote_size_lamports,
         quote.buy_output_raw, quote.sell_output_lamports,
         round_trip_cost_fraction, actual_stressed_net_return_pct,
-        &pumpswap_assessment_json, &route_binding_json, &route_binding_json,
+        &pumpswap_assessment_json, &quant_pipeline_json, &route_binding_json, &route_binding_json,
     );
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
-        request, &evidence, env!("CARGO_PKG_VERSION"),
+        request, &evidence, env!("CARGO_PKG_VERSION"), quant_expected,
     ) {
         Ok(fill) => Ok(Some(fill.position_id)),
         Err(error) if error.contains("adaptive_strategy_did_not_authorize_entry") => Ok(None),
@@ -2480,6 +2784,16 @@ fn process_candidate_preselection(
     // entry candidate (see CycleAccountSnapshot).
     let cycle_account_snapshot =
         std::cell::RefCell::new(CycleAccountSnapshot::new());
+    let cycle_exit_reliability = std::cell::RefCell::new(
+        None::<Result<pumppilot_engine::paper_snapshot::ExitReliabilitySnapshot, String>>
+    );
+    let cycle_oos_exit_reliability = std::cell::RefCell::new(
+        None::<Result<pumppilot_engine::paper_snapshot::ExitReliabilitySnapshot, String>>
+    );
+    let cycle_quant_research = std::cell::RefCell::new(
+        None::<Result<QuantResearchEvidence, String>>
+    );
+    let cycle_strategy_health = std::cell::RefCell::new(None::<Result<String, String>>);
     // Hot persist/intent jobs spawned off the evaluation path;
     // joined after the loop so no hot mint waits on another's HTTP.
     let hot_persist_intent_jobs: std::cell::RefCell<Vec<
@@ -2631,7 +2945,7 @@ fn process_candidate_preselection(
         let mut collector_launch_slot_coverage_json =
             "{\"status\":\"unavailable_missing_envelope_field\"}".to_string();
         let candidate_compute_started = Instant::now();
-        let evaluation = (|| -> Result<(String, String, String, String, String, Option<(String, String)>), String> {
+        let evaluation = (|| -> Result<(String, String, String, String, String, String, Option<(String, String)>), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
                 .unwrap_or_else(|| TimedStrategyInputFetch {
                     result: Err("candidate_strategy_input_prefetch_missing".into()),
@@ -2836,6 +3150,7 @@ fn process_candidate_preselection(
                 }
             }
             let mut fresh_venue_quotes: Option<(String, String)> = None;
+            let mut quant_pipeline_json = "{\"status\":\"not_evaluated\",\"execution_semantics\":\"paper_model_intent_not_onchain_fill_probability\",\"live_execution_authorized\":false}".to_string();
             let (adapter_status, decision_json, pumpswap_assessment_json) = match adapted {
                 Ok(mut build) => {
                     decision_funnel.record_stage(FunnelStage::EvidenceValidated);
@@ -3196,6 +3511,220 @@ fn process_candidate_preselection(
                         pumpswap_cost_components = components;
                         if validated { quote_validated = true; }
                     }
+                    let mut quant_exit_risk_multiplier = 1.0f64;
+                    let mut quant_exit_reliability_rows = Vec::new();
+                    let mut quant_allocator_cap_sol: Option<f64> = None;
+                    let mut quant_allocator_exit_rows = Vec::new();
+                    let mut quant_allocation_json = "{\"status\":\"not_evaluated\",\"live_execution_authorized\":false}".to_string();
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        let reliability_rows = {
+                            let mut cache = cycle_exit_reliability.borrow_mut();
+                            if cache.is_none() {
+                                *cache = Some(client.exit_reliability(account_id)
+                                    .map_err(|error| error.to_string()));
+                            }
+                            cache.as_ref().cloned().unwrap_or_else(|| Err("exit_reliability_cache_empty".into()))
+                        };
+                        match reliability_rows {
+                            Ok(snapshot) => {
+                                quant_exit_reliability_rows = snapshot.items.clone();
+                                if let Some(row) = snapshot.items.iter().find(|row|
+                                    row.regime == regime && row.setup == setup
+                                ) {
+                                    match calibrate_exit_reliability(
+                                        row.successful_positions,
+                                        row.failed_positions,
+                                        row.censored_positions,
+                                    ) {
+                                        Some(calibration) => {
+                                            let cost = match (
+                                                build.input.execution.round_trip_cost_fraction,
+                                                pumpswap_cost_fraction,
+                                            ) {
+                                                (Some(jupiter), Some(pumpswap)) =>
+                                                    Some(jupiter.max(pumpswap)),
+                                                (Some(value), None) | (None, Some(value)) => Some(value),
+                                                (None, None) => None,
+                                            };
+                                            match (
+                                                build.input.execution.expected_gross_edge_fraction,
+                                                cost,
+                                                build.input.execution.minimum_net_edge_fraction,
+                                            ) {
+                                                (Some(gross), Some(all_in_cost), Some(buffer)) => {
+                                                    let expected = expected_net_outcome(ExitOutcomeEstimate {
+                                                        successful_exit_probability: calibration.success_probability_lcb95,
+                                                        gross_return_if_exited_fraction: gross,
+                                                        all_in_cost_fraction: all_in_cost,
+                                                        // An unsellable token is conservatively modelled as a total loss.
+                                                        failure_net_return_fraction: -1.0 - all_in_cost,
+                                                        uncertainty_buffer_fraction: buffer,
+                                                    });
+                                                    if let Some(outcome) = expected {
+                                                        quant_exit_risk_multiplier =
+                                                            calibration.success_probability_lcb95;
+                                                        quant_pipeline_json = format!(
+                                                            "{{\"status\":\"calibrated\",\"model\":\"paper_terminal_exit_intent_wilson_lcb95\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"success_probability_lcb95\":{},\"risk_multiplier\":{},\"gross_edge_fraction\":{},\"all_in_cost_fraction\":{},\"failure_net_return_fraction\":-1.0,\"failure_cost_fraction\":{},\"modeled_failure_net_return_fraction\":{},\"uncertainty_buffer_fraction\":{},\"expected_net_return_fraction\":{},\"execution_semantics\":\"paper_model_intent_not_onchain_fill_probability\",\"live_execution_authorized\":false}}",
+                                                            calibration.successful_positions,
+                                                            calibration.failed_positions,
+                                                            calibration.censored_positions,
+                                                            calibration.success_probability_lcb95,
+                                                            quant_exit_risk_multiplier,
+                                                            gross, all_in_cost, all_in_cost, -1.0 - all_in_cost, buffer,
+                                                            outcome.expected_net_return_fraction,
+                                                        );
+                                                        if outcome.expected_net_return_fraction <= 0.0 {
+                                                            decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                                            decision.estimated_position_sol = 0.0;
+                                                            decision.research_mode = false;
+                                                            decision.reasons.push("quant_expected_net_outcome_non_positive");
+                                                            decision_funnel.record_blocker("quant_expected_net_outcome_non_positive");
+                                                        } else {
+                                                            decision.reasons.push("quant_expected_net_outcome_positive_after_exit_risk");
+                                                            decision.reasons.push("quant_exit_reliability_size_adjustment_applied");
+                                                        }
+                                                    } else {
+                                                        quant_pipeline_json = "{\"status\":\"invalid_expected_net_inputs\",\"live_execution_authorized\":false}".into();
+                                                        quant_exit_risk_multiplier = 1.0;
+                                                    }
+                                                }
+                                                _ => {
+                                                    quant_pipeline_json = format!(
+                                                        "{{\"status\":\"gross_edge_or_complete_cost_buffer_missing\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"success_probability_lcb95\":{},\"live_execution_authorized\":false}}",
+                                                        calibration.successful_positions,
+                                                        calibration.failed_positions,
+                                                        calibration.censored_positions,
+                                                        calibration.success_probability_lcb95,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        None => {
+                                            quant_pipeline_json = format!(
+                                                "{{\"status\":\"exit_reliability_insufficient_or_censored\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"minimum_resolved_positions\":50,\"max_censor_rate\":0.20,\"live_execution_authorized\":false}}",
+                                                row.successful_positions,
+                                                row.failed_positions,
+                                                row.censored_positions,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    quant_pipeline_json = "{\"status\":\"exit_reliability_bucket_missing\",\"live_execution_authorized\":false}".into();
+                                }
+                            }
+                            Err(_) => {
+                                quant_pipeline_json = "{\"status\":\"exit_reliability_api_unavailable\",\"live_execution_authorized\":false}".into();
+                            }
+                        }
+                    }
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) {
+                        let research = {
+                            let mut cache = cycle_quant_research.borrow_mut();
+                            if cache.is_none() {
+                                *cache = Some(client.quant_research_evidence(account_id)
+                                    .map_err(|error| error.to_string()));
+                            }
+                            cache.as_ref().cloned().unwrap_or_else(|| Err("quant_research_cache_empty".into()))
+                        };
+                        match research {
+                            Ok(evidence) => {
+                                let needs_health = evidence.status == "reported"
+                                    && evidence.graduation_passed;
+                                let mut pre_oos_error: Option<&str> = None;
+                                if needs_health {
+                                    match evidence.oos_start_at_ms {
+                                        Some(cutoff_ms) => {
+                                            let snapshot_result = {
+                                                let mut cache = cycle_oos_exit_reliability.borrow_mut();
+                                                if cache.is_none() {
+                                                    *cache = Some(client.exit_reliability_before(account_id, cutoff_ms)
+                                                        .map_err(|error| error.to_string()));
+                                                }
+                                                cache.as_ref().cloned()
+                                                    .unwrap_or_else(|| Err("pre_oos_exit_reliability_cache_empty".into()))
+                                            };
+                                            match snapshot_result {
+                                                Ok(snapshot) if snapshot.as_of_before_ms == Some(cutoff_ms) => {
+                                                    quant_allocator_exit_rows = snapshot.items;
+                                                }
+                                                _ => pre_oos_error = Some("pre_oos_exit_reliability_unavailable_or_cutoff_mismatch"),
+                                            }
+                                        }
+                                        None => pre_oos_error = Some("walk_forward_oos_start_timestamp_missing"),
+                                    }
+                                }
+                                let health = if needs_health {
+                                    let mut cache = cycle_strategy_health.borrow_mut();
+                                    if cache.is_none() {
+                                        *cache = Some(client.strategy_health_status(account_id)
+                                            .map_err(|error| error.to_string()));
+                                    }
+                                    cache.as_ref().and_then(|value| value.as_ref().ok())
+                                        .cloned().unwrap_or_else(|| "unavailable".into())
+                                } else {
+                                    "insufficient_data".to_string()
+                                };
+                                let allocator_regime = match indicators.as_ref().map(|value| value.regime) {
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::Expansion) => MarketRegime::Expansion,
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::Range) => MarketRegime::Range,
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::Distribution) => MarketRegime::Distribution,
+                                    Some(pumppilot_engine::indicator_intelligence::IndicatorRegime::HighVolatility) => MarketRegime::HighVolatility,
+                                    None => MarketRegime::Unknown,
+                                };
+                                let (allocation_json, allocation_cap, allocator_blocked) =
+                                    if let Some(error) = pre_oos_error {
+                                        (
+                                            format!(
+                                                "{{\"status\":\"{}\",\"oos_start_at_ms\":{},\"live_execution_authorized\":false}}",
+                                                error,
+                                                evidence.oos_start_at_ms.map(|value| value.to_string())
+                                                    .unwrap_or_else(|| "null".into()),
+                                            ),
+                                            None,
+                                            true,
+                                        )
+                                    } else {
+                                        evaluate_quant_oos_allocator(
+                                            &evidence,
+                                            &quant_allocator_exit_rows,
+                                            &health,
+                                            allocator_regime,
+                                            &build.input.account,
+                                            build.input.execution.provider_agreement_coverage_pct,
+                                            Some(build.input.snapshot.source_lag_ms),
+                                            indicators.as_ref().map(|value| value.volatility_ratio),
+                                            indicators.as_ref().map(|value| value.conflict_ratio),
+                                        )
+                                    };
+                                quant_allocation_json = allocation_json;
+                                quant_allocator_cap_sol = allocation_cap;
+                                if allocator_blocked {
+                                    decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                                    decision.estimated_position_sol = 0.0;
+                                    decision.research_mode = false;
+                                    decision.reasons.push("paper_oos_allocator_blocked");
+                                    decision_funnel.record_blocker("paper_oos_allocator_blocked");
+                                } else if quant_allocator_cap_sol.is_some() {
+                                    decision.reasons.push("paper_oos_allocator_cap_applied");
+                                }
+                            }
+                            Err(_) => {
+                                quant_allocation_json = "{\"status\":\"quant_research_api_unavailable\",\"live_execution_authorized\":false}".into();
+                            }
+                        }
+                    }
+                    quant_pipeline_json = format!(
+                        "{{\"exit_reliability\":{},\"capital_allocation\":{}}}",
+                        quant_pipeline_json, quant_allocation_json,
+                    );
                     if quote_validated {
                         decision_funnel.record_stage(FunnelStage::QuoteValidated);
                     }
@@ -3226,6 +3755,12 @@ fn process_candidate_preselection(
                                 .min(available_exposure_sol)
                                 .min(quote_capacity_sol)
                         };
+                        // Apply the conservative empirical exit-reliability
+                        // multiplier to both validated and research sizing.
+                        let max_position_sol = max_position_sol * quant_exit_risk_multiplier;
+                        let max_position_sol = max_position_sol.min(
+                            quant_allocator_cap_sol.unwrap_or(f64::INFINITY)
+                        );
                         if decision.action == pumppilot_engine::strategy::EntryAction::EnterPaperResearch
                             || decision.research_mode
                         {
@@ -3572,9 +4107,9 @@ fn process_candidate_preselection(
                 }
             };
     
-            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, fresh_venue_quotes))
+            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, quant_pipeline_json, fresh_venue_quotes))
         })();
-        let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, fresh_venue_quotes) = match evaluation {
+        let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, quant_pipeline_json, fresh_venue_quotes) = match evaluation {
             Ok(values) => values,
             Err(error) => {
                 decision_funnel.record_blocker(error.split(':').next().unwrap_or("strategy_input_unavailable"));
@@ -3586,6 +4121,7 @@ fn process_candidate_preselection(
                     "{\"status\":\"unavailable\",\"reason\":\"collector_strategy_input_unavailable\"}".to_string(),
                     incomplete_strategy_decision_json(&missing),
                     "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
+                    "{\"status\":\"not_evaluated\",\"live_execution_authorized\":false}".to_string(),
                     None,
                 )
             }
@@ -3737,11 +4273,11 @@ fn process_candidate_preselection(
             refresh_server_timings, candidate_compute_us,
         );
         let mut evidence_json = format!(
-            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"latency_trace\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
+            "{{\"source\":\"collector_autonomous_candidate_preselection\",\"candidate_state\":\"{}\",\"preselection_score\":{},\"dual_provider_flow_events\":{},\"unique_buyers_5m\":{},\"unique_sellers_5m\":{},\"candles_1m_count\":{},\"market_data_age_ms\":{},\"candidate_readiness\":{},\"strategy_input_adapter\":{},\"collector_envelope\":{},\"latency_trace\":{},\"missing_evidence\":{},\"pumpfun_curve_quote\":{},\"pumpfun_pumpswap_quote\":{},\"jupiter_round_trip_quote_assessment\":{},\"pumpswap_round_trip_quote_assessment\":{},\"quant_pipeline\":{},\"curve_mirror_observation\":{},\"curve_mirror_round_trip\":{},\"decision_funnel\":{},\"sizing_policy\":{},\"entry_gate_supported\":false,\"paper_entry_submitted_by_preselection\":{}}}",
             state, score, flow, buyers, sellers, candles,
             age.map(|v| v.to_string()).unwrap_or_else(|| "null".into()),
             readiness_evidence, adapter_status, audit_source_envelope, latency_trace_json, missing_evidence, pumpfun_curve_quote,
-            pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json,
+            pumpfun_pumpswap_quote, quote_assessment_json, pumpswap_assessment_json, quant_pipeline_json,
             curve_mirror_observation_json, curve_mirror_round_trip_json, decision_funnel_json, sizing_policy_json, paper_entry_submitted
         );
         // Evidence cap is 48 KiB at the API; a full collector envelope
@@ -4826,6 +5362,126 @@ fn persist_cycle_entry_freeze(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    fn allocator_test_account() -> pumppilot_engine::strategy::AccountRisk {
+        pumppilot_engine::strategy::AccountRisk {
+            equity_sol: 10.0,
+            risk_fraction: 0.005,
+            stop_distance_fraction: 0.05,
+            max_position_sol: 1.0,
+            current_exposure_sol: 0.0,
+            max_exposure_sol: 6.0,
+            daily_loss_fraction: 0.0,
+        }
+    }
+
+    fn calibrated_exit_reliability_rows() -> Vec<pumppilot_engine::paper_snapshot::ExitReliabilityEvidence> {
+        (1..=2).map(|regime| pumppilot_engine::paper_snapshot::ExitReliabilityEvidence {
+            regime,
+            setup: 7,
+            successful_positions: 150,
+            failed_positions: 0,
+            censored_positions: 0,
+            exit_intent_count: 150,
+            latest_observed_at: Some("2026-12-26T12:00:00+00:00".into()),
+        }).collect()
+    }
+
+    fn graduated_oos_evidence() -> QuantResearchEvidence {
+        let selected_oos_series = (0..300usize).map(|index| {
+            let regime = (index % 2 + 1) as u8;
+            let net_return = 0.04 + (index % 10) as f64 * 0.002;
+            pumppilot_engine::paper_snapshot::OosTradeEvidence {
+                position_id: format!("oos-{index}"),
+                regime,
+                setup: 7,
+                bucket: format!("regime={regime}/setup=7"),
+                closed_at: format!(
+                    "2026-01-01T00:{:02}:{:02}+00:00",
+                    index / 60, index % 60
+                ),
+                closed_at_ms: 1_767_225_600_000 + (index as u64) * 1_000,
+                net_return_fraction: net_return,
+                gross_return_fraction: Some(net_return + 0.01),
+                all_in_cost_fraction: Some(0.01),
+            }
+        }).collect();
+        QuantResearchEvidence {
+            status: "reported".into(),
+            eligible_closed_trades: Some(600),
+            oos_selected_closed_trades: Some(300),
+            oos_start_at_ms: Some(1_767_225_600_000),
+            graduation_passed: true,
+            graduation_failures: Vec::new(),
+            selected_oos_series,
+        }
+    }
+
+    #[test]
+    fn graduated_walk_forward_oos_drives_allocator_cap_in_paper_only() {
+        let evidence = graduated_oos_evidence();
+        let (json, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, &calibrated_exit_reliability_rows(), "healthy", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(!blocked, "{json}");
+        let cap = cap.expect("graduated allocator must produce a positive cap");
+        assert!(cap > 0.0 && cap <= 1.2);
+        assert!(json.contains("validated_cap_applied"));
+        assert!(json.contains(r#""live_execution_authorized":false"#));
+        assert!(json.contains(r#""profit_factor_infinite":true"#));
+        assert!(json.contains(r#""profit_factor":null"#));
+    }
+
+    #[test]
+    fn graduated_oos_allocator_blocks_unsafe_regime_and_unhealthy_account() {
+        let evidence = graduated_oos_evidence();
+        let (_, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, &calibrated_exit_reliability_rows(), "healthy", MarketRegime::HighVolatility,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(3.0), Some(0.10),
+        );
+        assert!(blocked);
+        assert!(cap.is_none());
+
+        let (_, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, &calibrated_exit_reliability_rows(), "degraded", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(blocked);
+        assert!(cap.is_none());
+    }
+
+    #[test]
+    fn graduated_allocator_blocks_when_pre_oos_exit_calibration_bucket_is_missing() {
+        let evidence = graduated_oos_evidence();
+        let (json, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, &[], "healthy", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(blocked);
+        assert!(cap.is_none());
+        assert!(json.contains("graduated_oos_exit_reliability_bucket_missing"));
+    }
+
+    #[test]
+    fn ungraduated_oos_remains_shadow_only_to_avoid_circular_sample_freeze() {
+        let mut evidence = graduated_oos_evidence();
+        evidence.status = "insufficient_data".into();
+        evidence.graduation_passed = false;
+        evidence.oos_selected_closed_trades = Some(120);
+        let (json, cap, blocked) = evaluate_quant_oos_allocator(
+            &evidence, &[], "healthy", MarketRegime::Expansion,
+            &allocator_test_account(), Some(100.0), Some(100),
+            Some(1.0), Some(0.10),
+        );
+        assert!(!blocked);
+        assert!(cap.is_none());
+        assert!(json.contains("shadow_only_not_graduated"));
+    }
 
     #[test]
     fn curve_mirror_page_latency_log_is_observability_only_and_reports_outcomes() {

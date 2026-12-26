@@ -1450,6 +1450,88 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     [provider_a, provider_b, stale_provider],
                 )
 
+    async def test_exit_reliability_counts_open_positions_without_intents_as_censored(self):
+        entry_path = "/internal/v1/paper/entry"
+        entry = self.entry_body()
+        entry["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 7}
+        response, _, _ = await self.post_signed_json(entry_path, entry)
+        self.assertEqual(response.status, 200)
+
+        path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability"
+        result = await self.client.get(path, headers=self.signed_headers("GET", path))
+        self.assertEqual(result.status, 200)
+        payload = await result.json()
+        row = next(item for item in payload["items"] if item["regime"] == 2 and item["setup"] == 7)
+        self.assertEqual(row["successful_positions"], 0)
+        self.assertEqual(row["failed_positions"], 0)
+        self.assertEqual(row["censored_positions"], 1)
+        self.assertEqual(row["exit_intent_count"], 0)
+
+        cutoff_ms = int(time.time() * 1000) + 60_000
+        cutoff_path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability/before/{cutoff_ms}"
+        cutoff_result = await self.client.get(
+            cutoff_path, headers=self.signed_headers("GET", cutoff_path)
+        )
+        self.assertEqual(cutoff_result.status, 200)
+        cutoff_payload = await cutoff_result.json()
+        self.assertEqual(cutoff_payload["as_of_before_ms"], cutoff_ms)
+        cutoff_row = next(
+            item for item in cutoff_payload["items"]
+            if item["regime"] == 2 and item["setup"] == 7
+        )
+        self.assertEqual(cutoff_row["censored_positions"], 1)
+
+        past_cutoff_ms = int(time.time() * 1000) - 60_000
+        past_path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability/before/{past_cutoff_ms}"
+        past_result = await self.client.get(
+            past_path, headers=self.signed_headers("GET", past_path)
+        )
+        self.assertEqual(past_result.status, 200)
+        past_payload = await past_result.json()
+        self.assertEqual(past_payload["as_of_before_ms"], past_cutoff_ms)
+        self.assertEqual(past_payload["items"], [])
+
+    async def test_quant_research_endpoint_returns_bounded_empty_oos_without_inventing_edge(self):
+        path = f"/internal/v1/paper/accounts/{self.account_id}/quant-research-evidence"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+
+        response = await self.client.get(
+            path, headers=self.signed_headers("GET", path)
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "postgresql_reconciled_paper_fill_ledger")
+        self.assertEqual(
+            payload["method"],
+            "expanding_walk_forward_realized_closed_paper_ledger",
+        )
+        self.assertEqual(payload["status"], "insufficient_data")
+        self.assertIsNone(payload["oos_start_at_ms"])
+        self.assertFalse(payload["graduation_passed"])
+        self.assertEqual(payload["selected_oos_series"], [])
+
+    async def test_exit_reliability_endpoint_is_authenticated_and_keeps_empty_evidence_unknown(self):
+        path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+
+        response = await self.client.get(
+            path, headers=self.signed_headers("GET", path)
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "postgresql_paper_exit_intents")
+        self.assertEqual(payload["scope"], "position_level_terminal_intent_outcomes")
+        self.assertEqual(
+            payload["execution_semantics"],
+            "paper_model_intent_not_onchain_fill_probability",
+        )
+        self.assertIsNone(payload["as_of_before_ms"])
+        # No terminal exit intents exist in the freshly-created account:
+        # the endpoint must not fabricate a 100% success estimate.
+        self.assertEqual(payload["items"], [])
+
     async def test_runtime_heartbeat_is_authenticated_and_idempotent_per_cycle(self):
         path = "/internal/v1/paper/runtime-heartbeat"
         now_ms = int(time.time() * 1000)
