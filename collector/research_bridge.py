@@ -203,8 +203,8 @@ def register_routes(app: web.Application, pool_key: web.AppKey,
                                   COALESCE(sum(realized_net_pnl_sol) FILTER (WHERE status='closed'),0)::text AS realized_net_pnl_sol
                            FROM paper_positions
                            WHERE account_id=$1
-                             AND opened_at BETWEEN to_timestamp($3/1000.0)
-                                               AND to_timestamp($2/1000.0)""",
+                             AND opened_at BETWEEN to_timestamp($2/1000.0)
+                                               AND to_timestamp($3/1000.0)""",
                         account_id, end_ms, start_ms,
                     )
         return _response({
