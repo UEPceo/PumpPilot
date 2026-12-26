@@ -3511,7 +3511,7 @@ fn process_candidate_preselection(
                         pumpswap_cost_components = components;
                         if validated { quote_validated = true; }
                     }
-                    let mut quant_exit_risk_multiplier = 1.0f64;
+                    let mut quant_exit_risk_multiplier = 0.0f64;
                     let mut quant_exit_reliability_rows = Vec::new();
                     let mut quant_allocator_cap_sol: Option<f64> = None;
                     let mut quant_allocator_exit_rows = Vec::new();
@@ -3535,11 +3535,20 @@ fn process_candidate_preselection(
                                 if let Some(row) = snapshot.items.iter().find(|row|
                                     row.regime == regime && row.setup == setup
                                 ) {
-                                    match calibrate_exit_reliability(
-                                        row.successful_positions,
-                                        row.failed_positions,
-                                        row.censored_positions,
-                                    ) {
+                                    let calibration_fresh = row.latest_observed_at_ms
+                                        .and_then(|observed_at| now_ms().checked_sub(observed_at))
+                                        .map(|age_ms| age_ms <= pumppilot_engine::cost_model::MAX_EXIT_RELIABILITY_AGE_MS)
+                                        .unwrap_or(false);
+                                    let calibration = if calibration_fresh {
+                                        calibrate_exit_reliability(
+                                            row.successful_positions,
+                                            row.failed_positions,
+                                            row.censored_positions,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    match calibration {
                                         Some(calibration) => {
                                             let cost = match (
                                                 build.input.execution.round_trip_cost_fraction,
@@ -3589,7 +3598,7 @@ fn process_candidate_preselection(
                                                         }
                                                     } else {
                                                         quant_pipeline_json = "{\"status\":\"invalid_expected_net_inputs\",\"live_execution_authorized\":false}".into();
-                                                        quant_exit_risk_multiplier = 1.0;
+                                                        quant_exit_risk_multiplier = 0.0;
                                                     }
                                                 }
                                                 _ => {
@@ -3605,7 +3614,7 @@ fn process_candidate_preselection(
                                         }
                                         None => {
                                             quant_pipeline_json = format!(
-                                                "{{\"status\":\"exit_reliability_insufficient_or_censored\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"minimum_resolved_positions\":50,\"max_censor_rate\":0.20,\"live_execution_authorized\":false}}",
+                                                "{{\"status\":\"exit_reliability_stale_or_insufficient_or_censored\",\"successful_positions\":{},\"failed_positions\":{},\"censored_positions\":{},\"minimum_resolved_positions\":50,\"max_censor_rate\":0.20,\"live_execution_authorized\":false}}",
                                                 row.successful_positions,
                                                 row.failed_positions,
                                                 row.censored_positions,
@@ -3620,6 +3629,19 @@ fn process_candidate_preselection(
                                 quant_pipeline_json = "{\"status\":\"exit_reliability_api_unavailable\",\"live_execution_authorized\":false}".into();
                             }
                         }
+                    }
+                    // A missing, stale, censored or otherwise uncalibrated
+                    // exit model must never fall back to a 1.0 risk multiplier.
+                    if matches!(
+                        decision.action,
+                        pumppilot_engine::strategy::EntryAction::EnterPaper
+                            | pumppilot_engine::strategy::EntryAction::EnterPaperResearch
+                    ) && quant_exit_risk_multiplier <= 0.0 {
+                        decision.action = pumppilot_engine::strategy::EntryAction::Reject;
+                        decision.estimated_position_sol = 0.0;
+                        decision.research_mode = false;
+                        decision.reasons.push("quant_exit_reliability_not_fresh_and_calibrated");
+                        decision_funnel.record_blocker("quant_exit_reliability_not_fresh_and_calibrated");
                     }
                     if matches!(
                         decision.action,
