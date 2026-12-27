@@ -223,7 +223,11 @@ def _yield_estimate(
             ctx.prec = 32
             fee_apr = pool.fees_24h_usd * DAYS_PER_YEAR / pool.tvl_usd * Decimal("100")
     incentive = pool.incentive_apr_pct
-    gross = fee_apr + (incentive or ZERO) if fee_apr is not None else None
+    if incentive is None:
+        reasons.append("incentive_data_incomplete")
+    # None means unknown, not zero. An adapter may supply Decimal("0") only
+    # after verifying that no active incentive applies to this pool.
+    gross = fee_apr + incentive if fee_apr is not None and incentive is not None else None
     cost_total = costs.total_if_complete() if costs is not None else None
     if costs is None or cost_total is None:
         reasons.append("round_trip_costs_incomplete")
