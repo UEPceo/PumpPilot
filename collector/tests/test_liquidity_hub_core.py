@@ -73,7 +73,7 @@ class YieldAnalysisTests(unittest.TestCase):
         self.assertEqual(result.yield_estimate.fee_apr_pct, Decimal("36.500"))
         self.assertTrue(result.yield_estimate.rankable)
         self.assertIsNotNone(result.yield_estimate.net_apr_pct)
-        self.assertIsNotNone(result.rank_score)
+        self.assertEqual(result.risk_level, RiskLevel.LOW)
 
     def test_unknown_costs_are_not_zero_and_block_ranking(self):
         result = assess_pool(
@@ -83,7 +83,6 @@ class YieldAnalysisTests(unittest.TestCase):
         self.assertIsNone(result.yield_estimate.round_trip_cost_usd)
         self.assertIsNone(result.yield_estimate.net_apr_pct)
         self.assertFalse(result.yield_estimate.rankable)
-        self.assertIsNone(result.rank_score)
         self.assertIn("round_trip_costs_incomplete", result.flags)
 
     def test_missing_fee_revenue_blocks_net_apr(self):
@@ -105,6 +104,15 @@ class YieldAnalysisTests(unittest.TestCase):
         self.assertEqual(result.yield_estimate.incentive_apr_pct, Decimal("12"))
         self.assertEqual(result.yield_estimate.gross_apr_pct, Decimal("48.500"))
 
+    def test_24h_fee_snapshot_rejects_mismatched_observation_window(self):
+        result = assess_pool(
+            make_pool(), now_ms=NOW, observation_days=Decimal("7"),
+            costs=complete_costs(), capital_usd=Decimal("1000"),
+            holding_days=Decimal("30"),
+        )
+        self.assertIsNone(result.yield_estimate.fee_apr_pct)
+        self.assertIn("fee_window_must_match_24h_snapshot", result.flags)
+
     def test_stale_or_unverified_pool_never_ranks(self):
         stale = assess_pool(
             make_pool(observed_at_ms=NOW - 500_000), now_ms=NOW,
@@ -117,9 +125,8 @@ class YieldAnalysisTests(unittest.TestCase):
             holding_days=Decimal("30"),
         )
         self.assertEqual(stale.quality, DataQuality.STALE)
-        self.assertIsNone(stale.rank_score)
+        self.assertEqual(stale.risk_level, RiskLevel.HIGH)
         self.assertEqual(unverified.risk_level, RiskLevel.CRITICAL)
-        self.assertIsNone(unverified.rank_score)
 
     def test_future_observation_is_flagged_and_not_ranked(self):
         result = assess_pool(
@@ -141,7 +148,8 @@ class YieldAnalysisTests(unittest.TestCase):
         incomplete = assess_pool(make_pool(), now_ms=NOW)
         ranked = rank_opportunities([complete[0], incomplete, complete[1]])
         self.assertEqual(len(ranked), 2)
-        self.assertGreaterEqual(ranked[0].rank_score, ranked[1].rank_score)
+        self.assertGreaterEqual(ranked[0].yield_estimate.net_apr_pct,
+                                ranked[1].yield_estimate.net_apr_pct)
 
 
 class ImpermanentLossTests(unittest.TestCase):
