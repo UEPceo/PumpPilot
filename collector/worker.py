@@ -1992,6 +1992,66 @@ async def persist_stream_launch_records(
     return len(created_events)
 
 
+async def _register_decode_launches(
+    pool, provider_id: str, slot: int, observed_at: datetime | None,
+    events: list, dual_complete: bool = False,
+) -> int:
+    """Batch 57b: register token launches at decode time.
+
+    Batch 52/57 registered launches from the stream payload, but
+    in the production topology that wiring can never fire: the
+    Yellowstone gRPC stream is disabled
+    (COLLECTOR_PUBLICNODE_GRPC_ENABLED unset) and the live feed
+    is the publicnode websocket plus the decode queue, whose
+    items carry no inline transaction (verified 2026-12-27:
+    0 stream_launch_registered lines in production). The launch
+    row therefore only materialized at the end of
+    persist_decoded_event -- inside the globally serialized
+    decoded-event transaction (advisory lock 731984206, graph and
+    delta writes chained behind it) and only when that call
+    actually registered it -- leaving stage 1 (create -> launch
+    row) at a ~29-38 s median while the decode itself had the
+    hydrated transaction, with its blockTime, in hand seconds
+    after creation.
+
+    Registering here, on this attempt's own connection and
+    before the per-event persistence loop, makes the launch row
+    exist as soon as an agreed decoded view contains the create
+    event: preselection, snapshots and the discovery catch-up
+    branch hang off that row. persist_token_launch_record keeps
+    its exact semantics (batches 9/52): a single-source record
+    stays partial, carrying only the created_at its own create
+    event supplies; a dual-complete record replaces provenance
+    atomically; a partial never overwrites an existing row's
+    fields. The call inside persist_decoded_event remains as the
+    idempotent reconciliation. A registration failure never
+    breaks the decode attempt: the event persistence below (and
+    bounded retries) still register the launch as before.
+    """
+    created_events = [
+        event for event in events if event.get("relation") == "created"]
+    if not created_events:
+        return 0
+    registered = 0
+    async with pool.acquire() as conn:
+        for event in created_events:
+            try:
+                await persist_token_launch_record(
+                    conn, provider_id, slot, observed_at, event,
+                    dual_complete=dual_complete)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning(
+                    "decode_launch_register_failed provider=%s mint=%s "
+                    "reason=%s",
+                    provider_id, event.get("mint"), type(exc).__name__)
+                continue
+            registered += 1
+            LOG.info(
+                "decode_launch_registered provider=%s mint=%s",
+                provider_id, event["mint"])
+    return registered
+
+
 # Batch 13: canonical balance delta materializes ONLY on exact
 # A=B equality of per-provider views. First-writer canonical rows
 # let a single provider (or a stale view after a re-decode) decide
@@ -3205,6 +3265,18 @@ async def _decode_and_persist_attempt(
                         "trade_event_persist_failed signature=%s error=%s",
                         signature[:10], type(exc).__name__,
                     )
+
+                # Batch 57b: register launches at decode time, on
+                # the attempt's own connection, before the
+                # serialized per-event persistence below (see
+                # _register_decode_launches). The hydrated
+                # transaction is in hand here, so its blockTime
+                # (observed_at) is a valid created_at for the
+                # create event's own record.
+                for source, transaction, observed_at, events in decoded_views:
+                    await _register_decode_launches(
+                        pool, source.provider_id, slot, observed_at,
+                        events, dual_complete=complete_ab)
 
                 for source, transaction, observed_at, events in decoded_views:
                     swap_counts = {}
