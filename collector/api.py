@@ -50,6 +50,10 @@ from .onchain_flows import (
     MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
 )
 from .pump_trade_events import PUMP_PROGRAM_ID
+from .curve_market_observations import (
+    CURVE_LIQUIDITY_SEMANTICS, CURVE_MARKET_VENUE, CURVE_OBSERVATION_SOURCE,
+    CURVE_PRICE_SEMANTICS, CURVE_STATE_AS_OF,
+)
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, cached_sell_depth_ratio,
     intended_position_lamports, quote_sell_depth_ladder,
@@ -137,7 +141,7 @@ EVIDENCE_SECTIONS = (
     "auth", "launch", "market", "checkpoint", "graph", "candles",
     "authority", "holder", "cohort", "route_quote", "curve_quote", "feeds",
     "account_risk", "launch_flow", "evidence_rows", "sell_depth",
-    "vault_identity", "pumpswap_quote", "hot_candidate",
+    "vault_identity", "pumpswap_quote", "hot_candidate", "curve_observation",
 )
 
 LOG = logging.getLogger(__name__)
@@ -478,6 +482,132 @@ def _sol_market_metrics(market: dict | None, authority_data: dict | None) -> dic
         "liquidity_sol": str(liquidity),
         "market_cap_sol": market_cap,
         "price_sol": str(price),
+    }
+
+
+# Batch 55: curve-derived token_snapshot fallback for no-pair mints.
+# Provenance strings are shared with the derivation module so the
+# component can never drift from the stored observation's typing.
+
+# The strategy judges token_snapshot freshness at a 75 s source lag;
+# a DEX snapshot inside that budget always wins over the curve
+# observation (DEX precedence). Beyond it, whichever state is newer
+# wins: a stale DEX row must not mask fresher curve state, and a
+# fresher DEX row is never displaced by older curve state.
+CURVE_FALLBACK_DEX_FRESH_SECONDS = 75
+
+
+def _curve_observation_preferred(market, curve_observation, now) -> bool:
+    """True when the token_snapshot component should come from the
+    curve observation instead of the DEX market row."""
+    if curve_observation is None:
+        return False
+    last_event_at = curve_observation.get("last_event_at")
+    if not isinstance(last_event_at, datetime):
+        return False
+    if market is None:
+        return True
+    observed_at = market.get("observed_at")
+    if not isinstance(observed_at, datetime):
+        return True
+    dex_age = (now - observed_at).total_seconds()
+    if 0 <= dex_age <= CURVE_FALLBACK_DEX_FRESH_SECONDS:
+        return False
+    return last_event_at > observed_at
+
+
+def _curve_snapshot_component(curve_observation, authority_data,
+                              holder_data, holder_gap_reason, now):
+    """Build the token_snapshot component from a curve observation.
+
+    Only fields the curve state can honestly sustain are filled:
+    price from virtual reserves, liquidity from real quote reserves
+    (typed as bonding-curve reserves, not executable DEX depth),
+    market cap from the price and the dual-agreed mint supply (same
+    formula as the DEX path), and the authority/holder fields merged
+    from their own producers exactly as the DEX path merges them.
+    Anything else stays None: the component remains incomplete for
+    that mint instead of being padded.
+    """
+    last_event_at = curve_observation.get("last_event_at")
+    if not isinstance(last_event_at, datetime):
+        return None
+    now_ms = int(now.timestamp() * 1000)
+    event_ms = int(last_event_at.timestamp() * 1000)
+    price_sol = None
+    market_cap_sol = None
+    if authority_data is not None:
+        try:
+            decimals = int(authority_data["decimals"])
+            supply_raw = Decimal(str(authority_data["supply_raw"]))
+            virtual_sol = Decimal(
+                str(curve_observation["virtual_sol_reserves_raw"]))
+            virtual_token = Decimal(
+                str(curve_observation["virtual_token_reserves_raw"]))
+            if virtual_token > 0 and 0 <= decimals <= 18:
+                candidate = (virtual_sol / Decimal(10) ** 9) / (
+                    virtual_token / Decimal(10) ** decimals)
+                if candidate.is_finite() and candidate >= 0:
+                    price_sol = str(candidate)
+                    if supply_raw > 0:
+                        cap = candidate * supply_raw / (
+                            Decimal(10) ** decimals)
+                        if cap.is_finite() and cap > 0:
+                            market_cap_sol = str(cap)
+        except (KeyError, InvalidOperation, TypeError, ValueError):
+            price_sol = None
+            market_cap_sol = None
+    if price_sol is None:
+        stored_price = curve_observation.get("price_sol")
+        price_sol = str(stored_price) if stored_price is not None else None
+    buys = curve_observation.get("buys_5m")
+    sells = curve_observation.get("sells_5m")
+    buy_sell_ratio = None
+    if sells is not None and int(sells) > 0:
+        buy_sell_ratio = str(Decimal(int(buys or 0)) / Decimal(int(sells)))
+    return {
+        "status": "partial",
+        "source": CURVE_OBSERVATION_SOURCE,
+        "observed_at_ms": event_ms,
+        "field_path": "token_snapshot",
+        "data": {
+            "age_seconds": max(0, (now_ms - event_ms) // 1000),
+            "price_usd": None,
+            "liquidity_usd": None,
+            "volume_m5_usd": None,
+            "volume_h1_usd": None,
+            "price_sol": price_sol,
+            "liquidity_sol": str(curve_observation["liquidity_sol"]),
+            "market_cap_sol": market_cap_sol,
+            "market_quote_mint": WRAPPED_SOL_MINT,
+            "buy_sell_ratio": buy_sell_ratio,
+            "buys_m5": buys,
+            "sells_m5": sells,
+            "volume_5m_sol": (
+                str(curve_observation["volume_5m_sol"])
+                if curve_observation.get("volume_5m_sol") is not None
+                else None),
+            "volume_1h_sol": (
+                str(curve_observation["volume_1h_sol"])
+                if curve_observation.get("volume_1h_sol") is not None
+                else None),
+            "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
+            "freeze_authority_active": authority_data["freeze_authority_active"] if authority_data else None,
+            "top10_holder_pct": (
+                float(holder_data["top10_account_balance_pct"])
+                if holder_data and holder_data.get("top10_account_balance_pct") is not None
+                else None),
+            "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
+            "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
+            "holder_gap_reason": authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason,
+            "creator_rug_rate": None,
+            "source_lag_ms": max(0, now_ms - event_ms),
+            "pair_address": curve_observation["curve_address"],
+            "market_venue": CURVE_MARKET_VENUE,
+            "liquidity_semantics": CURVE_LIQUIDITY_SEMANTICS,
+            "price_semantics": CURVE_PRICE_SEMANTICS,
+            "state_as_of": CURVE_STATE_AS_OF,
+        },
     }
 
 
@@ -5497,6 +5627,25 @@ async def _internal_strategy_input_evidence_uncached(
                          THEN 0 ELSE 1 END),
                         branch DESC LIMIT 1""", mint,
         )
+    async def _sec_curve_observation(conn):
+        # Batch 55: latest curve-derived observation for no-pair
+        # mints (migration 156). Read unconditionally; the fallback
+        # precedence helper decides whether it may stand in for the
+        # DEX snapshot, and only with its typed curve provenance.
+        return await conn.fetchrow(
+            """SELECT mint,curve_address,source,market_venue,
+                      liquidity_semantics,price_semantics,state_as_of,
+                      virtual_sol_reserves_raw,virtual_token_reserves_raw,
+                      real_sol_reserves_raw,real_token_reserves_raw,
+                      token_decimals,price_sol::text AS price_sol,
+                      liquidity_sol::text AS liquidity_sol,
+                      volume_5m_sol::text AS volume_5m_sol,
+                      volume_1h_sol::text AS volume_1h_sol,
+                      buys_5m,sells_5m,event_count_1h,
+                      last_event_at,last_slot,last_signature
+               FROM collector_curve_market_observations
+               WHERE mint=$1""", mint,
+        )
     async def _sec_checkpoint(conn):
         return await conn.fetchrow(
             """SELECT checkpoint_name,captured_at,drift_ms,slot,liquidity_quote::text,
@@ -5914,7 +6063,7 @@ async def _internal_strategy_input_evidence_uncached(
     (launch, market, checkpoint, graph, candles, authority_rows,
      holder_rows, cohort_result, route_quote_rows, curve_quote_rows, feed_rows,
      account_risk, vault_identity_rows, pumpswap_quote_rows,
-     hot_candidate) = await asyncio.gather(
+     hot_candidate, curve_observation) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
         _evidence_section(pool, slots, timings, "market", _sec_market),
         _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
@@ -5935,6 +6084,8 @@ async def _internal_strategy_input_evidence_uncached(
                           _sec_pumpswap_quote),
         _evidence_section(pool, slots, timings, "hot_candidate",
                           _sec_hot_candidate),
+        _evidence_section(pool, slots, timings, "curve_observation",
+                          _sec_curve_observation),
     )
     # Graduation is terminal: a fresh pool identity wins over a curve
     # identity from before migration; otherwise the freshest row.
@@ -5952,6 +6103,8 @@ async def _internal_strategy_input_evidence_uncached(
                           else fresh_rows[0] if fresh_rows
                           else dict(vault_identity_rows[0]))
     account_risk_data, account_risk_missing_reason = account_risk
+    curve_observation = (
+        dict(curve_observation) if curve_observation is not None else None)
     # Batch 22 route-quote selection: first admissible row wins;
     # newest row is the fallback so age/no-spend telemetry still
     # names the latest observation. Same admissibility bars.
@@ -6739,6 +6892,20 @@ async def _internal_strategy_input_evidence_uncached(
         ):
             if snapshot_data.get(_key) is None:
                 snapshot_data[_key] = _value
+    # Batch 55: curve-derived fallback for no-pair mints. Runs after
+    # the final market re-read so it judges the freshest DEX row:
+    # a fresh DEX snapshot always keeps precedence; only when the
+    # DEX row is missing or staler than the curve state does the
+    # component switch to the curve observation, with its typed
+    # provenance (venue/semantics/state-as-of) intact. The strategy
+    # evidence market numbers below keep using the DEX row (or
+    # None): curve reserves never pose as DEX liquidity there.
+    if _curve_observation_preferred(market, curve_observation, now):
+        curve_component = _curve_snapshot_component(
+            curve_observation, authority_data, holder_data,
+            holder_gap_reason, now)
+        if curve_component is not None:
+            components["token_snapshot"] = curve_component
     # Batch 21 single evidence clock: market_final is re-read
     # after `now` was fixed, so judging the newer snapshot
     # against the older clock made market_age negative and

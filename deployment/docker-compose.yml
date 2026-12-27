@@ -313,6 +313,11 @@ services:
       PUMPPILOT_PAPER_TAKER_PUBKEY: ${PUMPPILOT_PAPER_TAKER_PUBKEY:-}
       COLLECTOR_COMMITMENT: confirmed
       COLLECTOR_PERSIST_TRADE_EVENTS: ${COLLECTOR_PERSIST_TRADE_EVENTS:-false}
+      # Batch 55: bounded TradeEvent persistence (candidate-queue
+      # mints only) feeding curve-derived market observations. On by
+      # default; stores only already-decoded events for queued
+      # mints, no extra RPC calls, no execution authority.
+      COLLECTOR_PERSIST_TRADE_EVENTS_QUEUE_BOUNDED: ${COLLECTOR_PERSIST_TRADE_EVENTS_QUEUE_BOUNDED:-true}
       JITO_TIP_FLOOR_PROBE_ENABLED: ${JITO_TIP_FLOOR_PROBE_ENABLED:-false}
       JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS: ${JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS:-60}
       JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS: ${JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS:-3}
