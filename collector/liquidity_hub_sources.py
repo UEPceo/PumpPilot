@@ -15,7 +15,7 @@ from time import monotonic, sleep, time
 from threading import Lock
 from typing import Callable, Mapping, Optional
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 import json
 
@@ -101,6 +101,14 @@ def _read_json(
     _throttle(provider, _MIN_INTERVAL_SECONDS)
     try:
         with transport(request, timeout=timeout_seconds) as response:
+            # urllib follows redirects by default. Keep the final origin pinned
+            # to the provider host so an upstream redirect cannot turn this
+            # fixed-source client into an arbitrary outbound fetcher.
+            final_url = getattr(response, "geturl", lambda: url)()
+            expected = urlsplit(url)
+            actual = urlsplit(final_url)
+            if actual.scheme != "https" or actual.netloc != expected.netloc:
+                raise InvalidSourcePayload(f"{provider} redirected outside its pinned HTTPS origin")
             status = getattr(response, "status", 200)
             if status == 429:
                 raise SourceRateLimited(f"{provider} rate limited the request")
