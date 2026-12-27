@@ -1,22 +1,6 @@
--- Durable push-notification registration and outbox.
--- Events are emitted only after the authoritative ledger commits a full close.
--- FCM credentials and device tokens are never stored in source control.
-CREATE TABLE IF NOT EXISTS push_notification_devices (
-    device_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    user_id UUID NOT NULL,
-    installation_id TEXT NOT NULL,
-    fcm_token TEXT NOT NULL,
-    platform TEXT NOT NULL DEFAULT 'android' CHECK (platform = 'android'),
-    enabled BOOLEAN NOT NULL DEFAULT TRUE,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (user_id, installation_id)
-);
-
-CREATE UNIQUE INDEX IF NOT EXISTS push_notification_devices_fcm_token_uidx
-    ON push_notification_devices (fcm_token);
-
+-- Durable ntfy notification outbox.
+-- A single private ntfy topic is configured server-side; no Android token registry
+-- or Firebase project is needed. Events are inserted by authoritative close ledgers.
 CREATE TABLE IF NOT EXISTS push_notification_outbox (
     event_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id UUID NOT NULL,
@@ -44,13 +28,3 @@ CREATE TABLE IF NOT EXISTS push_notification_outbox (
 CREATE INDEX IF NOT EXISTS push_notification_outbox_pending_idx
     ON push_notification_outbox (available_at, created_at)
     WHERE status IN ('pending', 'processing');
-
-CREATE TABLE IF NOT EXISTS push_notification_deliveries (
-    event_id UUID NOT NULL REFERENCES push_notification_outbox(event_id) ON DELETE CASCADE,
-    device_id UUID NOT NULL REFERENCES push_notification_devices(device_id) ON DELETE CASCADE,
-    status TEXT NOT NULL CHECK (status IN ('sent', 'retry', 'invalid_token', 'failed')),
-    provider_message_id TEXT,
-    error_code TEXT,
-    attempted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (event_id, device_id)
-);
