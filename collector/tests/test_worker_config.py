@@ -843,10 +843,18 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         # Hot-activity pair completion reads decoded sources by
         # signature (bounded, inside the decode share).
         self.assertIn("collector_decoded_event_sources", pool.connection.query)
-        # Two-phase claim: phase 1 is the pair-exact coverage claim
-        # (bounded 12, no 900 s max-age), phase 2 the general claim
-        # with no slot-only coverage EXISTS competing with strangers.
-        self.assertEqual(len(pool.connection.queries), 2)
+        # Three-phase claim: phase 1 is the pair-exact coverage claim
+        # (bounded 12, no 900 s max-age), phase 2 the fresh-create
+        # claim (batch 58, bounded, yield-exempt), phase 3 the general
+        # claim with no slot-only coverage EXISTS competing with
+        # strangers.
+        self.assertEqual(len(pool.connection.queries), 3)
+        fresh_query, fresh_args = pool.connection.queries[1]
+        self.assertEqual(fresh_args[0], 6)
+        self.assertEqual(fresh_args[2], 300)
+        self.assertEqual(fresh_args[3], 1200)
+        self.assertIn("create_sigs", fresh_query)
+        self.assertIn("Program log: Instruction: CreateV2", fresh_query)
         coverage_query, coverage_args = pool.connection.queries[0]
         self.assertEqual(coverage_args[0], 12)
         self.assertIn("collector_mint_slot_pairs", coverage_query)
@@ -948,14 +956,18 @@ class CoveragePairClaimSaturationTests(unittest.IsolatedAsyncioTestCase):
                 await reprocess_pending(
                     pool, providers, object(), {}, asyncio.Semaphore(1),
                     decode_queue=queue)
-        # Coverage + claim seal + hot-sibling phases fetched (both
-        # yield-exempt, batch 11; seal batch 18); general yielded.
-        self.assertEqual(len(pool.connection.queries), 3)
+        # Coverage + claim seal + fresh-create + hot-sibling phases
+        # fetched (yield-exempt phases, batches 11/58; seal batch 18);
+        # general yielded.
+        self.assertEqual(len(pool.connection.queries), 4)
         self.assertIn("collector_mint_slot_pairs",
                       pool.connection.queries[0][0])
         self.assertIn("RETURNING r.id",
                       pool.connection.queries[1][0])
         self.assertEqual(pool.connection.queries[1][1][0], [7])
+        self.assertIn("create_sigs", pool.connection.queries[2][0])
+        self.assertIn("collector_decoded_event_sources",
+                      pool.connection.queries[3][0])
         claimed = processed.await_args.args[-1]
         self.assertEqual([row["id"] for row in claimed], [7])
 

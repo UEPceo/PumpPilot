@@ -167,6 +167,12 @@ PENDING_RETRY_MAX_CONSECUTIVE_YIELDS = int(os.getenv("COLLECTOR_PENDING_RETRY_MA
 PENDING_RETRY_QUEUE_HIGH_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_HIGH_WATERMARK", "0.60"))
 PENDING_RETRY_QUEUE_LOW_WATERMARK = float(os.getenv("COLLECTOR_PENDING_RETRY_QUEUE_LOW_WATERMARK", "0.25"))
 PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "900"))
+# Batch 58: fresh-create claim phase sizing. Bounded and
+# yield-exempt like the coverage-pair and hot-sibling phases;
+# validated with the rest of the pending-retry configuration.
+FRESH_CREATE_CLAIM_BATCH = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_BATCH", "6"))
+FRESH_CREATE_CLAIM_WINDOW_SECONDS = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_WINDOW_SECONDS", "300"))
+FRESH_CREATE_CLAIM_PREFILTER = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_PREFILTER", "1200"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
 # Provider-B getBlock hydration (rebuild of draft #450): disabled by default,
 # fail-closed config. When enabled, provider B's decode view may come from one
@@ -3474,6 +3480,12 @@ def validate_pending_retry_config() -> None:
         raise RuntimeError("collector pending retry max age must be between 60 and 604800 seconds")
     if not 0 <= PENDING_RETRY_QUEUE_LOW_WATERMARK < PENDING_RETRY_QUEUE_HIGH_WATERMARK <= 1:
         raise RuntimeError("collector pending retry queue watermarks are invalid")
+    if not 1 <= FRESH_CREATE_CLAIM_BATCH <= 50:
+        raise RuntimeError("collector fresh create claim batch must be between 1 and 50")
+    if not 60 <= FRESH_CREATE_CLAIM_WINDOW_SECONDS <= 900:
+        raise RuntimeError("collector fresh create claim window must be between 60 and 900 seconds")
+    if not 100 <= FRESH_CREATE_CLAIM_PREFILTER <= 5000:
+        raise RuntimeError("collector fresh create claim prefilter must be between 100 and 5000")
 
 
 def validate_startup_config() -> None:
@@ -3786,6 +3798,79 @@ HOT_SIBLING_CLAIM_SQL = """SELECT r.id,r.provider_id,r.signature,r.slot,r.receiv
    LIMIT $1"""
 
 
+# Fresh-create claim (batch 58): pending rows whose stored payload
+# still carries conclusive create evidence, claimed newest-first
+# inside a short freshness window. Batch 57b measured stage 1
+# (blockTime -> launch registration) stuck at a ~42 s median: the
+# launch registers inside the decode attempt (batch 57b), so the
+# wait is the decode queue reaching the create's signature. A
+# create that misses the live queue (deferred at a full queue,
+# stale-evicted, or arrived during a collector restart) falls into
+# the pending pool, where the general claim ranks it in the last
+# tier behind hot/pair work and the phase itself yields to the
+# live queue -- under permanent live saturation that rescue took
+# minutes or never landed inside the 900 s max-age. Measured in
+# production (2026-12-27): ~499 of ~682 full-payload rows received
+# in 900 s had never had a decode attempt, and the identifiable
+# fresh-create pool inside 300 s was ~101 rows (~45% unattempted).
+#
+# Evidence predicate: exact log-element equality against the
+# decoder's 'created' instruction set (create / create_v2 /
+# create_pool, in the two log shapes the feed carries). Exact
+# elements keep lookalikes out ('Program log: CreateIdempotent' is
+# a different element). Rows whose payload was pruned to the
+# admission stub carry no logs and fail closed to the existing
+# paths, as do payloads of any other shape. A signature is claimed
+# when EITHER provider row carries the evidence, so a stubbed
+# sibling is rescued by its full-payload twin (the retry decode
+# hydrates over RPC; the stored payload is not read back).
+#
+# Same gates as every claim phase (status, attempts<20, attempt
+# backoff, active id/signature exclusion, claim seal); only the
+# selection order changes. Bounded per cycle and exempt from the
+# live-queue yield like coverage pairs and hot siblings: yielding
+# it behind the saturated queue would defeat its purpose. The
+# prefilter bounds the payload reads per cycle (newest rows in the
+# window first, received_at index), mirroring the general claim's
+# newest-400 prefilter.
+_CREATE_LOG_MARKERS = (
+    "Program log: Create",
+    "Program log: Instruction: Create",
+    "Program log: Instruction: CreateV2",
+    "Program log: Instruction: CreatePool",
+)
+_FRESH_CREATE_LOGS_ANY_SQL = "ARRAY[%s]" % ",".join(
+    "'[\"%s\"]'::jsonb" % marker for marker in _CREATE_LOG_MARKERS)
+FRESH_CREATE_CLAIM_SQL = f"""WITH fresh AS MATERIALIZED (
+     SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at,
+            r.last_decode_attempt_at,
+            (r.raw_payload->'params'->'result'->'value'->'logs'
+             @> ANY({_FRESH_CREATE_LOGS_ANY_SQL})) AS create_evidence
+     FROM collector_raw_notifications r
+     WHERE r.provider_id=ANY($2::text[])
+       AND r.decode_status IN ('pending','transaction_unavailable')
+       AND r.received_at >= now() - ($3::int * interval '1 second')
+       AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+       AND NOT (r.id = ANY($5::bigint[]))
+       AND NOT (r.signature = ANY($6::text[]))
+       AND (
+         r.last_decode_attempt_at IS NULL
+         OR r.last_decode_attempt_at < now() - make_interval(
+              secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4))))
+       )
+     ORDER BY r.received_at DESC, r.id DESC
+     LIMIT $4
+   ), create_sigs AS MATERIALIZED (
+     SELECT DISTINCT signature FROM fresh WHERE create_evidence
+   )
+   SELECT f.id,f.provider_id,f.signature,f.slot,f.received_at
+   FROM fresh f
+   JOIN create_sigs cs ON cs.signature=f.signature
+   ORDER BY (f.last_decode_attempt_at IS NULL) DESC,
+            f.received_at DESC, f.id DESC
+   LIMIT $1"""
+
+
 # Raw notification IDs stay registered while queued or being
 # decoded/retried. This prevents the DB retry loop from racing the
 # in-memory queue for the same row.
@@ -3899,13 +3984,17 @@ async def reprocess_pending(
 ) -> None:
     """Retry raw-first notifications in bounded batches without starving live intake.
 
-    Two claim phases per cycle: (1) coverage-pair rows, bounded at
+    Three claim phases per cycle: (1) coverage-pair rows, bounded at
     COVERAGE_PAIR_CLAIM_BATCH and exempt from the live-queue yield --
     a handful of terminal decodes completes the negative proof every
     launch field waits on, and yielding them behind a saturated queue
-    made coverage unreachable; (2) the general pending claim under
-    the existing yield/fair-share policy. Both phases run through the
-    same semaphore and dual-provider decode gates.
+    made coverage unreachable; (2) fresh-create rows (batch 58),
+    bounded at FRESH_CREATE_CLAIM_BATCH and likewise yield-exempt --
+    a create deferred by the live queue is the launch registration
+    path, and the general claim's last tier plus the yield starved
+    it; (3) the general pending claim under the existing
+    yield/fair-share policy. All phases run through the same
+    semaphore and dual-provider decode gates.
     """
     validate_pending_retry_config()
     retry_paused = False
@@ -3952,6 +4041,7 @@ async def reprocess_pending(
             )
         claimed = []
         coverage_claimed = 0
+        fresh_create_claimed = 0
         try:
             async with pool.acquire() as conn:
                 async with conn.transaction():
@@ -3964,6 +4054,22 @@ async def reprocess_pending(
                     )
                     await _claim_pending_rows(conn, coverage_rows, claimed)
                     coverage_claimed = len(claimed)
+                    # Batch 58: fresh-create phase, yield-exempt
+                    # like coverage pairs (bounded 6/cycle). Runs
+                    # before the general claim so a deferred create
+                    # is rescued inside its freshness window instead
+                    # of the general claim's last tier.
+                    fresh_rows = await conn.fetch(
+                        FRESH_CREATE_CLAIM_SQL,
+                        FRESH_CREATE_CLAIM_BATCH, list(providers.keys()),
+                        FRESH_CREATE_CLAIM_WINDOW_SECONDS,
+                        FRESH_CREATE_CLAIM_PREFILTER,
+                        list(_DECODE_QUEUE_ACTIVE_IDS),
+                        list(_DECODE_QUEUE_ACTIVE_SIGNATURES
+                             | set(_ACTIVE_DECODE_SIGNATURES)),
+                    )
+                    await _claim_pending_rows(conn, fresh_rows, claimed)
+                    fresh_create_claimed = len(claimed) - coverage_claimed
                     if retry_batch_limit == 0:
                         # Batch 11: hot-sibling rows exempt from the
                         # live-queue yield like coverage pairs
@@ -3996,8 +4102,9 @@ async def reprocess_pending(
                 )
                 LOG.info(
                     "pending retry batch claimed=%s coverage_claimed=%s "
-                    "completed=%s",
-                    len(claimed), coverage_claimed, completed)
+                    "fresh_create_claimed=%s completed=%s",
+                    len(claimed), coverage_claimed, fresh_create_claimed,
+                    completed)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
