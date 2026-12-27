@@ -663,6 +663,12 @@ def admission_class(notification: dict, program_id) -> str:
 
 
 def _admission_class_from_scan(scanned) -> str:
+    # "unknown" covers both a conclusive scan with mixed/other
+    # instructions and an inconclusive scan (None). Batch 59: the
+    # distinction travels separately (scan_inconclusive) to the
+    # payload policy, because only the inconclusive case may hide a
+    # create the scan never read; the queue class stays "unknown"
+    # either way.
     if scanned is None:
         return "unknown"
     names, _invocations, _nameless = scanned
@@ -1014,6 +1020,9 @@ class FeedPersistenceHub:
                         "admission": (item.get(
                             "admission_by_program") or {}).get(
                                 program_id),
+                        "scan_inconclusive": bool((item.get(
+                            "scan_inconclusive_by_program") or {}).get(
+                                program_id)),
                     })
             else:
                 if "prefilter_status" in item:
@@ -1032,6 +1041,8 @@ class FeedPersistenceHub:
                     "prefilter_status": status,
                     "transaction_index": None,
                     "admission": item.get("admission_class"),
+                    "scan_inconclusive": bool(
+                        item.get("scan_inconclusive")),
                 })
         persist_batch_started = time.monotonic()
         ids = await store_raw_notifications_batch(self.pool, rows)
@@ -1161,12 +1172,24 @@ class FeedPersistenceHub:
         else:
             prefilter_status = classify_notification_before_hydration(
                 item["message"], item["program_id"], registry)
-        admission = item.get("admission_class") or admission_class(
-            item["message"], item["program_id"])
+        admission = item.get("admission_class")
+        scan_inconclusive = item.get("scan_inconclusive")
+        if not admission or scan_inconclusive is None:
+            # Fallback for items enqueued without the reception
+            # verdicts: one scan derives both, exactly as reception
+            # would have (batch 59: the flag must describe the same
+            # scan the admission came from).
+            scanned = _scan_watched_instructions(
+                item["message"], item["program_id"])
+            if not admission:
+                admission = _admission_class_from_scan(scanned)
+            if scan_inconclusive is None:
+                scan_inconclusive = scanned is None
         raw_id = await store_raw_notification(
             self.pool, provider.provider_id, item["signature"],
             item["slot"], item["program_id"], item["message"],
-            prefilter_status, admission=admission)
+            prefilter_status, admission=admission,
+            scan_inconclusive=bool(scan_inconclusive))
         if raw_id is None or prefilter_status is not None:
             return
         enqueue_persisted_notification(
@@ -1249,8 +1272,18 @@ class FeedPersistenceHub:
                 prefilter_status = classify_notification_before_hydration(
                     item["notification"], program_id, registry)
             admission = (item.get("admission_by_program") or {}).get(
-                program_id) or admission_class(
+                program_id)
+            scan_inconclusive = (item.get(
+                "scan_inconclusive_by_program") or {}).get(program_id)
+            if not admission or scan_inconclusive is None:
+                # Fallback: one scan derives both verdicts, exactly
+                # as reception would have (batch 59).
+                scanned = _scan_watched_instructions(
                     item["notification"], program_id)
+                if not admission:
+                    admission = _admission_class_from_scan(scanned)
+                if scan_inconclusive is None:
+                    scan_inconclusive = scanned is None
             if admission == "create":
                 saw_create_admission = True
             raw_store_started_ns = time.monotonic_ns()
@@ -1260,14 +1293,16 @@ class FeedPersistenceHub:
                     item["slot"], program_id, item["notification"],
                     item["transaction"], prefilter_status,
                     transaction_index=item["transaction_index"],
-                    admission=admission)
+                    admission=admission,
+                    scan_inconclusive=bool(scan_inconclusive))
             else:
                 raw_id = await store_raw_notification(
                     self.pool, provider.provider_id, item["signature"],
                     item["slot"], program_id, item["notification"],
                     prefilter_status,
                     transaction_index=item["transaction_index"],
-                    admission=admission)
+                    admission=admission,
+                    scan_inconclusive=bool(scan_inconclusive))
             raw_persist_batch_us += max(
                 0, (time.monotonic_ns() - raw_store_started_ns) // 1000)
             if raw_id is None:
@@ -1337,7 +1372,9 @@ async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
     store_raw_yellowstone_notification exactly: terminal prefilter
     rows store only the payload stub, pending trade/unknown rows
     store the light stub while create/unknown-admission rows keep
-    the full payload (batch 18), a conflict only enriches a
+    the full payload (batch 18; batch 59: a trade/unknown row whose
+    reception scan was inconclusive stores the logs-retained payload
+    instead of the stub), a conflict only enriches a
     missing raw_transaction /
     transaction_index (never downgrades status or payload), and a
     conflict that enriches nothing returns no id (the row was
@@ -1370,6 +1407,9 @@ async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
         if existing.get("transaction") is None and row.get("transaction") is not None:
             existing["transaction"] = row["transaction"]
             existing["payload"] = row["payload"]
+            # Batch 59: the inconclusive flag describes the stored
+            # payload's scan, so it follows the payload on replacement.
+            existing["scan_inconclusive"] = row.get("scan_inconclusive")
         if existing.get("transaction_index") is None:
             existing["transaction_index"] = index
         if status is None:
@@ -1434,7 +1474,8 @@ async def store_raw_notifications_batch(pool, rows: list[dict]) -> dict:
             [row["program_id"] for row in unique],
             [json.dumps(stored_payload(
                 row["payload"], row.get("prefilter_status"),
-                admission=row.get("admission")))
+                admission=row.get("admission"),
+                scan_inconclusive=bool(row.get("scan_inconclusive"))))
              for row in unique],
             [json.dumps(row["transaction"])
              if row.get("transaction") is not None else None
@@ -1456,6 +1497,7 @@ async def store_raw_notification(
     transaction_index: int | None = None,
     return_existing: bool = False,
     admission: str | None = None,
+    scan_inconclusive: bool = False,
 ) -> int | None:
     """Persist raw evidence and any conclusive log-only classification in one write."""
     if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
@@ -1502,7 +1544,8 @@ async def store_raw_notification(
                RETURNING id""",
             provider_id, signature, slot, program_id,
             json.dumps(stored_payload(
-                payload, prefilter_status, admission=admission)),
+                payload, prefilter_status, admission=admission,
+                scan_inconclusive=scan_inconclusive)),
             prefilter_status, DECODER_VERSION, transaction_index,
             return_existing,
         )
@@ -1648,6 +1691,7 @@ async def store_raw_yellowstone_notification(
     prefilter_status: str | None = None,
     transaction_index: int | None = None,
     admission: str | None = None,
+    scan_inconclusive: bool = False,
 ) -> int | None:
     """Persist raw gRPC evidence, block order and any conclusive log classification."""
     if prefilter_status not in {None, "failed_transaction", "no_matching_instruction"}:
@@ -1676,7 +1720,8 @@ async def store_raw_yellowstone_notification(
                RETURNING id""",
             provider_id, signature, slot, program_id,
             json.dumps(stored_payload(
-                payload, prefilter_status, admission=admission)),
+                payload, prefilter_status, admission=admission,
+                scan_inconclusive=scan_inconclusive)),
             json.dumps(transaction), prefilter_status, DECODER_VERSION,
             transaction_index,
         )
@@ -4793,6 +4838,13 @@ async def consume_publicnode_yellowstone(
                                 scans_by_program[program_id])
                             for program_id in matched_programs
                         },
+                        # Batch 59: whether each program's scan was
+                        # inconclusive (None), so persistence can
+                        # retain the logs instead of stubbing them.
+                        "scan_inconclusive_by_program": {
+                            program_id: scans_by_program[program_id] is None
+                            for program_id in matched_programs
+                        },
                 }, sheddable=sheddable,
                    sample_shed=(not sheddable
                                 and _trade_sample_shed_from_scans(
@@ -4977,6 +5029,10 @@ async def consume_provider(
                             "prefilter_status": prefilter_status,
                             "admission_class":
                                 _admission_class_from_scan(scanned),
+                            # Batch 59: an inconclusive scan (None)
+                            # is not a verdict; persistence retains
+                            # the logs instead of stubbing them.
+                            "scan_inconclusive": scanned is None,
                     }, sheddable=prefilter_status is not None,
                        sample_shed=(prefilter_status is None
                                     and _trade_sample_shed_from_scans(
