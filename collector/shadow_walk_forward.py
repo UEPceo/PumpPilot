@@ -493,6 +493,79 @@ def select_buckets_by_horizon(train_by_horizon: dict[int, dict[str, dict]],
     }
 
 
+def _trailing_loss_streak(values: list[float]) -> int:
+    streak = 0
+    for value in reversed(values):
+        if value < 0:
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def assess_with_prior(real_values: list[float],
+                      pseudo_values: list[float]) -> dict:
+    """Combined (prior + real) estimate: the Python mirror of the Rust
+    shadow estimator (``engine/src/edge_prior.rs``), used to validate
+    the prior mathematics offline against the design measurement.
+
+    The combined series is ``pseudo_values ++ real_values`` assessed
+    with the exact learner rules (five-loss cooldown first, then
+    MIN_SAMPLES=30, then mean / HAC LCB signs). The result ALWAYS
+    carries the provenance triple (``n_real``, ``kappa``,
+    ``prior_mean``) and ``source="synthetic_prior"``: a combined
+    estimate without its label does not exist. This function informs
+    research only; the production authorization path
+    (``NetEdgeLearner::assess`` / ``learner_edge_for``) never reads a
+    prior, and nothing here writes to the ledger or the walk-forward
+    graduation gate.
+
+    Mirror caveat: the streak is computed from the visible series,
+    while the Rust bucket assessment reads the learner's stored
+    counter (which can also count losses already evicted from the
+    200-sample window). On any series that fits the window the two
+    agree exactly.
+    """
+    real = [float(value) for value in real_values]
+    pseudo = [float(value) for value in pseudo_values]
+    combined = pseudo + real
+    n_real = len(real)
+    kappa = len(pseudo)
+    prior_mean = (sum(pseudo) / kappa) if kappa else None
+    streak = (_trailing_loss_streak(real) if real
+              else _trailing_loss_streak(pseudo))
+    result = {
+        "source": "synthetic_prior",
+        "n_real": n_real,
+        "kappa": kappa,
+        "prior_mean": prior_mean,
+        "sample_count": len(combined),
+        "action": "ReduceResearchOnly",
+        "mean_net_return": None,
+        "lower_confidence_bound": None,
+        "reason": "insufficient_closed_trade_sample",
+    }
+    if streak >= 5:
+        result.update(action="Block", reason="five_consecutive_net_losses_cooldown")
+        return result
+    if len(combined) < MIN_BUCKET_SAMPLES:
+        return result
+    lcb = _lcb95(combined)
+    if lcb is None:
+        result.update(action="Block", reason="invalid_hac_edge_statistics")
+        return result
+    mean = sum(combined) / len(combined)
+    result.update(mean_net_return=mean, lower_confidence_bound=lcb)
+    if mean <= 0:
+        result.update(action="Block", reason="negative_or_zero_mean_net_edge")
+    elif lcb <= 0:
+        result.update(reason="positive_mean_but_edge_not_statistically_clear")
+    else:
+        result.update(action="AllowValidated",
+                      reason="positive_lower_bound_net_edge")
+    return result
+
+
 def run_walk_forward(rows: list[dict], *, folds=FOLD_FRACTIONS,
                      min_bucket_samples: int = MIN_BUCKET_SAMPLES,
                      round_trip_cost_fraction: float = DEFAULT_ROUND_TRIP_COST_FRACTION,

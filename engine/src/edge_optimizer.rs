@@ -81,6 +81,126 @@ pub struct EdgeAssessment {
     pub reason: &'static str,
 }
 
+/// Reason strings for one flavour of series assessment. The bucket
+/// and regime assessments share every threshold and multiplier; only
+/// the wording (and whether the insufficient-sample branch carries
+/// the profit score) differs, exactly as the two original bodies did.
+struct SeriesReasons {
+    cooldown: &'static str,
+    insufficient: &'static str,
+    insufficient_includes_score: bool,
+    invalid_hac: &'static str,
+    non_finite: &'static str,
+    negative_mean: &'static str,
+    unclear: &'static str,
+    validated: &'static str,
+}
+
+const BUCKET_SERIES_REASONS: SeriesReasons = SeriesReasons {
+    cooldown: "five_consecutive_net_losses_cooldown",
+    insufficient: "insufficient_closed_trade_sample",
+    insufficient_includes_score: false,
+    invalid_hac: "invalid_hac_edge_statistics",
+    non_finite: "non_finite_edge_statistics",
+    negative_mean: "negative_or_zero_mean_net_edge",
+    unclear: "positive_mean_but_edge_not_statistically_clear",
+    validated: "positive_lower_bound_net_edge",
+};
+
+const REGIME_SERIES_REASONS: SeriesReasons = SeriesReasons {
+    cooldown: "five_consecutive_regime_net_losses_cooldown",
+    insufficient: "insufficient_regime_closed_trade_sample",
+    insufficient_includes_score: true,
+    invalid_hac: "invalid_regime_hac_edge_statistics",
+    non_finite: "non_finite_regime_edge_statistics",
+    negative_mean: "negative_or_zero_regime_net_edge",
+    unclear: "positive_regime_mean_but_edge_not_statistically_clear",
+    validated: "positive_regime_lower_bound_net_edge",
+};
+
+/// The assessment math over one chronological series plus its
+/// trailing consecutive-loss streak. `assess` is exactly this over a
+/// bucket window and `assess_regime` over the pooled regime series;
+/// the educational-prior shadow estimator (`edge_prior`) reuses it
+/// over pseudo ++ real series so a combined estimate can never drift
+/// from the authorization math. Pure: it reads nothing and mutates
+/// nothing.
+fn assess_series(values: &[f64], consecutive_losses: u8, reasons: &SeriesReasons) -> EdgeAssessment {
+    let n = values.len();
+    let mean_profit_score = values.iter()
+        .map(|value| profit_score_from_net_return(*value).unwrap_or(0) as f64)
+        .sum::<f64>() / n.max(1) as f64;
+    if consecutive_losses >= MAX_CONSECUTIVE_LOSSES {
+        return EdgeAssessment {
+            action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+            mean_profit_score: None, lower_confidence_bound: None,
+            risk_multiplier: 0.0, reason: reasons.cooldown,
+        };
+    }
+    if n < MIN_SAMPLES {
+        return EdgeAssessment {
+            action: EdgeAction::ReduceResearchOnly, sample_count: n,
+            mean_net_return: None,
+            mean_profit_score: if reasons.insufficient_includes_score {
+                Some(mean_profit_score)
+            } else {
+                None
+            },
+            lower_confidence_bound: None, risk_multiplier: 0.10,
+            reason: reasons.insufficient,
+        };
+    }
+    // Returns are chronological. Newey-West/HAC widens uncertainty when
+    // neighbouring trades co-move, avoiding an iid assumption in clustered launches.
+    let Some(estimate) = mean_hac_lower_bound_95(values) else {
+        return EdgeAssessment {
+            action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+            mean_profit_score: None, lower_confidence_bound: None,
+            risk_multiplier: 0.0, reason: reasons.invalid_hac,
+        };
+    };
+    let mean = estimate.mean;
+    let lcb = estimate.lower_bound_95;
+    if !mean.is_finite() || !lcb.is_finite() {
+        return EdgeAssessment {
+            action: EdgeAction::Block, sample_count: n, mean_net_return: None,
+            mean_profit_score: None, lower_confidence_bound: None,
+            risk_multiplier: 0.0, reason: reasons.non_finite,
+        };
+    }
+    if mean <= 0.0 {
+        EdgeAssessment {
+            action: EdgeAction::Block, sample_count: n,
+            mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score),
+            lower_confidence_bound: Some(lcb), risk_multiplier: 0.0,
+            reason: reasons.negative_mean,
+        }
+    } else if lcb <= 0.0 {
+        EdgeAssessment {
+            action: EdgeAction::ReduceResearchOnly, sample_count: n,
+            mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score),
+            lower_confidence_bound: Some(lcb),
+            risk_multiplier: 0.25, reason: reasons.unclear,
+        }
+    } else {
+        EdgeAssessment {
+            action: EdgeAction::AllowValidated, sample_count: n,
+            mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score),
+            lower_confidence_bound: Some(lcb), risk_multiplier: 1.0,
+            reason: reasons.validated,
+        }
+    }
+}
+
+/// Trailing consecutive-loss streak of a chronological series.
+fn trailing_loss_streak(values: &[f64]) -> u8 {
+    let mut streak = 0u8;
+    for value in values.iter().rev() {
+        if *value < 0.0 { streak = streak.saturating_add(1); } else { break; }
+    }
+    streak
+}
+
 #[derive(Clone, Debug)]
 struct Bucket {
     key: SetupKey,
@@ -405,61 +525,8 @@ impl NetEdgeLearner {
             if *value < 0.0 { consecutive_losses = consecutive_losses.saturating_add(1); }
             else { consecutive_losses = 0; }
         }
-        if consecutive_losses >= MAX_CONSECUTIVE_LOSSES {
-            return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
-                mean_profit_score: None, lower_confidence_bound: None,
-                risk_multiplier: 0.0, reason: "five_consecutive_regime_net_losses_cooldown",
-            };
-        }
-        let mean_profit_score = outcomes.iter()
-            .map(|(_, value)| profit_score_from_net_return(*value).unwrap_or(0) as f64)
-            .sum::<f64>() / n as f64;
-        if n < MIN_SAMPLES {
-            return EdgeAssessment {
-                action: EdgeAction::ReduceResearchOnly, sample_count: n,
-                mean_net_return: None, mean_profit_score: Some(mean_profit_score),
-                lower_confidence_bound: None, risk_multiplier: 0.10,
-                reason: "insufficient_regime_closed_trade_sample",
-            };
-        }
         let values = outcomes.iter().map(|(_, value)| *value).collect::<Vec<_>>();
-        let Some(estimate) = mean_hac_lower_bound_95(&values) else {
-            return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
-                mean_profit_score: None, lower_confidence_bound: None,
-                risk_multiplier: 0.0, reason: "invalid_regime_hac_edge_statistics",
-            };
-        };
-        if !estimate.mean.is_finite() || !estimate.lower_bound_95.is_finite() {
-            return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None,
-                mean_profit_score: None, lower_confidence_bound: None,
-                risk_multiplier: 0.0, reason: "non_finite_regime_edge_statistics",
-            };
-        }
-        if estimate.mean <= 0.0 {
-            EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n,
-                mean_net_return: Some(estimate.mean), mean_profit_score: Some(mean_profit_score),
-                lower_confidence_bound: Some(estimate.lower_bound_95), risk_multiplier: 0.0,
-                reason: "negative_or_zero_regime_net_edge",
-            }
-        } else if estimate.lower_bound_95 <= 0.0 {
-            EdgeAssessment {
-                action: EdgeAction::ReduceResearchOnly, sample_count: n,
-                mean_net_return: Some(estimate.mean), mean_profit_score: Some(mean_profit_score),
-                lower_confidence_bound: Some(estimate.lower_bound_95), risk_multiplier: 0.25,
-                reason: "positive_regime_mean_but_edge_not_statistically_clear",
-            }
-        } else {
-            EdgeAssessment {
-                action: EdgeAction::AllowValidated, sample_count: n,
-                mean_net_return: Some(estimate.mean), mean_profit_score: Some(mean_profit_score),
-                lower_confidence_bound: Some(estimate.lower_bound_95), risk_multiplier: 1.0,
-                reason: "positive_regime_lower_bound_net_edge",
-            }
-        }
+        assess_series(&values, consecutive_losses, &REGIME_SERIES_REASONS)
     }
 
     pub fn assess(&self, key: SetupKey) -> EdgeAssessment {
@@ -470,62 +537,81 @@ impl NetEdgeLearner {
                 risk_multiplier: 0.10, reason: "unproven_setup_research_only",
             };
         };
-        let n = b.outcomes.len();
-        let mean_profit_score = b.outcomes.iter()
-            .map(|(_, r)| profit_score_from_net_return(*r).unwrap_or(0) as f64)
-            .sum::<f64>() / n.max(1) as f64;
-        if b.consecutive_losses >= MAX_CONSECUTIVE_LOSSES {
-            return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None, mean_profit_score: None,
-                lower_confidence_bound: None, risk_multiplier: 0.0,
-                reason: "five_consecutive_net_losses_cooldown",
-            };
-        }
-        if n < MIN_SAMPLES {
-            return EdgeAssessment {
-                action: EdgeAction::ReduceResearchOnly, sample_count: n,
-                mean_net_return: None, mean_profit_score: None, lower_confidence_bound: None,
-                risk_multiplier: 0.10, reason: "insufficient_closed_trade_sample",
-            };
-        }
-        // Returns are chronological. Newey-West/HAC widens uncertainty when
-        // neighbouring trades co-move, avoiding an iid assumption in clustered launches.
         let values: Vec<f64> = b.outcomes.iter().map(|(_, r)| *r).collect();
-        let Some(estimate) = mean_hac_lower_bound_95(&values) else {
-            return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None, mean_profit_score: None,
-                lower_confidence_bound: None, risk_multiplier: 0.0,
-                reason: "invalid_hac_edge_statistics",
-            };
-        };
-        let mean = estimate.mean;
-        let lcb = estimate.lower_bound_95;
-        if !mean.is_finite() || !lcb.is_finite() {
-            return EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: None, mean_profit_score: None,
-                lower_confidence_bound: None, risk_multiplier: 0.0,
-                reason: "non_finite_edge_statistics",
-            };
-        }
-        if mean <= 0.0 {
-            EdgeAssessment {
-                action: EdgeAction::Block, sample_count: n, mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score),
-                lower_confidence_bound: Some(lcb), risk_multiplier: 0.0,
-                reason: "negative_or_zero_mean_net_edge",
-            }
-        } else if lcb <= 0.0 {
-            EdgeAssessment {
-                action: EdgeAction::ReduceResearchOnly, sample_count: n,
-                mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score), lower_confidence_bound: Some(lcb),
-                risk_multiplier: 0.25, reason: "positive_mean_but_edge_not_statistically_clear",
-            }
+        assess_series(&values, b.consecutive_losses, &BUCKET_SERIES_REASONS)
+    }
+
+    /// Bucket keys currently present, in insertion order. Read-only
+    /// introspection for shadow estimators (edge_prior); never used
+    /// by the authorization path.
+    pub fn bucket_keys(&self) -> Vec<SetupKey> {
+        self.buckets.iter().map(|bucket| bucket.key).collect()
+    }
+
+    /// Chronological window values of one bucket (empty when the
+    /// bucket does not exist). Read-only: the returned vector is a
+    /// copy, so callers can never mutate learner state through it.
+    pub fn bucket_values(&self, key: SetupKey) -> Vec<f64> {
+        self.buckets.iter().find(|bucket| bucket.key == key)
+            .map(|bucket| bucket.outcomes.iter().map(|(_, value)| *value).collect())
+            .unwrap_or_default()
+    }
+
+    /// The bucket's stored consecutive-loss counter (0 when the
+    /// bucket does not exist). Mirrors the counter `assess` reads.
+    pub fn bucket_consecutive_losses(&self, key: SetupKey) -> u8 {
+        self.buckets.iter().find(|bucket| bucket.key == key)
+            .map(|bucket| bucket.consecutive_losses)
+            .unwrap_or(0)
+    }
+
+    /// Pooled chronological values across every bucket of a regime,
+    /// ordered exactly as `assess_regime` orders them (by close
+    /// timestamp). Read-only copy.
+    pub fn regime_values(&self, regime: u8) -> Vec<f64> {
+        let mut outcomes = self.buckets.iter()
+            .filter(|bucket| bucket.key.regime == regime)
+            .flat_map(|bucket| bucket.outcomes.iter().copied())
+            .collect::<Vec<_>>();
+        outcomes.sort_by_key(|(closed_at_ms, _)| *closed_at_ms);
+        outcomes.iter().map(|(_, value)| *value).collect()
+    }
+
+    /// Combined bucket estimate over `pseudo_values ++ bucket window`
+    /// using the exact `assess` math. Shadow-only (edge_prior): the
+    /// result is an estimate with a synthetic prior, never an
+    /// authorization input.
+    pub fn assess_bucket_with_prior(
+        &self, key: SetupKey, pseudo_values: &[f64],
+    ) -> EdgeAssessment {
+        let real = self.bucket_values(key);
+        let streak = if real.is_empty() {
+            trailing_loss_streak(pseudo_values)
         } else {
-            EdgeAssessment {
-                action: EdgeAction::AllowValidated, sample_count: n,
-                mean_net_return: Some(mean), mean_profit_score: Some(mean_profit_score), lower_confidence_bound: Some(lcb),
-                risk_multiplier: 1.0, reason: "positive_lower_bound_net_edge",
-            }
-        }
+            self.bucket_consecutive_losses(key)
+        };
+        let mut combined = Vec::with_capacity(pseudo_values.len() + real.len());
+        combined.extend_from_slice(pseudo_values);
+        combined.extend_from_slice(&real);
+        assess_series(&combined, streak, &BUCKET_SERIES_REASONS)
+    }
+
+    /// Combined pooled-regime estimate over
+    /// `pseudo_values ++ pooled regime series` using the exact
+    /// `assess_regime` math. Shadow-only (edge_prior).
+    pub fn assess_regime_with_prior(
+        &self, regime: u8, pseudo_values: &[f64],
+    ) -> EdgeAssessment {
+        let real = self.regime_values(regime);
+        let streak = if real.is_empty() {
+            trailing_loss_streak(pseudo_values)
+        } else {
+            trailing_loss_streak(&real)
+        };
+        let mut combined = Vec::with_capacity(pseudo_values.len() + real.len());
+        combined.extend_from_slice(pseudo_values);
+        combined.extend_from_slice(&real);
+        assess_series(&combined, streak, &REGIME_SERIES_REASONS)
     }
 }
 

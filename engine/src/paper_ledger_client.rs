@@ -1060,6 +1060,29 @@ impl PaperLedgerClient {
         self.send("POST", "/internal/v1/paper/bootstrap-lane-event", body.as_bytes())
     }
 
+    /// Fetch the active educational-prior artifact (F1), or the
+    /// API's `status: "none"` document when no artifact is active.
+    /// The response is an artifact document for
+    /// `edge_prior::BucketPrior::from_json`; parsing and validation
+    /// live there, fail-closed.
+    pub fn edge_prior_artifact(&self) -> Result<String, PaperLedgerClientError> {
+        self.send("GET", "/internal/v1/paper/edge-prior", b"")
+    }
+
+    /// Persist one educational-prior shadow report (F2). Measurement
+    /// only, like the bootstrap shadow: the report carries combined
+    /// (prior + real) estimates next to the real-only assessments and
+    /// authorizes nothing; no decision path reads it back.
+    pub fn record_edge_prior_shadow(
+        &self,
+        report_json: &str,
+    ) -> Result<String, PaperLedgerClientError> {
+        if !is_json_object(report_json) {
+            return Err(PaperLedgerClientError("invalid edge prior shadow payload".into()));
+        }
+        self.send("POST", "/internal/v1/paper/edge-prior-shadow", report_json.as_bytes())
+    }
+
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
         self.send_with_timeout(method, path, body, self.timeout)
     }

@@ -428,6 +428,90 @@ fn learner_refresh_freeze_due(consecutive_failures: u32) -> bool {
     consecutive_failures >= LEARNER_REFRESH_FREEZE_AFTER_CONSECUTIVE_FAILURES
 }
 
+/// Shadow-only state for the educational prior (F2): the cached
+/// artifact and the last report actually persisted. Nothing here is
+/// read by any decision path; it exists so the combined estimates
+/// are computed next to every learner refresh and land on the
+/// read-only surface without spamming it.
+#[derive(Default)]
+struct EdgePriorShadowState {
+    artifact: Option<pumppilot_engine::edge_prior::BucketPrior>,
+    artifact_fetched_at: Option<Instant>,
+    last_posted_fingerprint: Option<String>,
+    last_posted_at: Option<Instant>,
+}
+
+/// Best-effort educational-prior shadow step (F2, design 2026-12-27).
+/// Fetches the active prior artifact on a slow cadence, computes the
+/// combined (prior + real) estimates from the learner's current
+/// state, and persists them for the read surface when they change.
+/// Every failure is a degraded log line: this step can never fail a
+/// cycle, freeze an account, or influence an entry — `assess` and
+/// `learner_edge_for` do not read the prior (invariant I1).
+fn update_edge_prior_shadow(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    runtime: &AdaptiveNetEdgeRuntime,
+    state: &mut EdgePriorShadowState,
+) {
+    const ARTIFACT_TTL: Duration = Duration::from_secs(300);
+    const REPOST_TTL: Duration = Duration::from_secs(1800);
+    let fetch_due = state.artifact_fetched_at
+        .map(|at| at.elapsed() >= ARTIFACT_TTL)
+        .unwrap_or(true);
+    if fetch_due {
+        state.artifact_fetched_at = Some(Instant::now());
+        match client.edge_prior_artifact() {
+            Ok(body) => {
+                // A "none"/invalid document parses as no prior:
+                // the shadow simply stays silent (I5).
+                state.artifact =
+                    pumppilot_engine::edge_prior::BucketPrior::from_json(&body).ok();
+            }
+            Err(error) => {
+                eprintln!(
+                    "paper_runtime_edge_prior_artifact_fetch_degraded={}",
+                    safe_heartbeat_error(&error.to_string())
+                );
+            }
+        }
+    }
+    let Some(prior) = &state.artifact else { return; };
+    let report = pumppilot_engine::edge_prior::assess_shadow(&runtime.learner, prior, now_ms());
+    if report.regime_assessments.is_empty() && report.bucket_assessments.is_empty() {
+        return;
+    }
+    // Change detection ignores the observation timestamp, which moves
+    // every cycle by construction.
+    let fingerprint = report.to_json(account_id, 0);
+    let changed = state.last_posted_fingerprint.as_deref() != Some(fingerprint.as_str());
+    let repost_due = state.last_posted_at
+        .map(|at| at.elapsed() >= REPOST_TTL)
+        .unwrap_or(false);
+    if !changed && !repost_due {
+        return;
+    }
+    let body = report.to_json(account_id, now_ms());
+    match client.record_edge_prior_shadow(&body) {
+        Ok(_) => {
+            state.last_posted_fingerprint = Some(fingerprint);
+            state.last_posted_at = Some(Instant::now());
+            println!(
+                "paper_runtime_edge_prior_shadow_recorded status={} regimes={} buckets={}",
+                report.prior_status.as_str(),
+                report.regime_assessments.len(),
+                report.bucket_assessments.len()
+            );
+        }
+        Err(error) => {
+            eprintln!(
+                "paper_runtime_edge_prior_shadow_persist_degraded={}",
+                safe_heartbeat_error(&error.to_string())
+            );
+        }
+    }
+}
+
 /// Handle a failed in-cycle learner refresh with hysteresis: count the
 /// failure, freeze (checked, never silent) only once the threshold is
 /// reached, and never kill the daemon for the refresh error itself.
@@ -7728,6 +7812,8 @@ fn run() -> Result<(), String> {
     // directive persistence). Retry without freeze; only sustained
     // failure latches stale entries (releasable), never integrity.
     let mut transient_cycle_failures = 0u32;
+    // Educational-prior shadow state (F2). Measurement only.
+    let mut edge_prior_state = EdgePriorShadowState::default();
     let wakeup_socket = load_candidate_wakeup_socket()?;
     if wakeup_socket.is_some() {
         println!("candidate_wakeup_listener_ready bind=0.0.0.0:8091 throttle_ms={} authority=durable_queue_only", wakeup_throttle.as_millis());
@@ -7946,6 +8032,11 @@ fn run() -> Result<(), String> {
                     safe_heartbeat_error(&error.to_string())),
             }
         }
+        // Educational-prior shadow (F2): combined estimates computed
+        // next to the real-only ones and persisted for the read
+        // surface. Best-effort measurement; no decision reads it and
+        // it cannot fail the cycle.
+        update_edge_prior_shadow(&client, &account_id, &runtime, &mut edge_prior_state);
 
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(
