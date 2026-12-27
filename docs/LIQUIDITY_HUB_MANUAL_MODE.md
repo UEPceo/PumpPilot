@@ -161,3 +161,46 @@ A quote, UI selection, app launch, notification tap, or prior approval must not 
 **This task was specified and the handoff document was created by ChatGPT (OpenAI) in PR `feat/liquidity-hub-manual-mode`. Muse should use this document as the implementation brief, inspect the current repository before coding, adapt names and integration points to existing architecture, and implement in small reviewable increments.**
 
 Do not treat this specification PR as feature completion. Before implementation, check for overlapping work or newer repository changes. Keep this PR separate from unrelated trading, BNB, notification, or VPS work. Do not merge or deploy without the normal CI/review process and owner approval.
+
+
+## 11. Implementation modules added by ChatGPT
+
+**Authorship:** The following starter modules were implemented by ChatGPT (OpenAI) in this PR on 2026-12-27. They are reusable domain/source components, not a claim that the complete Android feature or production integration is finished.
+
+- `collector/liquidity_hub_core.py`: immutable normalized pool model, Decimal-only financial calculations, fee APR from a strictly matched 24-hour fee observation, explicit cost completeness, net APR using a declared capital and holding period, CPMM-only impermanent-loss formula, data freshness/identity gates, risk flags and transparent opportunity ordering. It intentionally does not generate a composite “AI score”.
+- `collector/liquidity_hub_sources.py`: bounded, read-only GET clients for Raydium API v3, Meteora DLMM Data API, Meteora DAMM v2 Data API and Orca public Solana API. Pagination is caller-driven, response bodies/timeouts are bounded, and HTTP 429/server errors are surfaced without aggressive retries.
+- `collector/tests/test_liquidity_hub_core.py` and `collector/tests/test_liquidity_hub_sources.py`: deterministic tests for model validation, annualization, missing costs, incentives separation, stale/future data, CPMM IL, source envelopes, endpoint hosts and pagination.
+
+### Provider contracts used
+
+- Raydium: `https://api-v3.raydium.io/pools/info/list-v2` (cursor-based `nextPageId`).
+- Meteora DLMM: `https://dlmm.datapi.meteora.ag/pools` (page / page_size).
+- Meteora DAMM v2: `https://damm-v2.datapi.meteora.ag/pools` (separate product API).
+- Orca: `https://api.orca.so/v2/solana/pools` (cursor-based pagination).
+
+The Raydium client deliberately uses API v3, not the legacy `api.raydium.io` pool endpoints. Meteora clients are conservatively throttled below the documented 30 RPS ceiling. All these APIs are indexed data sources, not proof of on-chain pool identity.
+
+Official references:
+- Raydium API v3 and migration notice: https://docs.raydium.io/reference/changelog/2026-12-21-legacy-api-v1-sunset-and-v2-ui-shutdown
+- Raydium list-v2 endpoint: https://docs.raydium.io/api-reference/api-v3-endpoints/pools/list-pools-with-advanced-filters-v2
+- Meteora DLMM Data API: https://github.com/MeteoraAg/docs/blob/main/developer-guides/dlmm/api-reference/overview.mdx
+- Meteora DAMM v2 Data API: https://docs.meteora.ag/developer-guides/damm-v2/api-reference/overview
+- Orca public API: https://docs.orca.so/api-reference/overview
+
+### Required integration work for Muse
+
+1. Inspect the current collector API/auth and migration conventions; add authenticated read-only Liquidity Hub endpoints without exposing provider URLs as arbitrary proxy targets.
+2. Implement protocol-specific normalizers from each provider's current response schema into `PoolObservation`. Treat absent/ambiguous fields as unknown; never infer fees, APR, mints, program IDs or TVL from token symbols.
+3. Add a dual-provider/on-chain verifier for pool account owner/program ID and both mint addresses. Set `identity_verified=True` only after the existing trusted RPC quorum verifies the exact account identity. An indexed API response alone must leave it false.
+4. Persist bounded, timestamped snapshots and provenance using existing PostgreSQL conventions; avoid unbounded history and add retention/indexes only when justified.
+5. Supply cost estimates only when supported by measured/quoted values. Missing network fees, rent, swap costs or holding-period assumptions must remain unknown and keep net APR unrankable.
+6. Wire the authenticated read API to the native Android tab. Do not add a signer, transaction builder, broadcaster, or autonomous wallet permission.
+7. Run the collector test suite, Android build and all required CI checks; fix any integration regressions before asking for review.
+
+### Known deliberate limitations
+
+- The source clients return raw provider records; they do not claim that provider JSON is a canonical on-chain state.
+- The initial core calculates IL only for constant-product CPMM pools. CLMM and DLMM position IL requires range/bin-specific inventory and fee-growth modelling and must not reuse the CPMM formula.
+- No numeric risk score is emitted until a calibrated, validated risk model exists. Risk categories are conservative rule-based gates.
+- Net APR is rankable only when the 24-hour fee window, round-trip costs, capital basis and intended holding period are all explicitly supplied. It is an estimate, not a forecast.
+- No live API request or network transaction is performed by these modules during import or test.
