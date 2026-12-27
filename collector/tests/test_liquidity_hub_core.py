@@ -96,6 +96,31 @@ class YieldAnalysisTests(unittest.TestCase):
         self.assertIn("risk_checks_incomplete", result.flags)
         self.assertEqual(rank_opportunities([result]), [])
 
+    def test_incomplete_risk_checks_never_appear_low_risk(self):
+        result = assess_pool(
+            make_pool(risk_checks_complete=False), now_ms=NOW,
+            costs=complete_costs(), capital_usd=Decimal("1000"),
+            holding_days=Decimal("30"),
+        )
+        self.assertNotEqual(result.risk_level, RiskLevel.LOW)
+        self.assertEqual(result.quality, DataQuality.PARTIAL)
+
+    def test_small_future_clock_skew_is_partial_and_not_rankable(self):
+        result = assess_pool(
+            make_pool(observed_at_ms=NOW + 1_000), now_ms=NOW,
+            costs=complete_costs(), capital_usd=Decimal("1000"),
+            holding_days=Decimal("30"),
+        )
+        self.assertIn("clock_skew_within_tolerance", result.flags)
+        self.assertEqual(result.quality, DataQuality.PARTIAL)
+        self.assertEqual(rank_opportunities([result]), [])
+
+    def test_rejects_non_boolean_evidence_flags_and_invalid_risk_labels(self):
+        with self.assertRaises(ValueError):
+            make_pool(identity_verified=1)
+        with self.assertRaises(ValueError):
+            make_pool(token_risk_flags=("   ",))
+
     def test_missing_fee_revenue_blocks_net_apr(self):
         result = assess_pool(
             make_pool(fees_24h_usd=None), now_ms=NOW,
