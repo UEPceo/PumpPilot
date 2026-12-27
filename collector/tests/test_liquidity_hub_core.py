@@ -134,9 +134,9 @@ class YieldAnalysisTests(unittest.TestCase):
             holding_days=Decimal("30"),
         )
         self.assertIn("future_observation_timestamp", result.flags)
-        self.assertIsNone(result.rank_score)
+        self.assertEqual(result.quality, DataQuality.INVALID)
 
-    def test_ranking_omits_incomplete_and_sorts_by_score(self):
+    def test_ranking_omits_incomplete_and_sorts_by_net_apr(self):
         complete = []
         for volume in (Decimal("100000"), Decimal("800000")):
             complete.append(assess_pool(
