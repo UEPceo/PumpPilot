@@ -226,6 +226,17 @@ NEAR_GATE_SNAPSHOT_LANE_MAX = 12
 # already fires every 2 s; request rate and batch size unchanged,
 # allocation and per-mint due only.
 NEAR_GATE_SNAPSHOT_REFRESH_SECONDS = 15
+# Batch 53: hot-lease arm of the near-gate snapshot lane. The
+# router's hot lease is 8 minutes (candidate_discovery
+# HOT_LEASE_MINUTES); the snapshot lane accepts stamps up to
+# 10 minutes old to absorb renewal jitter. Measured hot
+# concurrency is ~10 leases per 10 minutes (2026-12-27), inside
+# the lane cap of 12, so a hot mint with pairs rides the 15 s
+# lane instead of the rotation lane, whose measured median
+# snapshot gap was ~238 s against the 120 s freshness budget
+# (~54 % of gaps stale by construction). Same 30-mint batch,
+# same request rate, no new calls; allocation only.
+HOT_SNAPSHOT_LANE_LEASE_MINUTES = 10
 CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                      SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score,
                             FALSE AS near_gate
@@ -276,7 +287,22 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                                          -- be stale while a mint
                                          -- surges, leaving its market
                                          -- history full of holes.
-                                         OR COALESCE({activity_buys_m5_sql('q')},0)>=120))
+                                         OR COALESCE({activity_buys_m5_sql('q')},0)>=120
+                                         -- Batch 53: hot-lease arm. A
+                                         -- live hot lease puts the mint
+                                         -- in this lane even when its
+                                         -- queue unique count is still
+                                         -- 0 and no surge is proven yet:
+                                         -- promotion to hot is the
+                                         -- router's own signal that the
+                                         -- mint is being prepared for
+                                         -- evaluation, and on the
+                                         -- rotation lane its snapshot
+                                         -- was stale about half the
+                                         -- time (see the constant).
+                                         OR (q.hot_since_at IS NOT NULL
+                                             AND q.hot_since_at
+                                                 >= now()-interval '{HOT_SNAPSHOT_LANE_LEASE_MINUTES} minutes')))
                               AS near_gate
                      FROM paper_candidate_queue q
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
