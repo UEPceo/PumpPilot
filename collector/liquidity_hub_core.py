@@ -166,7 +166,6 @@ class PoolAssessment:
     volume_to_tvl: Decimal
     age_ms: int
     flags: tuple[str, ...]
-    rank_score: Optional[Decimal]
 
 
 def constant_product_impermanent_loss(price_ratio: object) -> Decimal:
@@ -270,6 +269,7 @@ def assess_pool(
         flags.add("fee_revenue_missing")
     if pool.kind == PoolKind.UNKNOWN:
         flags.add("pool_kind_unknown")
+        risk_flags.add("pool_kind_unknown")
     if pool.volume_24h_usd == ZERO:
         flags.add("zero_24h_volume")
     volume_to_tvl = pool.volume_24h_usd / pool.tvl_usd
@@ -280,7 +280,8 @@ def assess_pool(
     flags.update(yield_result.reasons)
 
     critical = {"mint_authority_unexpected", "freeze_authority_active", "program_id_unverified",
-                "pool_identity_unverified", "malicious_token_signal", "unsupported_token_extension"}
+                "pool_identity_unverified", "malicious_token_signal", "unsupported_token_extension",
+                "pool_kind_unknown"}
     high = {"source_unverified", "stale_snapshot", "future_observation_timestamp",
             "rug_signal", "creator_control_risk", "liquidity_concentration", "exit_liquidity_weak"}
     if risk_flags & critical:
@@ -302,24 +303,10 @@ def assess_pool(
         quality = DataQuality.UNVERIFIED
     else:
         quality = DataQuality.PARTIAL if flags else DataQuality.VERIFIED
-    # A conservative score is available only when identity/source and snapshot
-    # are verified. It is an explainable triage score, not a probability.
-    rank_score = None
-    if (yield_result.rankable and pool.identity_verified and pool.source_verified
-            and age <= max_age_ms and future_skew <= 30_000
-            and not (risk_flags & critical) and "future_observation_timestamp" not in flags):
-        with localcontext() as ctx:
-            ctx.prec = 24
-            # Cap fee-yield contribution; volume/TVL contributes only a bounded
-            # liquidity-activity signal. Risk flags subtract fixed penalties.
-            fee_component = max(ZERO, min(yield_result.net_apr_pct, Decimal("100"))) * Decimal("0.6")
-            activity_component = min(volume_to_tvl, Decimal("10")) * Decimal("2")
-            penalty = Decimal("10") * len(flags)
-            rank_score = max(ZERO, min(Decimal("100"), fee_component + activity_component - penalty))
     return PoolAssessment(
         pool=pool, quality=quality, risk_level=risk, risk_score=None,
         yield_estimate=yield_result, volume_to_tvl=volume_to_tvl,
-        age_ms=age, flags=tuple(sorted(flags)), rank_score=rank_score,
+        age_ms=age, flags=tuple(sorted(flags)),
     )
 
 
@@ -330,9 +317,18 @@ def rank_opportunities(assessments: Sequence[PoolAssessment]) -> list[PoolAssess
     separate 'insufficient data' view rather than silently treating unknowns
     as zero-risk/zero-cost.
     """
-    eligible = [item for item in assessments if item.rank_score is not None]
+    eligible = [
+        item for item in assessments
+        if item.yield_estimate.rankable
+        and item.yield_estimate.net_apr_pct is not None
+        and item.risk_level not in (RiskLevel.HIGH, RiskLevel.CRITICAL, RiskLevel.UNKNOWN)
+        and item.quality == DataQuality.VERIFIED
+    ]
+    # No opaque composite score: order by estimated net APR, then observed
+    # volume/TVL as a liquidity-activity tie-breaker. This is a shortlist,
+    # not a prediction or an investment instruction.
     return sorted(
         eligible,
-        key=lambda item: (item.rank_score, item.yield_estimate.net_apr_pct),
+        key=lambda item: (item.yield_estimate.net_apr_pct, item.volume_to_tvl),
         reverse=True,
     )
