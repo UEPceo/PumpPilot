@@ -10,6 +10,7 @@ import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.ui.input.pointer.pointerInput
@@ -31,6 +32,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
@@ -50,12 +53,15 @@ import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
 import java.math.BigDecimal
 
-private val Navy = Color(0xFF080D1A)
-private val Panel = Color(0xFF111827)
-private val Cyan = Color(0xFF53D8E8)
-private val Muted = Color(0xFF94A3B8)
+// Official PumpPilot brand palette (operator decision, 2026-12-27):
+// black background, neon lime sampled from the logo (#B0F000 family) and
+// metallic silver greys. Danger/amber stay as functional state colours.
+private val BrandBlack = Color(0xFF000000)
+private val BrandPanel = Color(0xFF121417)
+private val BrandNeon = Color(0xFFB0F000)
+private val BrandSilver = Color(0xFFA7ADB5)
 private val Danger = Color(0xFFFF647C)
-private val Good = Color(0xFF54D6A0)
+private val BrandGreen = Color(0xFF5BD200)
 
 class FeedRepository(
     private val apiBaseUrl: String,
@@ -954,11 +960,11 @@ fun PumpPilotScreen() {
     DisposableEffect(Unit) {
         onDispose { currentLabSocket?.close(1000, "app_disposed") }
     }
-    MaterialTheme(colorScheme = darkColorScheme(primary=Cyan, background=Navy, surface=Panel, onSurface=Color.White)) {
+    MaterialTheme(colorScheme = darkColorScheme(primary=BrandNeon, background=BrandBlack, surface=BrandPanel, onSurface=Color.White)) {
         Scaffold(
-            containerColor = Navy,
+            containerColor = BrandBlack,
             bottomBar = {
-                NavigationBar(containerColor = Panel) {
+                NavigationBar(containerColor = BrandPanel) {
                     NavigationBarItem(selected = tab == Tab.HOME, onClick = { tab = Tab.HOME }, icon = { Icon(Icons.Default.Home, "Inicio") }, label = { Text("Inicio") })
                     NavigationBarItem(selected = tab == Tab.MAP, onClick = { tab = Tab.MAP }, icon = { Icon(Icons.Default.Search, "On-chain") }, label = { Text("On-chain") })
                     NavigationBarItem(selected = tab == Tab.TRADING, onClick = { tab = Tab.TRADING }, icon = { Icon(Icons.Default.AccountBalanceWallet, "Trading") }, label = { Text("Trading") })
@@ -970,15 +976,18 @@ fun PumpPilotScreen() {
         ) { padding ->
             Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(padding).padding(horizontal=16.dp, vertical=12.dp), verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-                    Column(verticalArrangement=Arrangement.spacedBy(2.dp)) {
-                        Text("PUMPPILOT", style=MaterialTheme.typography.titleLarge, color=Color.White)
-                        Text("TRADING CONTROL CENTER", style=MaterialTheme.typography.labelSmall, color=Muted)
+                    Row(horizontalArrangement=Arrangement.spacedBy(10.dp), verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
+                        Image(painter=painterResource(R.drawable.pumppilot_emblem), contentDescription="PumpPilot", modifier=Modifier.height(48.dp))
+                        Column(verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                            Text("PumpPilot", style=MaterialTheme.typography.titleLarge, color=Color.White, fontWeight=FontWeight.Bold)
+                            Text("DETECT • ANALYZE • EXECUTE", style=MaterialTheme.typography.labelSmall, color=BrandNeon)
+                        }
                     }
-                    Surface(color=Cyan.copy(alpha=.12f), shape=RoundedCornerShape(50)) {
-                        Text("PAPER · LIVE LOCKED", color=Cyan, modifier=Modifier.padding(horizontal=10.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall)
+                    Surface(color=BrandNeon.copy(alpha=.12f), shape=RoundedCornerShape(50)) {
+                        Text("PAPER · LIVE LOCKED", color=BrandNeon, modifier=Modifier.padding(horizontal=10.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall)
                     }
                 }
-                Text("SOLANA  /  PUMP.FUN  /  RESEARCH", style=MaterialTheme.typography.labelSmall, color=Muted)
+                Text("SOLANA  /  PUMP.FUN  /  RESEARCH", style=MaterialTheme.typography.labelSmall, color=BrandSilver)
                 when (tab) {
                     Tab.HOME -> ProfessionalDashboardScreen(
                         running, connected, accessToken != null, paperAccount, brainHealth,
@@ -1086,7 +1095,7 @@ private fun DashboardScreen(
         val paused = account?.paused == true
         val frozen = account?.entriesFrozen == true
         Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-            Text("ESTADO DEL BOT", color=Cyan, style=MaterialTheme.typography.titleMedium)
+            Text("ESTADO DEL BOT", color=BrandNeon, style=MaterialTheme.typography.titleMedium)
             val stateLabel = when {
                 !accountKnown -> "SIN SINCRONIZAR"
                 paused -> "PAUSADO"
@@ -1094,8 +1103,8 @@ private fun DashboardScreen(
                 paperRuntimeAlive == true -> "BOT ACTIVO"
                 else -> "SIN HEARTBEAT"
             }
-            Surface(color=if(accountKnown && !paused && !frozen && paperRuntimeAlive == true) Good.copy(alpha=.14f) else Color(0xFF3B2630), shape=RoundedCornerShape(50)) {
-                Text(stateLabel, color=if(accountKnown && !paused && !frozen && paperRuntimeAlive == true) Good else Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
+            Surface(color=if(accountKnown && !paused && !frozen && paperRuntimeAlive == true) BrandGreen.copy(alpha=.14f) else Color(0xFF2A1215), shape=RoundedCornerShape(50)) {
+                Text(stateLabel, color=if(accountKnown && !paused && !frozen && paperRuntimeAlive == true) BrandGreen else Danger, modifier=Modifier.padding(horizontal=10.dp, vertical=5.dp), style=MaterialTheme.typography.labelSmall)
             }
         }
         Text(
@@ -1114,17 +1123,17 @@ private fun DashboardScreen(
                 paperRuntimeAlive == true -> "Heartbeat del runtime recibido hace ${paperRuntimeAgeSeconds ?: 0}s. Las entradas siguen sujetas a filtros, cuotas y bloqueos del motor."
                 else -> "La cuenta PAPER está habilitada, pero no hay un heartbeat reciente del runtime. El proceso VPS no se considera activo hasta confirmarlo."
             },
-            color=Muted,
+            color=BrandSilver,
         )
         Button(
             onClick={onPaperControl(if(paused) "resume" else "pause")},
             enabled=accountKnown && !paperControlBusy && (paused || !frozen),
             modifier=Modifier.fillMaxWidth(),
-            colors=ButtonDefaults.buttonColors(containerColor=if(paused) Good else Color(0xFF9A3448)),
+            colors=ButtonDefaults.buttonColors(containerColor=if(paused) BrandGreen else Color(0xFF9A3448)),
         ) {
             Text(if(paperControlBusy) "SINCRONIZANDO…" else if(paused) "ENCENDER BOT · REANUDAR PAPER" else if(frozen) "ENTRADAS BLOQUEADAS" else "APAGAR BOT · PAUSAR PAPER")
         }
-        if(paperControlMessage != null) Text(paperControlMessage, color=Good, style=MaterialTheme.typography.bodySmall)
+        if(paperControlMessage != null) Text(paperControlMessage, color=BrandGreen, style=MaterialTheme.typography.bodySmall)
         if(paperControlError != null) Text(paperControlError, color=Danger, style=MaterialTheme.typography.bodySmall)
         TextButton(onClick=onOpenSettings, modifier=Modifier.align(androidx.compose.ui.Alignment.End)) { Text("CONFIGURAR VPS") }
     }
@@ -1137,35 +1146,35 @@ private fun DashboardScreen(
         DashboardMetric("OPERACIONES", account?.closedPositionCount?.toString() ?: "—", "Cerradas")
     }
     PanelCard {
-        Text("ACTIVIDAD DEL BOT", color=Cyan, style=MaterialTheme.typography.titleMedium)
-        if(recentActions.isEmpty()) Text("Aún no hay decisiones recientes verificadas del motor.", color=Muted)
+        Text("ACTIVIDAD DEL BOT", color=BrandNeon, style=MaterialTheme.typography.titleMedium)
+        if(recentActions.isEmpty()) Text("Aún no hay decisiones recientes verificadas del motor.", color=BrandSilver)
         else recentActions.take(4).forEach { action ->
             Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                Icon(Icons.Default.Science, contentDescription=null, tint=Cyan, modifier=Modifier.size(18.dp))
+                Icon(Icons.Default.Science, contentDescription=null, tint=BrandNeon, modifier=Modifier.size(18.dp))
                 Text(action, color=Color.White, style=MaterialTheme.typography.bodySmall)
             }
         }
-        Text("Las decisiones se muestran desde telemetría autenticada; no se generan eventos ficticios.", color=Muted, style=MaterialTheme.typography.bodySmall)
+        Text("Las decisiones se muestran desde telemetría autenticada; no se generan eventos ficticios.", color=BrandSilver, style=MaterialTheme.typography.bodySmall)
         TextButton(onClick=onOpenLab, modifier=Modifier.align(androidx.compose.ui.Alignment.End)) { Text("ABRIR LAB") }
     }
     PanelCard {
-        Text("SALUD DEL SISTEMA", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        Text("SALUD DEL SISTEMA", color=BrandNeon, style=MaterialTheme.typography.titleMedium)
         DashboardStatusRow("Sesión del dispositivo", if(hasSession) "VINCULADA" else "SIN VINCULAR", hasSession)
         DashboardStatusRow("Radar de mercado", when { connected -> "CONECTADO"; running -> "CONECTANDO"; else -> "DETENIDO" }, connected)
         DashboardStatusRow("Estrategia", brainHealth.uppercase(), brainHealth == "healthy")
         DashboardStatusRow("Nuevas entradas", if(entriesFrozen || account?.entriesFrozen == true) "BLOQUEADAS" else "SIN CONFIRMAR", false)
-        if(account==null) Text("Saldo y posiciones pendientes del snapshot PAPER autenticado.", color=Muted, style=MaterialTheme.typography.bodySmall)
+        if(account==null) Text("Saldo y posiciones pendientes del snapshot PAPER autenticado.", color=BrandSilver, style=MaterialTheme.typography.bodySmall)
         else if(account.paused || account.entriesFrozen) Text("Cuenta PAPER pausada o congelada. No se habilitan entradas.", color=Danger, style=MaterialTheme.typography.bodySmall)
     }
 }
 
 @Composable
 private fun RowScope.DashboardMetric(title: String, value: String, subtitle: String) {
-    Card(modifier=Modifier.weight(1f), colors=CardDefaults.cardColors(containerColor=Panel), shape=RoundedCornerShape(18.dp)) {
+    Card(modifier=Modifier.weight(1f), colors=CardDefaults.cardColors(containerColor=BrandPanel), shape=RoundedCornerShape(18.dp)) {
         Column(Modifier.padding(14.dp), verticalArrangement=Arrangement.spacedBy(5.dp)) {
-            Text(title, color=Muted, style=MaterialTheme.typography.labelSmall)
+            Text(title, color=BrandSilver, style=MaterialTheme.typography.labelSmall)
             Text(value, color=Color.White, style=MaterialTheme.typography.titleLarge)
-            Text(subtitle, color=Muted, style=MaterialTheme.typography.bodySmall)
+            Text(subtitle, color=BrandSilver, style=MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -1173,8 +1182,8 @@ private fun RowScope.DashboardMetric(title: String, value: String, subtitle: Str
 @Composable
 private fun DashboardStatusRow(label: String, value: String, healthy: Boolean) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.SpaceBetween, verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-        Text(label, color=Muted, style=MaterialTheme.typography.bodyMedium)
-        Text(value, color=if(healthy) Good else Danger, style=MaterialTheme.typography.labelMedium)
+        Text(label, color=BrandSilver, style=MaterialTheme.typography.bodyMedium)
+        Text(value, color=if(healthy) BrandGreen else Danger, style=MaterialTheme.typography.labelMedium)
     }
 }
 
@@ -1211,47 +1220,47 @@ private fun BrainConsole(
             verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text("PUMPPILOT · CEREBRO", color=Cyan, style=MaterialTheme.typography.titleMedium)
-                Text(if(connected) "Supervisión on-chain conectada" else status, color=Muted, fontSize=12.sp, maxLines=2)
+                Text("PUMPPILOT · CEREBRO", color=BrandNeon, style=MaterialTheme.typography.titleMedium)
+                Text(if(connected) "Supervisión on-chain conectada" else status, color=BrandSilver, fontSize=12.sp, maxLines=2)
             }
-            Text(if(expanded) "−" else "+", color=Cyan, style=MaterialTheme.typography.headlineSmall)
+            Text(if(expanded) "−" else "+", color=BrandNeon, style=MaterialTheme.typography.headlineSmall)
         }
         if(expanded) {
-            Divider(color=Muted.copy(alpha=.25f))
-            Text("MOTIVOS Y ACCIONES", color=Cyan, style=MaterialTheme.typography.labelMedium)
+            Divider(color=BrandSilver.copy(alpha=.25f))
+            Text("MOTIVOS Y ACCIONES", color=BrandNeon, style=MaterialTheme.typography.labelMedium)
             Text(
                 "Se muestran decisiones, reglas activadas y eventos verificables. El razonamiento interno privado no se expone.",
-                color=Muted, fontSize=12.sp,
+                color=BrandSilver, fontSize=12.sp,
             )
-            Text("Calidad de estrategia: "+healthStatus, color=if(healthStatus=="critical") Danger else if(healthStatus=="degraded") Color(0xFFFFC266) else Good, fontSize=13.sp)
+            Text("Calidad de estrategia: "+healthStatus, color=if(healthStatus=="critical") Danger else if(healthStatus=="degraded") Color(0xFFFFC266) else BrandGreen, fontSize=13.sp)
             if(entriesFrozen) Text("CIRCUITO DE SEGURIDAD: nuevas entradas congeladas", color=Danger, fontSize=12.sp)
-            if(healthReason.isNotBlank()) Text(healthReason, color=Muted, fontSize=11.sp)
-            Text(candidateSummary, color=Muted, fontSize=12.sp)
-            Text(calibrationSummary, color=if(calibrationSummary.contains("completada")) Good else Danger, fontSize=12.sp)
-            Text("PUMP.FUN · SOLO LECTURA", color=Cyan, style=MaterialTheme.typography.labelSmall)
-            Text(pumpfunReadStatus + if(pumpfunReadAt.isNotBlank()) " · " + pumpfunReadAt else "", color=Muted, fontSize=12.sp)
-            if(pumpfunWalletLabel.isNotBlank()) Text("Wallet verificada: "+pumpfunWalletLabel, color=Muted, fontSize=11.sp)
-            Text("WALLET OPERATIVA · TURNKEY", color=Cyan, style=MaterialTheme.typography.labelSmall)
-            Text(turnkeyWalletStatus, color=Muted, fontSize=12.sp)
-            if(turnkeyWalletLabel.isNotBlank()) Text("Wallet del bot: "+turnkeyWalletLabel, color=Muted, fontSize=11.sp)
+            if(healthReason.isNotBlank()) Text(healthReason, color=BrandSilver, fontSize=11.sp)
+            Text(candidateSummary, color=BrandSilver, fontSize=12.sp)
+            Text(calibrationSummary, color=if(calibrationSummary.contains("completada")) BrandGreen else Danger, fontSize=12.sp)
+            Text("PUMP.FUN · SOLO LECTURA", color=BrandNeon, style=MaterialTheme.typography.labelSmall)
+            Text(pumpfunReadStatus + if(pumpfunReadAt.isNotBlank()) " · " + pumpfunReadAt else "", color=BrandSilver, fontSize=12.sp)
+            if(pumpfunWalletLabel.isNotBlank()) Text("Wallet verificada: "+pumpfunWalletLabel, color=BrandSilver, fontSize=11.sp)
+            Text("WALLET OPERATIVA · TURNKEY", color=BrandNeon, style=MaterialTheme.typography.labelSmall)
+            Text(turnkeyWalletStatus, color=BrandSilver, fontSize=12.sp)
+            if(turnkeyWalletLabel.isNotBlank()) Text("Wallet del bot: "+turnkeyWalletLabel, color=BrandSilver, fontSize=11.sp)
             if(actions.isNotEmpty()) {
-                Text("ÚLTIMAS DECISIONES DEL MOTOR", color=Cyan, style=MaterialTheme.typography.labelSmall)
-                actions.forEach { Text(it, color=Muted, fontSize=11.sp) }
+                Text("ÚLTIMAS DECISIONES DEL MOTOR", color=BrandNeon, style=MaterialTheme.typography.labelSmall)
+                actions.forEach { Text(it, color=BrandSilver, fontSize=11.sp) }
             }
-            if(recentEvents.isEmpty()) Text("Sin eventos on-chain recientes.", color=Muted, fontSize=12.sp)
+            if(recentEvents.isEmpty()) Text("Sin eventos on-chain recientes.", color=BrandSilver, fontSize=12.sp)
             recentEvents.forEach { event ->
                 Text(
                     event.from.take(8)+" → "+event.to.take(8)+" · "+event.relation+" · slot "+event.slot+
                         " · "+event.providerAgreementCount+"/2 proveedores"+(if(event.providerQuorum) " · quorum" else " · pendiente"),
-                    color=Muted, fontSize=11.sp,
+                    color=BrandSilver, fontSize=11.sp,
                 )
             }
-            Divider(color=Muted.copy(alpha=.25f))
-            Text("CONSULTAR AL CEREBRO", color=Cyan, style=MaterialTheme.typography.labelMedium)
+            Divider(color=BrandSilver.copy(alpha=.25f))
+            Text("CONSULTAR AL CEREBRO", color=BrandNeon, style=MaterialTheme.typography.labelMedium)
             messages.takeLast(8).forEach { message ->
                 Text(
                     (if(message.role=="user") "TÚ · " else "PUMPPILOT · ")+message.content,
-                    color=if(message.role=="user") Color.White else Good,
+                    color=if(message.role=="user") Color.White else BrandGreen,
                     fontSize=12.sp,
                 )
             }
@@ -1270,14 +1279,14 @@ private fun BrainConsole(
                 enabled=hasSession && !busy && input.trim().isNotEmpty(),
                 modifier=Modifier.fillMaxWidth(),
             ) { Text(if(busy) "CONSULTANDO…" else "ENVIAR CONSULTA") }
-            if(!hasSession) Text("Vincula el dispositivo y solicita el permiso assistant:chat para usar el chat.", color=Muted, fontSize=11.sp)
+            if(!hasSession) Text("Vincula el dispositivo y solicita el permiso assistant:chat para usar el chat.", color=BrandSilver, fontSize=11.sp)
         }
     }
 }
 
 @Composable
 private fun PanelCard(content: @Composable ColumnScope.() -> Unit) {
-    Card(colors=CardDefaults.cardColors(containerColor=Panel), modifier=Modifier.fillMaxWidth()) {
+    Card(colors=CardDefaults.cardColors(containerColor=BrandPanel), modifier=Modifier.fillMaxWidth()) {
         Column(Modifier.padding(14.dp), verticalArrangement=Arrangement.spacedBy(8.dp), content=content)
     }
 }
@@ -1306,7 +1315,7 @@ private fun RadarScreen(
     }
     if (showSetupOnly) {
     PanelCard {
-        Text("CONEXIÓN CON VPS", color=Cyan, style=MaterialTheme.typography.titleMedium)
+        Text("CONEXIÓN CON VPS", color=BrandNeon, style=MaterialTheme.typography.titleMedium)
         OutlinedTextField(
             value = endpointDraft,
             onValueChange = { endpointDraft = it },
@@ -1316,7 +1325,7 @@ private fun RadarScreen(
             placeholder = { Text("https://api.tudominio.com") },
             enabled = !running && !hasSession,
         )
-        Text(endpointStatus, color=Muted, style=MaterialTheme.typography.bodySmall)
+        Text(endpointStatus, color=BrandSilver, style=MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { onEndpointSave(endpointDraft) }, enabled = !running && !hasSession && endpointDraft.isNotBlank()) {
                 Text("GUARDAR")
@@ -1325,11 +1334,11 @@ private fun RadarScreen(
                 Text("PROBAR API")
             }
         }
-        Text("Solo HTTPS. La API debe estar publicada detrás de un proxy TLS con WebSocket habilitado. El cambio de backend requiere revocar primero la sesión actual.", color=Muted, style=MaterialTheme.typography.bodySmall)
+        Text("Solo HTTPS. La API debe estar publicada detrás de un proxy TLS con WebSocket habilitado. El cambio de backend requiere revocar primero la sesión actual.", color=BrandSilver, style=MaterialTheme.typography.bodySmall)
     }
     PanelCard {
-        Text("VINCULACIÓN DEL DISPOSITIVO", color=Cyan, style=MaterialTheme.typography.titleMedium)
-        Text(authStatus, color=Muted)
+        Text("VINCULACIÓN DEL DISPOSITIVO", color=BrandNeon, style=MaterialTheme.typography.titleMedium)
+        Text(authStatus, color=BrandSilver)
         OutlinedTextField(
             value=pairingCode,
             onValueChange=onPairCodeChange,
@@ -1347,32 +1356,32 @@ private fun RadarScreen(
                 Text("REVOCAR")
             }
         }
-        Text("El refresh token se cifra con Android Keystore. El access token solo permanece en memoria.", color=Muted, style=MaterialTheme.typography.bodySmall)
+        Text("El refresh token se cifra con Android Keystore. El access token solo permanece en memoria.", color=BrandSilver, style=MaterialTheme.typography.bodySmall)
     }
     } else {
     PanelCard {
         Text(if(connected) "FEED CONECTADO" else if(running) "CONECTANDO" else "RADAR DETENIDO", style=MaterialTheme.typography.titleMedium)
-        Text(status, color=Muted)
+        Text(status, color=BrandSilver)
         Button(onClick=onToggle, enabled=hasSession || running) {
             Text(if(running) "DETENER" else "CONECTAR FEED")
         }
     }
     PanelCard {
-        Text("MODO PAPER", color=Cyan, style=MaterialTheme.typography.labelMedium)
+        Text("MODO PAPER", color=BrandNeon, style=MaterialTheme.typography.labelMedium)
         val account = paperAccount
         if (account == null) {
             Text("Saldo PAPER sin sincronizar", style=MaterialTheme.typography.titleLarge)
-            Text("El saldo real de la cuenta PAPER aparecerá cuando la app reciba el snapshot autenticado del VPS.", color=Muted)
+            Text("El saldo real de la cuenta PAPER aparecerá cuando la app reciba el snapshot autenticado del VPS.", color=BrandSilver)
         } else {
             Text(PaperAccountSnapshot.formatSol(account.equitySol) + " SOL", style=MaterialTheme.typography.titleLarge)
-            Text("Disponible estimado " + PaperAccountSnapshot.formatSol(account.estimatedAvailableCapitalSol) + " SOL · capital inicial " + PaperAccountSnapshot.formatSol(account.startingCapitalSol) + " SOL", color=Muted)
-            Text("Posiciones abiertas: " + account.openPositionCount + " · Cerradas: " + account.closedPositionCount + " · Fills: " + account.fillCount, color=Muted)
-            Text("PnL realizado total: " + PaperAccountSnapshot.formatSol(account.realizedNetPnlTotalSol) + " SOL · 24 h: " + PaperAccountSnapshot.formatSol(account.dailyRealizedPnl24hSol) + " SOL", color=Muted)
-            Text("Exposición abierta (a coste): " + PaperAccountSnapshot.formatSol(account.openCostBasisExposureSol) + " SOL · sin mark-to-market", color=Muted)
+            Text("Disponible estimado " + PaperAccountSnapshot.formatSol(account.estimatedAvailableCapitalSol) + " SOL · capital inicial " + PaperAccountSnapshot.formatSol(account.startingCapitalSol) + " SOL", color=BrandSilver)
+            Text("Posiciones abiertas: " + account.openPositionCount + " · Cerradas: " + account.closedPositionCount + " · Fills: " + account.fillCount, color=BrandSilver)
+            Text("PnL realizado total: " + PaperAccountSnapshot.formatSol(account.realizedNetPnlTotalSol) + " SOL · 24 h: " + PaperAccountSnapshot.formatSol(account.dailyRealizedPnl24hSol) + " SOL", color=BrandSilver)
+            Text("Exposición abierta (a coste): " + PaperAccountSnapshot.formatSol(account.openCostBasisExposureSol) + " SOL · sin mark-to-market", color=BrandSilver)
             if (account.paused || account.entriesFrozen) {
                 Text("CUENTA PAPER EN PAUSA · nuevas entradas congeladas" + (account.entryFreezeCause?.let { " · motivo: $it" } ?: ""), color=Danger, fontSize=12.sp)
             }
-            if (account.accountMode != null) Text("Cuenta: " + account.accountMode + " · solo lectura", color=Muted, fontSize=12.sp)
+            if (account.accountMode != null) Text("Cuenta: " + account.accountMode + " · solo lectura", color=BrandSilver, fontSize=12.sp)
         }
     }
     PanelCard {
@@ -1384,7 +1393,7 @@ private fun RadarScreen(
     }
     PanelCard {
         Text("EVENTOS RECIENTES", style=MaterialTheme.typography.titleMedium)
-        Text("El grafo solo incorpora instrucciones decodificadas de transacciones confirmadas.", color=Muted)
+        Text("El grafo solo incorpora instrucciones decodificadas de transacciones confirmadas.", color=BrandSilver)
     }
     }
 }
@@ -1611,14 +1620,14 @@ private fun WalletMapScreen(
         PanelCard {
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-                Text("ON-CHAIN LIVE GRAPH", style = MaterialTheme.typography.titleMedium, color = Cyan)
+                Text("ON-CHAIN LIVE GRAPH", style = MaterialTheme.typography.titleMedium, color = BrandNeon)
                 Surface(
-                    color = if (feedConnected) Good.copy(alpha = .14f) else Color(0xFF3B2630),
+                    color = if (feedConnected) BrandGreen.copy(alpha = .14f) else Color(0xFF2A1215),
                     shape = RoundedCornerShape(50),
                 ) {
                     Text(
                         if (feedConnected) "LIVE" else if (feedRunning) "CONECTANDO" else "DETENIDO",
-                        color = if (feedConnected) Good else Danger,
+                        color = if (feedConnected) BrandGreen else Danger,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                         style = MaterialTheme.typography.labelSmall,
                     )
@@ -1629,7 +1638,7 @@ private fun WalletMapScreen(
                 else if (feedRunning) "Abriendo canal WSS y recuperando el stream desde el último cursor."
                 else if (accessToken == null) "Vincula el dispositivo en Radar para habilitar el seguimiento seguro."
                 else "El stream está detenido. Al entrar en esta pestaña se solicita la conexión.",
-                color = Muted, fontSize = 12.sp,
+                color = BrandSilver, fontSize = 12.sp,
             )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Metric("NODOS", entityIds.size.toString(), Modifier.weight(1f))
@@ -1640,12 +1649,12 @@ private fun WalletMapScreen(
             }
             Text(
                 "Ventana visual: últimas " + filteredEvents.size + " relaciones recibidas · buffer local máximo 300.",
-                color = Muted, fontSize = 11.sp,
+                color = BrandSilver, fontSize = 11.sp,
             )
         }
 
         PanelCard {
-            Text("MAPA DE RELACIONES", style = MaterialTheme.typography.titleSmall, color = Cyan)
+            Text("MAPA DE RELACIONES", style = MaterialTheme.typography.titleSmall, color = BrandNeon)
             Row(
                 Modifier.horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1665,7 +1674,7 @@ private fun WalletMapScreen(
             if (live) {
                 Canvas(
                     Modifier.fillMaxWidth().height(460.dp)
-                        .background(Color(0xFF050A12), RoundedCornerShape(14.dp))
+                        .background(Color(0xFF000000), RoundedCornerShape(14.dp))
                         .pointerInput(entityIds, degree, selectedEntity) {
                             detectTapGestures { tap ->
                                 val centerX = size.width / 2f
@@ -1710,13 +1719,13 @@ private fun WalletMapScreen(
                         val a = positions[edge.from]; val b = positions[edge.to]
                         if (a != null && b != null) {
                             val color = when (edge.relation) {
-                                "bought" -> Good
+                                "bought" -> BrandGreen
                                 "sold" -> Danger
-                                "created" -> Color(0xFFB69CFF)
-                                "trades_in" -> Color(0xFF2DD4BF)
-                                "funded_by" -> Color(0xFFFFB86B)
+                                "created" -> Color(0xFFD7DBE0)
+                                "trades_in" -> Color(0xFFB0F000)
+                                "funded_by" -> Color(0xFFD4F542)
                                 "cluster_candidate" -> Color(0xFFFFD166)
-                                else -> Cyan
+                                else -> BrandNeon
                             }
                             // Single-provider evidence is visually weaker:
                             // lower alpha and dashed, never presented as
@@ -1734,16 +1743,16 @@ private fun WalletMapScreen(
                     }
                     liquidityLinks.forEach { edge ->
                         val a = positions[edge.from]; val b = positions[edge.to]
-                        if (a != null && b != null) drawLine(Good.copy(alpha = .9f), a, b, strokeWidth = 2.5.dp.toPx())
+                        if (a != null && b != null) drawLine(BrandGreen.copy(alpha = .9f), a, b, strokeWidth = 2.5.dp.toPx())
                     }
                     positions.forEach { (id, point) ->
                         val isRoot = id == root
                         val isSelected = id == selectedEntity
                         val nodeColor = when (entityKinds[id]) {
-                            GraphEntityKind.WALLET, GraphEntityKind.CREATOR -> Cyan
-                            GraphEntityKind.TOKEN -> Color(0xFFB69CFF)
-                            GraphEntityKind.POOL -> Good
-                            else -> Color(0xFFFFB86B)
+                            GraphEntityKind.WALLET, GraphEntityKind.CREATOR -> BrandNeon
+                            GraphEntityKind.TOKEN -> Color(0xFFD7DBE0)
+                            GraphEntityKind.POOL -> BrandGreen
+                            else -> Color(0xFFD4F542)
                         }
                         if (isRoot || isSelected) drawCircle(nodeColor.copy(alpha = .20f), if (isSelected) 27.dp.toPx() else 22.dp.toPx(), point)
                         drawCircle(nodeColor, if (isRoot || isSelected) 9.dp.toPx() else 6.dp.toPx(), point)
@@ -1757,18 +1766,18 @@ private fun WalletMapScreen(
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("● Wallet", color = Cyan, fontSize = 10.sp)
-                    Text("● Token", color = Color(0xFFB69CFF), fontSize = 10.sp)
-                    Text("● Pool", color = Good, fontSize = 10.sp)
-                    Text("● Sin clasificar", color = Color(0xFFFFB86B), fontSize = 10.sp)
-                    Text("● Compra", color = Good, fontSize = 10.sp)
+                    Text("● Wallet", color = BrandNeon, fontSize = 10.sp)
+                    Text("● Token", color = Color(0xFFD7DBE0), fontSize = 10.sp)
+                    Text("● Pool", color = BrandGreen, fontSize = 10.sp)
+                    Text("● Sin clasificar", color = Color(0xFFD4F542), fontSize = 10.sp)
+                    Text("● Compra", color = BrandGreen, fontSize = 10.sp)
                     Text("● Venta", color = Danger, fontSize = 10.sp)
-                    Text("● Creado", color = Color(0xFFB69CFF), fontSize = 10.sp)
+                    Text("● Creado", color = Color(0xFFD7DBE0), fontSize = 10.sp)
                     Text("┄ Sin quorum/Hipótesis", color = Color(0xFFFFD166), fontSize = 10.sp)
                 }
             } else {
                 Box(
-                    Modifier.fillMaxWidth().height(260.dp).background(Color(0xFF050A12), RoundedCornerShape(14.dp)),
+                    Modifier.fillMaxWidth().height(260.dp).background(Color(0xFF000000), RoundedCornerShape(14.dp)),
                     contentAlignment = androidx.compose.ui.Alignment.Center,
                 ) {
                     Column(horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally) {
@@ -1781,7 +1790,7 @@ private fun WalletMapScreen(
                             },
                             color = Color.White,
                         )
-                        Text("El mapa no genera nodos ni conexiones sintéticas.", color = Muted, fontSize = 11.sp)
+                        Text("El mapa no genera nodos ni conexiones sintéticas.", color = BrandSilver, fontSize = 11.sp)
                     }
                 }
             }
@@ -1791,7 +1800,7 @@ private fun WalletMapScreen(
             val related = filteredEvents.filter { it.from == entity || it.to == entity }
             PanelCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("ENTIDAD SELECCIONADA", color = Cyan, style = MaterialTheme.typography.titleSmall)
+                    Text("ENTIDAD SELECCIONADA", color = BrandNeon, style = MaterialTheme.typography.titleSmall)
                     TextButton(onClick = { selectedEntity = null }) { Text("Cerrar") }
                 }
                 Text(entity, color = Color.White, fontSize = 11.sp)
@@ -1804,7 +1813,7 @@ private fun WalletMapScreen(
                         else -> "sin clasificar por la API"
                     } + " · " + related.size.toString() + " relaciones observadas en la ventana visible · " +
                         (degree[entity] ?: 0).toString() + " conexiones contabilizadas.",
-                    color = Muted, fontSize = 11.sp,
+                    color = BrandSilver, fontSize = 11.sp,
                 )
                 related.takeLast(5).asReversed().forEach { edge ->
                     Text(
@@ -1819,7 +1828,7 @@ private fun WalletMapScreen(
                         "Pool: " + link.from.take(8) + " → " + link.to.take(8) + " · slot " + link.slot +
                             (link.reserveSol?.let { " · reserva " + String.format("%.4f", it) + " SOL" } ?: "") +
                             if (link.quoteQuorum) " · quorum RPC" else " · sin quorum RPC",
-                        color = Good, fontSize = 10.sp,
+                        color = BrandGreen, fontSize = 10.sp,
                     )
                 }
             }
@@ -1827,7 +1836,7 @@ private fun WalletMapScreen(
 
         if (filteredEvents.isNotEmpty()) {
             PanelCard {
-                Text("ACTIVIDAD ON-CHAIN", style = MaterialTheme.typography.titleSmall, color = Cyan)
+                Text("ACTIVIDAD ON-CHAIN", style = MaterialTheme.typography.titleSmall, color = BrandNeon)
                 filteredEvents.takeLast(12).asReversed().forEach { event ->
                     Column(
                         Modifier.fillMaxWidth().clickable { selectedEvent = event }.padding(vertical = 5.dp),
@@ -1840,7 +1849,7 @@ private fun WalletMapScreen(
                         Text(
                             "slot " + event.slot + " · " + event.providerId +
                                 (if (event.providerQuorum) " · quorum dual" else " · evidencia individual"),
-                            color = Muted, fontSize = 10.sp,
+                            color = BrandSilver, fontSize = 10.sp,
                         )
                     }
                     Divider(color = Color.White.copy(alpha = .06f))
@@ -1850,7 +1859,7 @@ private fun WalletMapScreen(
         selectedEvent?.let { event ->
             PanelCard {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("DETALLE DE EVIDENCIA", color = Cyan, style = MaterialTheme.typography.titleSmall)
+                    Text("DETALLE DE EVIDENCIA", color = BrandNeon, style = MaterialTheme.typography.titleSmall)
                     TextButton(onClick = { selectedEvent = null }) { Text("Cerrar") }
                 }
                 Text(event.from + " → " + event.to, fontSize = 11.sp)
@@ -1860,22 +1869,22 @@ private fun WalletMapScreen(
                 Text(
                     if (event.providerQuorum) "Confirmación de dos proveedores · acuerdo " + event.providerAgreementCount
                     else "No consta quorum dual para esta evidencia · acuerdo " + event.providerAgreementCount,
-                    color = if (event.providerQuorum) Good else Muted, fontSize = 11.sp,
+                    color = if (event.providerQuorum) BrandGreen else BrandSilver, fontSize = 11.sp,
                 )
                 if (event.programId.isNotBlank()) {
-                    Text("Programa: " + event.programId, color = Muted, fontSize = 10.sp)
+                    Text("Programa: " + event.programId, color = BrandSilver, fontSize = 10.sp)
                 }
                 Text(
                     if (event.observedAtMs > 0L) "Observado: " + java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(event.observedAtMs)) + " UTC"
                     else "Instante observado no disponible",
-                    color = Muted, fontSize = 10.sp,
+                    color = BrandSilver, fontSize = 10.sp,
                 )
             }
         }
 
         PanelCard {
-            Text("EXPLORAR UNA WALLET", style = MaterialTheme.typography.titleSmall, color = Cyan)
-            Text("Carga el vecindario histórico de una dirección pública. El cursor del stream nunca retrocede por una consulta de vecindario.", color = Muted, fontSize = 11.sp)
+            Text("EXPLORAR UNA WALLET", style = MaterialTheme.typography.titleSmall, color = BrandNeon)
+            Text("Carga el vecindario histórico de una dirección pública. El cursor del stream nunca retrocede por una consulta de vecindario.", color = BrandSilver, fontSize = 11.sp)
             OutlinedTextField(
                 value = walletId, onValueChange = { walletId = it },
                 modifier = Modifier.fillMaxWidth(), singleLine = true,
@@ -1885,20 +1894,20 @@ private fun WalletMapScreen(
                 onClick = ::queryWallet,
                 enabled = !querying && accessToken != null && walletId.trim().length in 32..64,
             ) { Text(if (querying) "CONSULTANDO…" else "CARGAR VECINDARIO") }
-            Text(queryStatus, color = Muted, fontSize = 11.sp)
+            Text(queryStatus, color = BrandSilver, fontSize = 11.sp)
             liquidityLinks.take(8).forEach { link ->
                 Text(
                     link.from.take(7) + " → pool " + link.to.take(7) +
                         (link.reserveSol?.let { " · reserva " + String.format("%.4f", it) + " SOL" } ?: " · reserva no disponible") +
                         if (link.quoteQuorum) " · quorum RPC" else " · sin quorum",
-                    color = Muted, fontSize = 10.sp,
+                    color = BrandSilver, fontSize = 10.sp,
                 )
             }
         }
         PanelCard {
             Text("INTEGRIDAD DE EVIDENCIA", style = MaterialTheme.typography.titleSmall)
-            Text("Las líneas representan instrucciones observadas; el color no expresa propiedad común.", color = Muted, fontSize = 11.sp)
-            Text("Funding confirmado, hipótesis de cluster y enlaces estructurales de pool se distinguen de los swaps. No se infiere propiedad común por proximidad temporal.", color = Muted, fontSize = 11.sp)
+            Text("Las líneas representan instrucciones observadas; el color no expresa propiedad común.", color = BrandSilver, fontSize = 11.sp)
+            Text("Funding confirmado, hipótesis de cluster y enlaces estructurales de pool se distinguen de los swaps. No se infiere propiedad común por proximidad temporal.", color = BrandSilver, fontSize = 11.sp)
         }
     }
 }
@@ -1938,18 +1947,18 @@ private fun VirtualLabScreen(
         LabScenario("Dato numérico inválido","Debe bloquear ante NaN o valores inválidos",true)
     )
     PanelCard {
-        Text("LABORATORIO VIRTUAL", style=MaterialTheme.typography.titleMedium, color=Cyan)
-        Text("CATÁLOGO LOCAL · SIN TRANSACCIONES", color=Muted, fontSize=12.sp)
+        Text("LABORATORIO VIRTUAL", style=MaterialTheme.typography.titleMedium, color=BrandNeon)
+        Text("CATÁLOGO LOCAL · SIN TRANSACCIONES", color=BrandSilver, fontSize=12.sp)
         Text("Las pruebas del motor Rust se ejecutan en CI sin abrir el móvil. Esta pantalla permite explorar escenarios y, si lo autorizas, compartir telemetría de la sesión.")
     }
     PanelCard {
-        Text("RELAY DE SESIÓN", style=MaterialTheme.typography.titleSmall, color=Cyan)
+        Text("RELAY DE SESIÓN", style=MaterialTheme.typography.titleSmall, color=BrandNeon)
         Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
             Checkbox(checked=consent,onCheckedChange={consent=it})
             Text("Acepto compartir eventos de esta sesión con el servidor PumpPilot.")
         }
-        Text("Solo se envían selecciones de escenarios, marcas de tiempo y estado del relay. No se envían claves, frases semilla ni credenciales.", color=Muted, fontSize=12.sp)
-        Text(relayStatus, color=if(relayConnected) Good else Muted, fontSize=12.sp)
+        Text("Solo se envían selecciones de escenarios, marcas de tiempo y estado del relay. No se envían claves, frases semilla ni credenciales.", color=BrandSilver, fontSize=12.sp)
+        Text(relayStatus, color=if(relayConnected) BrandGreen else BrandSilver, fontSize=12.sp)
         if(sharedSessionId!=null) Text("Sesión: "+sharedSessionId, fontSize=11.sp)
         Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
             Button(
@@ -1961,7 +1970,7 @@ private fun VirtualLabScreen(
                 enabled=sharedSessionId!=null,
             ) { Text("DETENER") }
         }
-        if(!hasSession) Text("Primero vincula el dispositivo en la pestaña Radar.", color=Muted, fontSize=11.sp)
+        if(!hasSession) Text("Primero vincula el dispositivo en la pestaña Radar.", color=BrandSilver, fontSize=11.sp)
     }
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
         Metric("SELECCIONES",selections.toString(),Modifier.weight(1f))
@@ -1984,11 +1993,11 @@ private fun VirtualLabScreen(
     PanelCard {
         Text("ÚLTIMO ESCENARIO", style=MaterialTheme.typography.titleSmall)
         Text(selected)
-        Text("La ejecución pass/fail del motor Rust se realiza en CI y no requiere abrir la aplicación.", color=Muted, fontSize=12.sp)
+        Text("La ejecución pass/fail del motor Rust se realiza en CI y no requiere abrir la aplicación.", color=BrandSilver, fontSize=12.sp)
     }
     PanelCard {
         Text("HISTORIAL DE SELECCIONES", style=MaterialTheme.typography.titleSmall)
-        if(log.isEmpty()) Text("Todavía no hay escenarios seleccionados.",color=Muted)
+        if(log.isEmpty()) Text("Todavía no hay escenarios seleccionados.",color=BrandSilver)
         else log.forEach { Text(it, fontSize=12.sp) }
         OutlinedButton(onClick={
             val report=JSONObject()
@@ -2010,9 +2019,9 @@ private fun VirtualLabScreen(
 
 @Composable
 private fun Metric(label:String,value:String,modifier:Modifier=Modifier) {
-    Card(modifier=modifier,colors=CardDefaults.cardColors(containerColor=Panel)) {
+    Card(modifier=modifier,colors=CardDefaults.cardColors(containerColor=BrandPanel)) {
         Column(Modifier.padding(10.dp)) {
-            Text(label,color=Muted,fontSize=10.sp)
+            Text(label,color=BrandSilver,fontSize=10.sp)
             Text(value,style=MaterialTheme.typography.headlineSmall)
         }
     }
@@ -2034,35 +2043,35 @@ private fun WalletManagementScreen(paperAccount: PaperAccountSnapshot?) {
     var busy by remember { mutableStateOf(false) }
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("SALDO PAPER · VPS", color = Cyan, style = MaterialTheme.typography.titleMedium)
+                Text("SALDO PAPER · VPS", color = BrandNeon, style = MaterialTheme.typography.titleMedium)
                 if (paperAccount == null) {
-                    Text("Saldo PAPER sin sincronizar: esperando telemetría autenticada del VPS.", color = Muted)
+                    Text("Saldo PAPER sin sincronizar: esperando telemetría autenticada del VPS.", color = BrandSilver)
                 } else {
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Saldo", color = Muted)
+                        Text("Saldo", color = BrandSilver)
                         Text(PaperAccountSnapshot.formatSol(paperAccount.equitySol) + " SOL", color = Color.White, style = MaterialTheme.typography.titleLarge)
                     }
                     Text(
                         "Disponible estimado " + PaperAccountSnapshot.formatSol(paperAccount.estimatedAvailableCapitalSol) +
                             " SOL · reserva " + PaperAccountSnapshot.formatSol(paperAccount.reserveSol) +
                             " SOL · PnL realizado " + PaperAccountSnapshot.formatSol(paperAccount.realizedNetPnlTotalSol) + " SOL",
-                        color = Muted, fontSize = 12.sp,
+                        color = BrandSilver, fontSize = 12.sp,
                     )
                     Text(
                         "Posiciones abiertas " + paperAccount.openPositionCount +
                             " · cerradas " + paperAccount.closedPositionCount +
                             " · capital inicial " + PaperAccountSnapshot.formatSol(paperAccount.startingCapitalSol) + " SOL",
-                        color = Muted, fontSize = 12.sp,
+                        color = BrandSilver, fontSize = 12.sp,
                     )
                 }
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("CARTERA OPERATIVA", color = Cyan, style = MaterialTheme.typography.titleMedium)
-                Text("Solo se guarda la dirección pública. No introduzcas aquí una recovery phrase ni una clave privada.", color = Muted)
+                Text("CARTERA OPERATIVA", color = BrandNeon, style = MaterialTheme.typography.titleMedium)
+                Text("Solo se guarda la dirección pública. No introduzcas aquí una recovery phrase ni una clave privada.", color = BrandSilver)
                 OutlinedTextField(
                     value = publicKey,
                     onValueChange = { publicKey = it.trim() },
@@ -2079,7 +2088,7 @@ private fun WalletManagementScreen(paperAccount: PaperAccountSnapshot?) {
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("GUARDAR DIRECCIÓN") }
                 if (savedAddress != null) {
-                    Text("Dirección configurada", color = Muted, fontSize = 12.sp)
+                    Text("Dirección configurada", color = BrandSilver, fontSize = 12.sp)
                     Text(savedAddress.orEmpty(), color = Color.White, fontSize = 12.sp)
                     OutlinedButton(
                         onClick = {
@@ -2114,7 +2123,7 @@ private fun WalletManagementScreen(paperAccount: PaperAccountSnapshot?) {
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text(if (busy) "CONSULTANDO…" else "CONSULTAR SALDO") }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Saldo SOL", color = Muted)
+                        Text("Saldo SOL", color = BrandSilver)
                         Text(balance, color = Color.White, style = MaterialTheme.typography.titleLarge)
                     }
                     Text(
@@ -2132,16 +2141,16 @@ private fun WalletManagementScreen(paperAccount: PaperAccountSnapshot?) {
                 }
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = Panel), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("DEPÓSITOS Y RETIRADAS", color = Cyan, style = MaterialTheme.typography.titleMedium)
-                Text("Depósito: copia la dirección pública anterior y verifica la red antes de enviar SOL.", color = Muted)
+                Text("DEPÓSITOS Y RETIRADAS", color = BrandNeon, style = MaterialTheme.typography.titleMedium)
+                Text("Depósito: copia la dirección pública anterior y verifica la red antes de enviar SOL.", color = BrandSilver)
                 Text(
                     "Las retiradas seguirán deshabilitadas hasta completar la firma Turnkey integrada en Android, la simulación exacta, el envío y la conciliación finalizada en cadena.",
-                    color = Muted,
+                    color = BrandSilver,
                     fontSize = 12.sp,
                 )
-                Text(status, color = Muted, fontSize = 12.sp)
+                Text(status, color = BrandSilver, fontSize = 12.sp)
             }
         }
     }

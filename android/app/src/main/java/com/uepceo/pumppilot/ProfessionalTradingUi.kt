@@ -1,5 +1,6 @@
 package com.uepceo.pumppilot
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,19 +19,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-private val TradingPanel = Color(0xFF111B2B)
-private val TradingPanelRaised = Color(0xFF172438)
-private val TradingCyan = Color(0xFF53D8E8)
-private val TradingMuted = Color(0xFF94A3B8)
-private val TradingGood = Color(0xFF54D6A0)
+private val BrandPanel = Color(0xFF121417)
+private val BrandPanelRaised = Color(0xFF1E2126)
+private val BrandNeon = Color(0xFFB0F000)
+private val BrandSilver = Color(0xFFA7ADB5)
+private val BrandGreen = Color(0xFF5BD200)
 private val TradingDanger = Color(0xFFFF647C)
 private val TradingAmber = Color(0xFFFFC266)
-private val TradingNavy = Color(0xFF080D1A)
+private val BrandBlack = Color(0xFF000000)
 
 @Composable
 fun ProfessionalDashboardScreen(
@@ -68,7 +72,7 @@ fun ProfessionalDashboardScreen(
     val stateColor = when {
         !known || frozen -> TradingAmber
         paused -> TradingAmber
-        runtimeConfirmed -> TradingGood
+        runtimeConfirmed -> BrandGreen
         else -> TradingDanger
     }
 
@@ -76,14 +80,21 @@ fun ProfessionalDashboardScreen(
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(22.dp),
-            colors = CardDefaults.cardColors(containerColor = TradingPanel),
+            colors = CardDefaults.cardColors(containerColor = BrandPanel),
         ) {
-            Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column {
+                Image(
+                    painter = painterResource(R.drawable.pumppilot_banner),
+                    contentDescription = "PumpPilot — Detect, Analyze, Execute",
+                    modifier = Modifier.fillMaxWidth().height(92.dp).clip(RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)),
+                    contentScale = ContentScale.Crop,
+                )
+                Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("CENTRO DE CONTROL", color = TradingCyan, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                        Text("CENTRO DE CONTROL", color = BrandNeon, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                         Text("PumpPilot", color = Color.White, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-                        Text("Solana · Pump.fun · Quant research", color = TradingMuted, style = MaterialTheme.typography.bodySmall)
+                        Text("Solana · Pump.fun · Quant research", color = BrandSilver, style = MaterialTheme.typography.bodySmall)
                     }
                     StatusPill(state, stateColor)
                 }
@@ -100,7 +111,7 @@ fun ProfessionalDashboardScreen(
                         runtimeConfirmed -> "Heartbeat confirmado hace " + (paperRuntimeAgeSeconds ?: 0) + " s · ciclo " + paperRuntimeCycle + "."
                         else -> "La cuenta está sincronizada, pero no existe un heartbeat reciente. El runtime VPS no se considera activo."
                     },
-                    color = TradingMuted,
+                    color = BrandSilver,
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Button(
@@ -109,10 +120,10 @@ fun ProfessionalDashboardScreen(
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (paused) TradingGood else TradingDanger,
-                        contentColor = TradingNavy,
-                        disabledContainerColor = TradingPanelRaised,
-                        disabledContentColor = TradingMuted,
+                        containerColor = if (paused) BrandGreen else TradingDanger,
+                        contentColor = BrandBlack,
+                        disabledContainerColor = BrandPanelRaised,
+                        disabledContentColor = BrandSilver,
                     ),
                 ) {
                     Text(
@@ -126,8 +137,9 @@ fun ProfessionalDashboardScreen(
                         fontWeight = FontWeight.Bold,
                     )
                 }
-                if (!paperControlMessage.isNullOrBlank()) Text(paperControlMessage, color = TradingGood, style = MaterialTheme.typography.bodySmall)
+                if (!paperControlMessage.isNullOrBlank()) Text(paperControlMessage, color = BrandGreen, style = MaterialTheme.typography.bodySmall)
                 if (!paperControlError.isNullOrBlank()) Text(paperControlError, color = TradingDanger, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
 
@@ -140,15 +152,15 @@ fun ProfessionalDashboardScreen(
             TradingMetric("OPERACIONES CERRADAS", account?.closedPositionCount?.toString() ?: "—", "Historial PAPER", Modifier.weight(1f))
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = TradingPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SectionHeading("ACTIVIDAD DEL MOTOR", "Decisiones recibidas por telemetría")
                 if (recentActions.isEmpty()) {
-                    Text("Todavía no hay decisiones recientes verificadas.", color = TradingMuted, style = MaterialTheme.typography.bodySmall)
+                    Text("Todavía no hay decisiones recientes verificadas.", color = BrandSilver, style = MaterialTheme.typography.bodySmall)
                 } else {
                     recentActions.take(4).forEachIndexed { index, action ->
                         Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                            Text((index + 1).toString().padStart(2, '0'), color = TradingCyan, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text((index + 1).toString().padStart(2, '0'), color = BrandNeon, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                             Text(action, color = Color.White, style = MaterialTheme.typography.bodySmall)
                         }
                     }
@@ -156,7 +168,7 @@ fun ProfessionalDashboardScreen(
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = TradingPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SectionHeading("SALUD DEL SISTEMA", "Conectividad y protecciones")
                 HealthLine("Sesión Android", if (hasSession) "VINCULADA" else "SIN VINCULAR", hasSession)
@@ -167,7 +179,7 @@ fun ProfessionalDashboardScreen(
             }
         }
 
-        Card(colors = CardDefaults.cardColors(containerColor = TradingPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 SectionHeading("ACCESOS RÁPIDOS", "Navegación operativa")
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -188,11 +200,11 @@ fun ProfessionalDashboardScreen(
 fun TradingOverviewScreen(paperAccount: PaperAccountSnapshot?, recentActions: List<String>) {
     val account = paperAccount
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Card(colors = CardDefaults.cardColors(containerColor = TradingPanel), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("TRADING", color = TradingCyan, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
+                Text("TRADING", color = BrandNeon, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
                 Text("Rendimiento PAPER", color = Color.White, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Solo cifras procedentes del snapshot autenticado del VPS. No se muestran resultados LIVE.", color = TradingMuted, style = MaterialTheme.typography.bodySmall)
+                Text("Solo cifras procedentes del snapshot autenticado del VPS. No se muestran resultados LIVE.", color = BrandSilver, style = MaterialTheme.typography.bodySmall)
                 StatusPill(
                     when {
                         account == null -> "SIN DATOS"
@@ -200,7 +212,7 @@ fun TradingOverviewScreen(paperAccount: PaperAccountSnapshot?, recentActions: Li
                         account.entriesFrozen -> "ENTRADAS BLOQUEADAS"
                         else -> "MODO " + (account.accountMode ?: "PAPER").uppercase()
                     },
-                    if (account != null && !account.paused && !account.entriesFrozen) TradingGood else TradingAmber,
+                    if (account != null && !account.paused && !account.entriesFrozen) BrandGreen else TradingAmber,
                 )
             }
         }
@@ -220,17 +232,17 @@ fun TradingOverviewScreen(paperAccount: PaperAccountSnapshot?, recentActions: Li
             TradingMetric("FILLS", account?.fillCount?.toString() ?: "—", "Ejecuciones PAPER", Modifier.weight(1f))
             TradingMetric("RESERVA", account?.reserveSol?.let { PaperAccountSnapshot.formatSol(it) + " SOL" } ?: "—", "Capital reservado", Modifier.weight(1f))
         }
-        Card(colors = CardDefaults.cardColors(containerColor = TradingPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanel), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
                 SectionHeading("ÚLTIMAS DECISIONES", "Telemetría del motor")
-                if (recentActions.isEmpty()) Text("Sin decisiones verificadas disponibles.", color = TradingMuted, style = MaterialTheme.typography.bodySmall)
+                if (recentActions.isEmpty()) Text("Sin decisiones verificadas disponibles.", color = BrandSilver, style = MaterialTheme.typography.bodySmall)
                 else recentActions.take(8).forEach { Text(it, color = Color.White, style = MaterialTheme.typography.bodySmall) }
             }
         }
-        Card(colors = CardDefaults.cardColors(containerColor = TradingPanelRaised), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
+        Card(colors = CardDefaults.cardColors(containerColor = BrandPanelRaised), shape = RoundedCornerShape(18.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                Text("LECTURA CORRECTA", color = TradingCyan, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                Text("El capital disponible es una estimación basada en importes realizados y exposición a coste. No representa saldo on-chain ni valoración de mercado de posiciones abiertas.", color = TradingMuted, style = MaterialTheme.typography.bodySmall)
+                Text("LECTURA CORRECTA", color = BrandNeon, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                Text("El capital disponible es una estimación basada en importes realizados y exposición a coste. No representa saldo on-chain ni valoración de mercado de posiciones abiertas.", color = BrandSilver, style = MaterialTheme.typography.bodySmall)
             }
         }
     }
@@ -238,11 +250,11 @@ fun TradingOverviewScreen(paperAccount: PaperAccountSnapshot?, recentActions: Li
 
 @Composable
 private fun TradingMetric(title: String, value: String, subtitle: String, modifier: Modifier = Modifier) {
-    Card(modifier = modifier, colors = CardDefaults.cardColors(containerColor = TradingPanel), shape = RoundedCornerShape(16.dp)) {
+    Card(modifier = modifier, colors = CardDefaults.cardColors(containerColor = BrandPanel), shape = RoundedCornerShape(16.dp)) {
         Column(Modifier.padding(13.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text(title, color = TradingMuted, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+            Text(title, color = BrandSilver, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
             Text(value, color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, maxLines = 1)
-            Text(subtitle, color = TradingMuted, style = MaterialTheme.typography.bodySmall)
+            Text(subtitle, color = BrandSilver, style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -256,10 +268,10 @@ private fun StatusPill(label: String, tint: Color) {
 
 @Composable
 private fun SignalChip(label: String, value: String, good: Boolean, modifier: Modifier = Modifier) {
-    val tint = if (good) TradingGood else TradingAmber
-    Surface(color = TradingPanelRaised, shape = RoundedCornerShape(12.dp), modifier = modifier) {
+    val tint = if (good) BrandGreen else TradingAmber
+    Surface(color = BrandPanelRaised, shape = RoundedCornerShape(12.dp), modifier = modifier) {
         Column(Modifier.padding(horizontal = 9.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text(label, color = TradingMuted, style = MaterialTheme.typography.labelSmall)
+            Text(label, color = BrandSilver, style = MaterialTheme.typography.labelSmall)
             Text(value, color = tint, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, maxLines = 1)
         }
     }
@@ -268,16 +280,16 @@ private fun SignalChip(label: String, value: String, good: Boolean, modifier: Mo
 @Composable
 private fun SectionHeading(title: String, subtitle: String) {
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(title, color = TradingCyan, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-        Text(subtitle, color = TradingMuted, style = MaterialTheme.typography.bodySmall)
+        Text(title, color = BrandNeon, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+        Text(subtitle, color = BrandSilver, style = MaterialTheme.typography.bodySmall)
     }
 }
 
 @Composable
 private fun HealthLine(label: String, value: String, healthy: Boolean) {
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Text(label, color = TradingMuted, style = MaterialTheme.typography.bodySmall)
-        Text(value, color = if (healthy) TradingGood else TradingAmber, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
+        Text(label, color = BrandSilver, style = MaterialTheme.typography.bodySmall)
+        Text(value, color = if (healthy) BrandGreen else TradingAmber, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -285,8 +297,8 @@ private fun HealthLine(label: String, value: String, healthy: Boolean) {
 private fun QuickAction(label: String, detail: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     OutlinedButton(onClick = onClick, modifier = modifier, shape = RoundedCornerShape(13.dp)) {
         Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(label, color = TradingCyan, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-            Text(detail, color = TradingMuted, style = MaterialTheme.typography.labelSmall)
+            Text(label, color = BrandNeon, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+            Text(detail, color = BrandSilver, style = MaterialTheme.typography.labelSmall)
         }
     }
 }

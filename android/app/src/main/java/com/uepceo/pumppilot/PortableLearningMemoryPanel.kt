@@ -29,9 +29,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 
-private val MemoryCyan = Color(0xFF53D8E8)
-private val MemoryMuted = Color(0xFF94A3B8)
-private val MemoryPanel = Color(0xFF111827)
+private val BrandNeon = Color(0xFFB0F000)
+private val BrandSilver = Color(0xFFA7ADB5)
+private val BrandPanel = Color(0xFF121417)
 
 @Composable
 fun PortableLearningMemoryPanel() {
@@ -108,12 +108,12 @@ fun PortableLearningMemoryPanel() {
         }
     }
 
-    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MemoryPanel)) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = BrandPanel)) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("MEMORIA PERSISTENTE · COPIA PORTÁTIL", color = MemoryCyan)
+            Text("MEMORIA PERSISTENTE · COPIA PORTÁTIL", color = BrandNeon)
             Text(
                 "Conserva decisiones, evidencias, resultados paper, historial de proveedores y aprendizajes estructurados. La copia se cifra con una contraseña propia; Android Keystore no sirve para recuperarla después de reinstalar.",
                 color = Color.White,
@@ -139,10 +139,10 @@ fun PortableLearningMemoryPanel() {
                     modifier = Modifier.weight(1f),
                 ) { Text("RESTAURAR") }
             }
-            Text(status, color = MemoryMuted)
+            Text(status, color = BrandSilver)
             Text(
                 "La restauración fusiona registros sin sobrescribir los datos locales existentes. No incluye credenciales RPC, claves privadas, frases semilla ni estado ACTIVE. Conserva la contraseña: no hay recuperación si se pierde.",
-                color = MemoryMuted,
+                color = BrandSilver,
             )
         }
     }
