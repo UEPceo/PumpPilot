@@ -90,6 +90,7 @@ class PoolObservation:
     incentive_apr_pct: Optional[Decimal] = None
     identity_verified: bool = False
     source_verified: bool = False
+    risk_checks_complete: bool = False
     token_risk_flags: tuple[str, ...] = ()
     protocol_risk_flags: tuple[str, ...] = ()
     metadata: dict = field(default_factory=dict, compare=False)
@@ -267,6 +268,8 @@ def assess_pool(
     if not pool.source_verified:
         flags.add("source_unverified")
         risk_flags.add("source_unverified")
+    if not pool.risk_checks_complete:
+        flags.add("risk_checks_incomplete")
     if pool.fees_24h_usd is None:
         flags.add("fee_revenue_missing")
     if pool.kind == PoolKind.UNKNOWN:
@@ -292,7 +295,7 @@ def assess_pool(
         risk = RiskLevel.HIGH
     elif risk_flags:
         risk = RiskLevel.MODERATE
-    elif pool.identity_verified and pool.source_verified:
+    elif pool.identity_verified and pool.source_verified and pool.risk_checks_complete:
         risk = RiskLevel.LOW
     else:
         risk = RiskLevel.UNKNOWN
@@ -323,7 +326,8 @@ def rank_opportunities(assessments: Sequence[PoolAssessment]) -> list[PoolAssess
         item for item in assessments
         if item.yield_estimate.rankable
         and item.yield_estimate.net_apr_pct is not None
-        and item.risk_level not in (RiskLevel.HIGH, RiskLevel.CRITICAL, RiskLevel.UNKNOWN)
+        and item.risk_level in (RiskLevel.LOW, RiskLevel.MODERATE)
+        and item.pool.risk_checks_complete
         and item.quality == DataQuality.VERIFIED
     ]
     # No opaque composite score: order by estimated net APR, then observed
