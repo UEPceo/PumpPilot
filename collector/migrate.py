@@ -312,6 +312,9 @@ LONG_RUNNING_MIGRATIONS = frozenset({
     "057_mint_extension_controls.sql",
     "062_raw_notification_expired_status.sql",
     "068_paper_calibration_mode.sql",
+    # Bootstrap cohort labels: validated CHECKs on paper_strategy_observations
+    # and the other intent -> decision -> position -> outcome tables.
+    "159_bootstrap_cohort.sql",
     # Foreign-key validation plus index build on pumpfun_curve_quotes.
     "042_pump_fee_quote_link.sql",
     # Non-concurrent index builds on decoded events / wallet graph evidence.
