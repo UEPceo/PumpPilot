@@ -27,8 +27,9 @@ from .localnet_pump_fixture import _load_manifest, _rpc, launch_fixture
 from .pump_instruction_builder import (
     ASSOCIATED_TOKEN_PROGRAM_ID, BUYBACK_FEE_RECIPIENT_WALLETS,
     PUMP_FEE_PROGRAM_ID, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
-    TOKEN_PROGRAM_ID, WSOL_MINT,
+    TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
 )
+from .token2022_localnet_policy import evaluate_mint_localnet_policy
 
 
 async def _require_recent_paper_entry(
@@ -156,7 +157,8 @@ async def _require_fresh_localnet_intent(
                 or int(route.get("quote_input_raw") or 0) != int(row["quote_input_raw"])
                 or int(route.get("observed_at_ms") or 0) != int(row["route_observed_at_ms"])
                 or not isinstance(fee_provenance, dict)
-                or fee_provenance.get("base_mint_owner") != str(TOKEN_PROGRAM_ID)
+                or fee_provenance.get("base_mint_owner") not in (
+                    str(TOKEN_PROGRAM_ID), str(TOKEN_2022_PROGRAM_ID))
                 or abs(int(fee_provenance.get("provider_a_slot") or 0) - int(row["route_slot"])) > 2
                 or abs(int(fee_provenance.get("provider_b_slot") or 0) - int(row["route_slot"])) > 2
                 or not isinstance(quote, dict)
@@ -165,8 +167,18 @@ async def _require_fresh_localnet_intent(
                 or int(quote.get("buy_base_gross_raw") or 0) != int(row["buy_token_amount_raw"])
                 or int(quote.get("base_received_raw") or 0) != int(row["minimum_buy_token_raw"])
                 or int(quote.get("sell_quote_net_raw") or 0) != int(row["minimum_sell_quote_raw"])
-                or int(quote.get("buy_transfer_fee_raw") or 0) != 0
-                or int(quote.get("sell_transfer_fee_raw") or 0) != 0):
+                # Batch 51: transfer fees are no longer required to be
+                # zero; the quote's own fee arithmetic must be internally
+                # consistent (gross - buy fee = received, received -
+                # sell fee = delivered to pool). A broken identity means
+                # the evidence cannot be trusted for exact-quantity
+                # execution, whatever the token program is.
+                or int(quote.get("buy_base_gross_raw") or 0)
+                    - int(quote.get("buy_transfer_fee_raw") or 0)
+                    != int(quote.get("base_received_raw") or 0)
+                or int(quote.get("base_received_raw") or 0)
+                    - int(quote.get("sell_transfer_fee_raw") or 0)
+                    != int(quote.get("base_delivered_to_pool_raw") or 0)):
             raise RuntimeError("localnet_intent_observation_route_mismatch")
     else:
         route = evidence.get("pumpfun_curve_quote")
@@ -492,7 +504,21 @@ async def _auto_pumpswap_manifest(
                 continue
             if not pool_account or pool_account.get("owner") != str(PUMPSWAP_PROGRAM_ID):
                 continue
-            if not mint_account or mint_account.get("owner") != str(TOKEN_PROGRAM_ID):
+            # Batch 51: Token-2022 base mints are admissible when their
+            # exact source-RPC bytes pass the localnet extension policy;
+            # anything else (unknown program, unparseable or unlisted
+            # extensions) keeps the candidate skipped, fail-closed.
+            mint_owner = mint_account.get("owner") if mint_account else None
+            if mint_owner not in (str(TOKEN_PROGRAM_ID), str(TOKEN_2022_PROGRAM_ID)):
+                continue
+            mint_data = mint_account.get("data") if mint_account else None
+            mint_encoded = mint_data[0] if isinstance(mint_data, list) and mint_data else ""
+            try:
+                mint_raw = __import__("base64").b64decode(mint_encoded, validate=True)
+            except Exception:
+                continue
+            mint_policy = evaluate_mint_localnet_policy(mint_owner, mint_raw)
+            if not mint_policy.supported:
                 continue
             if not quote_account or quote_account.get("owner") != str(TOKEN_PROGRAM_ID):
                 continue
@@ -505,7 +531,7 @@ async def _auto_pumpswap_manifest(
                     "pool": row["pair_address"],
                     "base_mint": row["token_mint"],
                     "quote_mint": str(WSOL_MINT),
-                    "base_token_program": str(TOKEN_PROGRAM_ID),
+                    "base_token_program": mint_owner,
                     "quote_token_program": str(TOKEN_PROGRAM_ID),
                 },
             }
@@ -522,12 +548,15 @@ async def _auto_pumpswap_manifest(
                 "snapshot_observed_at": row["observed_at"].isoformat(),
                 "source_context_slot_min": min(source_context_slots),
                 "source_context_slot_max": max(source_context_slots),
-                "pool_owner_verified": True, "legacy_spl_token_verified": True,
+                "pool_owner_verified": True,
+                "legacy_spl_token_verified": mint_owner == str(TOKEN_PROGRAM_ID),
+                "base_token_program": mint_owner,
+                "mint_localnet_policy": mint_policy.reason,
             }
             return manifest_path, selected
         except Exception:
             continue
-    raise RuntimeError("no_fresh_pumpswap_pool_passed_onchain_owner_and_legacy_token_checks")
+    raise RuntimeError("no_fresh_pumpswap_pool_passed_onchain_owner_and_token_policy_checks")
 
 
 async def _auto_pump_manifest(

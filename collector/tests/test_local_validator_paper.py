@@ -224,6 +224,123 @@ class LocalValidatorPaperTests(unittest.TestCase):
             ))
 
 
+def account2022(mint, owner, amount, withheld=0, decimals=6, extra_extensions=()):
+    extensions = [{"extension": "immutableOwner", "state": {}},
+                  {"extension": "transferFeeAmount",
+                   "state": {"withheldAmount": str(withheld)}}]
+    extensions.extend(extra_extensions)
+    return {"owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        "data": {"parsed": {"info": {"mint": mint, "owner": owner,
+        "tokenAmount": {"amount": str(amount), "decimals": decimals},
+        "extensions": extensions}}}}
+
+
+class LocalValidatorToken2022DeltaTests(unittest.TestCase):
+    """Batch 51: net-of-withheld delta accounting for Token-2022 mints."""
+
+    def setUp(self):
+        self.mint = "Mint2022Token2022Token2022Token2022Token22"
+        self.quote = "Quote1111111111111111111111111111111111111"
+        self.owner = "Owner1111111111111111111111111111111111111"
+
+    def classic_quote(self, amount):
+        return account(self.quote, self.owner, amount)
+
+    def test_buy_measures_net_credit_and_withheld_fee(self):
+        before = {"context": {"slot": 100}, "value": [
+            account2022(self.mint, self.owner, 0, 0), self.classic_quote(1_000_000)]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            self.classic_quote(900_000)]}
+        result = validate_simulated_token_deltas(
+            before=before, simulated=simulated, mint=self.mint,
+            quote_mint=self.quote, owner=self.owner, leg="buy",
+            expected_input_raw=100_000, minimum_output_raw=990_000)
+        self.assertEqual(result["input_amount_raw"], 100_000)
+        self.assertEqual(result["output_amount_raw"], 990_000)
+        self.assertEqual(result["transfer_fee_raw"], 10_000)
+
+    def test_buy_output_below_minimum_uses_net_not_gross(self):
+        before = {"context": {"slot": 100}, "value": [
+            account2022(self.mint, self.owner, 0, 0), self.classic_quote(1_000_000)]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            self.classic_quote(900_000)]}
+        with self.assertRaisesRegex(LocalValidatorError, "output_below_minimum"):
+            validate_simulated_token_deltas(
+                before=before, simulated=simulated, mint=self.mint,
+                quote_mint=self.quote, owner=self.owner, leg="buy",
+                expected_input_raw=100_000, minimum_output_raw=990_001)
+
+    def test_sell_requires_exact_net_debit(self):
+        before = {"context": {"slot": 100}, "value": [
+            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            self.classic_quote(900_000)]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account2022(self.mint, self.owner, 10_000, 10_000),
+            self.classic_quote(985_000)]}
+        result = validate_simulated_token_deltas(
+            before=before, simulated=simulated, mint=self.mint,
+            quote_mint=self.quote, owner=self.owner, leg="sell",
+            expected_input_raw=990_000, minimum_output_raw=80_000)
+        self.assertEqual(result["input_amount_raw"], 990_000)
+        self.assertEqual(result["output_amount_raw"], 85_000)
+        # The sell fee is withheld in the pool vault, not in this account.
+        self.assertEqual(result["transfer_fee_raw"], 0)
+
+    def test_sell_partial_net_debit_rejected(self):
+        before = {"context": {"slot": 100}, "value": [
+            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            self.classic_quote(900_000)]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account2022(self.mint, self.owner, 20_000, 10_000),
+            self.classic_quote(985_000)]}
+        with self.assertRaisesRegex(LocalValidatorError, "input_debit_not_exact"):
+            validate_simulated_token_deltas(
+                before=before, simulated=simulated, mint=self.mint,
+                quote_mint=self.quote, owner=self.owner, leg="sell",
+                expected_input_raw=990_000, minimum_output_raw=80_000)
+
+    def test_withheld_decrease_rejected(self):
+        before = {"context": {"slot": 100}, "value": [
+            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            self.classic_quote(900_000)]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account2022(self.mint, self.owner, 10_000, 5_000),
+            self.classic_quote(985_000)]}
+        with self.assertRaisesRegex(LocalValidatorError, "withheld_decreased"):
+            validate_simulated_token_deltas(
+                before=before, simulated=simulated, mint=self.mint,
+                quote_mint=self.quote, owner=self.owner, leg="sell",
+                expected_input_raw=990_000, minimum_output_raw=80_000)
+
+    def test_unlisted_account_extension_rejected(self):
+        bad = account2022(self.mint, self.owner, 0, 0, extra_extensions=[
+            {"extension": "nonTransferableAccount", "state": {}}])
+        before = {"context": {"slot": 100}, "value": [bad, self.classic_quote(1_000_000)]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account2022(self.mint, self.owner, 100, 0), self.classic_quote(999_900)]}
+        with self.assertRaisesRegex(LocalValidatorError, "account_extension_not_allowlisted"):
+            validate_simulated_token_deltas(
+                before=before, simulated=simulated, mint=self.mint,
+                quote_mint=self.quote, owner=self.owner, leg="buy",
+                expected_input_raw=100, minimum_output_raw=50)
+
+    def test_lamport_quote_buy_measures_net_credit_and_fee(self):
+        before = {"context": {"slot": 100}, "value": [
+            account2022(self.mint, self.owner, 0, 0),
+            {"owner": "11111111111111111111111111111111", "lamports": 1_000_000_000}]}
+        simulated = {"context": {"slot": 101}, "value": [
+            account2022(self.mint, self.owner, 5_000_000, 50_000),
+            {"owner": "11111111111111111111111111111111", "lamports": 899_995_000}]}
+        result = validate_simulated_lamport_quote_deltas(
+            before=before, simulated=simulated, mint=self.mint, owner=self.owner,
+            leg="buy", expected_input_raw=100_000_000, minimum_output_raw=4_950_000,
+            network_fee_lamports=5_000)
+        self.assertEqual(result["output_amount_raw"], 4_950_000)
+        self.assertEqual(result["transfer_fee_raw"], 50_000)
+
+
 class LocalValidatorAltTransactionTests(unittest.TestCase):
     def test_v0_transaction_expands_only_supplied_lookup_table_indexes(self):
         import base64

@@ -201,7 +201,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "X-PumpPilot-Signature": signature,
         }
 
-    def localnet_observation_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw):
+    def localnet_observation_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw,
+                                     base_mint_owner="TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                                     buy_transfer_fee_raw=0, sell_transfer_fee_raw=0):
+        gross = 200_000_000
+        received = gross - buy_transfer_fee_raw
         return {
             "account_id": str(self.account_id),
             "observation_id": observation_id,
@@ -219,14 +223,15 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "quote": {
                         "quote_input_raw": 100_000_000,
                         "costs_complete": True,
-                        "buy_base_gross_raw": 200_000_000,
-                        "buy_transfer_fee_raw": 0,
-                        "base_received_raw": 200_000_000,
-                        "sell_transfer_fee_raw": 0,
+                        "buy_base_gross_raw": gross,
+                        "buy_transfer_fee_raw": buy_transfer_fee_raw,
+                        "base_received_raw": received,
+                        "sell_transfer_fee_raw": sell_transfer_fee_raw,
+                        "base_delivered_to_pool_raw": received - sell_transfer_fee_raw,
                         "sell_quote_net_raw": 80_000_000,
                     },
                     "fee_provenance": {
-                        "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                        "base_mint_owner": base_mint_owner,
                         "provider_a_slot": route_slot,
                         "provider_b_slot": route_slot,
                     },
@@ -239,7 +244,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "observed_at_ms": observed_at_ms,
         }
 
-    def localnet_intent_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw):
+    def localnet_intent_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw,
+                                minimum_buy_token_raw=200_000_000):
         envelope = json.dumps({
             "schema_version": 1,
             "mint": mint,
@@ -268,7 +274,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "observed_at_ms": observed_at_ms,
                 "quote_input_raw": quote_input_raw,
                 "buy_token_amount_raw": 200_000_000,
-                "minimum_buy_token_raw": 200_000_000,
+                "minimum_buy_token_raw": minimum_buy_token_raw,
                 "minimum_sell_quote_raw": 80_000_000,
                 "quote_age_ms": 0,
                 "costs_complete": True,
@@ -406,6 +412,66 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(item["localnet_intent"]["has_error"])
         self.assertFalse(item["localnet_intent"]["is_fill"])
         self.assertFalse(item["live_execution_authorized"])
+
+    async def test_token2022_localnet_intent_with_transfer_fee_is_persisted(self):
+        # Batch 51: a Token-2022 mint with a real transfer fee (1% buy,
+        # 1% sell) and internally consistent quote arithmetic must be
+        # admitted by the intent API; the same evidence with broken
+        # arithmetic must still 409.
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        pool_address = b58encode(uuid.uuid4().bytes * 2)
+        observation_id = "localnet-observation-2022-" + uuid.uuid4().hex
+        route_slot = 789
+        observed_at_ms = int(time.time() * 1000)
+        observation = self.localnet_observation_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+            base_mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            buy_transfer_fee_raw=2_000_000, sell_transfer_fee_raw=1_980_000,
+        )
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", observation)
+        self.assertEqual(response.status, 201, await response.text())
+
+        intent = self.localnet_intent_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+            minimum_buy_token_raw=198_000_000,
+        )
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent,
+        )
+        self.assertEqual(response.status, 201, await response.text())
+        created = await response.json()
+        self.assertTrue(created["persisted"])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT status,buy_token_amount_raw,minimum_buy_token_raw
+                   FROM paper_localnet_candidate_intents WHERE intent_id=$1""",
+                uuid.UUID(created["intent_id"]),
+            )
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(int(row["buy_token_amount_raw"]), 200_000_000)
+        self.assertEqual(int(row["minimum_buy_token_raw"]), 198_000_000)
+
+        # Broken arithmetic: the buy fee is charged but base_received was
+        # not reduced by it. The observation persists (evidence is
+        # immutable), but the intent must be rejected.
+        mint2 = b58encode(uuid.uuid4().bytes * 2)
+        observation_id2 = "localnet-observation-2022-bad-" + uuid.uuid4().hex
+        bad = self.localnet_observation_payload(
+            mint2, observation_id2, pool_address, route_slot, observed_at_ms, 100_000_000,
+            base_mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            buy_transfer_fee_raw=2_000_000, sell_transfer_fee_raw=0,
+        )
+        bad["evidence"]["pumpfun_pumpswap_quote"]["quote"]["base_received_raw"] = 200_000_000
+        bad["evidence"]["pumpfun_pumpswap_quote"]["quote"]["base_delivered_to_pool_raw"] = 200_000_000
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", bad)
+        self.assertEqual(response.status, 201, await response.text())
+        intent2 = self.localnet_intent_payload(
+            mint2, observation_id2, pool_address, route_slot, observed_at_ms, 100_000_000,
+        )
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent2,
+        )
+        self.assertEqual(response.status, 409, await response.text())
 
     async def test_pump_curve_localnet_intent_is_persisted_with_typed_route(self):
         mint = b58encode(uuid.uuid4().bytes * 2)

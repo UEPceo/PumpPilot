@@ -1198,27 +1198,43 @@ fn pumpswap_route_binding_unverified(reason: &'static str) -> PumpswapRouteBindi
     }
 }
 
-/// Batch 50: the ledger API only accepts localnet PumpSwap intents
-/// for classic-SPL mints with zero transfer fees on both legs
-/// (collector/api.py: `localnet_intent_requires_classic_spl_mint`
-/// and the route tuple ending in (0, 0)). The Rust route binding
-/// checked neither condition, so a Token-2022 / transfer-fee mint
-/// passed every Rust gate and then failed the intent POST with
-/// HTTP 409 — surfaced as a hard cycle error and skipping the
-/// curve fallback for that candidate. Mirror the API's
-/// preconditions here so the intent branch defers softly with a
-/// named reason instead.
+/// Batch 50: the ledger API only accepted localnet PumpSwap intents
+/// for classic-SPL mints with zero transfer fees on both legs, while
+/// the Rust route binding checked neither condition, so a Token-2022 /
+/// transfer-fee mint passed every Rust gate and then failed the intent
+/// POST with HTTP 409 — surfaced as a hard cycle error and skipping the
+/// curve fallback for that candidate. Mirror the API's preconditions
+/// here so the intent branch defers softly with a named reason instead.
+///
+/// Batch 51: the API now admits Token-2022 mints (the measured 100% of
+/// recent PumpSwap quotes) and nonzero transfer fees, provided the
+/// quote's fee arithmetic is internally consistent (gross - buy fee =
+/// received, received - sell fee = delivered to pool). Extension-level
+/// policy is enforced later by the runner on the cloned mint bytes.
+/// Mirror that rule exactly; anything unparseable fails closed.
 fn pumpswap_localnet_api_preconditions_met(pumpfun_pumpswap_quote: &str) -> bool {
     let provenance = json_raw_value(pumpfun_pumpswap_quote, "fee_provenance")
         .unwrap_or("");
-    if json_field(provenance, "base_mint_owner")
-        != Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-    {
+    if !matches!(
+        json_field(provenance, "base_mint_owner"),
+        Some("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+            | Some("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+    ) {
         return false;
     }
     let payload = json_raw_value(pumpfun_pumpswap_quote, "quote").unwrap_or("");
-    json_field(payload, "buy_transfer_fee_raw") == Some("0")
-        && json_field(payload, "sell_transfer_fee_raw") == Some("0")
+    let parse = |key: &str| json_field(payload, key).and_then(|value| value.parse::<u64>().ok());
+    let (Some(gross), Some(buy_fee), Some(received), Some(sell_fee), Some(delivered)) = (
+        parse("buy_base_gross_raw"),
+        parse("buy_transfer_fee_raw"),
+        parse("base_received_raw"),
+        parse("sell_transfer_fee_raw"),
+        parse("base_delivered_to_pool_raw"),
+    ) else {
+        return false;
+    };
+    gross.checked_sub(buy_fee) == Some(received)
+        && received.checked_sub(sell_fee) == Some(delivered)
 }
 
 fn verify_pumpswap_route_binding(
@@ -6521,18 +6537,34 @@ mod tests {
             r#"{{"source":"pumpfun_pumpswap_dual_rpc","quote":{},"fee_provenance":{{"base_mint_owner":"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA","provider_a_slot":10,"provider_b_slot":11}}}}"#,
             batch50_complete_pumpswap_payload());
         assert!(pumpswap_localnet_api_preconditions_met(&ok));
-        // Token-2022 mint owner: the API 409s; Rust must defer first.
+        // Batch 51: Token-2022 mint owner with consistent (zero-fee)
+        // arithmetic: the API accepts now; Rust must not defer.
         let token2022 = ok.replace(
             "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
             "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
-        assert!(!pumpswap_localnet_api_preconditions_met(&token2022));
-        // Non-zero transfer fee on either leg: the API 409s.
+        assert!(pumpswap_localnet_api_preconditions_met(&token2022));
+        // Batch 51: nonzero transfer fees whose arithmetic is
+        // consistent (gross 300000000 - 7 = received 299999993;
+        // received - 3 = delivered 299999990): accepted.
+        let fee_ok = token2022
+            .replace("\"buy_transfer_fee_raw\":0", "\"buy_transfer_fee_raw\":7")
+            .replace("\"base_received_raw\":300000000", "\"base_received_raw\":299999993")
+            .replace("\"sell_transfer_fee_raw\":0", "\"sell_transfer_fee_raw\":3")
+            .replace("\"base_delivered_to_pool_raw\":300000000",
+                     "\"base_delivered_to_pool_raw\":299999990");
+        assert!(pumpswap_localnet_api_preconditions_met(&fee_ok));
+        // A fee that breaks the arithmetic identity: the API 409s.
         let fee = ok.replace(
             "\"buy_transfer_fee_raw\":0", "\"buy_transfer_fee_raw\":7");
         assert!(!pumpswap_localnet_api_preconditions_met(&fee));
         let fee = ok.replace(
             "\"sell_transfer_fee_raw\":0", "\"sell_transfer_fee_raw\":3");
         assert!(!pumpswap_localnet_api_preconditions_met(&fee));
+        // Unknown token program owner: fail closed.
+        let unknown = ok.replace(
+            "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+            "UnknownProgram11111111111111111111111111111");
+        assert!(!pumpswap_localnet_api_preconditions_met(&unknown));
         // Missing provenance: fail closed.
         assert!(!pumpswap_localnet_api_preconditions_met("null"));
         assert!(!pumpswap_localnet_api_preconditions_met("{}"));
