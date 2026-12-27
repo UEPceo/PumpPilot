@@ -139,6 +139,17 @@ class YieldAnalysisTests(unittest.TestCase):
         self.assertEqual(result.yield_estimate.incentive_apr_pct, Decimal("12"))
         self.assertEqual(result.yield_estimate.gross_apr_pct, Decimal("48.500"))
 
+    def test_unknown_incentives_are_not_silently_treated_as_zero(self):
+        result = assess_pool(
+            make_pool(incentive_apr_pct=None), now_ms=NOW,
+            costs=complete_costs(), capital_usd=Decimal("1000"),
+            holding_days=Decimal("30"),
+        )
+        self.assertIsNone(result.yield_estimate.gross_apr_pct)
+        self.assertIsNone(result.yield_estimate.net_apr_pct)
+        self.assertFalse(result.yield_estimate.rankable)
+        self.assertIn("incentive_data_incomplete", result.flags)
+
     def test_24h_fee_snapshot_rejects_mismatched_observation_window(self):
         result = assess_pool(
             make_pool(), now_ms=NOW, observation_days=Decimal("7"),
