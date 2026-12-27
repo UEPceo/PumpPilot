@@ -47,6 +47,9 @@ from .pump_trade_events import (
     trade_events_enabled,
 )
 from .curve_market_observations import curve_market_observation_loop
+from .graduated_shadow import (
+    graduated_shadow_enabled, graduated_shadow_loop,
+)
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
     ACTIVITY_BUYS_M5_SQL, COVERAGE_COMPLETE_EXISTS_SQL,
@@ -8577,6 +8580,10 @@ async def main() -> None:
     LOG.info(
         "pump_trade_event_queue_bounded_persistence_enabled=%s",
         queue_bounded_persistence_enabled)
+    graduated_shadow_collection_enabled = graduated_shadow_enabled()
+    LOG.info(
+        "graduated_shadow_collection_enabled=%s",
+        graduated_shadow_collection_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -8614,6 +8621,12 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("collector_curve_market_observations_schema_missing_apply_migration_156")
+        if graduated_shadow_collection_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('paper_graduated_shadow_observations') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("paper_graduated_shadow_observations_schema_missing_apply_migration_161")
         if jito_tip_floor_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('collector_jito_tip_floor_observations') IS NOT NULL"
@@ -8716,6 +8729,11 @@ async def main() -> None:
                 [("curve-market-observation-loop",
                   lambda: curve_market_observation_loop(pool))]
                 if queue_bounded_persistence_enabled else []
+            ),
+            *(
+                [("graduated-shadow-loop",
+                  lambda: graduated_shadow_loop(pool))]
+                if graduated_shadow_collection_enabled else []
             ),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
