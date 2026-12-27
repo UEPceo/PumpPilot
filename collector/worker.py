@@ -1105,6 +1105,11 @@ class FeedPersistenceHub:
                     [row[1][2] for row in yellowstone_trace_rows],
                     [row[1][3] for row in yellowstone_trace_rows],
                 )
+        # Batch 57: register stream launches for create items in
+        # the batch (see _register_stream_launches_batch); the raw
+        # rows above are already durable, so a registration failure
+        # loses nothing.
+        await self._register_stream_launches_batch(batch)
         for item in batch:
             if item["kind"] != "yellowstone":
                 continue
@@ -1164,6 +1169,61 @@ class FeedPersistenceHub:
              received_at),
             provider.provider_id,
             admission=admission)
+
+    async def _register_stream_launch(self, item: dict) -> None:
+        """Batch 52: register the launch from the stream's own
+        decoded create event now; the hydration decode of the
+        same event remains the reconciliation that completes
+        it. A failure here never loses evidence: the raw row
+        is already durable and still flows to decode."""
+        provider = item["provider"]
+        try:
+            registered = await persist_stream_launch_records(
+                self.pool, provider.provider_id, item["slot"],
+                item["transaction"], item["registry"])
+            if registered:
+                LOG.info(
+                    "stream_launch_registered provider=%s signature=%s launches=%s",
+                    provider.provider_id, item["signature"][:10],
+                    registered)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning(
+                "stream_launch_register_failed provider=%s signature=%s reason=%s",
+                provider.provider_id, item["signature"][:10],
+                type(exc).__name__)
+
+    async def _register_stream_launches_batch(
+            self, batch: list[dict]) -> None:
+        """Batch 57: stream launch registration for the batch path.
+
+        Batch 52 wired registration only into the per-item
+        fallback (_persist_yellowstone_item); production traffic
+        flows through _persist_log_batch, so in production the
+        registration never ran (0 stream_launch_registered lines
+        between the batch-52 deploy and 2026-12-27 16:40 UTC) and
+        launches kept waiting for the hydration decode (stage-1
+        median ~29 s, registration coverage bounded by decode
+        throughput ~5.5k/day against ~50-65k creates/day). The
+        batch path now registers every create-admission
+        Yellowstone item that carries its transaction inline,
+        once per (provider, signature) per batch, after the raw
+        rows are durable. Websocket items carry no transaction
+        and keep registering through their decode, as before.
+        """
+        seen: set[tuple[str, str]] = set()
+        for item in batch:
+            if item.get("kind") != "yellowstone":
+                continue
+            if item.get("transaction") is None:
+                continue
+            admissions = (item.get("admission_by_program") or {})
+            if not any(value == "create" for value in admissions.values()):
+                continue
+            key = (item["provider"].provider_id, item["signature"])
+            if key in seen:
+                continue
+            seen.add(key)
+            await self._register_stream_launch(item)
 
     async def _persist_yellowstone_item(self, item: dict) -> None:
         provider = item["provider"]
@@ -1239,25 +1299,7 @@ class FeedPersistenceHub:
                     item.get("host_boot_id"), item.get("time_namespace_id"),
                 )
         if item["transaction"] is not None and saw_create_admission:
-            # Batch 52: register the launch from the stream's own
-            # decoded create event now; the hydration decode of the
-            # same event remains the reconciliation that completes
-            # it. A failure here never loses evidence: the raw row
-            # above is already durable and still flows to decode.
-            try:
-                registered = await persist_stream_launch_records(
-                    self.pool, provider.provider_id, item["slot"],
-                    item["transaction"], registry)
-                if registered:
-                    LOG.info(
-                        "stream_launch_registered provider=%s signature=%s launches=%s",
-                        provider.provider_id, item["signature"][:10],
-                        registered)
-            except Exception as exc:  # noqa: BLE001
-                LOG.warning(
-                    "stream_launch_register_failed provider=%s signature=%s reason=%s",
-                    provider.provider_id, item["signature"][:10],
-                    type(exc).__name__)
+            await self._register_stream_launch(item)
         metrics = YELLOWSTONE_STREAM_METRICS
         metrics.record(
             protobuf_bytes=item["protobuf_bytes"],

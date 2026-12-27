@@ -79,10 +79,16 @@ class SharedNearGateDefinitionTest(unittest.TestCase):
 class CandidateQueueOrderingTest(unittest.TestCase):
     def test_queue_orders_hot_then_near_gate_then_score(self):
         source = _norm(inspect.getsource(api.internal_candidate_queue))
+        # Batch 57: hot and near-gate keep the head; the tail
+        # rotates by md5(mint, 10 s bucket) so the runtime's page
+        # walks the whole active queue instead of re-evaluating
+        # the same score head every cycle (997k ticks/day over
+        # 636 mints). Score no longer orders the tail.
         self.assertIn(
             "ORDER BY (c.candidate_state='awaiting_engine_input') DESC,"
-            "near_gate DESC,c.preselection_score DESC,"
-            "c.last_seen_at DESC LIMIT $1", source)
+            "near_gate DESC,", source)
+        self.assertIn("md5(c.mint||':'||", source)
+        self.assertIn("c.mint ASC LIMIT $1", source)
 
     def test_queue_computes_flag_from_shared_definition(self):
         source = inspect.getsource(api.internal_candidate_queue)
