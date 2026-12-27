@@ -160,6 +160,14 @@ pub struct StrategyDecision {
     /// edge, measured admissible cost). Always forces research mode; never
     /// implies an edge value — `expected_gross_edge_fraction` stays None.
     pub calibration_mode: bool,
+    /// Cohort this decision's entry belongs to (bootstrap lane, P1).
+    /// `Normal` for every decision unless the bootstrap lane applied
+    /// its labels; the ledger persists it intent -> position -> outcome.
+    pub cohort_source: crate::bootstrap::CohortSource,
+    /// The single meta-gate exception a bootstrap entry carries
+    /// (`bootstrap_no_cohort`); inseparable from the bootstrap cohort
+    /// label and always `None` for normal decisions.
+    pub edge_exception: Option<&'static str>,
 }
 
 fn valid_positive(v: Option<f64>) -> bool {
@@ -380,6 +388,8 @@ pub fn evaluate_entry(x: &StrategyInput) -> StrategyDecision {
         stages_total: total,
         research_mode,
         calibration_mode: calibration_exempt,
+        cohort_source: crate::bootstrap::CohortSource::Normal,
+        edge_exception: None,
     }
 }
 

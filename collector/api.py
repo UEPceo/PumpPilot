@@ -24,7 +24,7 @@ from .auth import (
 from .paper_ledger import (
     IdempotencyConflict, PaperAccountUnavailable, apply_entry_freeze_command,
     apply_entry_freeze_on_connection, calibration_mode_is_active,
-    freeze_paper_account, record_entry, record_exit,
+    freeze_paper_account, latch_bootstrap_mode_off, record_entry, record_exit,
 )
 from .paper_recovery import PaperLedgerCorruption, recover_account_snapshot
 from .calibration_status import (
@@ -2688,10 +2688,20 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
         # "calibration_mode" is optional: older daemons do not send it, and
         # the pending-Watch decision the daemon persists before an entry does
         # not carry it either. When present it must be a boolean.
-        if not set(decision) <= (expected | {"calibration_mode"}):
+        # "cohort_source"/"edge_exception" are the optional bootstrap
+        # labels (migration 158): absent means a normal decision; when
+        # either is present both must be, with the paired values the
+        # schema CHECK enforces.
+        if not set(decision) <= (expected | {"calibration_mode", "cohort_source", "edge_exception"}):
             raise ValueError("invalid_strategy_decision_shape")
         calibration_mode = decision.get("calibration_mode", False)
         if not isinstance(calibration_mode, bool):
+            raise ValueError("invalid_strategy_decision_shape")
+        cohort_source = decision.get("cohort_source", "normal")
+        edge_exception = decision.get("edge_exception")
+        if (cohort_source not in {"normal", "bootstrap"}
+                or edge_exception not in {None, "bootstrap_no_cohort"}
+                or (cohort_source == "bootstrap") != (edge_exception is not None)):
             raise ValueError("invalid_strategy_decision_shape")
         action = decision["action"]
         score = decision["score"]
@@ -2727,7 +2737,7 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                 raise web.HTTPNotFound(text="paper_account_not_found")
             existing = await conn.fetchrow(
                 """SELECT mint,action,score,research_mode,calibration_mode,stages_passed,stages_total,
-                          reasons,evidence,engine_version,observed_at_ms
+                          reasons,evidence,engine_version,observed_at_ms,cohort_source,edge_exception
                    FROM paper_strategy_observations
                    WHERE account_id=$1 AND observation_id=$2""",
                 account_id, observation_id,
@@ -2743,6 +2753,8 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
                     existing["mint"] == mint and existing["action"] == action
                     and existing["score"] == score and existing["research_mode"] == research_mode
                     and existing["calibration_mode"] == calibration_mode
+                    and existing["cohort_source"] == cohort_source
+                    and existing["edge_exception"] == edge_exception
                     and existing["stages_passed"] == stages_passed and existing["stages_total"] == stages_total
                     and stored_reasons == reasons and stored_evidence == evidence
                     and existing["engine_version"] == engine_version
@@ -2753,11 +2765,12 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
             await conn.execute(
                 """INSERT INTO paper_strategy_observations
                    (observation_id,account_id,mint,action,score,research_mode,calibration_mode,
-                    stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13)""",
+                    stages_passed,stages_total,reasons,evidence,engine_version,observed_at_ms,
+                    cohort_source,edge_exception)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::jsonb,$12,$13,$14,$15)""",
                 observation_id, account_id, mint, action, score, research_mode, calibration_mode,
                 stages_passed, stages_total, json.dumps(reasons), json.dumps(evidence),
-                engine_version, observed_at_ms,
+                engine_version, observed_at_ms, cohort_source, edge_exception,
             )
     return web.json_response({"persisted": True, "idempotent_replay": False}, status=201)
 
@@ -2775,7 +2788,19 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
     assessment_key = "pumpswap_assessment" if venue == "pumpswap" else (
         "pump_curve_assessment" if venue == "pump" else None
     )
-    if assessment_key is None or set(body) != common | {assessment_key}:
+    # Bootstrap labels (migration 158) are optional and paired: older
+    # daemons omit both (a normal intent); a bootstrap intent carries
+    # both, fixed at creation and replayed into the ledger entry.
+    label_keys = {"cohort_source", "edge_exception"}
+    if assessment_key is None or not (
+        common | {assessment_key} <= set(body) <= common | {assessment_key} | label_keys
+    ):
+        raise web.HTTPBadRequest(text="invalid_localnet_candidate_intent_fields")
+    cohort_source = body.get("cohort_source", "normal")
+    edge_exception = body.get("edge_exception")
+    if (cohort_source not in {"normal", "bootstrap"}
+            or edge_exception not in {None, "bootstrap_no_cohort"}
+            or (cohort_source == "bootstrap") != (edge_exception is not None)):
         raise web.HTTPBadRequest(text="invalid_localnet_candidate_intent_fields")
 
     try:
@@ -2999,7 +3024,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                           route_venue,pool_address,bonding_curve_address,route_slot,
                           route_observed_at_ms,quote_input_raw,buy_token_amount_raw,
                           minimum_buy_token_raw,minimum_sell_quote_raw,
-                          route_fingerprint_sha256,status,decision_to_intent_ms
+                          route_fingerprint_sha256,status,decision_to_intent_ms,
+                          cohort_source,edge_exception
                    FROM paper_localnet_candidate_intents
                    WHERE account_id=$1 AND observation_id=$2""",
                 account_id, observation_id,
@@ -3008,6 +3034,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 same = (
                     existing["idempotency_key"] == idempotency_key
                     and existing["mint"] == mint
+                    and existing["cohort_source"] == cohort_source
+                    and existing["edge_exception"] == edge_exception
                     and existing["strategy_input_digest"].strip() == digest
                     and existing["route_venue"] == venue
                     and existing["pool_address"] == (pool_address if venue == "pumpswap" else None)
@@ -3045,8 +3073,8 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                     bonding_curve_address,route_slot,route_observed_at_ms,quote_input_raw,
                     buy_token_amount_raw,minimum_buy_token_raw,minimum_sell_quote_raw,
                     quote_age_ms,route_fingerprint_sha256,
-                    decision_observed_at_ms,decision_to_intent_ms)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+                    decision_observed_at_ms,decision_to_intent_ms,cohort_source,edge_exception)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
                    RETURNING intent_id,status,decision_to_intent_ms""",
                 account_id, observation_id, mint, idempotency_key, observation["action"],
                 digest, envelope_text, venue, pool_address if venue == "pumpswap" else None,
@@ -3054,6 +3082,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 quote_input_raw, buy_amount, minimum_buy, minimum_sell, quote_age_ms,
                 route_fingerprint,
                 int(observation["observed_at_ms"]), observation_age_ms,
+                cohort_source, edge_exception,
             )
     return web.json_response({
         "persisted": True, "idempotent_replay": False,
@@ -4705,6 +4734,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
         rows = await conn.fetch(
             """SELECT o.outcome_id,o.position_id,o.regime,o.setup,o.net_return_fraction,o.indicator_features,
                       o.outcome_version,o.manifest_digest,o.net_lamports,o.gross_lamports,
+                      o.cohort_source,
                       o.success_cost_lamports,o.failed_cost_lamports,o.rent_loss_lamports,
                       s.profit_score,s.grade AS profit_grade,
                       (EXTRACT(EPOCH FROM o.closed_at)*1000)::BIGINT AS closed_at_ms,
@@ -4782,6 +4812,7 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
             "rent_loss_lamports": row["rent_loss_lamports"],
             "profit_score": row["profit_score"],
             "profit_grade": row["profit_grade"],
+            "cohort_source": row["cohort_source"],
             "closed_at_ms": row["closed_at_ms"],
             "opened_at_ms": row["opened_at_ms"],
             "indicator_features": (json.loads(row["indicator_features"])
@@ -5285,6 +5316,137 @@ async def internal_runtime_calibration_status(request: web.Request) -> web.Respo
     return web.json_response(status)
 
 
+async def _bootstrap_mode_status(conn, *, calibration_row=None) -> dict:
+    """Bootstrap lane state plus the three calibration accounting views.
+
+    Fail-closed like the calibration status: a missing table or row
+    reports the lane disabled. ``lane_open`` is the daemon's single
+    pre-check (the ledger re-checks everything transactionally at the
+    entry boundary): lane enabled AND calibration mode active AND no
+    kill threshold reached. Views split calibration positions and
+    sealed outcomes by cohort_source; the combined view is the whole
+    calibration campaign. Trades/notional counters come from the two
+    mode rows (combined = calibration row, bootstrap = bootstrap row,
+    normal = the difference); realized PnL and outcome counts come
+    from the position/outcome rows themselves. Notional is gross:
+    accumulated at entry, never recycled by closes.
+    """
+    try:
+        row = await conn.fetchrow(
+            """SELECT enabled,enabled_at,enabled_by,enable_reason,size_sol,
+                      kill_max_realized_loss_sol,max_consecutive_losses,
+                      trades_opened,notional_opened_sol,realized_loss_sol,
+                      consecutive_losses,disabled_at,disabled_reason
+               FROM paper_bootstrap_mode WHERE id=1"""
+        )
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        return {"enabled": False, "lane_open": False,
+                "reason": "bootstrap_mode_schema_missing"}
+    if row is None:
+        return {"enabled": False, "lane_open": False,
+                "reason": "bootstrap_mode_row_missing"}
+    now = datetime.now(timezone.utc)
+    calibration_active = (
+        calibration_row is not None
+        and calibration_mode_is_active(calibration_row, now=now)
+    )
+    kill_reached = (
+        float(row["realized_loss_sol"]) >= float(row["kill_max_realized_loss_sol"])
+        or int(row["consecutive_losses"]) >= int(row["max_consecutive_losses"])
+    )
+    lane_open = bool(row["enabled"]) and calibration_active and not kill_reached
+    views = {"bootstrap": None, "normal": None, "combined": None}
+    shadow = {"eligible_total": 0, "eligible_last_24h": 0, "last_eligible_at_ms": None}
+    try:
+        position_rows = await conn.fetch(
+            """SELECT cohort_source,
+                      COUNT(*) AS trades,
+                      COUNT(*) FILTER (WHERE status='open') AS open_positions,
+                      COUNT(*) FILTER (WHERE status='closed') AS closed_positions,
+                      COALESCE(SUM(realized_net_pnl_sol)
+                        FILTER (WHERE status='closed'),0) AS realized_pnl_sol
+               FROM paper_positions WHERE calibration_mode
+               GROUP BY cohort_source"""
+        )
+        outcome_rows = await conn.fetch(
+            """SELECT cohort_source, COUNT(*) AS outcomes
+               FROM paper_edge_outcomes GROUP BY cohort_source"""
+        )
+        by_cohort = {r["cohort_source"]: r for r in position_rows}
+        outcomes_by_cohort = {r["cohort_source"]: int(r["outcomes"]) for r in outcome_rows}
+
+        def _view(cohort, trades_counter, notional_counter):
+            pos = by_cohort.get(cohort)
+            return {
+                "trades_opened": trades_counter,
+                "notional_opened_sol": notional_counter,
+                "positions": int(pos["trades"]) if pos else 0,
+                "open_positions": int(pos["open_positions"]) if pos else 0,
+                "closed_positions": int(pos["closed_positions"]) if pos else 0,
+                "realized_pnl_sol": float(pos["realized_pnl_sol"]) if pos else 0.0,
+                "sealed_outcomes": outcomes_by_cohort.get(cohort, 0),
+            }
+
+        combined_trades = (
+            int(calibration_row["trades_opened"]) if calibration_row is not None else 0)
+        combined_notional = (
+            float(calibration_row["notional_opened_sol"])
+            if calibration_row is not None else 0.0)
+        bootstrap_trades = int(row["trades_opened"])
+        bootstrap_notional = float(row["notional_opened_sol"])
+        views["bootstrap"] = _view("bootstrap", bootstrap_trades, bootstrap_notional)
+        views["normal"] = _view(
+            "normal",
+            max(0, combined_trades - bootstrap_trades),
+            max(0.0, combined_notional - bootstrap_notional),
+        )
+        combined = _view("bootstrap", combined_trades, combined_notional)
+        normal_pos = by_cohort.get("normal")
+        if normal_pos is not None:
+            combined["positions"] += int(normal_pos["trades"])
+            combined["open_positions"] += int(normal_pos["open_positions"])
+            combined["closed_positions"] += int(normal_pos["closed_positions"])
+            combined["realized_pnl_sol"] += float(normal_pos["realized_pnl_sol"])
+            combined["sealed_outcomes"] += outcomes_by_cohort.get("normal", 0)
+        views["combined"] = combined
+        shadow_row = await conn.fetchrow(
+            """SELECT COUNT(*) AS total,
+                      COUNT(*) FILTER (
+                        WHERE observed_at_ms >= $1) AS last_24h,
+                      MAX(observed_at_ms) AS last_at
+               FROM paper_bootstrap_shadow_observations""",
+            int(now.timestamp() * 1000) - 24 * 3600 * 1000,
+        )
+        if shadow_row is not None:
+            shadow = {
+                "eligible_total": int(shadow_row["total"]),
+                "eligible_last_24h": int(shadow_row["last_24h"]),
+                "last_eligible_at_ms": shadow_row["last_at"],
+            }
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        pass
+    return {
+        "enabled": bool(row["enabled"]),
+        "lane_open": lane_open,
+        "kill_threshold_reached": kill_reached,
+        "enabled_at": _json_time(row["enabled_at"]),
+        "enabled_by": row["enabled_by"],
+        "enable_reason": row["enable_reason"],
+        "size_sol": float(row["size_sol"]),
+        "kill_max_realized_loss_sol": float(row["kill_max_realized_loss_sol"]),
+        "max_consecutive_losses": int(row["max_consecutive_losses"]),
+        "trades_opened": int(row["trades_opened"]),
+        "notional_opened_sol": float(row["notional_opened_sol"]),
+        "notional_basis": "gross_no_recycling",
+        "realized_loss_sol": float(row["realized_loss_sol"]),
+        "consecutive_losses": int(row["consecutive_losses"]),
+        "disabled_at": _json_time(row["disabled_at"]),
+        "disabled_reason": row["disabled_reason"],
+        "views": views,
+        "shadow": shadow,
+    }
+
+
 async def _calibration_mode_status(conn) -> dict:
     """Effective calibration-mode state for the runtime calibration payload.
 
@@ -5319,6 +5481,7 @@ async def _calibration_mode_status(conn) -> dict:
         "realized_loss_sol": float(row["realized_loss_sol"]),
         "disabled_at": _json_time(row["disabled_at"]),
         "disabled_reason": row["disabled_reason"],
+        "bootstrap": await _bootstrap_mode_status(conn, calibration_row=row),
     }
 
 # Account risk is identical for every candidate of an account in a daemon
@@ -8230,6 +8393,138 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
     })
 
 
+BOOTSTRAP_EDGE_VETO_CODES = {
+    "calibration_mode_edge_uncalibrated",
+    "strategy_edge_not_yet_proven_research_sample_only",
+}
+
+
+async def internal_paper_bootstrap_shadow(request: web.Request) -> web.Response:
+    """Persist one P2 shadow-eligibility record (migration 158).
+
+    The daemon fires this for every deep evaluation whose blocking
+    reasons are exactly a subset of the two unproven-edge annotations,
+    with the evaluation's full evidence. It is measurement only, the
+    same discipline as RELAXED-SHADOW: it authorizes nothing, moves no
+    counter and never touches the lane state. Idempotent per
+    (account_id, observation_id); a replay with a different payload is
+    a conflict, mirroring the strategy-observation contract.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {
+        "account_id", "observation_id", "mint", "action", "score",
+        "stages_passed", "stages_total", "veto_codes", "evidence",
+        "observed_at_ms",
+    }:
+        raise web.HTTPBadRequest(text="invalid_bootstrap_shadow_fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        observation_id = body["observation_id"]
+        mint = body["mint"]
+        action = body["action"]
+        score = body["score"]
+        stages_passed = body["stages_passed"]
+        stages_total = body["stages_total"]
+        veto_codes = body["veto_codes"]
+        evidence = body["evidence"]
+        observed_at_ms = body["observed_at_ms"]
+        if (not isinstance(observation_id, str) or not 1 <= len(observation_id) <= 128
+                or not isinstance(mint, str) or not 1 <= len(mint) <= 128
+                or action not in {"Reject", "Watch", "EnterPaper", "EnterPaperResearch"}
+                or isinstance(score, bool) or not isinstance(score, int)
+                or not 0 <= score <= 100
+                or isinstance(stages_passed, bool) or not isinstance(stages_passed, int)
+                or not 0 <= stages_passed <= 7 or stages_total != 7
+                or isinstance(stages_total, bool)
+                or not isinstance(veto_codes, list) or not veto_codes
+                or len(set(veto_codes)) != len(veto_codes)
+                or any(code not in BOOTSTRAP_EDGE_VETO_CODES for code in veto_codes)
+                or not isinstance(evidence, dict)
+                or isinstance(observed_at_ms, bool) or not isinstance(observed_at_ms, int)
+                or observed_at_ms <= 0):
+            raise ValueError("invalid_bootstrap_shadow_types")
+        evidence_bytes = len(json.dumps(
+            evidence, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        if contains_sensitive_key(evidence):
+            raise ValueError("sensitive_evidence_field_rejected")
+        if evidence_bytes > 48 * 1024:
+            raise ValueError("bootstrap_shadow_evidence_too_large")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_bootstrap_shadow") from None
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            account = await conn.fetchval(
+                "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+            )
+            if account is None:
+                raise web.HTTPNotFound(text="paper_account_not_found")
+            existing = await conn.fetchrow(
+                """SELECT mint,action,score,stages_passed,stages_total,veto_codes,evidence,observed_at_ms
+                   FROM paper_bootstrap_shadow_observations
+                   WHERE account_id=$1 AND observation_id=$2""",
+                account_id, observation_id,
+            )
+            if existing is not None:
+                stored_veto = existing["veto_codes"]
+                stored_evidence = existing["evidence"]
+                if isinstance(stored_veto, str):
+                    stored_veto = json.loads(stored_veto)
+                if isinstance(stored_evidence, str):
+                    stored_evidence = json.loads(stored_evidence)
+                same = (
+                    existing["mint"] == mint and existing["action"] == action
+                    and existing["score"] == score
+                    and existing["stages_passed"] == stages_passed
+                    and existing["stages_total"] == stages_total
+                    and stored_veto == veto_codes and stored_evidence == evidence
+                    and existing["observed_at_ms"] == observed_at_ms
+                )
+                if not same:
+                    raise web.HTTPConflict(text="bootstrap_shadow_idempotency_conflict")
+                return web.json_response({"persisted": True, "idempotent_replay": True})
+            await conn.execute(
+                """INSERT INTO paper_bootstrap_shadow_observations
+                   (account_id,observation_id,mint,action,score,stages_passed,stages_total,
+                    veto_codes,evidence,observed_at_ms)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9::jsonb,$10)""",
+                account_id, observation_id, mint, action, score, stages_passed,
+                stages_total, json.dumps(veto_codes), json.dumps(evidence),
+                observed_at_ms,
+            )
+    return web.json_response({"persisted": True, "idempotent_replay": False}, status=201)
+
+
+async def internal_paper_bootstrap_lane_event(request: web.Request) -> web.Response:
+    """Latch the bootstrap lane off for a detective kill criterion or graduation.
+
+    The transactional kill criteria (realized loss, consecutive losses)
+    latch inside paper_ledger at the close that reaches them. This
+    endpoint covers the criteria that are detected outside a ledger
+    transaction: an evidence-integrity failure, a bootstrap trade found
+    on review to have missed a gate, an anomalous eligible rate, and
+    graduation (the learner produced its first non-None edge). It can
+    only ever turn the lane OFF; enabling the lane is an operator
+    database decision (phase P4), never an API call.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {"event", "criterion"}:
+        raise web.HTTPBadRequest(text="invalid_bootstrap_lane_event_fields")
+    event = body.get("event")
+    criterion = body.get("criterion")
+    kill_criteria = {
+        "evidence_integrity", "post_hoc_gate_failure", "eligible_rate_anomaly",
+    }
+    if event == "kill" and criterion in kill_criteria:
+        reason = f"bootstrap_kill:{criterion}"
+    elif event == "graduated" and criterion == "edge_available":
+        reason = "bootstrap_graduated:edge_available"
+    else:
+        raise web.HTTPBadRequest(text="invalid_bootstrap_lane_event")
+    latched = await latch_bootstrap_mode_off(request.app[POOL_KEY], reason=reason)
+    return web.json_response({"lane_enabled": False, "latched_now": latched, "reason": reason})
+
+
 async def internal_local_execution_evidence(request: web.Request) -> web.Response:
     """Return only complete, reconciled localnet BUY/SELL pairs for one PAPER account."""
     raw = await request.read()
@@ -8258,10 +8553,14 @@ async def internal_local_execution_evidence(request: web.Request) -> web.Respons
                )
                SELECT e.execution_id::text AS execution_id,e.idempotency_key,
                       e.mint,e.quote_mint,e.leg,e.status,e.signature,
-                      e.final_evidence,e.request_evidence
+                      e.final_evidence,e.request_evidence,
+                      i.cohort_source AS intent_cohort_source,
+                      i.edge_exception AS intent_edge_exception
                FROM paper_local_executions e
                JOIN paired p
                  ON regexp_replace(e.idempotency_key, ':(buy|sell)$', '')=p.round_trip_id
+               LEFT JOIN paper_localnet_candidate_intents i
+                 ON i.idempotency_key=p.round_trip_id AND i.account_id=$1::uuid
                WHERE e.cluster='localnet' AND e.status='reconciled'
                  AND e.request_evidence->>'paper_account_id'=$1
                  AND NOT (
@@ -8296,6 +8595,10 @@ async def internal_local_execution_evidence(request: web.Request) -> web.Respons
             "signature": row["signature"], "decision_digest": digest,
             "strategy_input_envelope": envelope,
             "final_evidence": final_evidence,
+            # Bootstrap labels fixed on the originating intent (migration
+            # 158); absent intent rows predate the lane and are normal.
+            "cohort_source": row["intent_cohort_source"] or "normal",
+            "edge_exception": row["intent_edge_exception"],
         })
     return web.json_response({
         "source": "postgresql_reconciled_localnet_execution_journal",
@@ -8844,6 +9147,8 @@ def create_app(
     app.router.add_post("/internal/v1/devnet/orca/executions/{execution_id}/recover", internal_devnet_orca_recover)
     app.router.add_post("/internal/v1/paper/runtime-heartbeat", internal_paper_runtime_heartbeat)
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
+    app.router.add_post("/internal/v1/paper/bootstrap-shadow", internal_paper_bootstrap_shadow)
+    app.router.add_post("/internal/v1/paper/bootstrap-lane-event", internal_paper_bootstrap_lane_event)
     app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
     app.router.add_get("/internal/v1/paper/candidate-diagnostics", internal_paper_candidate_diagnostics)
     app.router.add_get("/internal/v1/paper/latency-diagnostics", internal_paper_latency_diagnostics)

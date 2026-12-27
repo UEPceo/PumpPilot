@@ -124,6 +124,89 @@ async def _calibration_mode_disable(conn, *, reason: str) -> None:
     )
 
 
+# PAPER cohort bootstrap (P1-P3, proposal 2026-12-27): a bounded lane
+# inside calibration mode for entries whose only blocking reasons are
+# the two unproven-edge annotations. The singleton row ships DISABLED
+# (migration 158); activation is phase P4, a separate operator decision
+# this module never takes. The lane inherits the calibration window and
+# caps from paper_calibration_mode (enforced by the calibration gate in
+# the same transaction); its own row carries the fixed size, the kill
+# thresholds and the bootstrap-only counters for the three accounting
+# views. Notional here is GROSS, accumulated at entry and never
+# recycled by closes, exactly like the calibration accumulator.
+_BOOTSTRAP_MODE_COLUMNS = (
+    "enabled,enabled_at,enabled_by,enable_reason,size_sol,"
+    "kill_max_realized_loss_sol,max_consecutive_losses,trades_opened,"
+    "notional_opened_sol,realized_loss_sol,consecutive_losses,"
+    "disabled_at,disabled_reason"
+)
+
+BOOTSTRAP_EDGE_EXCEPTION = "bootstrap_no_cohort"
+BOOTSTRAP_KILL_REALIZED_LOSS = "bootstrap_kill:realized_loss_limit"
+BOOTSTRAP_KILL_CONSECUTIVE_LOSSES = "bootstrap_kill:consecutive_losses"
+
+
+async def _bootstrap_mode_row(conn):
+    """Fetch the singleton bootstrap-mode row, locked for the transaction."""
+    return await conn.fetchrow(
+        f"SELECT {_BOOTSTRAP_MODE_COLUMNS} FROM paper_bootstrap_mode WHERE id=1 FOR UPDATE",
+    )
+
+
+def bootstrap_mode_rejection(row, *, committed_cost=None) -> str | None:
+    """Fail-closed entry verdict for the bootstrap mode row.
+
+    Returns None when a bootstrap entry may proceed, otherwise the
+    error code the ledger raises. A missing or disabled row rejects:
+    the lane is off until an operator enables it (phase P4). Kill
+    thresholds already reached also reject even if the latch has not
+    run yet, so a counter that crossed its threshold can never admit
+    one more trade. The calibration window and budgets are NOT
+    re-checked here: a bootstrap entry is a calibration entry, and the
+    calibration gate in the same transaction owns them.
+    """
+    if row is None or not row["enabled"]:
+        return "bootstrap_mode_disabled"
+    if _decimal(row["realized_loss_sol"], "bootstrap_realized_loss_sol") >= _decimal(
+        row["kill_max_realized_loss_sol"], "bootstrap_kill_max_realized_loss_sol"
+    ):
+        return "bootstrap_kill_criterion_reached"
+    if int(row["consecutive_losses"]) >= int(row["max_consecutive_losses"]):
+        return "bootstrap_kill_criterion_reached"
+    return None
+
+
+async def _bootstrap_mode_disable(conn, *, reason: str) -> None:
+    """Latch the lane off with a reason. Re-enabling is a new operator decision."""
+    await conn.execute(
+        """UPDATE paper_bootstrap_mode
+           SET enabled=FALSE, disabled_at=now(), disabled_reason=$1, updated_at=now()
+           WHERE id=1""",
+        reason,
+    )
+
+
+async def latch_bootstrap_mode_off(pool, *, reason: str) -> bool:
+    """Latch the bootstrap lane off from outside the ledger transaction.
+
+    Used for the kill criteria that are detective rather than
+    transactional (evidence-integrity failure, a bootstrap trade found
+    on review to have missed a gate) and for graduation (the learner
+    produced its first non-None edge, so the lane has no purpose).
+    Returns True when this call actually latched an enabled lane.
+    """
+    if not isinstance(reason, str) or not 1 <= len(reason) <= 280:
+        raise ValueError("invalid_bootstrap_disable_reason")
+    async with pool.acquire() as conn:
+        result = await conn.execute(
+            """UPDATE paper_bootstrap_mode
+               SET enabled=FALSE, disabled_at=now(), disabled_reason=$1, updated_at=now()
+               WHERE id=1 AND enabled=TRUE""",
+            reason,
+        )
+    return result.endswith(" 1")
+
+
 async def create_paper_account(pool, account_mode: str, label: str = "PumpPilot paper account") -> UUID:
     if account_mode not in {"research", "validated"}:
         raise ValueError("invalid_account_mode")
@@ -197,6 +280,21 @@ async def record_entry(
         # Calibration entries are research-only by construction; the ledger
         # CHECKs on paper_decisions/paper_positions enforce the same rule.
         raise ValueError("calibration_mode_research_account_only")
+    # Cohort bootstrap labels (P1): the cohort source and the edge
+    # exception are inseparable, and a bootstrap entry is a calibration
+    # research entry by construction (the schema CHECKs enforce the
+    # same). Older engines omit both fields and stay 'normal'.
+    cohort_source = decision.get("cohort_source", "normal")
+    edge_exception = decision.get("edge_exception")
+    if cohort_source not in {"normal", "bootstrap"}:
+        raise ValueError("invalid_cohort_source")
+    if edge_exception not in {None, BOOTSTRAP_EDGE_EXCEPTION}:
+        raise ValueError("invalid_edge_exception")
+    bootstrap = cohort_source == "bootstrap"
+    if bootstrap != (edge_exception is not None):
+        raise ValueError("bootstrap_labels_unpaired")
+    if bootstrap and not calibration_mode:
+        raise ValueError("bootstrap_requires_calibration_mode")
     if not isinstance(evidence, dict) or not isinstance(position, dict) or not isinstance(fill, dict):
         raise ValueError("invalid_paper_payload")
     # Every persisted position must carry an immutable learner cohort key.
@@ -288,6 +386,22 @@ async def record_entry(
                 )
                 if rejection is not None:
                     raise ValueError(rejection)
+            bmode = None
+            if bootstrap:
+                # Authoritative bootstrap gate, same pattern: lane must
+                # be enabled (phase P4 operator decision), no kill
+                # threshold may already be reached, and the fill itself
+                # may not exceed the lane's fixed size. The daemon sizes
+                # bootstrap entries at exactly the lane size; the ledger
+                # cap is the hard bound if it ever sized more.
+                bmode = await _bootstrap_mode_row(conn)
+                brejection = bootstrap_mode_rejection(bmode)
+                if brejection is not None:
+                    raise ValueError(brejection)
+                if _decimal(fill["filled_size_sol"], "filled_size_sol") > _decimal(
+                    bmode["size_sol"], "bootstrap_size_sol"
+                ):
+                    raise ValueError("bootstrap_size_exceeded")
             starting_capital = _decimal(account["starting_capital_sol"], "starting_capital_sol")
             realized = await conn.fetchval(
                 "SELECT COALESCE(SUM(realized_net_pnl_sol),0) FROM paper_positions WHERE account_id=$1",
@@ -323,26 +437,26 @@ async def record_entry(
             decision_id = await conn.fetchval(
                 """INSERT INTO paper_decisions
                    (account_id,mint,action,score,research_mode,calibration_mode,stages_passed,stages_total,
-                    reasons,evidence,engine_version,observed_at)
-                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12)
+                    reasons,evidence,engine_version,observed_at,cohort_source,edge_exception)
+                   VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11,$12,$13,$14)
                    RETURNING decision_id""",
                 account_id, mint, action, int(decision["score"]), research, calibration_mode,
                 int(decision["stages_passed"]), int(decision["stages_total"]),
                 _json({"items": decision.get("reasons", [])}), _json(evidence),
-                engine_version, observed_at,
+                engine_version, observed_at, cohort_source, edge_exception,
             )
             await conn.execute(
                 """INSERT INTO paper_positions
                    (position_id,account_id,decision_id,mint,position_mode,status,
                     remaining_token_quantity,remaining_cost_basis_sol,realized_net_pnl_sol,
                     requested_reduction_bps,exit_review_required,calibration_mode,
-                    entry_regime,entry_setup)
-                   VALUES($1,$2,$3,$4,$5,'open',$6,$7,$8,0,FALSE,$9,$10,$11)""",
+                    entry_regime,entry_setup,cohort_source)
+                   VALUES($1,$2,$3,$4,$5,'open',$6,$7,$8,0,FALSE,$9,$10,$11,$12)""",
                 position_id, account_id, decision_id, mint, expected_mode,
                 str(position["remaining_token_quantity"]),
                 str(position["remaining_cost_basis_sol"]),
                 str(position.get("realized_net_pnl_sol", 0)),
-                calibration_mode, regime, setup,
+                calibration_mode, regime, setup, cohort_source,
             )
             await conn.execute(
                 """INSERT INTO paper_order_requests
@@ -378,6 +492,21 @@ async def record_entry(
                     await _calibration_mode_disable(conn, reason="budget_exhausted:max_trades")
                 elif new_notional >= _decimal(mode["max_notional_sol"], "max_notional_sol"):
                     await _calibration_mode_disable(conn, reason="budget_exhausted:max_notional_sol")
+            if bootstrap:
+                # Bootstrap counters move in the same transaction as the
+                # entry, mirroring the calibration counters above. The
+                # notional is gross: closes never recycle it (the
+                # conservative reading of the shared 1.0 SOL cap).
+                new_btrades = int(bmode["trades_opened"]) + 1
+                new_bnotional = _decimal(
+                    bmode["notional_opened_sol"], "bootstrap_notional_opened_sol"
+                ) + committed_cost
+                await conn.execute(
+                    """UPDATE paper_bootstrap_mode
+                       SET trades_opened=$1, notional_opened_sol=$2, updated_at=now()
+                       WHERE id=1""",
+                    new_btrades, str(new_bnotional),
+                )
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT fill_index,position_id,side,filled_size_sol,token_quantity,
@@ -443,7 +572,7 @@ async def record_exit(
             if account is None:
                 raise PaperAccountUnavailable("paper_account_unavailable")
             current = await conn.fetchrow(
-                """SELECT account_id,status,calibration_mode FROM paper_positions
+                """SELECT account_id,status,calibration_mode,cohort_source FROM paper_positions
                    WHERE position_id=$1 FOR UPDATE""",
                 position_id,
             )
@@ -536,6 +665,46 @@ async def record_exit(
                         )
                         if new_loss >= _decimal(mode["max_loss_sol"], "max_loss_sol"):
                             await _calibration_mode_disable(conn, reason="budget_exhausted:max_loss_sol")
+            if current["cohort_source"] == "bootstrap":
+                # Bootstrap close accounting (proposal section 5.2), in
+                # the same transaction as the exit fill. The realized-loss
+                # accumulator folds every exit fill monotonically, like
+                # the calibration one; the consecutive-loss streak is a
+                # per-TRADE verdict, so it moves only at full close on
+                # the position's total realized PnL (a scratch close,
+                # PnL exactly zero, neither extends nor breaks it: the
+                # criterion is five losses with no positive close).
+                # Reaching either kill threshold latches the lane off
+                # here; re-enabling is a new operator decision.
+                bmode = await _bootstrap_mode_row(conn)
+                if bmode is not None:
+                    incremental_pnl = _decimal(
+                        fill["realized_net_pnl_sol"], "fill_realized_net_pnl")
+                    new_bloss = _decimal(
+                        bmode["realized_loss_sol"], "bootstrap_realized_loss_sol")
+                    if incremental_pnl < 0:
+                        new_bloss = new_bloss - incremental_pnl
+                    new_streak = int(bmode["consecutive_losses"])
+                    if closed:
+                        if expected_pnl < 0:
+                            new_streak += 1
+                        elif expected_pnl > 0:
+                            new_streak = 0
+                    await conn.execute(
+                        """UPDATE paper_bootstrap_mode
+                           SET realized_loss_sol=$1, consecutive_losses=$2, updated_at=now()
+                           WHERE id=1""",
+                        str(new_bloss), new_streak,
+                    )
+                    if new_bloss >= _decimal(
+                        bmode["kill_max_realized_loss_sol"],
+                        "bootstrap_kill_max_realized_loss_sol",
+                    ):
+                        await _bootstrap_mode_disable(
+                            conn, reason=BOOTSTRAP_KILL_REALIZED_LOSS)
+                    elif new_streak >= int(bmode["max_consecutive_losses"]):
+                        await _bootstrap_mode_disable(
+                            conn, reason=BOOTSTRAP_KILL_CONSECUTIVE_LOSSES)
             if closed:
                 # Serialize final-close outcome sequence per account so the BIGSERIAL
                 # cursor cannot skip a transaction that commits after a later ID.
@@ -662,13 +831,14 @@ async def record_exit(
                         """INSERT INTO paper_edge_outcomes
                            (position_id,account_id,regime,setup,net_return_fraction,closed_at,indicator_features,profit_score,
                             outcome_version,manifest_digest,gross_lamports,success_cost_lamports,
-                            failed_cost_lamports,rent_loss_lamports,net_lamports)
-                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,2,$9,$10,$11,0,0,$12)
+                            failed_cost_lamports,rent_loss_lamports,net_lamports,cohort_source)
+                           VALUES($1,$2,$3,$4,$5,$6,$7::jsonb,$8,2,$9,$10,$11,0,0,$12,$13)
                            ON CONFLICT(position_id) DO NOTHING""",
                         position_id, account_id, regime, setup, score_result["net_return_fraction"], learning["closed_at"],
                         _json(indicator_features) if indicator_features is not None else None,
                         score_result["profit_score"], _sealed["manifest_digest"],
                         _sealed["gross_lamports"], _success_lamports, _net_lamports,
+                        current["cohort_source"],
                     )
     async with pool.acquire() as conn:
         rows = await conn.fetch(

@@ -143,6 +143,7 @@ impl PaperLedgerClient {
             || observed_at_ms == 0 || !is_json_object(evidence_json) {
             return Err(PaperLedgerClientError("invalid strategy observation payload".into()));
         }
+        validate_decision_labels(&request.decision)?;
         let action = match request.decision.action {
             EntryAction::Reject => "Reject",
             EntryAction::Watch => "Watch",
@@ -153,10 +154,11 @@ impl PaperLedgerClient {
             .map(|reason| format!("\"{}\"", escape_json(reason)))
             .collect::<Vec<_>>().join(",");
         let decision_json = format!(
-            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]{}}}",
             action, request.decision.score, request.decision.research_mode,
             request.decision.calibration_mode,
-            request.decision.stages_passed, request.decision.stages_total, reasons
+            request.decision.stages_passed, request.decision.stages_total, reasons,
+            decision_labels_json(&request.decision)
         );
         let body = format!(
             "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"decision\":{},\"evidence\":{},\"engine_version\":\"{}\",\"observed_at_ms\":{}}}",
@@ -183,6 +185,7 @@ impl PaperLedgerClient {
             || !is_json_object(evidence_json) {
             return Err(PaperLedgerClientError("inconsistent paper entry persistence payload".into()));
         }
+        validate_decision_labels(&request.decision)?;
         let action = match request.decision.action {
             EntryAction::EnterPaper => "EnterPaper",
             EntryAction::EnterPaperResearch => "EnterPaperResearch",
@@ -192,10 +195,11 @@ impl PaperLedgerClient {
             .map(|reason| format!("\"{}\"", escape_json(reason)))
             .collect::<Vec<_>>().join(",");
         let decision_json = format!(
-            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+            "{{\"action\":\"{}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]{}}}",
             action, request.decision.score, request.decision.research_mode,
             request.decision.calibration_mode,
-            request.decision.stages_passed, request.decision.stages_total, reasons
+            request.decision.stages_passed, request.decision.stages_total, reasons,
+            decision_labels_json(&request.decision)
         );
         let request_json = format!(
             "{{\"idempotency_key\":\"{}\",\"mint\":\"{}\",\"entry_quote_price\":{},\"quote_age_ms\":{},\"quote_fresh\":{},\"fill_fraction\":{},\"fee_fraction\":{},\"slippage_fraction\":{}}}",
@@ -940,6 +944,7 @@ impl PaperLedgerClient {
         route_observed_at_ms: u64,
         quote_input_raw: u64,
         assessment_json: &str,
+        cohort_source: crate::bootstrap::CohortSource,
     ) -> Result<String, PaperLedgerClientError> {
         let valid_pubkey = |value: &str| {
             (32..=44).contains(&value.len()) && value.bytes().all(
@@ -968,14 +973,91 @@ impl PaperLedgerClient {
         } else {
             (format!("\"{}\"", route_address), "null".to_string())
         };
+        let labels_fragment = match cohort_source {
+            crate::bootstrap::CohortSource::Normal => String::new(),
+            crate::bootstrap::CohortSource::Bootstrap => format!(
+                ",\"cohort_source\":\"bootstrap\",\"edge_exception\":\"{}\"",
+                crate::bootstrap::EDGE_EXCEPTION_BOOTSTRAP
+            ),
+        };
         let body = format!(
-            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"idempotency_key\":\"{}\",\"strategy_input_digest\":\"{}\",\"strategy_input_envelope\":\"{}\",\"route_venue\":\"{}\",\"pool_address\":{},\"bonding_curve_address\":{},\"route_slot\":{},\"route_observed_at_ms\":{},\"quote_input_raw\":{},\"{}\":{}}}",
+            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"idempotency_key\":\"{}\",\"strategy_input_digest\":\"{}\",\"strategy_input_envelope\":\"{}\",\"route_venue\":\"{}\",\"pool_address\":{},\"bonding_curve_address\":{},\"route_slot\":{},\"route_observed_at_ms\":{},\"quote_input_raw\":{},\"{}\":{}{}}}",
             escape_json(account_id), escape_json(observation_id), mint,
             escape_json(&idempotency_key), digest, escape_json(strategy_input_envelope),
             route_venue, pool_address, bonding_curve_address, route_slot,
             route_observed_at_ms, quote_input_raw, assessment_key, assessment_json,
+            labels_fragment,
         );
         self.send("POST", "/internal/v1/paper/localnet-candidate-intent", body.as_bytes())
+    }
+
+    /// Persist one bootstrap-shadow eligibility measurement (P2).
+    /// Measurement only: the row records that a candidate's only
+    /// blockers were the unproven-edge annotations; it authorizes
+    /// nothing and is written whether or not the lane flag is on.
+    pub fn record_bootstrap_shadow_observation(
+        &self,
+        account_id: &str,
+        observation_id: &str,
+        mint: &str,
+        action: &str,
+        score: u8,
+        stages_passed: u32,
+        stages_total: u32,
+        veto_codes: &[&str],
+        evidence_json: &str,
+        observed_at_ms: u64,
+    ) -> Result<String, PaperLedgerClientError> {
+        let valid_mint = (32..=64).contains(&mint.len()) && mint.bytes().all(
+            |b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'I' | b'O' | b'l')
+        );
+        let valid_vetoes = !veto_codes.is_empty() && veto_codes.iter().all(|code| {
+            matches!(*code,
+                crate::bootstrap::EDGE_VETO_CALIBRATION_MODE
+                | crate::bootstrap::EDGE_VETO_STRATEGY_UNPROVEN)
+        });
+        if account_id.is_empty() || account_id.len() > 64 || !valid_mint
+            || observation_id.is_empty() || observation_id.len() > 128
+            || !matches!(action, "Reject" | "Watch" | "EnterPaper" | "EnterPaperResearch")
+            || score > 100 || stages_passed > 7 || stages_total != 7
+            || observed_at_ms == 0 || !valid_vetoes || !is_json_object(evidence_json) {
+            return Err(PaperLedgerClientError("invalid bootstrap shadow payload".into()));
+        }
+        let vetoes = veto_codes.iter()
+            .map(|code| format!("\"{}\"", escape_json(code)))
+            .collect::<Vec<_>>().join(",");
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"observation_id\":\"{}\",\"mint\":\"{}\",\"action\":\"{}\",\"score\":{},\"stages_passed\":{},\"stages_total\":{},\"veto_codes\":[{}],\"evidence\":{},\"observed_at_ms\":{}}}",
+            escape_json(account_id), escape_json(observation_id), mint,
+            action, score, stages_passed, stages_total,
+            vetoes, evidence_json, observed_at_ms
+        );
+        self.send("POST", "/internal/v1/paper/bootstrap-shadow", body.as_bytes())
+    }
+
+    /// Report a detective kill criterion or the lane graduation to the
+    /// ledger. The endpoint only ever latches the lane OFF; it can
+    /// never enable it (activation is a separate operator act).
+    pub fn report_bootstrap_lane_event(
+        &self,
+        account_id: &str,
+        event: &str,
+        criterion: &str,
+    ) -> Result<String, PaperLedgerClientError> {
+        let valid = match event {
+            "kill" => matches!(criterion,
+                "evidence_integrity" | "post_hoc_gate_failure" | "eligible_rate_anomaly"),
+            "graduated" => criterion == "edge_available",
+            _ => false,
+        };
+        if account_id.is_empty() || account_id.len() > 64 || !valid {
+            return Err(PaperLedgerClientError("invalid bootstrap lane event".into()));
+        }
+        let body = format!(
+            "{{\"account_id\":\"{}\",\"event\":\"{}\",\"criterion\":\"{}\"}}",
+            escape_json(account_id), event, criterion
+        );
+        self.send("POST", "/internal/v1/paper/bootstrap-lane-event", body.as_bytes())
     }
 
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
@@ -1128,6 +1210,39 @@ fn number(value: f64) -> Result<String, PaperLedgerClientError> {
         return Err(PaperLedgerClientError("non-finite paper execution value".into()));
     }
     Ok(value.to_string())
+}
+
+/// Serialize the bootstrap cohort labels of a decision as a JSON
+/// fragment (leading comma included) for the decision document. The
+/// labels are always sent, paired exactly as the ledger requires.
+fn decision_labels_json(decision: &crate::strategy::StrategyDecision) -> String {
+    let exception = match decision.edge_exception {
+        Some(value) => format!("\"{}\"", escape_json(value)),
+        None => "null".to_string(),
+    };
+    format!(
+        ",\"cohort_source\":\"{}\",\"edge_exception\":{}",
+        decision.cohort_source.as_str(), exception
+    )
+}
+
+/// Fail fast when a decision's cohort labels are incoherent: the
+/// bootstrap cohort exists only with its single exception, and the
+/// exception exists only with the cohort.
+fn validate_decision_labels(
+    decision: &crate::strategy::StrategyDecision,
+) -> Result<(), PaperLedgerClientError> {
+    let coherent = match decision.cohort_source {
+        crate::bootstrap::CohortSource::Normal => decision.edge_exception.is_none(),
+        crate::bootstrap::CohortSource::Bootstrap => {
+            decision.edge_exception == Some(crate::bootstrap::EDGE_EXCEPTION_BOOTSTRAP)
+        }
+    };
+    if coherent {
+        Ok(())
+    } else {
+        Err(PaperLedgerClientError("incoherent decision cohort labels".into()))
+    }
 }
 
 fn is_json_object(value: &str) -> bool {
@@ -1564,7 +1679,7 @@ mod tests {
                 action: EntryAction::EnterPaper, score: 80,
                 estimated_position_sol: 0.1, pattern: Pattern::BullishBreakout,
                 reasons: vec!["synthetic_test"], stages_passed: 7,
-                stages_total: 7, research_mode: false, calibration_mode: false,
+                stages_total: 7, research_mode: false, calibration_mode: false, cohort_source: crate::bootstrap::CohortSource::Normal, edge_exception: None,
             },
             entry_quote_price: 1.0, quote_age_ms: 100, quote_fresh: true,
             fill_fraction: 1.0, fee_fraction: 0.001, slippage_fraction: 0.002,

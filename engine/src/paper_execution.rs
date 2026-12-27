@@ -402,6 +402,7 @@ impl PaperBook {
         strategy_evidence_json: &str,
         engine_version: &str,
         round_trip: &ValidatedRoundTrip,
+        intent_cohort_source: crate::bootstrap::CohortSource,
     ) -> Result<(PaperFill, PaperFill), String> {
         if idempotency_key.is_empty() || idempotency_key.len() > 123
             || !is_json_object(strategy_evidence_json)
@@ -544,6 +545,18 @@ impl PaperBook {
                 && amounts.buy_input_sol > decision.estimated_position_sol {
                 decision.estimated_position_sol = amounts.buy_input_sol;
             }
+            // Bootstrap lane (P1/P3): an intent created under the open
+            // lane imports with the lane labels only when the
+            // re-evaluated decision is still shadow-eligible; the lane
+            // then also fixes the size, so an executed buy above the
+            // lane size fails the authorization check below (and the
+            // ledger's own cap) instead of importing oversized. A
+            // decision that no longer qualifies imports with normal
+            // labels when the strict route authorizes it, or not at
+            // all.
+            if intent_cohort_source == crate::bootstrap::CohortSource::Bootstrap {
+                crate::bootstrap::apply_bootstrap_lane(&mut decision, true);
+            }
             if !matches!(decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch)
                 || !decision.estimated_position_sol.is_finite()
                 || decision.estimated_position_sol <= 0.0
@@ -655,6 +668,7 @@ impl PaperBook {
         evidence_json: &str,
         engine_version: &str,
         quant_expected_net_return_fraction: Option<f64>,
+        bootstrap_lane_open: bool,
     ) -> Result<PaperFill, String> {
         // Fetch current market/on-chain evidence and closed OHLCV at the point of candidate entry.
         // The candle vector supplied by the caller is not trusted for persisted decisions.
@@ -727,6 +741,12 @@ impl PaperBook {
         } else if matches!(request.decision.action, EntryAction::EnterPaper | EntryAction::EnterPaperResearch) {
             request.decision.reasons.push("quant_exit_reliability_not_calibrated_shadow_only");
         }
+        // Bootstrap lane (P3): with the lane open, a decision that is
+        // still shadow-eligible is labeled and sized by the lane
+        // before its observation is persisted, so the labels are part
+        // of the sealed evidence from the first record. With the lane
+        // closed the call is a strict no-op.
+        crate::bootstrap::apply_bootstrap_lane(&mut request.decision, bootstrap_lane_open);
         let trimmed = evidence_json.trim();
         if !trimmed.starts_with('{') || !trimmed.ends_with('}')
             || trimmed.contains("\"adaptive_edge\"")
@@ -1270,7 +1290,7 @@ pub fn run_portfolio_lab_smoke() -> bool {
     let decision = StrategyDecision {
         action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
         pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
-        stages_passed: 7, stages_total: 7, research_mode: false, calibration_mode: false,
+        stages_passed: 7, stages_total: 7, research_mode: false, calibration_mode: false, cohort_source: crate::bootstrap::CohortSource::Normal, edge_exception: None,
     };
     let mut book = PaperBook::default();
     if book.configure_portfolio(PortfolioRiskConfig {
@@ -1496,7 +1516,7 @@ pub fn run_realistic_quote_paper_outcome_smoke() -> bool {
         decision: StrategyDecision {
             action: EntryAction::Watch, score: 0, estimated_position_sol: 0.0,
             pattern: crate::market::Pattern::InsufficientData, reasons: vec![],
-            stages_passed: 0, stages_total: 7, research_mode: false, calibration_mode: false,
+            stages_passed: 0, stages_total: 7, research_mode: false, calibration_mode: false, cohort_source: crate::bootstrap::CohortSource::Normal, edge_exception: None,
         },
         entry_quote_price: 11.0,
         quote_age_ms: quote.age_ms,
@@ -1553,7 +1573,7 @@ pub fn run_lab_smoke() -> bool {
     let decision = StrategyDecision {
         action: EntryAction::EnterPaper, score: 85, estimated_position_sol: 0.2,
         pattern: crate::market::Pattern::BullishBreakout, reasons: vec![],
-        stages_passed: 7, stages_total: 7, research_mode: false, calibration_mode: false,
+        stages_passed: 7, stages_total: 7, research_mode: false, calibration_mode: false, cohort_source: crate::bootstrap::CohortSource::Normal, edge_exception: None,
     };
     let mut book = PaperBook::default();
     let open = PaperOpenRequest {
@@ -1609,7 +1629,7 @@ mod tests {
             decision: StrategyDecision {
                 action: EntryAction::Watch, score: 0, estimated_position_sol: 0.0,
                 pattern: crate::market::Pattern::InsufficientData, reasons: vec![],
-                stages_passed: 0, stages_total: 7, research_mode: false, calibration_mode: false,
+                stages_passed: 0, stages_total: 7, research_mode: false, calibration_mode: false, cohort_source: crate::bootstrap::CohortSource::Normal, edge_exception: None,
             },
             entry_quote_price: 11.0,
             quote_age_ms: quote.age_ms,
@@ -1658,7 +1678,7 @@ mod tests {
     use crate::strategy::{EntryAction, StrategyDecision};
     fn decision()->StrategyDecision {
         StrategyDecision{action:EntryAction::EnterPaper,score:85,estimated_position_sol:0.2,
-            pattern:crate::market::Pattern::BullishBreakout,reasons:vec![],stages_passed:7,stages_total:7,research_mode:false,calibration_mode:false}
+            pattern:crate::market::Pattern::BullishBreakout,reasons:vec![],stages_passed:7,stages_total:7,research_mode:false,calibration_mode:false,cohort_source:crate::bootstrap::CohortSource::Normal,edge_exception:None}
     }
     fn open_request()->PaperOpenRequest {
         PaperOpenRequest{idempotency_key:"mint-A-entry-1".into(),mint:"mint-A".into(),decision:decision(),

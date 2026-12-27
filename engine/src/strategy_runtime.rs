@@ -1018,7 +1018,7 @@ mod tests {
         StrategyDecision {
             action: EntryAction::EnterPaper, score: 90, estimated_position_sol: 0.2,
             pattern: Pattern::BullishBreakout, reasons: vec![], stages_passed: 7,
-            stages_total: 7, research_mode: false, calibration_mode: false,
+            stages_total: 7, research_mode: false, calibration_mode: false, cohort_source: crate::bootstrap::CohortSource::Normal, edge_exception: None,
         }
     }
 
@@ -1048,7 +1048,7 @@ mod tests {
                 key: outcome_key,
                 position_id: format!("closed-paper-{index}"),
                 net_return_fraction: -0.02,
-                closed_at_ms: 1_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: 1_000 + index, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         let decision = runtime.evaluate_position_market_with_edge(
             "open-position",
@@ -1069,14 +1069,14 @@ mod tests {
                 key,
                 position_id: format!("closed-setup3-win-{index}"),
                 net_return_fraction: 0.02,
-                closed_at_ms: 1_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: 1_000 + index, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         for index in 0..5u64 {
             runtime.learner.record_closed(ClosedTradeOutcome {
                 key,
                 position_id: format!("closed-setup3-loss-{index}"),
                 net_return_fraction: -0.02,
-                closed_at_ms: 2_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: 2_000 + index, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         // The rest of regime 1 keeps winning afterwards, so the pooled regime
         // assessment stays positive while setup 3 alone is on cooldown.
@@ -1086,7 +1086,7 @@ mod tests {
                 key: other,
                 position_id: format!("closed-other-setup-win-{index}"),
                 net_return_fraction: 0.02,
-                closed_at_ms: 3_000 + index, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: 3_000 + index, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         let exact = runtime.evaluate_position_market_with_edge(
             "open-position-setup3",
@@ -1317,7 +1317,7 @@ mod tests {
             key,
             position_id: "aux-position-1".into(),
             net_return_fraction: 0.025,
-            closed_at_ms: 1_000, manifest_digest: "a".repeat(64) };
+            closed_at_ms: 1_000, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal };
         let sample = IndicatorTrainingSample {
             key,
             position_id: "aux-position-1".into(),
@@ -1347,7 +1347,7 @@ mod tests {
             let ret = if i % 5 == 0 { -0.01 } else { 0.02 };
             runtime.learner.record_closed(ClosedTradeOutcome {
                 key, position_id: format!("pos-{i}"),
-                net_return_fraction: ret, closed_at_ms: 1000 + i, manifest_digest: "a".repeat(64) }).unwrap();
+                net_return_fraction: ret, closed_at_ms: 1000 + i, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
             runtime.indicator_learner.record_closed(IndicatorTrainingSample {
                 key, position_id: format!("pos-{i}"), values: [0.25; FEATURE_COUNT],
                 net_return_fraction: ret, opened_at_ms: 900 + i, closed_at_ms: 1000 + i,
@@ -1428,7 +1428,7 @@ mod tests {
                 key,
                 position_id: format!("edge-producer-{i}"),
                 net_return_fraction: returns[i % returns.len()],
-                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         learner
     }

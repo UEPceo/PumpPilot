@@ -54,6 +54,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             stages_total: 7,
             research_mode: false,
             calibration_mode: false,
+            cohort_source: pumppilot_engine::bootstrap::CohortSource::Normal,
+            edge_exception: None,
         };
         let open_request = PaperOpenRequest {
             idempotency_key: format!("{trade_id}:entry"),
