@@ -77,10 +77,10 @@ Show observed deposits, withdrawals, claims and position changes, with transacti
 ## 4. Quantitative methodology
 
 Do not rank by advertised APR alone. At minimum, calculate and display separately:
-- **Observed fee yield:** based on actual pool fees over a stated historical window, normalized against a clearly defined liquidity denominator.
-- **Incentive yield:** token emissions/rewards, separated from trading fees and marked as variable/non-recurring.
-- **Estimated gross APR/APY:** with explicit annualization method and observation window.
-- **Estimated net return:** subtract known entry/exit network fees, account/position rent where applicable, protocol costs, swap/rebalancing costs and other measurable costs. Unknown costs must remain unknown; never silently set them to zero.
+- **Observed fee yield:** based on actual fees distributable to LPs (after protocol/creator splits) over a stated historical window, normalized against a clearly defined liquidity denominator. A provider's headline "fees" field must not be assumed to equal LP income.
+- **Incentive yield:** token emissions/rewards, separated from trading fees and marked as variable/non-recurring. An absent incentive field is unknown, not zero; adapters may emit zero only after verifying that no active incentive applies.
+- **Estimated gross APR/APY:** with explicit annualization method and observation window. The starter core's fee APR is a simple linear annualization of one 24-hour observation against snapshot TVL; it is a sensitivity indicator, not a forecast and not a compounded APY. A single day's volume/fees must never be described as sustainable yield.
+- **Estimated net return:** subtract known entry/exit network fees (including priority fees/tips where applicable), swap costs, protocol costs, and non-recoverable account/position costs. Distinguish refundable rent principal from irrecoverable rent/fees: refundable rent is capital temporarily locked, not automatically a permanent expense. Unknown costs must remain unknown; never silently set them to zero.
 - **IL / divergence scenarios:** show scenario assumptions, not a single falsely precise forecast. For CLMM/DLMM, account for out-of-range and inventory-composition risk; a static 50/50 CPMM IL formula is not sufficient for concentrated liquidity.
 - **Exit liquidity and slippage:** estimate whether the position can be unwound under realistic trade sizes.
 - **Risk flags:** token/mint authority and extension risks, pool/program/protocol risk, liquidity/volume instability, concentration, volatility, oracle/dependency risks where relevant.
@@ -198,6 +198,14 @@ Official references:
 7. Run the collector test suite, Android build and all required CI checks; fix any integration regressions before asking for review.
 
 The core only ranks a pool when its snapshot and source are verified, the pool identity has been independently verified, the token/protocol risk checks are explicitly complete, 24-hour fee evidence is present, all round-trip cost fields are known, and capital plus holding-period assumptions are supplied. It does not infer a numeric risk score.
+
+### Quantitative safeguards added in the hardening pass
+
+- Incomplete risk checks can no longer produce a LOW-risk classification. Small positive clock skew is marked partial; material future timestamps are invalid and excluded from ranking.
+- Missing incentive data is not treated as 0%. A normalizer must verify no active incentive exists before supplying an explicit zero.
+- Provider HTTP redirects are pinned to the original HTTPS provider origin; redirects to a different host are rejected.
+- The fee APR is a linear annualization of one 24-hour snapshot, not an expected return. The downstream API/UI must label the method and observation window and must not present it as a guaranteed or compounded APY.
+- Cost adapters must define whether network costs include priority fees/Jito tips and must not count refundable rent principal as a permanent loss.
 
 ### Known deliberate limitations
 
