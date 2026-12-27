@@ -56,7 +56,7 @@ class MarketObserverClaimIntegrationTests(unittest.IsolatedAsyncioTestCase):
         await self.pool.close()
 
     async def _seed_queue(self, label, *, state="awaiting_evidence",
-                          score=10, unique=None, unique_as_of=None,
+                          score=10, unique=0, unique_as_of=None,
                           hot_since_at=None):
         mint = _mint(label)
         self.mints.append(mint)
