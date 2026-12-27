@@ -42,7 +42,11 @@ from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .demand_shadow import shadow_floors
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
-from .pump_trade_events import persist_trade_events, trade_events_enabled
+from .pump_trade_events import (
+    persist_trade_events, queue_bounded_trade_events_enabled,
+    trade_events_enabled,
+)
+from .curve_market_observations import curve_market_observation_loop
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
     ACTIVITY_BUYS_M5_SQL, COVERAGE_COMPLETE_EXISTS_SQL,
@@ -2920,6 +2924,36 @@ async def decode_and_persist(
         await release_signature_decode_lease(pool, signature, owner)
 
 
+# Batch 55: candidate-queue mint set for bounded TradeEvent
+# persistence. Refreshed at most once a minute; the decode path is
+# hot, so a stale-by-seconds set is acceptable (a mint entering the
+# queue starts being persisted within one refresh, and a mint
+# leaving it stops within one refresh). The set only bounds what is
+# stored as observation evidence; it never gates decoding itself.
+_QUEUE_MINT_FILTER_TTL_SECONDS = 60.0
+_queue_mint_filter_cache: dict[str, Any] = {
+    "mints": frozenset(), "loaded_monotonic": 0.0,
+}
+
+
+async def queue_bounded_mint_filter(pool: asyncpg.Pool) -> frozenset:
+    now = time.monotonic()
+    if (now - _queue_mint_filter_cache["loaded_monotonic"]
+            < _QUEUE_MINT_FILTER_TTL_SECONDS
+            and _queue_mint_filter_cache["loaded_monotonic"] > 0.0):
+        return _queue_mint_filter_cache["mints"]
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT mint FROM paper_candidate_queue
+               WHERE candidate_state IN
+                     ('awaiting_engine_input','awaiting_evidence')""",
+        )
+    mints = frozenset(row["mint"] for row in rows)
+    _queue_mint_filter_cache["mints"] = mints
+    _queue_mint_filter_cache["loaded_monotonic"] = now
+    return mints
+
+
 async def _decode_and_persist_attempt(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
@@ -3095,7 +3129,18 @@ async def _decode_and_persist_attempt(
                 # never changes decode status, PAPER fills or entry authorization.
                 try:
                     trade_events_inserted = 0
-                    if trade_events_enabled():
+                    # Full persistence is opt-in (every mint). The
+                    # batch 55 bounded mode persists only
+                    # candidate-queue mints and is on by default;
+                    # the curve-derived market observations consume
+                    # exactly that bounded set.
+                    full_trade_events = trade_events_enabled()
+                    bounded_mint_filter = None
+                    if (not full_trade_events
+                            and queue_bounded_trade_events_enabled()):
+                        bounded_mint_filter = (
+                            await queue_bounded_mint_filter(pool))
+                    if full_trade_events or bounded_mint_filter is not None:
                         for source, transaction, observed_at, _ in decoded_views:
                             trade_events_inserted += await persist_trade_events(
                                 pool, source.provider_id, signature, slot,
@@ -3106,6 +3151,7 @@ async def _decode_and_persist_attempt(
                                        and transaction_index is not None
                                     else None
                                 ),
+                                mint_filter=bounded_mint_filter,
                             )
                     if trade_events_inserted and emit_trade_event_wakeup(trade_events_inserted):
                         LOG.debug(
@@ -8250,6 +8296,10 @@ async def main() -> None:
         )
     trade_event_persistence_enabled = trade_events_enabled()
     LOG.info("pump_trade_event_persistence_enabled=%s", trade_event_persistence_enabled)
+    queue_bounded_persistence_enabled = queue_bounded_trade_events_enabled()
+    LOG.info(
+        "pump_trade_event_queue_bounded_persistence_enabled=%s",
+        queue_bounded_persistence_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -8275,12 +8325,18 @@ async def main() -> None:
     _configure_global_rpc_pacing_pool(pool)
     async with pool.acquire() as conn:
         await assert_required_schema(conn)
-        if trade_event_persistence_enabled:
+        if trade_event_persistence_enabled or queue_bounded_persistence_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('collector_pump_trade_events') IS NOT NULL"
             )
             if not table_exists:
                 raise RuntimeError("collector_pump_trade_events_schema_missing_apply_migration_076")
+        if queue_bounded_persistence_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('collector_curve_market_observations') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("collector_curve_market_observations_schema_missing_apply_migration_156")
         if jito_tip_floor_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('collector_jito_tip_floor_observations') IS NOT NULL"
@@ -8379,6 +8435,11 @@ async def main() -> None:
             ("hot-activity-loop",
              lambda: hot_activity_loop(pool, session, providers, registry)),
             ("market-observer-loop", lambda: market_observer_loop(pool)),
+            *(
+                [("curve-market-observation-loop",
+                  lambda: curve_market_observation_loop(pool))]
+                if queue_bounded_persistence_enabled else []
+            ),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
             ("deferred-token-risk-loop", lambda: deferred_token_risk_loop(pool, session, providers)),
