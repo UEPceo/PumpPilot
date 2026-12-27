@@ -149,6 +149,13 @@ def _page(provider: str, endpoint: str, payload: dict, fetched_at_ms: int) -> So
         if not isinstance(records, list):
             raise InvalidSourcePayload(f"{provider} pool data must be an array")
         cursor = payload.get("next_page") or payload.get("nextPage") or None
+        if cursor is None:
+            current_page = payload.get("current_page")
+            pages = payload.get("pages")
+            if (isinstance(current_page, int) and not isinstance(current_page, bool)
+                    and isinstance(pages, int) and not isinstance(pages, bool)
+                    and current_page < pages):
+                cursor = str(current_page + 1)
     elif provider == "orca":
         records = payload.get("data")
         meta = payload.get("meta")
