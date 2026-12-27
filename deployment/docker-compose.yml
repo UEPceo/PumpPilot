@@ -519,6 +519,10 @@ services:
       PAPER_LOCALNET_WORKER_ENABLED: ${PAPER_LOCALNET_WORKER_ENABLED:-false}
       PAPER_LOCALNET_WORKER_ONCE: ${PAPER_LOCALNET_WORKER_ONCE:-false}
       PAPER_LOCALNET_WORKER_POLL_SECONDS: ${PAPER_LOCALNET_WORKER_POLL_SECONDS:-10}
+      # Batch 56: fast fork clock for the localnet validator so a
+      # claimed intent's round trip can finalize inside the sealed
+      # 3 s evidence window (default validator ticks cannot).
+      PAPER_LOCALNET_TICKS_PER_SLOT: ${PAPER_LOCALNET_TICKS_PER_SLOT:-4}
       PAPER_LOCALNET_LEDGER_ROOT: ${PAPER_LOCALNET_LEDGER_ROOT:-/data/localnet/intents}
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}

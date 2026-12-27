@@ -620,190 +620,285 @@ async def _auto_pump_manifest(
     # it legitimately does not exist before graduation.
     fixed_indices = (0, 1, 2, 3, 4, 5)
 
-    async def fetch_provider(url: str, bearer: str | None):
-        return await asyncio.gather(*(
-            asyncio.to_thread(
-                _rpc, url, "getAccountInfo",
-                [address, {"encoding": "base64", "commitment": "confirmed"}],
-                bearer,
-            )
-            for address in addresses
-        ))
+    # Batch 56: one bounded slot-alignment round, mirroring the
+    # batch-48 pin in pump_fee_evidence.fetch_dual_rpc_account_batch.
+    # The nine per-account reads per provider are granted seconds
+    # apart by the free-tier queues, so a first pass can fail only on
+    # slot geometry (per-account gap, global skew, route freshness)
+    # or on bytes that differ at differing slots: timing, not
+    # disagreement. The final round re-reads BOTH providers with
+    # every read pinned at minContextSlot=max(slots observed), and
+    # the identical bars judge it (byte identity, per-account gap
+    # <= 2, global skew <= 2, route freshness). Bytes that differ at
+    # the SAME slot, owner mismatches and missing accounts are never
+    # retried into agreement.
+    class _SlotSkew(Exception):
+        """First-pass failure class the pinned re-read may resolve."""
 
-    try:
-        provider_a_results, provider_b_results = await asyncio.gather(
-            fetch_provider(provider_a, bearer_a),
-            fetch_provider(provider_b, bearer_b),
-        )
-    except Exception:
-        raise RuntimeError("pump_curve_manifest_dual_rpc_verification_failed") from None
+        def __init__(self, reason: str):
+            super().__init__(reason)
+            self.reason = reason
 
-    expected_owners = {
-        1: str(PUMP_PROGRAM_ID), 2: str(TOKEN_PROGRAM_ID),
-        3: str(PUMP_PROGRAM_ID), 4: str(PUMP_FEE_PROGRAM_ID),
-        8: str(TOKEN_PROGRAM_ID),
-    }
-    slots: list[int] = []
-    account_values: dict[int, dict] = {}
-    mint_owner: str | None = None
-    mint_raw = b""
+    class _PinnedContextBehind(Exception):
+        """One provider cannot yet serve the pinned slot."""
 
-    def verify_account(index: int, owner: str | None) -> dict:
-        """Exact dual-provider owner/data quorum for one fetched account.
-
-        ``owner=None`` is the mint: both providers must agree on an owner
-        in {classic SPL, Token-2022}; the extension policy is applied to
-        the agreed bytes by the caller.
-        """
-        address = addresses[index]
-        result_a, result_b = provider_a_results[index], provider_b_results[index]
-        slot_a = result_a.get("context", {}).get("slot") if isinstance(result_a, dict) else None
-        slot_b = result_b.get("context", {}).get("slot") if isinstance(result_b, dict) else None
-        if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (slot_a, slot_b)):
-            raise RuntimeError("pump_curve_manifest_dual_rpc_context_missing")
-        if abs(slot_a - slot_b) > 2:
-            raise RuntimeError("pump_curve_manifest_dual_rpc_slot_disagreement")
-        value_a = result_a.get("value") if isinstance(result_a, dict) else None
-        value_b = result_b.get("value") if isinstance(result_b, dict) else None
-        if not isinstance(value_a, dict) or not isinstance(value_b, dict):
-            raise RuntimeError(f"pump_curve_manifest_account_missing:{address}")
-        if owner is None and address == str(event_key):
-            # The event-authority PDA is never initialized as a data
-            # account: on mainnet it is System-Program owned with empty
-            # data (measured 2026-12-27 on both providers). Accept that
-            # exact state, or a Pump-owned account, but only under full
-            # dual-provider agreement checked below.
-            if value_a.get("owner") != value_b.get("owner") or value_a.get("owner") not in (
-                str(SYSTEM_PROGRAM_ID), str(PUMP_PROGRAM_ID),
-            ):
-                raise RuntimeError("pump_curve_manifest_event_authority_owner_mismatch")
-        elif owner is None:
-            if value_a.get("owner") != value_b.get("owner") or value_a.get("owner") not in (
-                str(TOKEN_PROGRAM_ID), str(TOKEN_2022_PROGRAM_ID),
-            ):
-                raise RuntimeError("pump_curve_manifest_mint_token_program_unsupported")
-        elif value_a.get("owner") != owner or value_b.get("owner") != owner:
-            if address == curve:
-                raise RuntimeError("pump_curve_manifest_bonding_curve_owner_mismatch")
-            if address == str(WSOL_MINT):
-                raise RuntimeError("pump_curve_manifest_wsol_owner_mismatch")
-            if address == str(global_key):
-                raise RuntimeError("pump_curve_manifest_global_owner_mismatch")
-            if address == str(fee_config_key):
-                raise RuntimeError("pump_curve_manifest_fee_config_owner_mismatch")
-            if address == str(event_key):
-                raise RuntimeError("pump_curve_manifest_event_authority_owner_mismatch")
-            raise RuntimeError(f"pump_curve_manifest_vault_owner_mismatch:{address}")
-        if value_a.get("data") != value_b.get("data"):
-            raise RuntimeError(f"pump_curve_manifest_account_quorum_mismatch:{address}")
-        data = value_a.get("data")
-        encoded = data[0] if isinstance(data, list) and data else ""
+    async def fetch_provider(url: str, bearer: str | None,
+                             min_context_slot: int | None = None):
+        config = {"encoding": "base64", "commitment": "confirmed"}
+        if min_context_slot is not None:
+            config["minContextSlot"] = min_context_slot
         try:
-            raw = __import__("base64").b64decode(encoded, validate=True)
+            return await asyncio.gather(*(
+                asyncio.to_thread(
+                    _rpc, url, "getAccountInfo", [address, config], bearer,
+                )
+                for address in addresses
+            ))
+        except RuntimeError as error:
+            if min_context_slot is not None and str(error).startswith(
+                    "fixture_rpc_getAccountInfo_failed"):
+                # An RPC error payload on a pinned read is the
+                # canonical context-behind answer (-32016: minimum
+                # context slot has not been reached).
+                raise _PinnedContextBehind() from None
+            raise
+
+    async def fetch_all(min_context_slot: int | None = None):
+        try:
+            return await asyncio.gather(
+                fetch_provider(provider_a, bearer_a, min_context_slot),
+                fetch_provider(provider_b, bearer_b, min_context_slot),
+            )
+        except _PinnedContextBehind:
+            raise
         except Exception:
-            raise RuntimeError(f"pump_curve_manifest_account_data_invalid:{address}") from None
-        if address != str(event_key) and not raw:
-            raise RuntimeError(f"pump_curve_manifest_account_data_empty:{address}")
-        if (address == str(event_key)
-                and value_a.get("owner") == str(SYSTEM_PROGRAM_ID) and raw):
-            raise RuntimeError("pump_curve_manifest_event_authority_data_unexpected")
-        slots.extend((slot_a, slot_b))
-        account_values[index] = value_a
-        return value_a
+            raise RuntimeError(
+                "pump_curve_manifest_dual_rpc_verification_failed") from None
 
-    for index in fixed_indices:
-        if index == 0:
-            mint_value = verify_account(0, None)
-            mint_owner = mint_value.get("owner")
-            mint_data = mint_value.get("data")
-            mint_encoded = mint_data[0] if isinstance(mint_data, list) and mint_data else ""
-            mint_raw = __import__("base64").b64decode(mint_encoded, validate=True)
+    def _verify_and_build(provider_a_results, provider_b_results, *,
+                          alignment_rounds: int, pinned_slot: int | None):
+        expected_owners = {
+            1: str(PUMP_PROGRAM_ID), 2: str(TOKEN_PROGRAM_ID),
+            3: str(PUMP_PROGRAM_ID), 4: str(PUMP_FEE_PROGRAM_ID),
+            8: str(TOKEN_PROGRAM_ID),
+        }
+        slots: list[int] = []
+        account_values: dict[int, dict] = {}
+        mint_owner: str | None = None
+        mint_raw = b""
+
+        def verify_account(index: int, owner: str | None) -> dict:
+            """Exact dual-provider owner/data quorum for one fetched account.
+
+            ``owner=None`` is the mint: both providers must agree on an owner
+            in {classic SPL, Token-2022}; the extension policy is applied to
+            the agreed bytes by the caller.
+            """
+            address = addresses[index]
+            result_a, result_b = provider_a_results[index], provider_b_results[index]
+            slot_a = result_a.get("context", {}).get("slot") if isinstance(result_a, dict) else None
+            slot_b = result_b.get("context", {}).get("slot") if isinstance(result_b, dict) else None
+            if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (slot_a, slot_b)):
+                raise RuntimeError("pump_curve_manifest_dual_rpc_context_missing")
+            if abs(slot_a - slot_b) > 2:
+                raise _SlotSkew("pump_curve_manifest_dual_rpc_slot_disagreement")
+            value_a = result_a.get("value") if isinstance(result_a, dict) else None
+            value_b = result_b.get("value") if isinstance(result_b, dict) else None
+            if not isinstance(value_a, dict) or not isinstance(value_b, dict):
+                raise RuntimeError(f"pump_curve_manifest_account_missing:{address}")
+            if owner is None and address == str(event_key):
+                # The event-authority PDA is never initialized as a data
+                # account: on mainnet it is System-Program owned with empty
+                # data (measured 2026-12-27 on both providers). Accept that
+                # exact state, or a Pump-owned account, but only under full
+                # dual-provider agreement checked below.
+                if value_a.get("owner") != value_b.get("owner") or value_a.get("owner") not in (
+                    str(SYSTEM_PROGRAM_ID), str(PUMP_PROGRAM_ID),
+                ):
+                    raise RuntimeError("pump_curve_manifest_event_authority_owner_mismatch")
+            elif owner is None:
+                if value_a.get("owner") != value_b.get("owner") or value_a.get("owner") not in (
+                    str(TOKEN_PROGRAM_ID), str(TOKEN_2022_PROGRAM_ID),
+                ):
+                    raise RuntimeError("pump_curve_manifest_mint_token_program_unsupported")
+            elif value_a.get("owner") != owner or value_b.get("owner") != owner:
+                if address == curve:
+                    raise RuntimeError("pump_curve_manifest_bonding_curve_owner_mismatch")
+                if address == str(WSOL_MINT):
+                    raise RuntimeError("pump_curve_manifest_wsol_owner_mismatch")
+                if address == str(global_key):
+                    raise RuntimeError("pump_curve_manifest_global_owner_mismatch")
+                if address == str(fee_config_key):
+                    raise RuntimeError("pump_curve_manifest_fee_config_owner_mismatch")
+                if address == str(event_key):
+                    raise RuntimeError("pump_curve_manifest_event_authority_owner_mismatch")
+                raise RuntimeError(f"pump_curve_manifest_vault_owner_mismatch:{address}")
+            if value_a.get("data") != value_b.get("data"):
+                if slot_a != slot_b:
+                    raise _SlotSkew(
+                        f"pump_curve_manifest_account_quorum_mismatch:{address}")
+                raise RuntimeError(f"pump_curve_manifest_account_quorum_mismatch:{address}")
+            data = value_a.get("data")
+            encoded = data[0] if isinstance(data, list) and data else ""
+            try:
+                raw = __import__("base64").b64decode(encoded, validate=True)
+            except Exception:
+                raise RuntimeError(f"pump_curve_manifest_account_data_invalid:{address}") from None
+            if address != str(event_key) and not raw:
+                raise RuntimeError(f"pump_curve_manifest_account_data_empty:{address}")
+            if (address == str(event_key)
+                    and value_a.get("owner") == str(SYSTEM_PROGRAM_ID) and raw):
+                raise RuntimeError("pump_curve_manifest_event_authority_data_unexpected")
+            slots.extend((slot_a, slot_b))
+            account_values[index] = value_a
+            return value_a
+
+        for index in fixed_indices:
+            if index == 0:
+                mint_value = verify_account(0, None)
+                mint_owner = mint_value.get("owner")
+                mint_data = mint_value.get("data")
+                mint_encoded = mint_data[0] if isinstance(mint_data, list) and mint_data else ""
+                mint_raw = __import__("base64").b64decode(mint_encoded, validate=True)
+            else:
+                # Index 5 (event authority) passes owner=None: its real
+                # mainnet state is handled inside verify_account.
+                verify_account(index, expected_owners.get(index))
+
+        # The curve's WSOL quote ATA is created only at graduation; for a
+        # live bonding curve both providers must agree that it does not
+        # exist (the fixture loader likewise never clones it), or, when it
+        # does exist, it must pass the same owner/data quorum as any other
+        # verified account. Disagreement about its existence fails closed.
+        quote_ata_a = provider_a_results[8].get("value") if isinstance(provider_a_results[8], dict) else None
+        quote_ata_b = provider_b_results[8].get("value") if isinstance(provider_b_results[8], dict) else None
+        if quote_ata_a is None and quote_ata_b is None:
+            quote_ata_present = False
+        elif isinstance(quote_ata_a, dict) and isinstance(quote_ata_b, dict):
+            verify_account(8, expected_owners[8])
+            quote_ata_present = True
         else:
-            # Index 5 (event authority) passes owner=None: its real
-            # mainnet state is handled inside verify_account.
-            verify_account(index, expected_owners.get(index))
+            quote_slot_a = provider_a_results[8].get("context", {}).get("slot") \
+                if isinstance(provider_a_results[8], dict) else None
+            quote_slot_b = provider_b_results[8].get("context", {}).get("slot") \
+                if isinstance(provider_b_results[8], dict) else None
+            if (isinstance(quote_slot_a, int) and not isinstance(quote_slot_a, bool)
+                    and isinstance(quote_slot_b, int)
+                    and not isinstance(quote_slot_b, bool)
+                    and quote_slot_a != quote_slot_b):
+                raise _SlotSkew(
+                    f"pump_curve_manifest_account_quorum_mismatch:{addresses[8]}")
+            raise RuntimeError(
+                f"pump_curve_manifest_account_quorum_mismatch:{addresses[8]}")
 
-    # The curve's WSOL quote ATA is created only at graduation; for a
-    # live bonding curve both providers must agree that it does not
-    # exist (the fixture loader likewise never clones it), or, when it
-    # does exist, it must pass the same owner/data quorum as any other
-    # verified account. Disagreement about its existence fails closed.
-    quote_ata_a = provider_a_results[8].get("value") if isinstance(provider_a_results[8], dict) else None
-    quote_ata_b = provider_b_results[8].get("value") if isinstance(provider_b_results[8], dict) else None
-    if quote_ata_a is None and quote_ata_b is None:
-        quote_ata_present = False
-    elif isinstance(quote_ata_a, dict) and isinstance(quote_ata_b, dict):
-        verify_account(8, expected_owners[8])
-        quote_ata_present = True
-    else:
-        raise RuntimeError(
-            f"pump_curve_manifest_account_quorum_mismatch:{addresses[8]}")
+        # Batch 54: Token-2022 curve mints are admissible when their exact
+        # quorum-agreed bytes pass the same localnet extension policy as
+        # PumpSwap (batch 51); anything else fails closed with the policy's
+        # named reason. Classic SPL mints keep the pre-batch behaviour.
+        mint_policy = evaluate_mint_localnet_policy(mint_owner, mint_raw)
+        if not mint_policy.supported:
+            raise RuntimeError(
+                f"pump_curve_manifest_mint_policy_unsupported:{mint_policy.reason}")
+        # A charging transfer fee is admissible on the curve route since
+        # the batch-54 synthetic lab validated it end to end against the
+        # real token program (fabricated 1% fee mint + curve on the local
+        # validator): the backend measures the withheld fee on both legs
+        # and reconciles it exactly against this schedule, failing closed
+        # on any mismatch. Before that validation existed, this manifest
+        # rejected charging mints with
+        # pump_curve_manifest_token2022_transfer_fee_unvalidated.
+        base_ata_index = 6 if mint_owner == str(TOKEN_PROGRAM_ID) else 7
+        verify_account(base_ata_index, mint_owner)
+        if max(slots) - min(slots) > 2:
+            raise _SlotSkew("pump_curve_manifest_dual_rpc_global_slot_skew")
+        if expected_route_slot is not None and min(slots) < expected_route_slot:
+            raise _SlotSkew("pump_curve_manifest_source_older_than_route")
 
-    # Batch 54: Token-2022 curve mints are admissible when their exact
-    # quorum-agreed bytes pass the same localnet extension policy as
-    # PumpSwap (batch 51); anything else fails closed with the policy's
-    # named reason. Classic SPL mints keep the pre-batch behaviour.
-    mint_policy = evaluate_mint_localnet_policy(mint_owner, mint_raw)
-    if not mint_policy.supported:
-        raise RuntimeError(
-            f"pump_curve_manifest_mint_policy_unsupported:{mint_policy.reason}")
-    # A charging transfer fee is admissible on the curve route since
-    # the batch-54 synthetic lab validated it end to end against the
-    # real token program (fabricated 1% fee mint + curve on the local
-    # validator): the backend measures the withheld fee on both legs
-    # and reconciles it exactly against this schedule, failing closed
-    # on any mismatch. Before that validation existed, this manifest
-    # rejected charging mints with
-    # pump_curve_manifest_token2022_transfer_fee_unvalidated.
-    base_ata_index = 6 if mint_owner == str(TOKEN_PROGRAM_ID) else 7
-    verify_account(base_ata_index, mint_owner)
-    if max(slots) - min(slots) > 2:
-        raise RuntimeError("pump_curve_manifest_dual_rpc_global_slot_skew")
-    if expected_route_slot is not None and min(slots) < expected_route_slot:
-        raise RuntimeError("pump_curve_manifest_source_older_than_route")
+        curve_data = account_values[1].get("data")
+        encoded_curve = curve_data[0] if isinstance(curve_data, list) and curve_data else ""
+        try:
+            raw_curve = __import__("base64").b64decode(encoded_curve, validate=True)
+        except Exception:
+            raise RuntimeError("pump_curve_manifest_bonding_curve_data_invalid") from None
+        if len(raw_curve) < 206 or raw_curve[:8] != bytes.fromhex("17b7f83760d8ac60"):
+            raise RuntimeError("pump_curve_manifest_bonding_curve_layout_unrecognized")
+        if raw_curve[48] != 0:
+            raise RuntimeError("pump_curve_manifest_curve_already_graduated")
 
-    curve_data = account_values[1].get("data")
-    encoded_curve = curve_data[0] if isinstance(curve_data, list) and curve_data else ""
-    try:
-        raw_curve = __import__("base64").b64decode(encoded_curve, validate=True)
-    except Exception:
-        raise RuntimeError("pump_curve_manifest_bonding_curve_data_invalid") from None
-    if len(raw_curve) < 206 or raw_curve[:8] != bytes.fromhex("17b7f83760d8ac60"):
-        raise RuntimeError("pump_curve_manifest_bonding_curve_layout_unrecognized")
-    if raw_curve[48] != 0:
-        raise RuntimeError("pump_curve_manifest_curve_already_graduated")
-
-    manifest = {
-        "venue": "pump",
-        "buyback_fee_recipient_wallet": str(BUYBACK_FEE_RECIPIENT_WALLETS[0]),
-        "accounts": {
-            "base_mint": mint,
-            "quote_mint": str(WSOL_MINT),
+        manifest = {
+            "venue": "pump",
+            "buyback_fee_recipient_wallet": str(BUYBACK_FEE_RECIPIENT_WALLETS[0]),
+            "accounts": {
+                "base_mint": mint,
+                "quote_mint": str(WSOL_MINT),
+                "base_token_program": mint_owner,
+                "quote_token_program": str(TOKEN_PROGRAM_ID),
+            },
+        }
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".json", prefix="pumppilot-pump-curve-", delete=False,
+            encoding="utf-8",
+        ) as handle:
+            json.dump(manifest, handle, sort_keys=True)
+            manifest_path = Path(handle.name)
+        return manifest_path, {
+            "curve": curve, "mint": mint, "curve_owner_verified": True,
+            "legacy_spl_token_verified": mint_owner == str(TOKEN_PROGRAM_ID),
             "base_token_program": mint_owner,
-            "quote_token_program": str(TOKEN_PROGRAM_ID),
-        },
-    }
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", prefix="pumppilot-pump-curve-", delete=False,
-        encoding="utf-8",
-    ) as handle:
-        json.dump(manifest, handle, sort_keys=True)
-        manifest_path = Path(handle.name)
-    return manifest_path, {
-        "curve": curve, "mint": mint, "curve_owner_verified": True,
-        "legacy_spl_token_verified": mint_owner == str(TOKEN_PROGRAM_ID),
-        "base_token_program": mint_owner,
-        "mint_localnet_policy": mint_policy.reason,
-        "curve_layout_verified": True,
-        "global_pda_verified": True, "fee_config_pda_verified": True,
-        "event_authority_verified": True, "curve_vault_atas_verified": True,
-        "curve_quote_ata_present": quote_ata_present,
-        "dual_rpc_account_state_agreement": True,
-        "provider_a_slot_min": min(provider_a_results[i].get("context", {}).get("slot") for i in range(len(addresses))),
-        "provider_b_slot_min": min(provider_b_results[i].get("context", {}).get("slot") for i in range(len(addresses))),
-        "source_context_slot_min": min(slots), "source_context_slot_max": max(slots),
-        "quote_mint": str(WSOL_MINT),
-    }
+            "mint_localnet_policy": mint_policy.reason,
+            "curve_layout_verified": True,
+            "global_pda_verified": True, "fee_config_pda_verified": True,
+            "event_authority_verified": True, "curve_vault_atas_verified": True,
+            "curve_quote_ata_present": quote_ata_present,
+            "dual_rpc_account_state_agreement": True,
+            "provider_a_slot_min": min(provider_a_results[i].get("context", {}).get("slot") for i in range(len(addresses))),
+            "provider_b_slot_min": min(provider_b_results[i].get("context", {}).get("slot") for i in range(len(addresses))),
+            "source_context_slot_min": min(slots), "source_context_slot_max": max(slots),
+            "quote_mint": str(WSOL_MINT),
+            "dual_rpc_alignment_rounds": alignment_rounds,
+            "dual_rpc_pinned_slot": pinned_slot,
+        }
+
+    provider_a_results, provider_b_results = await fetch_all()
+    try:
+        return _verify_and_build(
+            provider_a_results, provider_b_results,
+            alignment_rounds=1, pinned_slot=None)
+    except _SlotSkew as skew:
+        observed_slots = [
+            result.get("context", {}).get("slot")
+            for results in (provider_a_results, provider_b_results)
+            for result in results
+            if isinstance(result, dict)
+            and isinstance(result.get("context", {}).get("slot"), int)
+            and not isinstance(result.get("context", {}).get("slot"), bool)
+        ]
+        if not observed_slots:
+            raise RuntimeError(skew.reason) from None
+        pin_slot = max(observed_slots)
+        try:
+            pinned_a_results, pinned_b_results = await fetch_all(pin_slot)
+        except _PinnedContextBehind:
+            raise RuntimeError(
+                "pump_curve_manifest_dual_rpc_slot_disagreement") from None
+        for results in (pinned_a_results, pinned_b_results):
+            for result in results:
+                slot = (result.get("context", {}).get("slot")
+                        if isinstance(result, dict) else None)
+                if isinstance(slot, bool) or not isinstance(slot, int) \
+                        or slot < pin_slot:
+                    # A provider answering behind the pin did not
+                    # serve the pinned context: the canonical slot
+                    # gap, not a new failure class.
+                    raise RuntimeError(
+                        "pump_curve_manifest_dual_rpc_slot_disagreement")
+        try:
+            return _verify_and_build(
+                pinned_a_results, pinned_b_results,
+                alignment_rounds=2, pinned_slot=pin_slot)
+        except _SlotSkew as final_skew:
+            raise RuntimeError(final_skew.reason) from None
+
 
 async def _run(args) -> dict:
     database_url = os.environ.get("DATABASE_URL", "")
@@ -939,9 +1034,12 @@ async def _run(args) -> dict:
         if not 16 <= len(round_trip_id) <= 90:
             raise ValueError("round_trip_id_length_invalid")
 
+        if args.ticks_per_slot is not None and not 1 <= args.ticks_per_slot <= 64:
+            raise ValueError("ticks_per_slot_out_of_range")
         validator = launch_fixture(
             manifest_path, Path(args.ledger), rpc_port=args.rpc_port,
             fresh=args.fresh, startup_timeout=args.startup_timeout,
+            ticks_per_slot=args.ticks_per_slot,
         )
         try:
             # Validator startup can take time. Revalidate the exact decision
@@ -1082,6 +1180,10 @@ def main() -> None:
     parser.add_argument("--minimum-buy-token-raw", type=int, default=1)
     parser.add_argument("--minimum-sell-quote-raw", type=int, default=1)
     parser.add_argument("--startup-timeout", type=int, default=90)
+    parser.add_argument("--ticks-per-slot", type=int, default=None,
+                        help="Fork-clock override forwarded to launch_fixture (1..64); "
+                             "the production localnet worker passes 4 so finalized "
+                             "evidence can seal inside the 3 s window")
     parser.add_argument("--verification-timeout", type=int, default=180)
     args = parser.parse_args()
     result = asyncio.run(_run(args))
