@@ -340,6 +340,12 @@ fn calibration_refresh_failure_log(error: &str) -> String {
 struct LearningCalibrationEvaluation {
     ready: bool,
     calibration_mode_enabled: bool,
+    /// Bootstrap lane state (P3) from the same payload: the ledger's
+    /// `lane_open` verdict (mode enabled, calibration active, no kill
+    /// criterion reached) ANDed with the calibration flag read here.
+    /// Any missing or unreadable field reads as closed (fail-closed);
+    /// with the lane closed the daemon behaves exactly as before.
+    bootstrap_lane_open: bool,
     error: Option<String>,
 }
 
@@ -348,18 +354,25 @@ fn evaluate_learning_calibration(client: &PaperLedgerClient) -> LearningCalibrat
         Ok(status) => {
             let ready = json_field(&status, "ready") == Some("true");
             let remaining = json_field(&status, "remaining_seconds").unwrap_or("unknown");
-            let calibration_mode_enabled = json_raw_value(&status, "calibration_mode")
+            let calibration_mode = json_raw_value(&status, "calibration_mode");
+            let calibration_mode_enabled = calibration_mode
                 .and_then(|mode| json_field(mode, "enabled"))
                 == Some("true");
+            let bootstrap_lane_open = calibration_mode_enabled
+                && calibration_mode
+                    .and_then(|mode| json_raw_value(mode, "bootstrap"))
+                    .and_then(|bootstrap| json_field(bootstrap, "lane_open"))
+                    == Some("true");
             let blocking = json_raw_value(&status, "blocking_reasons")
                 .unwrap_or("[]");
             println!(
-                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"calibration_mode_enabled\":{},\"remaining_seconds\":\"{}\",\"blocking_reasons\":{}}}",
-                ready, calibration_mode_enabled, remaining, blocking,
+                "{{\"service\":\"pumppilot-paper-runtime\",\"event\":\"learning_calibration_evaluated\",\"ready\":{},\"calibration_mode_enabled\":{},\"bootstrap_lane_open\":{},\"remaining_seconds\":\"{}\",\"blocking_reasons\":{}}}",
+                ready, calibration_mode_enabled, bootstrap_lane_open, remaining, blocking,
             );
             LearningCalibrationEvaluation {
                 ready,
                 calibration_mode_enabled,
+                bootstrap_lane_open,
                 error: if ready { None } else { Some("learning_calibration_not_ready".to_string()) },
             }
         }
@@ -368,6 +381,7 @@ fn evaluate_learning_calibration(client: &PaperLedgerClient) -> LearningCalibrat
             LearningCalibrationEvaluation {
                 ready: false,
                 calibration_mode_enabled: false,
+                bootstrap_lane_open: false,
                 error: Some("learning_calibration_refresh_failed".to_string()),
             }
         }
@@ -1140,7 +1154,7 @@ fn process_local_validator_roundtrips(
         match book.persist_validated_round_trip(
             runtime, &build.input, key, client, account_id,
             &pair.idempotency_key, &strategy_evidence, env!("CARGO_PKG_VERSION"),
-            &pair.round_trip,
+            &pair.round_trip, pair.cohort_source,
         ) {
             Ok(_) => imported += 1,
             Err(error) => {
@@ -2014,6 +2028,10 @@ fn open_candidate_paper_position(
     match book.open_adaptive_persisted(
         runtime, &build.input, SetupKey { regime, setup }, client, account_id,
         request, &evidence, env!("CARGO_PKG_VERSION"), quant_expected,
+        // The bootstrap lane state is threaded through the candidate
+        // preselection path, not this legacy model-fill helper (no
+        // live callers); the lane stays closed here.
+        false,
     ) {
         Ok(fill) => Ok(Some(fill.position_id)),
         Err(error) if error.contains("adaptive_strategy_did_not_authorize_entry") => Ok(None),
@@ -2611,6 +2629,18 @@ fn prepersist_nonhot_watch(
 /// any intent is created, PumpSwap is preferred, and the Pump
 /// curve fallback only runs when no PumpSwap intent queued.
 /// Non-hot entry candidates run the same job inline.
+/// One bootstrap-shadow eligibility measurement (P2) carried by a
+/// persist job: the decision's shape plus the veto codes and the
+/// compact evidence document the shadow endpoint stores.
+struct BootstrapShadowJob {
+    veto_codes: Vec<&'static str>,
+    evidence_json: String,
+    action: String,
+    score: u8,
+    stages_passed: u32,
+    stages_total: u32,
+}
+
 struct HotPersistIntentJob {
     account_id: String,
     mint: String,
@@ -2628,6 +2658,16 @@ struct HotPersistIntentJob {
     entry_candidate: bool,
     pump_fallback_eligible: bool,
     quote_size_lamports: u64,
+    /// Bootstrap shadow assessment (P2): the veto codes when the final
+    /// decision's only blockers were the unproven-edge annotations,
+    /// with a compact evidence document. The job persists the
+    /// measurement right after the decision itself; it never
+    /// influences whether an intent is created.
+    bootstrap_shadow: Option<BootstrapShadowJob>,
+    /// Cohort label for the localnet intent (P1/P3): Bootstrap only
+    /// when the lane was open for this decision and it was
+    /// shadow-eligible; Normal otherwise.
+    bootstrap_cohort: pumppilot_engine::bootstrap::CohortSource,
 }
 
 struct HotPersistIntentOutcome {
@@ -2668,6 +2708,24 @@ fn execute_hot_persist_intent_job(
         intent_queued: false,
         decision_to_intent_us: None,
     };
+    // Bootstrap shadow (P2): record the eligibility measurement once
+    // the decision itself is durable. Best-effort by design — a failed
+    // shadow write loses one measurement, never the decision, and it
+    // must not fail the job or block the intent path.
+    if let Some(shadow) = &job.bootstrap_shadow {
+        match client.record_bootstrap_shadow_observation(
+            &job.account_id, &job.observation_id, &job.mint,
+            &shadow.action, shadow.score, shadow.stages_passed, shadow.stages_total,
+            &shadow.veto_codes, &shadow.evidence_json, now_ms(),
+        ) {
+            Ok(_) => eprintln!(
+                "paper_runtime_bootstrap_shadow_recorded mint={} observation_id={}",
+                &job.mint[..job.mint.len().min(10)], job.observation_id),
+            Err(error) => eprintln!(
+                "paper_runtime_bootstrap_shadow_persist_failed mint={} error={}",
+                &job.mint[..job.mint.len().min(10)], safe_heartbeat_error(&error.to_string())),
+        }
+    }
     if job.entry_candidate {
         // Route identity is re-verified at intent time, not at
         // decision time: a quote that aged past its bound while
@@ -2690,6 +2748,7 @@ fn execute_hot_persist_intent_job(
                 &job.account_id, &job.mint, &job.observation_id, &job.source_envelope,
                 "pumpswap", &route_binding.pool, route_binding.slot, route_binding.observed_at_ms,
                 route_binding.quote_input_raw, &job.pumpswap_assessment_json,
+                job.bootstrap_cohort,
             ).map_err(|error| format!("localnet_candidate_intent_persist:{error}"))?;
             outcome.intent_queued = true;
             outcome.decision_to_intent_us = Some(job.decision_ready_at.elapsed()
@@ -2711,6 +2770,7 @@ fn execute_hot_persist_intent_job(
                 client.record_localnet_candidate_intent(
                     &job.account_id, &job.mint, &job.observation_id, &job.source_envelope,
                     "pump", &curve, slot, observed_at_ms, quote_input, &assessment_json,
+                    job.bootstrap_cohort,
                 ).map_err(|error| format!("pump_curve_localnet_intent_persist:{error}"))?;
                 outcome.intent_queued = true;
                 outcome.decision_to_intent_us = Some(job.decision_ready_at.elapsed()
@@ -2776,6 +2836,7 @@ fn join_hot_persist_intent_jobs(
 fn process_candidate_preselection(
     client: &PaperLedgerClient, account_id: &str,
     runtime: &mut AdaptiveNetEdgeRuntime, calibration_mode_allowed: bool,
+    bootstrap_lane_open: bool,
     curve_mirror: &CurveMirror, trade_event_cursor: Option<(u64, u64, u32)>,
     mirror_observations_valid: bool,
 ) -> Result<(usize, Option<String>), String> {
@@ -3012,7 +3073,7 @@ fn process_candidate_preselection(
         let mut collector_launch_slot_coverage_json =
             "{\"status\":\"unavailable_missing_envelope_field\"}".to_string();
         let candidate_compute_started = Instant::now();
-        let evaluation = (|| -> Result<(String, String, String, String, String, String, Option<(String, String)>), String> {
+        let evaluation = (|| -> Result<(String, String, String, String, String, String, Option<(String, String)>, Option<BootstrapShadowJob>, pumppilot_engine::bootstrap::CohortSource), String> {
             let fetch_result = source_envelopes.get(mint).cloned()
                 .unwrap_or_else(|| TimedStrategyInputFetch {
                     result: Err("candidate_strategy_input_prefetch_missing".into()),
@@ -3218,7 +3279,7 @@ fn process_candidate_preselection(
             }
             let mut fresh_venue_quotes: Option<(String, String)> = None;
             let mut quant_pipeline_json = "{\"status\":\"not_evaluated\",\"execution_semantics\":\"paper_model_intent_not_onchain_fill_probability\",\"live_execution_authorized\":false}".to_string();
-            let (adapter_status, decision_json, pumpswap_assessment_json) = match adapted {
+            let (adapter_status, decision_json, pumpswap_assessment_json, bootstrap_shadow_job, bootstrap_cohort) = match adapted {
                 Ok(mut build) => {
                     decision_funnel.record_stage(FunnelStage::EvidenceValidated);
                     // Attach confirmed CurveMirror state as provenance only. It is
@@ -4083,11 +4144,27 @@ fn process_candidate_preselection(
                     // transaction build, LIVE authorization, or evidence of an actual fill.
                     let reasons = decision.reasons.iter().map(|reason| format!("\"{}\"", reason))
                         .collect::<Vec<_>>().join(",");
+                    // Bootstrap shadow (P2) and lane labels (P1/P3),
+                    // assessed on the final decision: the shadow
+                    // measurement is recorded by the persist job either
+                    // way; the labels ride inside the persisted
+                    // decision document only when the lane is open for
+                    // this candidate.
+                    let bootstrap_shadow_assessment =
+                        pumppilot_engine::bootstrap::assess_bootstrap_shadow(&decision);
+                    let bootstrap_lane_applies = bootstrap_lane_open
+                        && bootstrap_shadow_assessment.is_some();
+                    let decision_labels_fragment = if bootstrap_lane_applies {
+                        ",\"cohort_source\":\"bootstrap\",\"edge_exception\":\"bootstrap_no_cohort\""
+                    } else {
+                        ""
+                    };
                     let decision_json = format!(
-                        "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]}}",
+                        "{{\"action\":\"{:?}\",\"score\":{},\"research_mode\":{},\"calibration_mode\":{},\"stages_passed\":{},\"stages_total\":{},\"reasons\":[{}]{}}}",
                         decision.action, decision.score, decision.research_mode,
                         decision.calibration_mode,
-                        decision.stages_passed, decision.stages_total, reasons
+                        decision.stages_passed, decision.stages_total, reasons,
+                        decision_labels_fragment
                     );
                     let gate_diagnostics = diagnose_entry_gates(&build.input);
                     let gate_pass_count = gate_diagnostics.iter().filter(|gate| gate.state == GateState::Pass).count();
@@ -4118,6 +4195,28 @@ fn process_candidate_preselection(
                         })
                         .collect::<Vec<_>>().join(",");
                     let gate_diagnostics_json = format!("[{}]", gate_diagnostics_json);
+                    // Shadow payload for the persist job: the decision
+                    // plus its gate diagnostics is the complete
+                    // eligibility evidence, bounded well under the
+                    // endpoint's evidence cap.
+                    let bootstrap_shadow_job = bootstrap_shadow_assessment.map(|shadow| {
+                        let evidence = format!(
+                            "{{\"decision\":{},\"gate_diagnostics\":{},\"lane_open\":{}}}",
+                            decision_json, gate_diagnostics_json, bootstrap_lane_open);
+                        BootstrapShadowJob {
+                            veto_codes: shadow.veto_codes,
+                            evidence_json: evidence,
+                            action: format!("{:?}", decision.action),
+                            score: decision.score,
+                            stages_passed: decision.stages_passed as u32,
+                            stages_total: decision.stages_total as u32,
+                        }
+                    });
+                    let bootstrap_cohort = if bootstrap_lane_applies {
+                        pumppilot_engine::bootstrap::CohortSource::Bootstrap
+                    } else {
+                        pumppilot_engine::bootstrap::CohortSource::Normal
+                    };
                     let gate_diagnostics_counts_json = format!(
                         "{{\"pass\":{},\"fail\":{},\"unknown\":{},\"total\":{}}}",
                         gate_pass_count, gate_fail_count, gate_unknown_count, gate_diagnostics.len()
@@ -4160,6 +4259,8 @@ fn process_candidate_preselection(
                         format!("{{\"status\":\"evaluated\",\"action\":\"{:?}\",\"setup\":{},\"regime\":{},\"evidence_generated_at_ms\":{},\"onchain_flow\":{},\"onchain_flow_gate_diagnostics\":{},\"strategy_input_gate_diagnostics\":{},\"strategy_input_gate_counts\":{},\"runtime_learner_gate_diagnostics\":{}}}", decision.action, setup, regime, build.evidence_generated_at_ms, flow_json, flow_diagnostics_json, gate_diagnostics_json, gate_diagnostics_counts_json, runtime_gate_diagnostics_json),
                         decision_json,
                         pumpswap_assessment_json,
+                        bootstrap_shadow_job,
+                        bootstrap_cohort,
                     )
                 }
                 Err(error) => {
@@ -4186,15 +4287,17 @@ fn process_candidate_preselection(
                         adapter,
                         decision,
                         "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
+                        None,
+                        pumppilot_engine::bootstrap::CohortSource::Normal,
                     ),
                     None => return Err(format!("strategy_input_adapter_rejected:{error:?}")),
                     }
                 }
             };
     
-            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, quant_pipeline_json, fresh_venue_quotes))
+            Ok((source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, quant_pipeline_json, fresh_venue_quotes, bootstrap_shadow_job, bootstrap_cohort))
         })();
-        let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, quant_pipeline_json, fresh_venue_quotes) = match evaluation {
+        let (source_envelope, quote_assessment_json, adapter_status, decision_json, pumpswap_assessment_json, quant_pipeline_json, fresh_venue_quotes, bootstrap_shadow_job, bootstrap_cohort) = match evaluation {
             Ok(values) => values,
             Err(error) => {
                 decision_funnel.record_blocker(error.split(':').next().unwrap_or("strategy_input_unavailable"));
@@ -4208,6 +4311,8 @@ fn process_candidate_preselection(
                     "{\"status\":\"not_assessed\",\"venue\":\"pumpswap\",\"quote_model_eligible\":false}".to_string(),
                     "{\"status\":\"not_evaluated\",\"live_execution_authorized\":false}".to_string(),
                     None,
+                    None,
+                    pumppilot_engine::bootstrap::CohortSource::Normal,
                 )
             }
         };
@@ -4414,6 +4519,8 @@ fn process_candidate_preselection(
                 pump_fallback_eligible: intent_creation_enabled
                     && paper_risk_budget_allowed && sizing_policy_allowed,
                 quote_size_lamports,
+                bootstrap_shadow: bootstrap_shadow_job,
+                bootstrap_cohort,
             };
             if candidate_is_hot {
                 // Off the evaluation path: the next hot mint is
@@ -7709,6 +7816,7 @@ fn run() -> Result<(), String> {
             match process_candidate_preselection(
                 &client, &account_id, &mut runtime,
                 calibration.ready && calibration.calibration_mode_enabled,
+                calibration.ready && calibration.bootstrap_lane_open,
                 &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
                 Ok((count, error)) => println!("candidate_or_trade_event_wakeup_processed count={} degraded={} entry_authorized=false duration_ms={}", count, error.is_some(), started.elapsed().as_millis()),
@@ -7821,11 +7929,29 @@ fn run() -> Result<(), String> {
                 eprintln!("paper_runtime_learner_snapshot_persist_degraded={}", safe_heartbeat_error(&error));
             }
         }
+        // Bootstrap lane graduation (P3): the lane exists only because
+        // no validated edge exists; the first one closes it. The
+        // report only ever latches the lane OFF at the ledger, and the
+        // next calibration read then reports it closed. Best-effort:
+        // while the report fails, the lane state is re-read every
+        // cycle and the check simply runs again.
+        if calibration.bootstrap_lane_open && runtime.learner.has_validated_edge() {
+            match client.report_bootstrap_lane_event(
+                &account_id, "graduated", "edge_available",
+            ) {
+                Ok(_) => println!(
+                    "paper_runtime_bootstrap_lane_graduated edge_available=true"),
+                Err(error) => eprintln!(
+                    "paper_runtime_bootstrap_lane_graduation_report_failed={}",
+                    safe_heartbeat_error(&error.to_string())),
+            }
+        }
 
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(
                 &client, &account_id, &mut runtime,
                 calibration.ready && calibration.calibration_mode_enabled,
+                calibration.ready && calibration.bootstrap_lane_open,
                 &curve_mirror, trade_event_cursor, mirror_observations_valid,
             ) {
                 Ok((count, error)) => (count, error),
@@ -8804,7 +8930,8 @@ mod candidate_queue_json_tests {
         assert_eq!(
             super::evaluate_learning_calibration(&calibration_client(port)),
             super::LearningCalibrationEvaluation {
-                ready: true, calibration_mode_enabled: false, error: None,
+                ready: true, calibration_mode_enabled: false,
+                bootstrap_lane_open: false, error: None,
             },
         );
         let port = serve_one_calibration_response(
@@ -8814,6 +8941,7 @@ mod candidate_queue_json_tests {
             super::evaluate_learning_calibration(&calibration_client(port)),
             super::LearningCalibrationEvaluation {
                 ready: false, calibration_mode_enabled: false,
+                bootstrap_lane_open: false,
                 error: Some("learning_calibration_not_ready".to_string()),
             },
         );
@@ -8825,6 +8953,7 @@ mod candidate_queue_json_tests {
             super::evaluate_learning_calibration(&calibration_client(closed_port)),
             super::LearningCalibrationEvaluation {
                 ready: false, calibration_mode_enabled: false,
+                bootstrap_lane_open: false,
                 error: Some("learning_calibration_refresh_failed".to_string()),
             },
         );
@@ -8841,6 +8970,7 @@ mod candidate_queue_json_tests {
         let evaluation = super::evaluate_learning_calibration(&calibration_client(port));
         assert!(!evaluation.ready);
         assert!(evaluation.calibration_mode_enabled);
+        assert!(!evaluation.bootstrap_lane_open);
         assert_eq!(evaluation.error, Some("learning_calibration_not_ready".to_string()));
         let port = serve_one_calibration_response(
             r#"{"ready":true,"remaining_seconds":0}"#,
@@ -8848,7 +8978,28 @@ mod candidate_queue_json_tests {
         let evaluation = super::evaluate_learning_calibration(&calibration_client(port));
         assert!(evaluation.ready);
         assert!(!evaluation.calibration_mode_enabled);
+        assert!(!evaluation.bootstrap_lane_open);
         assert_eq!(evaluation.error, None);
+        // Bootstrap lane (P3): lane_open inside calibration_mode.bootstrap
+        // is honoured only together with the calibration flag; a lane_open
+        // claim without calibration, or without the bootstrap object,
+        // reads as closed.
+        let port = serve_one_calibration_response(
+            r#"{"ready":true,"remaining_seconds":0,"calibration_mode":{"enabled":true,"bootstrap":{"lane_open":true}}}"#,
+        );
+        let evaluation = super::evaluate_learning_calibration(&calibration_client(port));
+        assert!(evaluation.calibration_mode_enabled);
+        assert!(evaluation.bootstrap_lane_open);
+        let port = serve_one_calibration_response(
+            r#"{"ready":true,"remaining_seconds":0,"calibration_mode":{"enabled":false,"bootstrap":{"lane_open":true}}}"#,
+        );
+        let evaluation = super::evaluate_learning_calibration(&calibration_client(port));
+        assert!(!evaluation.bootstrap_lane_open);
+        let port = serve_one_calibration_response(
+            r#"{"ready":true,"remaining_seconds":0,"calibration_mode":{"enabled":true,"bootstrap":{"lane_open":false}}}"#,
+        );
+        let evaluation = super::evaluate_learning_calibration(&calibration_client(port));
+        assert!(!evaluation.bootstrap_lane_open);
     }
 
     #[test]

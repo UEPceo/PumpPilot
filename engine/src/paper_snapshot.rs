@@ -231,6 +231,38 @@ pub struct LocalExecutionRoundTrip {
     pub buy_signature: String,
     pub sell_signature: String,
     pub round_trip: crate::paper_execution_evidence::ValidatedRoundTrip,
+    /// Bootstrap cohort labels of the originating intent (P1). The
+    /// page joins them from the intent row; a page without them (an
+    /// older API build) parses as the normal cohort.
+    pub cohort_source: crate::bootstrap::CohortSource,
+}
+
+/// Parse the optional bootstrap cohort labels of a ledger row. Both
+/// absent, or the exact normal pairing, yields the normal cohort; the
+/// bootstrap pairing must be exact; anything else fails closed,
+/// mirroring the ledger CHECK constraints.
+pub(crate) fn parse_cohort_labels(
+    row: &HashMap<String, Value>,
+) -> Result<crate::bootstrap::CohortSource, String> {
+    let cohort = match row.get("cohort_source") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err("invalid_cohort_source".into()),
+    };
+    let exception = match row.get("edge_exception") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => Some(value.as_str()),
+        Some(_) => return Err("invalid_edge_exception".into()),
+    };
+    match (cohort, exception) {
+        (None, None) | (Some("normal"), None) => Ok(crate::bootstrap::CohortSource::Normal),
+        (Some("bootstrap"), Some(exception))
+            if exception == crate::bootstrap::EDGE_EXCEPTION_BOOTSTRAP =>
+        {
+            Ok(crate::bootstrap::CohortSource::Bootstrap)
+        }
+        _ => Err("incoherent_cohort_labels".into()),
+    }
 }
 
 fn exact_unsigned<T: std::str::FromStr>(map: &HashMap<String, Value>, key: &str) -> Result<T, String> {
@@ -316,6 +348,7 @@ pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecu
         mint: Option<String>,
         decision_digest: Option<String>,
         strategy_input_envelope: Option<String>,
+        cohort_source: Option<crate::bootstrap::CohortSource>,
         buy_signature: Option<String>,
         sell_signature: Option<String>,
         buy: Option<crate::paper_execution_evidence::ValidatedExecutionEvidence>,
@@ -347,15 +380,18 @@ pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecu
             return Err("local_execution_signature_invalid".into());
         }
         let report = local_execution_report(row)?;
+        let cohort_source = parse_cohort_labels(row)?;
         let pair = pairs.entry(round_trip_id).or_default();
         if pair.mint.as_ref().map(|value| value != &mint).unwrap_or(false)
             || pair.decision_digest.as_ref().map(|value| value != &digest).unwrap_or(false)
-            || pair.strategy_input_envelope.as_ref().map(|value| value != &strategy_input_envelope).unwrap_or(false) {
+            || pair.strategy_input_envelope.as_ref().map(|value| value != &strategy_input_envelope).unwrap_or(false)
+            || pair.cohort_source.map(|value| value != cohort_source).unwrap_or(false) {
             return Err("local_execution_round_trip_identity_conflict".into());
         }
         pair.mint = Some(mint);
         pair.decision_digest = Some(digest);
         pair.strategy_input_envelope = Some(strategy_input_envelope);
+        pair.cohort_source = Some(cohort_source);
         let (target, signature_target) = if leg == "buy" {
             (&mut pair.buy, &mut pair.buy_signature)
         } else {
@@ -388,6 +424,7 @@ pub fn parse_local_execution_evidence_page(input: &str) -> Result<Vec<LocalExecu
         result.push(LocalExecutionRoundTrip {
             idempotency_key, mint, decision_digest, strategy_input_envelope,
             buy_signature, sell_signature, round_trip,
+            cohort_source: pair.cohort_source.unwrap_or_default(),
         });
     }
     result.sort_by(|a,b| a.idempotency_key.cmp(&b.idempotency_key));
@@ -1952,6 +1989,7 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
             return Err("unsealed_outcome_manifest_missing".into());
         }
+        let cohort_source = parse_cohort_labels(row)?;
         let net_return_fraction = number(row, "net_return_fraction")?;
         if !(-1.0..=10.0).contains(&net_return_fraction) {
             return Err("invalid_edge_history_net_return".into());
@@ -2023,7 +2061,7 @@ pub fn parse_edge_history_page(input: &str) -> Result<PaperEdgeHistoryPage, Stri
         }
         outcomes.push(crate::edge_optimizer::ClosedTradeOutcome {
             key, position_id, net_return_fraction, closed_at_ms: closed_at_ms as u64,
-            manifest_digest,
+            manifest_digest, cohort_source,
         });
     }
     if outcomes.len() > limit {

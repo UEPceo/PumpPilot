@@ -52,6 +52,10 @@ pub struct ClosedTradeOutcome {
     /// Sealed trade cost-manifest digest (outcome v2). Learning
     /// consumes only sealed outcomes; unsealed returns are rejected.
     pub manifest_digest: String,
+    /// Cohort the closed trade belongs to (bootstrap lane, P1). The
+    /// learner counts bootstrap outcomes separately but assesses them
+    /// identically: the label never changes the authorization math.
+    pub cohort_source: crate::bootstrap::CohortSource,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,6 +102,10 @@ pub struct NetEdgeLearner {
     buckets: Vec<Bucket>,
     seen_position_ids: HashSet<String>,
     total_recorded: usize,
+    /// Recorded outcomes whose cohort is bootstrap. Informational
+    /// only: `assess` never reads it, so the cohort mix is always
+    /// answerable without changing what the learner authorizes.
+    bootstrap_recorded: usize,
 }
 
 impl NetEdgeLearner {
@@ -149,6 +157,9 @@ impl NetEdgeLearner {
         bucket.outcomes.push_back((outcome.closed_at_ms, r));
         self.seen_position_ids.insert(outcome.position_id);
         self.total_recorded = next_total;
+        if outcome.cohort_source == crate::bootstrap::CohortSource::Bootstrap {
+            self.bootstrap_recorded = self.bootstrap_recorded.saturating_add(1);
+        }
         while bucket.outcomes.len() > WINDOW {
             bucket.outcomes.pop_front();
         }
@@ -156,6 +167,11 @@ impl NetEdgeLearner {
     }
 
     pub fn recorded_count(&self) -> usize { self.total_recorded }
+
+    /// Recorded outcomes that belong to the bootstrap cohort. The
+    /// complement (`recorded_count - bootstrap_recorded_count`) is the
+    /// normal cohort; the two always sum to the total.
+    pub fn bootstrap_recorded_count(&self) -> usize { self.bootstrap_recorded }
 
     /// Latest close timestamp across all buckets, 0 when nothing was recorded.
     pub fn last_closed_at_ms(&self) -> u64 {
@@ -176,6 +192,8 @@ impl NetEdgeLearner {
         seen.sort();
         let mut out = format!("{{\"version\":{},\"total_recorded\":", LEARNER_SNAPSHOT_VERSION);
         out.push_str(&self.total_recorded.to_string());
+        out.push_str(",\"bootstrap_recorded\":");
+        out.push_str(&self.bootstrap_recorded.to_string());
         out.push_str(",\"last_closed_at_ms\":");
         out.push_str(&self.last_closed_at_ms().to_string());
         out.push_str(",\"seen_position_ids\":[");
@@ -332,7 +350,37 @@ impl NetEdgeLearner {
         if last_closed < 0 || last_closed as u64 != computed_last {
             return Err("learner_snapshot_last_closed_mismatch".into());
         }
-        Ok(Self { buckets, seen_position_ids, total_recorded: total_recorded as usize })
+        // Bootstrap counter: optional so snapshots written before the
+        // lane existed restore with zero — exactly right, since no
+        // bootstrap outcome could have been recorded before the lane.
+        // A present value must be a plausible count, never above the
+        // recorded total; anything else is corrupt.
+        let bootstrap_recorded = match root.get("bootstrap_recorded") {
+            None => 0usize,
+            Some(_) => {
+                let value = integer_field(root, "bootstrap_recorded")?;
+                if value < 0 || value > total_recorded {
+                    return Err("invalid_learner_snapshot_bootstrap_count".into());
+                }
+                value as usize
+            }
+        };
+        Ok(Self {
+            buckets,
+            seen_position_ids,
+            total_recorded: total_recorded as usize,
+            bootstrap_recorded,
+        })
+    }
+
+    /// True once any bucket assesses as validated. The bootstrap lane
+    /// graduates (closes itself) at the first non-None edge, so the
+    /// daemon checks this after every learner refresh while the lane
+    /// is open.
+    pub fn has_validated_edge(&self) -> bool {
+        self.buckets.iter().any(|bucket| {
+            matches!(self.assess(bucket.key).action, EdgeAction::AllowValidated)
+        })
     }
 
     /// Conservative pooled expectancy across all validated setups in one market regime.
@@ -488,7 +536,7 @@ mod tests {
     fn feed(learner: &mut NetEdgeLearner, n: usize, r: f64) {
         for i in 0..n {
             learner.record_closed(ClosedTradeOutcome {
-                key: key(), position_id: format!("p-{i}"), net_return_fraction: r, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                key: key(), position_id: format!("p-{i}"), net_return_fraction: r, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
     }
     #[test]
@@ -500,7 +548,7 @@ mod tests {
             l.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("big-{i}"),
                 net_return_fraction: if i % 2 == 0 { 1.99 } else { 2.01 },
-                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         let assessment = l.assess(key());
         assert_eq!(assessment.action, EdgeAction::AllowValidated);
@@ -541,7 +589,7 @@ mod tests {
             l.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("positive-{i}"),
                 net_return_fraction: if i % 2 == 0 { 0.019 } else { 0.021 },
-                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::AllowValidated);
     }
@@ -551,7 +599,7 @@ mod tests {
         for i in 0..40 {
             l.record_closed(ClosedTradeOutcome { key: key(), position_id: format!("p-{i}"),
                 net_return_fraction: if (i / 4) % 2 == 0 { 0.02 } else { -0.015 },
-                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::ReduceResearchOnly);
     }
@@ -564,10 +612,10 @@ mod tests {
             let clustered_return = if (i / 4) % 2 == 0 { 0.007 } else { -0.005 };
             alternating.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("alt-{i}"),
-                net_return_fraction: alternating_return, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                net_return_fraction: alternating_return, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
             clustered.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("cluster-{i}"),
-                net_return_fraction: clustered_return, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                net_return_fraction: clustered_return, closed_at_ms: i as u64 + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         assert_eq!(alternating.assess(key()).action, EdgeAction::AllowValidated);
         assert_eq!(clustered.assess(key()).action, EdgeAction::ReduceResearchOnly);
@@ -580,7 +628,7 @@ mod tests {
         let mut l = NetEdgeLearner::default(); feed(&mut l, 30, 0.01);
         for i in 0..5 {
             l.record_closed(ClosedTradeOutcome { key: key(), position_id: format!("loss-{i}"),
-                net_return_fraction: -0.02, closed_at_ms: 31 + i as u64, manifest_digest: "a".repeat(64) }).unwrap();
+                net_return_fraction: -0.02, closed_at_ms: 31 + i as u64, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         assert_eq!(l.assess(key()).action, EdgeAction::Block);
     }
@@ -588,11 +636,11 @@ mod tests {
     fn rejects_invalid_and_out_of_order_observations() {
         let mut l = NetEdgeLearner::default();
         assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(), position_id: "bad-nan".into(),
-            net_return_fraction: f64::NAN, closed_at_ms: 1, manifest_digest: "a".repeat(64) }), Err("invalid_net_return"));
+            net_return_fraction: f64::NAN, closed_at_ms: 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }), Err("invalid_net_return"));
         l.record_closed(ClosedTradeOutcome { key: key(), position_id: "p-5".into(),
-            net_return_fraction: 0.01, closed_at_ms: 5, manifest_digest: "a".repeat(64) }).unwrap();
+            net_return_fraction: 0.01, closed_at_ms: 5, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         assert_eq!(l.record_closed(ClosedTradeOutcome { key: key(), position_id: "p-4".into(),
-            net_return_fraction: 0.01, closed_at_ms: 4, manifest_digest: "a".repeat(64) }), Err("out_of_order_close_timestamp"));
+            net_return_fraction: 0.01, closed_at_ms: 4, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }), Err("out_of_order_close_timestamp"));
     }
     #[test]
     fn buckets_are_isolated_by_regime_and_setup() {
@@ -609,12 +657,12 @@ mod tests {
             learner.record_closed(ClosedTradeOutcome {
                 key: key(), position_id: format!("w-{i}"),
                 net_return_fraction: if i % 7 == 0 { -0.01 } else { 0.02 },
-                closed_at_ms: i + 1, manifest_digest: "a".repeat(64) }).unwrap();
+                closed_at_ms: i + 1, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         for i in 0..40u64 {
             learner.record_closed(ClosedTradeOutcome {
                 key: SetupKey { regime: 1, setup: 3 }, position_id: format!("o-{i}"),
-                net_return_fraction: 0.015, closed_at_ms: 1000 + i, manifest_digest: "a".repeat(64) }).unwrap();
+                net_return_fraction: 0.015, closed_at_ms: 1000 + i, manifest_digest: "a".repeat(64), cohort_source: crate::bootstrap::CohortSource::Normal }).unwrap();
         }
         let document = learner.snapshot_json();
         let restored = NetEdgeLearner::restore_snapshot_json(&document).unwrap();

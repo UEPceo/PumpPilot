@@ -107,6 +107,8 @@ impl StrategyInputBuild {
                 stages_total: 7,
                 research_mode: false,
                 calibration_mode: false,
+                cohort_source: crate::bootstrap::CohortSource::Normal,
+                edge_exception: None,
             };
         }
         evaluate_entry(&self.input)
