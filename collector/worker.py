@@ -1170,6 +1170,7 @@ class FeedPersistenceHub:
         queue_dispatch_ms = None
         raw_persist_batch_us = 0
         raw_ids: list[int] = []
+        saw_create_admission = False
         prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
             if program_id in prefilter_by_program:
@@ -1180,6 +1181,8 @@ class FeedPersistenceHub:
             admission = (item.get("admission_by_program") or {}).get(
                 program_id) or admission_class(
                     item["notification"], program_id)
+            if admission == "create":
+                saw_create_admission = True
             raw_store_started_ns = time.monotonic_ns()
             if item["transaction"] is not None:
                 raw_id = await store_raw_yellowstone_notification(
@@ -1231,6 +1234,26 @@ class FeedPersistenceHub:
                     item.get("slot_offset"), item.get("stream_received_monotonic_ns"),
                     item.get("host_boot_id"), item.get("time_namespace_id"),
                 )
+        if item["transaction"] is not None and saw_create_admission:
+            # Batch 52: register the launch from the stream's own
+            # decoded create event now; the hydration decode of the
+            # same event remains the reconciliation that completes
+            # it. A failure here never loses evidence: the raw row
+            # above is already durable and still flows to decode.
+            try:
+                registered = await persist_stream_launch_records(
+                    self.pool, provider.provider_id, item["slot"],
+                    item["transaction"], registry)
+                if registered:
+                    LOG.info(
+                        "stream_launch_registered provider=%s signature=%s launches=%s",
+                        provider.provider_id, item["signature"][:10],
+                        registered)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning(
+                    "stream_launch_register_failed provider=%s signature=%s reason=%s",
+                    provider.provider_id, item["signature"][:10],
+                    type(exc).__name__)
         metrics = YELLOWSTONE_STREAM_METRICS
         metrics.record(
             protobuf_bytes=item["protobuf_bytes"],
@@ -1805,6 +1828,10 @@ async def persist_token_launch_record(
     # A PumpSwap create_pool creates a pool, not the original token. Preserve
     # coin-creator provenance but never promote pool creation time/slot to launch time.
     created_slot = slot if is_create and not is_pool_create else None
+    slot_valid = (
+        isinstance(slot, int) and not isinstance(slot, bool) and slot > 0)
+    observed_valid = (
+        isinstance(observed_at, datetime) and observed_at.tzinfo is not None)
     # Complete is quorum evidence (batch 9): a lone provider view
     # stays partial (creator/slot retained, repairable) until the
     # dual pair agrees; it never promotes itself.
@@ -1813,10 +1840,21 @@ async def persist_token_launch_record(
         and is_create and not is_pool_create
         and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         and isinstance(creator, str) and creator.strip()
-        and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
-        and isinstance(observed_at, datetime) and observed_at.tzinfo is not None
+        and slot_valid
+        and observed_valid
     )
-    created_at = observed_at if metadata_complete else None
+    # Batch 52: a partial row may carry the creation timestamp the
+    # create event itself supplies (the blockTime of its own
+    # transaction). Carrying it is not a promotion: completeness
+    # still requires the dual quorum above, and a later complete
+    # record replaces the whole provenance atomically. A pool
+    # creation never supplies a launch timestamp.
+    event_created_at = observed_at if (
+        is_create and not is_pool_create
+        and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        and slot_valid and observed_valid
+    ) else None
+    created_at = observed_at if metadata_complete else event_created_at
     completeness = "complete" if metadata_complete else "partial"
     await conn.execute(
         """INSERT INTO token_launches
@@ -1842,7 +1880,15 @@ async def persist_token_launch_record(
                                ELSE COALESCE(token_launches.created_slot,
                                              EXCLUDED.created_slot) END,
              created_at=CASE WHEN EXCLUDED.completeness='complete'
-                             THEN EXCLUDED.created_at ELSE token_launches.created_at END,
+                             THEN EXCLUDED.created_at
+                             WHEN token_launches.completeness='complete'
+                             THEN token_launches.created_at
+                             -- Batch 52: a partial only fills a
+                             -- still-missing timestamp with the one
+                             -- its own create event supplied; it
+                             -- never overwrites an existing one.
+                             ELSE COALESCE(token_launches.created_at,
+                                           EXCLUDED.created_at) END,
              program_id=CASE WHEN EXCLUDED.completeness='complete'
                              THEN EXCLUDED.program_id
                              WHEN $9::boolean THEN token_launches.program_id
@@ -1859,6 +1905,45 @@ async def persist_token_launch_record(
         event["program_id"], event["decoder_version"], completeness, provider_id,
         is_pool_create,
     )
+
+
+async def persist_stream_launch_records(
+    pool, provider_id: str, slot: int, transaction: dict, registry: dict,
+) -> int:
+    """Batch 52: materialize token_launches from the stream's own payload.
+
+    The Yellowstone feed delivers the full confirmed transaction
+    inline, so the launch can be registered at stream time instead
+    of waiting for the hydration/retry decode of the same create
+    event (measured 2026-12-27: stage-1 median 46.6 s, 12.6 % of
+    tokens >30 min, while the stream saw the mint ~3 s after
+    creation; preselection and snapshots hang off the launch row).
+    This is single-source evidence only: persist_token_launch_record
+    keeps the row partial until the dual decode completes it, and
+    that decode path stays the reconciliation that fills or
+    corrects every field it supplies. A failed or undecodable
+    payload registers nothing; the durable raw row still flows
+    through hydration exactly as before.
+    """
+    if (transaction.get("meta") or {}).get("err") is not None:
+        return 0
+    try:
+        events = decode_transaction(transaction, registry)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning(
+            "stream_launch_decode_failed provider=%s reason=%s",
+            provider_id, type(exc).__name__)
+        return 0
+    created_events = [
+        event for event in events if event.get("relation") == "created"]
+    if not created_events:
+        return 0
+    observed_at = transaction_observed_at(transaction)
+    async with pool.acquire() as conn:
+        for event in created_events:
+            await persist_token_launch_record(
+                conn, provider_id, slot, observed_at, event)
+    return len(created_events)
 
 
 # Batch 13: canonical balance delta materializes ONLY on exact
