@@ -168,11 +168,18 @@ class StreamLaunchRegistrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(kwargs.get("dual_complete"), True)
 
     def test_hub_wires_stream_registration_behind_create_admission(self):
+        # Batch 57: the registration call itself moved into the
+        # shared _register_stream_launch helper (the batch path
+        # uses it too); the per-item path keeps the create-admission
+        # + inline-transaction gate that guards the call.
         src = inspect.getsource(
             worker.FeedPersistenceHub._persist_yellowstone_item)
-        self.assertIn("persist_stream_launch_records", src)
+        self.assertIn("_register_stream_launch", src)
         self.assertIn('admission == "create"', src)
         self.assertIn('item["transaction"] is not None', src)
+        helper = inspect.getsource(
+            worker.FeedPersistenceHub._register_stream_launch)
+        self.assertIn("persist_stream_launch_records", helper)
 
 
 class FirstHotAtTests(unittest.TestCase):
