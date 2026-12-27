@@ -864,6 +864,18 @@ HOT_ROUTER_SQL = f"""WITH base AS MATERIALIZED (
                                OR q.hot_since_at
                                     < now()-($2::int*interval '1 minute')
                           THEN now() ELSE q.hot_since_at END,
+        -- Batch 52: first_hot_at is the immutable first-promotion
+        -- stamp (migration 155). COALESCE keeps the first stamp
+        -- forever: lease renewals and re-promotions never move it
+        -- and demotion never clears it, so the observation->hot
+        -- stage stays measurable. A proven-dead promotion keeps
+        -- its latch stamp as the closest first-promotion evidence.
+        first_hot_at=COALESCE(q.first_hot_at,
+                              CASE WHEN EXISTS (SELECT 1 FROM hot h
+                                                WHERE h.mint=q.mint
+                                                  AND h.proven_dead)
+                                   THEN q.hot_since_at
+                                   ELSE now() END),
         updated_at=now()
     WHERE q.mint IN (SELECT mint FROM hot)
       AND (q.candidate_state<>'awaiting_engine_input'
