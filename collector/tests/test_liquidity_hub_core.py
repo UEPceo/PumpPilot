@@ -29,6 +29,7 @@ def make_pool(**overrides):
         incentive_apr_pct=Decimal("0"),
         identity_verified=True,
         source_verified=True,
+        risk_checks_complete=True,
     )
     values.update(overrides)
     return PoolObservation(**values)
@@ -84,6 +85,16 @@ class YieldAnalysisTests(unittest.TestCase):
         self.assertIsNone(result.yield_estimate.net_apr_pct)
         self.assertFalse(result.yield_estimate.rankable)
         self.assertIn("round_trip_costs_incomplete", result.flags)
+
+    def test_incomplete_token_and_protocol_risk_checks_block_ranking(self):
+        result = assess_pool(
+            make_pool(risk_checks_complete=False), now_ms=NOW,
+            costs=complete_costs(), capital_usd=Decimal("1000"),
+            holding_days=Decimal("30"),
+        )
+        self.assertEqual(result.risk_level, RiskLevel.UNKNOWN)
+        self.assertIn("risk_checks_incomplete", result.flags)
+        self.assertEqual(rank_opportunities([result]), [])
 
     def test_missing_fee_revenue_blocks_net_apr(self):
         result = assess_pool(
