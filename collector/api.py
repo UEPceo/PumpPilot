@@ -5309,6 +5309,7 @@ async def runtime_first_open(request: web.Request) -> web.Response:
     await authenticate(request, "strategy:read")
     async with request.app[POOL_KEY].acquire() as conn:
         status = await _runtime_calibration_status(conn, start_if_missing=True)
+        status["edge_prior"] = await _edge_prior_status(conn)
     return web.json_response(status)
 
 
@@ -5318,6 +5319,7 @@ async def internal_runtime_calibration_status(request: web.Request) -> web.Respo
     async with request.app[POOL_KEY].acquire() as conn:
         status = await _runtime_calibration_status(conn, pool=request.app[POOL_KEY])
         status["calibration_mode"] = await _calibration_mode_status(conn)
+        status["edge_prior"] = await _edge_prior_status(conn)
     return web.json_response(status)
 
 
@@ -5487,6 +5489,95 @@ async def _calibration_mode_status(conn) -> dict:
         "disabled_at": _json_time(row["disabled_at"]),
         "disabled_reason": row["disabled_reason"],
         "bootstrap": await _bootstrap_mode_status(conn, calibration_row=row),
+    }
+
+
+async def _edge_prior_status(conn) -> dict:
+    """Educational-prior shadow state for the read surface (F3).
+
+    The artifact (built offline by collector/build_bucket_prior.py)
+    plus the daemon's latest combined estimates, each row carrying
+    its real-only assessment next to the combined one and the
+    provenance triple (n_real, kappa_eff, prior_mean) under
+    source="synthetic_prior". Fail-closed like the calibration
+    status: missing tables report no prior, which is exactly the
+    pre-prior system. Nothing in this payload is read by any
+    authorization path; it is information for the operator only.
+    """
+    base = {"source": "synthetic_prior", "artifact": None,
+            "prior_status": "none", "shadow": [], "shadow_updated_at_ms": None}
+    try:
+        row = await conn.fetchrow(
+            """SELECT version,scope,regime,kappa,pseudo_values,prior_mean,
+                      dataset,built_at_ms,status,status_reason
+               FROM paper_edge_prior_artifacts
+               ORDER BY version DESC LIMIT 1"""
+        )
+        shadow_rows = await conn.fetch(
+            """SELECT account_id,scope,regime,setup,n_real,kappa_eff,prior_mean,
+                      prior_status,combined_action,combined_mean,combined_lcb,
+                      combined_sample_count,real_only_action,real_only_mean,
+                      real_only_lcb,signal_review,observed_at_ms
+               FROM paper_edge_prior_shadow
+               ORDER BY account_id,scope,regime,setup"""
+        )
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        return {**base, "reason": "edge_prior_schema_missing"}
+    if row is None:
+        return base
+    dataset = _json_value(row["dataset"])
+    pseudo_values = _json_value(row["pseudo_values"])
+    artifact = {
+        "version": int(row["version"]),
+        "scope": row["scope"],
+        "regime": row["regime"],
+        "kappa": int(row["kappa"]),
+        "pseudo_values": pseudo_values,
+        "prior_mean": float(row["prior_mean"]),
+        "dataset": dataset if isinstance(dataset, dict) else {},
+        "built_at_ms": int(row["built_at_ms"]),
+        "status": row["status"],
+        "status_reason": row["status_reason"],
+    }
+    shadow = [{
+        "account_id": str(r["account_id"]),
+        "scope": r["scope"],
+        "regime": int(r["regime"]),
+        "setup": r["setup"],
+        "source": "synthetic_prior",
+        "n_real": int(r["n_real"]),
+        "kappa_eff": float(r["kappa_eff"]),
+        "prior_mean": float(r["prior_mean"]),
+        "prior_status": r["prior_status"],
+        "combined_action": r["combined_action"],
+        "combined_mean": (float(r["combined_mean"])
+                          if r["combined_mean"] is not None else None),
+        "combined_lcb": (float(r["combined_lcb"])
+                         if r["combined_lcb"] is not None else None),
+        "combined_sample_count": int(r["combined_sample_count"]),
+        "real_only_action": r["real_only_action"],
+        "real_only_mean": (float(r["real_only_mean"])
+                           if r["real_only_mean"] is not None else None),
+        "real_only_lcb": (float(r["real_only_lcb"])
+                          if r["real_only_lcb"] is not None else None),
+        "signal_review": bool(r["signal_review"]),
+        "observed_at_ms": int(r["observed_at_ms"]),
+    } for r in shadow_rows]
+    if row["status"] == "miscalibrated":
+        prior_status = "miscalibrated"
+    elif row["status"] == "expired":
+        prior_status = "expired"
+    elif row["status"] == "active":
+        prior_status = shadow[0]["prior_status"] if shadow else "ok"
+    else:
+        prior_status = "none"
+    return {
+        "source": "synthetic_prior",
+        "artifact": artifact,
+        "prior_status": prior_status,
+        "shadow": shadow,
+        "shadow_updated_at_ms": (
+            max((entry["observed_at_ms"] for entry in shadow), default=None)),
     }
 
 # Account risk is identical for every candidate of an account in a daemon
@@ -8549,6 +8640,216 @@ async def internal_paper_bootstrap_lane_event(request: web.Request) -> web.Respo
     return web.json_response({"lane_enabled": False, "latched_now": latched, "reason": reason})
 
 
+async def internal_paper_edge_prior(request: web.Request) -> web.Response:
+    """Serve the active educational-prior artifact to the daemon (F1/F2).
+
+    Read-only. When no artifact is active the response is a
+    ``status: "none"`` document, which the daemon's fail-closed
+    parser treats as "no prior" — the pre-prior system. Artifacts
+    are written only by the offline constructor
+    (collector/build_bucket_prior.py); this API never creates one.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        try:
+            row = await conn.fetchrow(
+                """SELECT version,scope,regime,kappa,pseudo_values,prior_mean,
+                          dataset,built_at_ms,status
+                   FROM paper_edge_prior_artifacts
+                   WHERE status='active' ORDER BY version DESC LIMIT 1"""
+            )
+        except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+            row = None
+    if row is None:
+        return web.json_response({"source": "synthetic_prior", "status": "none"})
+    dataset = _json_value(row["dataset"])
+    pseudo_values = _json_value(row["pseudo_values"])
+    return web.json_response({
+        "source": "synthetic_prior",
+        "scope": row["scope"],
+        "regime": row["regime"],
+        "status": row["status"],
+        "artifact_version": int(row["version"]),
+        "kappa": int(row["kappa"]),
+        "pseudo_values": pseudo_values,
+        "prior_mean": float(row["prior_mean"]),
+        "dataset": dataset if isinstance(dataset, dict) else {},
+        "built_at_ms": int(row["built_at_ms"]),
+    })
+
+
+_EDGE_PRIOR_ACTIONS = {"AllowValidated", "ReduceResearchOnly", "Block"}
+_EDGE_PRIOR_STATUSES = {"ok", "miscalibrated", "expired"}
+
+
+def _validate_edge_prior_assessment(item) -> dict:
+    if not isinstance(item, dict) or set(item) != {
+        "scope", "regime", "setup", "source", "n_real", "kappa_eff",
+        "prior_mean", "prior_status", "signal_review", "combined", "real_only",
+    }:
+        raise ValueError("invalid_edge_prior_assessment_fields")
+    scope = item["scope"]
+    regime = item["regime"]
+    setup = item["setup"]
+    n_real = item["n_real"]
+    kappa_eff = item["kappa_eff"]
+    prior_mean = item["prior_mean"]
+
+    def _number(value):
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value))
+
+    def _assessment(value):
+        if not isinstance(value, dict) or set(value) != {
+            "action", "sample_count", "mean_net_return",
+            "lower_confidence_bound", "reason",
+        }:
+            raise ValueError("invalid_edge_prior_assessment_block")
+        if value["action"] not in _EDGE_PRIOR_ACTIONS:
+            raise ValueError("invalid_edge_prior_assessment_action")
+        if (isinstance(value["sample_count"], bool)
+                or not isinstance(value["sample_count"], int)
+                or value["sample_count"] < 0):
+            raise ValueError("invalid_edge_prior_assessment_count")
+        for field in ("mean_net_return", "lower_confidence_bound"):
+            if value[field] is not None and not _number(value[field]):
+                raise ValueError("invalid_edge_prior_assessment_value")
+        if not isinstance(value["reason"], str) or not 1 <= len(value["reason"]) <= 128:
+            raise ValueError("invalid_edge_prior_assessment_reason")
+        return value
+
+    if (scope not in {"bucket", "regime"}
+            or isinstance(regime, bool) or not isinstance(regime, int)
+            or not 0 <= regime <= 255
+            or (scope == "regime") != (setup is None)
+            or (setup is not None and (isinstance(setup, bool)
+                                       or not isinstance(setup, int)
+                                       or not 0 <= setup <= 65535))
+            or item["source"] != "synthetic_prior"
+            or isinstance(n_real, bool) or not isinstance(n_real, int) or n_real < 0
+            or not _number(kappa_eff) or not 0 <= kappa_eff <= 10
+            or not _number(prior_mean)
+            or item["prior_status"] not in _EDGE_PRIOR_STATUSES
+            or not isinstance(item["signal_review"], bool)):
+        raise ValueError("invalid_edge_prior_assessment_types")
+    combined = _assessment(item["combined"])
+    real_only = _assessment(item["real_only"])
+    return {
+        "scope": scope, "regime": regime, "setup": setup,
+        "n_real": n_real, "kappa_eff": float(kappa_eff),
+        "prior_mean": float(prior_mean),
+        "prior_status": item["prior_status"],
+        "signal_review": item["signal_review"],
+        "combined": combined, "real_only": real_only,
+    }
+
+
+async def internal_paper_edge_prior_shadow(request: web.Request) -> web.Response:
+    """Persist one educational-prior shadow report (F2, migration 160).
+
+    The daemon posts its combined (prior + real) estimates next to
+    the real-only assessments after each learner refresh. This is
+    measurement only — the same discipline as the bootstrap shadow:
+    it authorizes nothing, moves no counter and is never read by a
+    decision path. The one state it may change is the prior's own:
+    a report whose detector fired latches the artifact to
+    'miscalibrated' (auto-retirement), after which the daemon's
+    combined estimates collapse to the real-only ones.
+    """
+    body = await _internal_json_body(request)
+    if set(body) != {
+        "account_id", "artifact_version", "source", "prior_status",
+        "assessments", "observed_at_ms",
+    }:
+        raise web.HTTPBadRequest(text="invalid_edge_prior_shadow_fields")
+    try:
+        account_id = uuid.UUID(body["account_id"])
+        artifact_version = body["artifact_version"]
+        assessments_raw = body["assessments"]
+        observed_at_ms = body["observed_at_ms"]
+        if (body["source"] != "synthetic_prior"
+                or body["prior_status"] not in _EDGE_PRIOR_STATUSES
+                or isinstance(artifact_version, bool)
+                or not isinstance(artifact_version, int) or artifact_version <= 0
+                or not isinstance(assessments_raw, list)
+                or not 1 <= len(assessments_raw) <= 400
+                or isinstance(observed_at_ms, bool)
+                or not isinstance(observed_at_ms, int) or observed_at_ms <= 0):
+            raise ValueError("invalid_edge_prior_shadow_types")
+        assessments = [_validate_edge_prior_assessment(item)
+                       for item in assessments_raw]
+        if any(item["prior_status"] != body["prior_status"] for item in assessments):
+            raise ValueError("invalid_edge_prior_shadow_status_mix")
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_edge_prior_shadow") from None
+    pool = request.app[POOL_KEY]
+    latched = False
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            account = await conn.fetchval(
+                "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+            )
+            if account is None:
+                raise web.HTTPNotFound(text="paper_account_not_found")
+            artifact = await conn.fetchval(
+                "SELECT version FROM paper_edge_prior_artifacts WHERE version=$1",
+                artifact_version,
+            )
+            if artifact is None:
+                raise web.HTTPBadRequest(text="edge_prior_artifact_unknown")
+            for item in assessments:
+                combined = item["combined"]
+                real_only = item["real_only"]
+                await conn.execute(
+                    """INSERT INTO paper_edge_prior_shadow
+                       (account_id,artifact_version,scope,regime,setup,n_real,
+                        kappa_eff,prior_mean,prior_status,combined_action,
+                        combined_mean,combined_lcb,combined_sample_count,
+                        real_only_action,real_only_mean,real_only_lcb,
+                        signal_review,observed_at_ms)
+                       VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)
+                       ON CONFLICT (account_id, scope, regime, COALESCE(setup, -1))
+                       DO UPDATE SET artifact_version=EXCLUDED.artifact_version,
+                         n_real=EXCLUDED.n_real, kappa_eff=EXCLUDED.kappa_eff,
+                         prior_mean=EXCLUDED.prior_mean,
+                         prior_status=EXCLUDED.prior_status,
+                         combined_action=EXCLUDED.combined_action,
+                         combined_mean=EXCLUDED.combined_mean,
+                         combined_lcb=EXCLUDED.combined_lcb,
+                         combined_sample_count=EXCLUDED.combined_sample_count,
+                         real_only_action=EXCLUDED.real_only_action,
+                         real_only_mean=EXCLUDED.real_only_mean,
+                         real_only_lcb=EXCLUDED.real_only_lcb,
+                         signal_review=EXCLUDED.signal_review,
+                         observed_at_ms=EXCLUDED.observed_at_ms,
+                         updated_at=now()""",
+                    account_id, artifact_version, item["scope"], item["regime"],
+                    item["setup"], item["n_real"], item["kappa_eff"],
+                    item["prior_mean"], item["prior_status"],
+                    combined["action"], combined["mean_net_return"],
+                    combined["lower_confidence_bound"], combined["sample_count"],
+                    real_only["action"], real_only["mean_net_return"],
+                    real_only["lower_confidence_bound"], item["signal_review"],
+                    observed_at_ms,
+                )
+            if body["prior_status"] == "miscalibrated":
+                updated = await conn.execute(
+                    """UPDATE paper_edge_prior_artifacts
+                       SET status='miscalibrated',
+                           status_reason='prior_miscalibration_detector',
+                           updated_at=now()
+                       WHERE version=$1 AND status='active'""",
+                    artifact_version,
+                )
+                latched = updated.endswith(" 1")
+    return web.json_response({
+        "persisted": True, "rows": len(assessments),
+        "artifact_latched_miscalibrated": latched,
+    }, status=201)
+
+
 async def internal_local_execution_evidence(request: web.Request) -> web.Response:
     """Return only complete, reconciled localnet BUY/SELL pairs for one PAPER account."""
     raw = await request.read()
@@ -9173,6 +9474,8 @@ def create_app(
     app.router.add_post("/internal/v1/paper/observation", internal_strategy_observation)
     app.router.add_post("/internal/v1/paper/bootstrap-shadow", internal_paper_bootstrap_shadow)
     app.router.add_post("/internal/v1/paper/bootstrap-lane-event", internal_paper_bootstrap_lane_event)
+    app.router.add_get("/internal/v1/paper/edge-prior", internal_paper_edge_prior)
+    app.router.add_post("/internal/v1/paper/edge-prior-shadow", internal_paper_edge_prior_shadow)
     app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
     app.router.add_get("/internal/v1/paper/candidate-diagnostics", internal_paper_candidate_diagnostics)
     app.router.add_get("/internal/v1/paper/latency-diagnostics", internal_paper_latency_diagnostics)

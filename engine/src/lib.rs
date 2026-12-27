@@ -61,6 +61,7 @@ pub fn market_structure(h:&[f64],l:&[f64])->Pattern{if h.len()<2||l.len()<2{retu
 pub mod adaptive;
 pub mod bootstrap;
 pub mod edge_optimizer;
+pub mod edge_prior;
 pub mod strategy;
 pub mod strategy_input_builder;
 pub mod strategy_runtime;
