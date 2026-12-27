@@ -496,6 +496,19 @@ DERIVED_TABLES = (
         key_columns=("mint", "observed_at"),
     ),
     DerivedTable(
+        # M3 graduated shadow (migration 161): a 7-day authorized
+        # measurement whose rows are the terrain decision's evidence;
+        # keep a month by default so the M1 daily report and the
+        # follow-up decision can read the whole window after it ends.
+        name="paper_graduated_shadow_observations",
+        env_var="COLLECTOR_GRADUATED_SHADOW_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("shadow_id",),
+    ),
+    DerivedTable(
         name="collector_event_balance_delta_views",
         env_var="COLLECTOR_DELTA_VIEW_RETENTION_HOURS",
         default_hours=24 * 14,
