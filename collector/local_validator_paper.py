@@ -60,10 +60,14 @@ def _account_state_digest(accounts: list[dict[str, Any]], addresses: list[str]) 
 def _token_account(account: dict[str, Any], *, mint: str, owner: str) -> tuple[int, int, int]:
     """Return (amount, decimals, withheld) for a jsonParsed token account.
 
-    Batch 51: Token-2022 transfer fees are withheld inside the recipient
-    account. The parsed ``amount`` includes the withheld part, but only
-    ``amount - withheld`` is transferable, so delta accounting must use
-    the net figure and report the withheld delta as the transfer fee.
+    Token-2022 transfer-fee semantics (measured live on the local
+    validator in the batch-54 synthetic lab): the parsed ``amount`` is
+    the transferable balance and EXCLUDES the withheld fee; the
+    withheld amount sits disjointly in the TransferFeeAmount
+    extension. An incoming transfer of gross D therefore shows
+    ``delta amount = D - fee(D)`` and ``delta withheld = fee(D)``.
+    (The batch-51 model assumed amount included withheld, which
+    double-subtracts the fee and can never reconcile a charging mint.)
     Account extensions are judged against the localnet allowlist; an
     unlisted or active blocking extension fails closed here.
     """
@@ -85,8 +89,6 @@ def _token_account(account: dict[str, Any], *, mint: str, owner: str) -> tuple[i
     supported, reason, withheld = evaluate_account_extensions(info.get("extensions"))
     if not supported:
         raise LocalValidatorError(f"token_account_{reason}")
-    if withheld > int(raw):
-        raise LocalValidatorError("token_account_withheld_exceeds_amount")
     return int(raw), decimals, withheld
 
 
@@ -207,6 +209,24 @@ def _transaction_programs(
         raise LocalValidatorError("transaction_has_no_instructions")
     return raw, tuple(programs), keys
 
+def _simulation_fee(sim_value: dict[str, Any]) -> int:
+    """Network fee of a simulateTransaction result.
+
+    Agave's simulateTransaction returns the fee at the top level of
+    the result value (``value.fee``, measured on Agave 4.4.2); there
+    is no ``meta`` object in a simulation response — that shape only
+    exists on getTransaction, which is why the previous meta.fee read
+    could never succeed against a real validator. A nested meta.fee
+    is still accepted for robustness; anything else fails closed.
+    """
+    fee = sim_value.get("fee")
+    if fee is None and isinstance(sim_value.get("meta"), dict):
+        fee = sim_value["meta"].get("fee")
+    if isinstance(fee, bool) or not isinstance(fee, int) or fee < 0:
+        raise LocalValidatorError("local_validator_simulation_fee_missing")
+    return fee
+
+
 def _account_at(response: dict[str, Any], index: int) -> dict[str, Any]:
     values = response.get("value") if isinstance(response, dict) else None
     if not isinstance(values, list) or index >= len(values) or not isinstance(values[index], dict):
@@ -235,13 +255,14 @@ def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[s
     quote_withheld_delta = post_quote_withheld - pre_quote_withheld
     if token_withheld_delta < 0 or quote_withheld_delta < 0:
         raise LocalValidatorError("token_withheld_decreased_during_leg")
-    # Batch 51: deltas are measured on transferable (net-of-withheld)
-    # balances. On a BUY the transfer fee is withheld inside the user's
-    # own token account, so its withheld delta IS the leg's fee. On a
-    # SELL the fee is withheld inside the pool/curve vault instead; the
-    # execution backend measures it on that counterparty account.
-    token_delta = (post_token - post_token_withheld) - (pre_token - pre_token_withheld)
-    quote_delta = (post_quote - post_quote_withheld) - (pre_quote - pre_quote_withheld)
+    # Deltas are measured on the transferable balance (the parsed
+    # amount, which excludes withheld fees). On a BUY the transfer fee
+    # is withheld inside the user's own token account, so its withheld
+    # delta IS the leg's fee. On a SELL the fee is withheld inside the
+    # pool/curve vault instead; the execution backend measures it on
+    # that counterparty account.
+    token_delta = post_token - pre_token
+    quote_delta = post_quote - pre_quote
     input_debit, output_credit = (-quote_delta, token_delta) if leg == "buy" else (-token_delta, quote_delta)
     # BUY's expected_input_raw is a hard quote-budget ceiling: Pump/PumpSwap
     # buy instructions encode max quote input, while the program determines the
@@ -287,7 +308,7 @@ def validate_simulated_lamport_quote_deltas(*, before: dict[str, Any], simulated
     token_withheld_delta = post_token_withheld - pre_token_withheld
     if token_withheld_delta < 0:
         raise LocalValidatorError("token_withheld_decreased_during_leg")
-    token_delta = (post_token - post_token_withheld) - (pre_token - pre_token_withheld)
+    token_delta = post_token - pre_token
     if leg == "buy":
         input_debit = pre_lamports - post_lamports - network_fee_lamports - rent_in_execution_lamports
         output_credit = token_delta
@@ -599,9 +620,7 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             if not isinstance(simulated_accounts, list) or len(simulated_accounts) != len(addresses):
                 raise LocalValidatorError("local_validator_simulation_accounts_missing")
             simulated_state = {"context": sim.get("context"), "value": simulated_accounts}
-            simulation_fee = sim_value.get("meta", {}).get("fee")
-            if isinstance(simulation_fee, bool) or not isinstance(simulation_fee, int) or simulation_fee < 0:
-                raise LocalValidatorError("local_validator_simulation_fee_missing")
+            simulation_fee = _simulation_fee(sim_value)
             if quote_mode == "token":
                 simulation_deltas = validate_simulated_token_deltas(
                     before=before, simulated=simulated_state,

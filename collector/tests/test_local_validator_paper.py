@@ -236,7 +236,14 @@ def account2022(mint, owner, amount, withheld=0, decimals=6, extra_extensions=()
 
 
 class LocalValidatorToken2022DeltaTests(unittest.TestCase):
-    """Batch 51: net-of-withheld delta accounting for Token-2022 mints."""
+    """Token-2022 delta accounting.
+
+    Batch 54 correction, measured live against the real token program:
+    the parsed ``amount`` EXCLUDES the withheld fee (they are disjoint;
+    a gross transfer D credits amount D - fee(D) and withheld fee(D)).
+    The batch-51 fixtures modelled amount as including withheld, which
+    double-subtracted the fee; the states below use the real shape.
+    """
 
     def setUp(self):
         self.mint = "Mint2022Token2022Token2022Token2022Token22"
@@ -250,7 +257,7 @@ class LocalValidatorToken2022DeltaTests(unittest.TestCase):
         before = {"context": {"slot": 100}, "value": [
             account2022(self.mint, self.owner, 0, 0), self.classic_quote(1_000_000)]}
         simulated = {"context": {"slot": 101}, "value": [
-            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            account2022(self.mint, self.owner, 990_000, 10_000),
             self.classic_quote(900_000)]}
         result = validate_simulated_token_deltas(
             before=before, simulated=simulated, mint=self.mint,
@@ -264,7 +271,7 @@ class LocalValidatorToken2022DeltaTests(unittest.TestCase):
         before = {"context": {"slot": 100}, "value": [
             account2022(self.mint, self.owner, 0, 0), self.classic_quote(1_000_000)]}
         simulated = {"context": {"slot": 101}, "value": [
-            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            account2022(self.mint, self.owner, 990_000, 10_000),
             self.classic_quote(900_000)]}
         with self.assertRaisesRegex(LocalValidatorError, "output_below_minimum"):
             validate_simulated_token_deltas(
@@ -274,10 +281,10 @@ class LocalValidatorToken2022DeltaTests(unittest.TestCase):
 
     def test_sell_requires_exact_net_debit(self):
         before = {"context": {"slot": 100}, "value": [
-            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            account2022(self.mint, self.owner, 990_000, 10_000),
             self.classic_quote(900_000)]}
         simulated = {"context": {"slot": 101}, "value": [
-            account2022(self.mint, self.owner, 10_000, 10_000),
+            account2022(self.mint, self.owner, 0, 10_000),
             self.classic_quote(985_000)]}
         result = validate_simulated_token_deltas(
             before=before, simulated=simulated, mint=self.mint,
@@ -290,10 +297,10 @@ class LocalValidatorToken2022DeltaTests(unittest.TestCase):
 
     def test_sell_partial_net_debit_rejected(self):
         before = {"context": {"slot": 100}, "value": [
-            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            account2022(self.mint, self.owner, 990_000, 10_000),
             self.classic_quote(900_000)]}
         simulated = {"context": {"slot": 101}, "value": [
-            account2022(self.mint, self.owner, 20_000, 10_000),
+            account2022(self.mint, self.owner, 10_000, 10_000),
             self.classic_quote(985_000)]}
         with self.assertRaisesRegex(LocalValidatorError, "input_debit_not_exact"):
             validate_simulated_token_deltas(
@@ -303,10 +310,10 @@ class LocalValidatorToken2022DeltaTests(unittest.TestCase):
 
     def test_withheld_decrease_rejected(self):
         before = {"context": {"slot": 100}, "value": [
-            account2022(self.mint, self.owner, 1_000_000, 10_000),
+            account2022(self.mint, self.owner, 990_000, 10_000),
             self.classic_quote(900_000)]}
         simulated = {"context": {"slot": 101}, "value": [
-            account2022(self.mint, self.owner, 10_000, 5_000),
+            account2022(self.mint, self.owner, 0, 5_000),
             self.classic_quote(985_000)]}
         with self.assertRaisesRegex(LocalValidatorError, "withheld_decreased"):
             validate_simulated_token_deltas(
@@ -331,7 +338,7 @@ class LocalValidatorToken2022DeltaTests(unittest.TestCase):
             account2022(self.mint, self.owner, 0, 0),
             {"owner": "11111111111111111111111111111111", "lamports": 1_000_000_000}]}
         simulated = {"context": {"slot": 101}, "value": [
-            account2022(self.mint, self.owner, 5_000_000, 50_000),
+            account2022(self.mint, self.owner, 4_950_000, 50_000),
             {"owner": "11111111111111111111111111111111", "lamports": 899_995_000}]}
         result = validate_simulated_lamport_quote_deltas(
             before=before, simulated=simulated, mint=self.mint, owner=self.owner,

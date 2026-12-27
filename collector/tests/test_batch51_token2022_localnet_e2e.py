@@ -83,7 +83,10 @@ class Batch51Token2022LocalnetE2ETests(unittest.TestCase):
         fee_buy = calculate_transfer_fee(gross, schedule) if schedule else 0
         net = gross - fee_buy
         user_before = _account(str(TOKEN_2022_PROGRAM_ID), mint, payer, 0, 0)
-        user_after_buy = _account(str(TOKEN_2022_PROGRAM_ID), mint, payer, gross, fee_buy)
+        # Real Token-2022 state (batch-54 live measurement): the parsed
+        # amount excludes the withheld fee — a gross credit of `gross`
+        # lands as amount `net` plus withheld `fee_buy`, disjoint.
+        user_after_buy = _account(str(TOKEN_2022_PROGRAM_ID), mint, payer, net, fee_buy)
         quote_before = _account(str(TOKEN_PROGRAM_ID), str(WSOL_MINT), payer, 5_000_000, 0, 9)
         quote_after_buy = _account(str(TOKEN_PROGRAM_ID), str(WSOL_MINT), payer, 4_900_000, 0, 9)
         buy = validate_simulated_token_deltas(
@@ -96,13 +99,14 @@ class Batch51Token2022LocalnetE2ETests(unittest.TestCase):
 
         fee_sell = calculate_transfer_fee(net, schedule) if schedule else 0
         vault_before = _account(str(TOKEN_2022_PROGRAM_ID), mint, pool, 50_000_000, 0)
-        vault_after = _account(str(TOKEN_2022_PROGRAM_ID), mint, pool, 50_000_000 + net, fee_sell)
+        vault_after = _account(str(TOKEN_2022_PROGRAM_ID), mint, pool,
+                               50_000_000 + net - fee_sell, fee_sell)
         _owner_b, withheld_before = _counterparty_withheld(vault_before, mint=mint)
         _owner_a, withheld_after = _counterparty_withheld(vault_after, mint=mint)
         self.assertEqual(withheld_after - withheld_before, fee_sell)
 
         user_after_sell = _account(
-            str(TOKEN_2022_PROGRAM_ID), mint, payer, fee_buy, fee_buy)
+            str(TOKEN_2022_PROGRAM_ID), mint, payer, 0, fee_buy)
         quote_after_sell = _account(
             str(TOKEN_PROGRAM_ID), str(WSOL_MINT), payer, 4_980_000, 0, 9)
         sell = validate_simulated_token_deltas(

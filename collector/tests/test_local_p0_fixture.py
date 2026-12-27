@@ -274,8 +274,10 @@ class LocalP0FixtureTests(unittest.TestCase):
             manifest_path.unlink(missing_ok=True)
 
     def _pump_manifest_rpc_fixture(self, mint, curve_data, *, curve_owner=None, mint_owner=None,
-                                    complete_override=None, disagree=False):
+                                    mint_bytes=None, complete_override=None, disagree=False,
+                                    event_owner=None, event_bytes=None, quote_ata="present"):
         import base64
+        from collector.tests.test_token2022_localnet_policy import classic_mint, token2022_mint
         curve = str(Pubkey.find_program_address(
             [b"bonding-curve", bytes(Pubkey.from_string(mint))], PUMP_PROGRAM_ID,
         )[0])
@@ -284,32 +286,53 @@ class LocalP0FixtureTests(unittest.TestCase):
             [b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID,
         )[0])
         event = str(Pubkey.find_program_address([b"__event_authority"], PUMP_PROGRAM_ID)[0])
-        curve_base = str(Pubkey.find_program_address(
-            [bytes(Pubkey.from_string(curve)), bytes(TOKEN_PROGRAM_ID), bytes(Pubkey.from_string(mint))],
-            ASSOCIATED_TOKEN_PROGRAM_ID,
-        )[0])
-        curve_quote = str(Pubkey.find_program_address(
-            [bytes(Pubkey.from_string(curve)), bytes(TOKEN_PROGRAM_ID), bytes(WSOL_MINT)],
-            ASSOCIATED_TOKEN_PROGRAM_ID,
-        )[0])
-        owners = {
-            mint: mint_owner or str(TOKEN_PROGRAM_ID),
-            curve: curve_owner or str(PUMP_PROGRAM_ID),
-            str(WSOL_MINT): str(TOKEN_PROGRAM_ID),
-            global_pda: str(PUMP_PROGRAM_ID),
-            fee_config: str(PUMP_FEE_PROGRAM_ID),
-            event: str(PUMP_PROGRAM_ID),
-            curve_base: str(TOKEN_PROGRAM_ID),
-            curve_quote: str(TOKEN_PROGRAM_ID),
-        }
+        curve_base_classic = ata(Pubkey.from_string(curve), Pubkey.from_string(mint), TOKEN_PROGRAM_ID)
+        curve_base_2022 = ata(Pubkey.from_string(curve), Pubkey.from_string(mint), TOKEN_2022_PROGRAM_ID)
+        curve_quote = ata(Pubkey.from_string(curve), WSOL_MINT, TOKEN_PROGRAM_ID)
+        owner = mint_owner or str(TOKEN_PROGRAM_ID)
+        if mint_bytes is None:
+            # Batch 54: the manifest now runs the localnet mint policy on
+            # the quorum-agreed bytes, so stubs must carry a valid mint
+            # layout for the declared owner program.
+            mint_bytes = classic_mint() if owner == str(TOKEN_PROGRAM_ID) else token2022_mint([])
         curve_bytes = bytearray(curve_data)
         if complete_override is not None:
             curve_bytes[48] = complete_override
         encoded_curve = base64.b64encode(curve_bytes).decode("ascii")
+        generic = base64.b64encode(b"AQID").decode("ascii")
+        # Only the base vault ATA matching the mint's program is verified;
+        # the other derivation is not consulted and may not exist.
+        selected_base = curve_base_classic if owner == str(TOKEN_PROGRAM_ID) else curve_base_2022
+        data_by_address = {
+            mint: base64.b64encode(mint_bytes).decode("ascii"),
+            curve: encoded_curve,
+            str(WSOL_MINT): generic,
+            global_pda: generic,
+            fee_config: generic,
+            event: generic if event_bytes is None else base64.b64encode(event_bytes).decode("ascii"),
+            curve_base_classic: generic if selected_base == curve_base_classic else None,
+            curve_base_2022: generic if selected_base == curve_base_2022 else None,
+            curve_quote: None if quote_ata == "absent" else generic,
+        }
+        owners = {
+            mint: owner,
+            curve: curve_owner or str(PUMP_PROGRAM_ID),
+            str(WSOL_MINT): str(TOKEN_PROGRAM_ID),
+            global_pda: str(PUMP_PROGRAM_ID),
+            fee_config: str(PUMP_FEE_PROGRAM_ID),
+            event: event_owner or str(PUMP_PROGRAM_ID),
+            curve_base_classic: str(TOKEN_PROGRAM_ID),
+            curve_base_2022: str(TOKEN_2022_PROGRAM_ID),
+            curve_quote: str(TOKEN_PROGRAM_ID),
+        }
 
         def rpc(url, _method, params, _bearer=None):
             address = params[0]
-            encoded = encoded_curve if address == curve else base64.b64encode(b"AQID").decode("ascii")
+            encoded = data_by_address[address]
+            if encoded is None:
+                return {"context": {"slot": 500}, "value": None}
+            if quote_ata == "absent_b" and "rpc-b" in url and address == curve_quote:
+                return {"context": {"slot": 501}, "value": None}
             if disagree and "rpc-b" in url and address == fee_config:
                 encoded = base64.b64encode(b"DIFFERENT").decode("ascii")
             slot = 500 if "rpc-a" in url else 501
@@ -350,14 +373,87 @@ class LocalP0FixtureTests(unittest.TestCase):
         finally:
             manifest_path.unlink(missing_ok=True)
 
-    def test_auto_pump_manifest_rejects_wrong_owner_token2022_graduation_and_rpc_disagreement(self):
+    def test_pumpswap_global_config_constant_matches_derivation(self):
+        # launch_fixture referenced PUMPSWAP_GLOBAL_CONFIG without
+        # defining it: every pump-venue fixture launch raised NameError
+        # (the pumpswap venue never took that branch).
+        from collector import localnet_pump_fixture
+        self.assertEqual(
+            localnet_pump_fixture.PUMPSWAP_GLOBAL_CONFIG,
+            "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw")
+
+    def test_pump_fee_program_matches_measured_mainnet(self):
+        # Measured on mainnet 2026-12-27: a live Pump swap instruction
+        # carries fee_config 8Wf5TiA... at the pinned account position,
+        # owned by pfeeUxB6...ojVZ (the same id pump_account_decoders
+        # already used). A transposed variant (…ojZV) derived a PDA
+        # that does not exist and blocked every curve manifest.
+        self.assertEqual(
+            str(PUMP_FEE_PROGRAM_ID), "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ")
+        fee_config = Pubkey.find_program_address(
+            [b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID,
+        )[0]
+        self.assertEqual(str(fee_config), "8Wf5TiAheLUqBrKXeYg2JtAFFMWtKdG2BSFgqUcPVwTt")
+
+    def test_auto_pump_manifest_accepts_system_owned_empty_event_authority(self):
+        # Mainnet reality (both providers, 2026-12-27): the event
+        # authority PDA is System-owned with empty data.
+        mint = str(Pubkey.new_unique())
+        curve_data = bytearray(206)
+        curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
+        curve_data[48] = 0
+        env, rpc, _curve = self._pump_manifest_rpc_fixture(
+            mint, curve_data, event_owner=str(SYSTEM_PROGRAM_ID), event_bytes=b"")
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc,
+        ):
+            manifest_path, selected = asyncio.run(_auto_pump_manifest(mint))
+        try:
+            self.assertTrue(selected["event_authority_verified"])
+        finally:
+            manifest_path.unlink(missing_ok=True)
+
+    def test_auto_pump_manifest_accepts_absent_curve_quote_ata(self):
+        # The curve's WSOL ATA is only created at graduation; both
+        # providers agreeing it does not exist is the normal state.
+        mint = str(Pubkey.new_unique())
+        curve_data = bytearray(206)
+        curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
+        curve_data[48] = 0
+        env, rpc, _curve = self._pump_manifest_rpc_fixture(
+            mint, curve_data, quote_ata="absent")
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc,
+        ):
+            manifest_path, selected = asyncio.run(_auto_pump_manifest(mint))
+        try:
+            self.assertFalse(selected["curve_quote_ata_present"])
+        finally:
+            manifest_path.unlink(missing_ok=True)
+
+    def test_auto_pump_manifest_rejects_quote_ata_existence_disagreement(self):
+        mint = str(Pubkey.new_unique())
+        curve_data = bytearray(206)
+        curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
+        curve_data[48] = 0
+        env, rpc, _curve = self._pump_manifest_rpc_fixture(
+            mint, curve_data, quote_ata="absent_b")
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "account_quorum_mismatch"):
+                asyncio.run(_auto_pump_manifest(mint))
+
+    def test_auto_pump_manifest_rejects_wrong_owner_unknown_program_graduation_and_rpc_disagreement(self):
         mint = str(Pubkey.new_unique())
         curve_data = bytearray(206)
         curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
         curve_data[48] = 0
         cases = (
             ({"curve_owner": str(PUMPSWAP_PROGRAM_ID)}, "bonding_curve_owner_mismatch"),
-            ({"mint_owner": str(TOKEN_2022_PROGRAM_ID)}, "requires_legacy_spl_mint"),
+            # Batch 54: a Token-2022 mint owner is no longer rejected as
+            # such; an owner outside both token programs still is.
+            ({"mint_owner": str(PUMPSWAP_PROGRAM_ID)}, "mint_token_program_unsupported"),
             ({"complete_override": 1}, "already_graduated"),
             ({"disagree": True}, "account_quorum_mismatch"),
         )
@@ -371,6 +467,125 @@ class LocalP0FixtureTests(unittest.TestCase):
                 with patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
                     with self.assertRaisesRegex(RuntimeError, error):
                         asyncio.run(_auto_pump_manifest(mint))
+
+    def test_auto_pump_manifest_accepts_token2022_benign_mint_and_binds_2022_vault(self):
+        # Batch 54: a Token-2022 curve mint with the measured benign
+        # production profile (inert metadata extensions + zero-fee
+        # TransferFeeConfig) passes the batch-51 policy on its real
+        # bytes; the manifest binds the Token-2022 program and the
+        # fixture derives the curve vault with that program.
+        from collector.tests.test_token2022_localnet_policy import (
+            fee_config_payload, token2022_mint,
+        )
+        mint = str(Pubkey.new_unique())
+        curve_data = bytearray(206)
+        curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
+        curve_data[48] = 0
+        mint_bytes = token2022_mint([
+            (1, fee_config_payload()),
+            (18, bytes(32) + bytes(32)),
+            (19, bytes(32)),
+        ])
+        env, rpc, curve = self._pump_manifest_rpc_fixture(
+            mint, curve_data, mint_owner=str(TOKEN_2022_PROGRAM_ID),
+            mint_bytes=mint_bytes)
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc,
+        ):
+            manifest_path, selected = asyncio.run(_auto_pump_manifest(mint, curve, 499))
+        try:
+            venue, accounts, clone_accounts = _load_manifest(manifest_path)
+            self.assertEqual(venue, "pump")
+            self.assertEqual(accounts["base_token_program"], str(TOKEN_2022_PROGRAM_ID))
+            self.assertEqual(
+                accounts["associated_base_bonding_curve"],
+                ata(Pubkey.from_string(curve), Pubkey.from_string(mint), TOKEN_2022_PROGRAM_ID))
+            self.assertIn(accounts["associated_base_bonding_curve"], clone_accounts)
+            self.assertFalse(selected["legacy_spl_token_verified"])
+            self.assertEqual(selected["base_token_program"], str(TOKEN_2022_PROGRAM_ID))
+            self.assertEqual(selected["mint_localnet_policy"], "token2022_transfer_fee")
+            self.assertTrue(selected["curve_vault_atas_verified"])
+        finally:
+            manifest_path.unlink(missing_ok=True)
+
+    def test_auto_pump_manifest_accepts_token2022_charging_transfer_fee(self):
+        # The batch-54 synthetic lab validated a charging (1%) fee mint
+        # end to end on the curve route against the real token program,
+        # with the withheld fee measured and reconciled on both legs;
+        # the manifest therefore admits the profile and lets the
+        # backend's exact reconciliation judge the execution.
+        from collector.tests.test_token2022_localnet_policy import (
+            fee_config_payload, token2022_mint,
+        )
+        mint = str(Pubkey.new_unique())
+        curve_data = bytearray(206)
+        curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
+        curve_data[48] = 0
+        mint_bytes = token2022_mint([
+            (1, fee_config_payload(older_bps=100, older_max=10**12,
+                                   newer_bps=100, newer_max=10**12)),
+        ])
+        env, rpc, _curve = self._pump_manifest_rpc_fixture(
+            mint, curve_data, mint_owner=str(TOKEN_2022_PROGRAM_ID),
+            mint_bytes=mint_bytes)
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc,
+        ):
+            manifest_path, selected = asyncio.run(_auto_pump_manifest(mint))
+        try:
+            self.assertEqual(selected["mint_localnet_policy"], "token2022_transfer_fee")
+            self.assertEqual(selected["base_token_program"], str(TOKEN_2022_PROGRAM_ID))
+        finally:
+            manifest_path.unlink(missing_ok=True)
+
+    def test_auto_pump_manifest_rejects_token2022_unsupported_extension(self):
+        from collector.tests.test_token2022_localnet_policy import token2022_mint
+        mint = str(Pubkey.new_unique())
+        curve_data = bytearray(206)
+        curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
+        curve_data[48] = 0
+        mint_bytes = token2022_mint([
+            (14, bytes(32) + bytes([9]) * 32),  # active transfer hook
+        ])
+        env, rpc, _curve = self._pump_manifest_rpc_fixture(
+            mint, curve_data, mint_owner=str(TOKEN_2022_PROGRAM_ID),
+            mint_bytes=mint_bytes)
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc,
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "mint_policy_unsupported:token2022_transfer_hook_present"):
+                asyncio.run(_auto_pump_manifest(mint))
+
+    def test_auto_pump_manifest_rejects_token2022_vault_owner_mismatch(self):
+        # The vault at the Token-2022 derivation must be owned by the
+        # Token-2022 program; a classic-owned account there is not the
+        # curve's vault for this mint.
+        from collector.tests.test_token2022_localnet_policy import token2022_mint
+        mint = str(Pubkey.new_unique())
+        curve_data = bytearray(206)
+        curve_data[:8] = bytes.fromhex("17b7f83760d8ac60")
+        curve_data[48] = 0
+        env, rpc, _curve = self._pump_manifest_rpc_fixture(
+            mint, curve_data, mint_owner=str(TOKEN_2022_PROGRAM_ID),
+            mint_bytes=token2022_mint([]))
+        base_rpc = rpc
+
+        def rpc_bad_vault(url, method, params, _bearer=None):
+            result = base_rpc(url, method, params, _bearer)
+            address = params[0]
+            curve = str(Pubkey.find_program_address(
+                [b"bonding-curve", bytes(Pubkey.from_string(mint))], PUMP_PROGRAM_ID)[0])
+            vault_2022 = ata(Pubkey.from_string(curve), Pubkey.from_string(mint),
+                             TOKEN_2022_PROGRAM_ID)
+            if address == vault_2022 and result.get("value"):
+                result = {**result, "value": {**result["value"], "owner": str(TOKEN_PROGRAM_ID)}}
+            return result
+        with patch.dict("os.environ", env), patch(
+            "collector.local_p0_roundtrip._rpc", side_effect=rpc_bad_vault,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "vault_owner_mismatch"):
+                asyncio.run(_auto_pump_manifest(mint))
 
     def test_auto_pump_manifest_rejects_same_provider_host_and_single_rpc_configuration(self):
         mint = str(Pubkey.new_unique())

@@ -220,7 +220,11 @@ async def _latest_blockhash(session: aiohttp.ClientSession, url: str) -> str:
     return result["value"]["blockhash"]
 
 
-async def _confirm(session: aiohttp.ClientSession, url: str, signature: str, polls: int = 40) -> None:
+async def _confirm(session: aiohttp.ClientSession, url: str, signature: str, polls: int = 240) -> None:
+    # Finalization on the local test-validator takes ~21 s measured
+    # (2026-12-27, Agave 4.4.2 under the runner's limits); the previous
+    # 40 x 0.25 s window (10 s) always timed out before finalization,
+    # so no fixture setup transaction could ever confirm.
     for _ in range(polls):
         result = await _rpc(session, url, "getSignatureStatuses", [[signature], {"searchTransactionHistory": True}])
         statuses = result.get("value", [])

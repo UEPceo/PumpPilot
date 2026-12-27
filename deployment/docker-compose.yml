@@ -534,6 +534,11 @@ services:
       - pumppilot-localnet:/data/localnet
     security_opt:
       - no-new-privileges:true
+      # Agave's test-validator probes io_uring for its accounts-db
+      # dirs and panics under Docker's default seccomp profile
+      # (io_uring EPERM, measured 2026-12-27); without this the
+      # validator cannot start in this service at all.
+      - seccomp=unconfined
 
   # Explicitly opt-in, one-shot local validator. It is never part of normal
   # production startup and has no path to a remote transaction RPC.
@@ -571,6 +576,9 @@ services:
       - pumppilot-localnet:/data/localnet
     security_opt:
       - no-new-privileges:true
+      # See localnet-paper-worker: the test-validator needs io_uring,
+      # which Docker's default seccomp profile blocks.
+      - seccomp=unconfined
 
 volumes:
   pumppilot-postgres:
