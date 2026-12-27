@@ -12,6 +12,7 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.api import create_app, _runtime_calibration_status
 from collector.paper_ledger import create_paper_account
 from collector.auth import internal_request_signature
@@ -20,7 +21,7 @@ from collector.onchain_flows import MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
 from collector.gecko_ohlcv import MIN_REQUEST_INTERVAL_SECONDS, claim_next_pair, reserve_global_request_slot
 from collector.pumpfun_curve_quotes import CurveState, persist_quote, PUMP_PROGRAM_ID
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = integration_database_url()
 JWT_SECRET = "runtime-integration-jwt-secret-" + ("j" * 40)
 INTERNAL_SECRET = "runtime-integration-hmac-secret-" + ("h" * 40)
 
@@ -200,7 +201,11 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "X-PumpPilot-Signature": signature,
         }
 
-    def localnet_observation_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw):
+    def localnet_observation_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw,
+                                     base_mint_owner="TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                                     buy_transfer_fee_raw=0, sell_transfer_fee_raw=0):
+        gross = 200_000_000
+        received = gross - buy_transfer_fee_raw
         return {
             "account_id": str(self.account_id),
             "observation_id": observation_id,
@@ -218,14 +223,15 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "quote": {
                         "quote_input_raw": 100_000_000,
                         "costs_complete": True,
-                        "buy_base_gross_raw": 200_000_000,
-                        "buy_transfer_fee_raw": 0,
-                        "base_received_raw": 200_000_000,
-                        "sell_transfer_fee_raw": 0,
+                        "buy_base_gross_raw": gross,
+                        "buy_transfer_fee_raw": buy_transfer_fee_raw,
+                        "base_received_raw": received,
+                        "sell_transfer_fee_raw": sell_transfer_fee_raw,
+                        "base_delivered_to_pool_raw": received - sell_transfer_fee_raw,
                         "sell_quote_net_raw": 80_000_000,
                     },
                     "fee_provenance": {
-                        "base_mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+                        "base_mint_owner": base_mint_owner,
                         "provider_a_slot": route_slot,
                         "provider_b_slot": route_slot,
                     },
@@ -238,7 +244,8 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "observed_at_ms": observed_at_ms,
         }
 
-    def localnet_intent_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw):
+    def localnet_intent_payload(self, mint, observation_id, pool_address, route_slot, observed_at_ms, quote_input_raw,
+                                minimum_buy_token_raw=200_000_000):
         envelope = json.dumps({
             "schema_version": 1,
             "mint": mint,
@@ -267,7 +274,7 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "observed_at_ms": observed_at_ms,
                 "quote_input_raw": quote_input_raw,
                 "buy_token_amount_raw": 200_000_000,
-                "minimum_buy_token_raw": 200_000_000,
+                "minimum_buy_token_raw": minimum_buy_token_raw,
                 "minimum_sell_quote_raw": 80_000_000,
                 "quote_age_ms": 0,
                 "costs_complete": True,
@@ -405,6 +412,66 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(item["localnet_intent"]["has_error"])
         self.assertFalse(item["localnet_intent"]["is_fill"])
         self.assertFalse(item["live_execution_authorized"])
+
+    async def test_token2022_localnet_intent_with_transfer_fee_is_persisted(self):
+        # Batch 51: a Token-2022 mint with a real transfer fee (1% buy,
+        # 1% sell) and internally consistent quote arithmetic must be
+        # admitted by the intent API; the same evidence with broken
+        # arithmetic must still 409.
+        mint = b58encode(uuid.uuid4().bytes * 2)
+        pool_address = b58encode(uuid.uuid4().bytes * 2)
+        observation_id = "localnet-observation-2022-" + uuid.uuid4().hex
+        route_slot = 789
+        observed_at_ms = int(time.time() * 1000)
+        observation = self.localnet_observation_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+            base_mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            buy_transfer_fee_raw=2_000_000, sell_transfer_fee_raw=1_980_000,
+        )
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", observation)
+        self.assertEqual(response.status, 201, await response.text())
+
+        intent = self.localnet_intent_payload(
+            mint, observation_id, pool_address, route_slot, observed_at_ms, 100_000_000,
+            minimum_buy_token_raw=198_000_000,
+        )
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent,
+        )
+        self.assertEqual(response.status, 201, await response.text())
+        created = await response.json()
+        self.assertTrue(created["persisted"])
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT status,buy_token_amount_raw,minimum_buy_token_raw
+                   FROM paper_localnet_candidate_intents WHERE intent_id=$1""",
+                uuid.UUID(created["intent_id"]),
+            )
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(int(row["buy_token_amount_raw"]), 200_000_000)
+        self.assertEqual(int(row["minimum_buy_token_raw"]), 198_000_000)
+
+        # Broken arithmetic: the buy fee is charged but base_received was
+        # not reduced by it. The observation persists (evidence is
+        # immutable), but the intent must be rejected.
+        mint2 = b58encode(uuid.uuid4().bytes * 2)
+        observation_id2 = "localnet-observation-2022-bad-" + uuid.uuid4().hex
+        bad = self.localnet_observation_payload(
+            mint2, observation_id2, pool_address, route_slot, observed_at_ms, 100_000_000,
+            base_mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            buy_transfer_fee_raw=2_000_000, sell_transfer_fee_raw=0,
+        )
+        bad["evidence"]["pumpfun_pumpswap_quote"]["quote"]["base_received_raw"] = 200_000_000
+        bad["evidence"]["pumpfun_pumpswap_quote"]["quote"]["base_delivered_to_pool_raw"] = 200_000_000
+        response, _, _ = await self.post_signed_json("/internal/v1/paper/observation", bad)
+        self.assertEqual(response.status, 201, await response.text())
+        intent2 = self.localnet_intent_payload(
+            mint2, observation_id2, pool_address, route_slot, observed_at_ms, 100_000_000,
+        )
+        response, _, _ = await self.post_signed_json(
+            "/internal/v1/paper/localnet-candidate-intent", intent2,
+        )
+        self.assertEqual(response.status, 409, await response.text())
 
     async def test_pump_curve_localnet_intent_is_persisted_with_typed_route(self):
         mint = b58encode(uuid.uuid4().bytes * 2)
@@ -1448,6 +1515,88 @@ class PaperRuntimeApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     "DELETE FROM collector_feeds WHERE provider_id=ANY($1::text[])",
                     [provider_a, provider_b, stale_provider],
                 )
+
+    async def test_exit_reliability_counts_open_positions_without_intents_as_censored(self):
+        entry_path = "/internal/v1/paper/entry"
+        entry = self.entry_body()
+        entry["evidence"]["adaptive_edge"] = {"regime": 2, "setup": 7}
+        response, _, _ = await self.post_signed_json(entry_path, entry)
+        self.assertEqual(response.status, 200)
+
+        path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability"
+        result = await self.client.get(path, headers=self.signed_headers("GET", path))
+        self.assertEqual(result.status, 200)
+        payload = await result.json()
+        row = next(item for item in payload["items"] if item["regime"] == 2 and item["setup"] == 7)
+        self.assertEqual(row["successful_positions"], 0)
+        self.assertEqual(row["failed_positions"], 0)
+        self.assertEqual(row["censored_positions"], 1)
+        self.assertEqual(row["exit_intent_count"], 0)
+
+        cutoff_ms = int(time.time() * 1000) + 60_000
+        cutoff_path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability/before/{cutoff_ms}"
+        cutoff_result = await self.client.get(
+            cutoff_path, headers=self.signed_headers("GET", cutoff_path)
+        )
+        self.assertEqual(cutoff_result.status, 200)
+        cutoff_payload = await cutoff_result.json()
+        self.assertEqual(cutoff_payload["as_of_before_ms"], cutoff_ms)
+        cutoff_row = next(
+            item for item in cutoff_payload["items"]
+            if item["regime"] == 2 and item["setup"] == 7
+        )
+        self.assertEqual(cutoff_row["censored_positions"], 1)
+
+        past_cutoff_ms = int(time.time() * 1000) - 60_000
+        past_path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability/before/{past_cutoff_ms}"
+        past_result = await self.client.get(
+            past_path, headers=self.signed_headers("GET", past_path)
+        )
+        self.assertEqual(past_result.status, 200)
+        past_payload = await past_result.json()
+        self.assertEqual(past_payload["as_of_before_ms"], past_cutoff_ms)
+        self.assertEqual(past_payload["items"], [])
+
+    async def test_quant_research_endpoint_returns_bounded_empty_oos_without_inventing_edge(self):
+        path = f"/internal/v1/paper/accounts/{self.account_id}/quant-research-evidence"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+
+        response = await self.client.get(
+            path, headers=self.signed_headers("GET", path)
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "postgresql_reconciled_paper_fill_ledger")
+        self.assertEqual(
+            payload["method"],
+            "expanding_walk_forward_realized_closed_paper_ledger",
+        )
+        self.assertEqual(payload["status"], "insufficient_data")
+        self.assertIsNone(payload["oos_start_at_ms"])
+        self.assertFalse(payload["graduation_passed"])
+        self.assertEqual(payload["selected_oos_series"], [])
+
+    async def test_exit_reliability_endpoint_is_authenticated_and_keeps_empty_evidence_unknown(self):
+        path = f"/internal/v1/paper/accounts/{self.account_id}/exit-reliability"
+        denied = await self.client.get(path)
+        self.assertEqual(denied.status, 401)
+
+        response = await self.client.get(
+            path, headers=self.signed_headers("GET", path)
+        )
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["source"], "postgresql_paper_exit_intents")
+        self.assertEqual(payload["scope"], "position_level_terminal_intent_outcomes")
+        self.assertEqual(
+            payload["execution_semantics"],
+            "paper_model_intent_not_onchain_fill_probability",
+        )
+        self.assertIsNone(payload["as_of_before_ms"])
+        # No terminal exit intents exist in the freshly-created account:
+        # the endpoint must not fabricate a 100% success estimate.
+        self.assertEqual(payload["items"], [])
 
     async def test_runtime_heartbeat_is_authenticated_and_idempotent_per_cycle(self):
         path = "/internal/v1/paper/runtime-heartbeat"

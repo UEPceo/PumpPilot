@@ -6,7 +6,7 @@
 use crate::paper_execution::{PaperCloseRequest, PaperFill, PaperOpenRequest, PaperPosition, PaperSide};
 use crate::strategy::EntryAction;
 use crate::paper_execution::PaperRecoverySnapshot;
-use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_exit_engine_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_curve_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, PaperExitEngineState, OhlcvHistory, JupiterRoundTripQuote, CurveRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
+use crate::paper_snapshot::{parse_recovery_snapshot, parse_edge_history_page, parse_market_context, parse_position_controller_state, parse_exit_engine_state, parse_ohlcv_history, parse_jupiter_round_trip_quote, parse_curve_round_trip_quote, parse_jupiter_position_exit_quote, parse_learner_snapshot, parse_exit_reliability, parse_quant_research_evidence, ExitReliabilityEvidence, ExitReliabilitySnapshot, QuantResearchEvidence, PaperEdgeHistoryPage, MarketContextSnapshot, PaperPositionControllerState, PaperExitEngineState, OhlcvHistory, JupiterRoundTripQuote, CurveRoundTripQuote, JupiterPositionExitQuote, LearnerSnapshot};
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -401,6 +401,67 @@ impl PaperLedgerClient {
         let body = self.account_snapshot(account_id)?;
         parse_recovery_snapshot(&body).map_err(PaperLedgerClientError)
     }
+
+    /// Fetch the account's bounded chronological walk-forward OOS cohort for
+    /// the Rust PAPER capital allocator. Truncated cohorts are rejected by parser.
+    pub fn quant_research_evidence(
+        &self, account_id: &str,
+    ) -> Result<QuantResearchEvidence, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid quant research account id".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid quant research account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/quant-research-evidence", safe_id);
+        let body = self.send("GET", &path, b"")?;
+        parse_quant_research_evidence(&body).map_err(PaperLedgerClientError)
+    }
+
+    /// Read the account's terminal PAPER exit-intent outcomes as of now.
+    pub fn exit_reliability(
+        &self, account_id: &str,
+    ) -> Result<ExitReliabilitySnapshot, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid exit reliability account id".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid exit reliability account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/exit-reliability", safe_id);
+        let body = self.send("GET", &path, b"")?;
+        let snapshot = parse_exit_reliability(&body).map_err(PaperLedgerClientError)?;
+        if snapshot.as_of_before_ms.is_some() {
+            return Err(PaperLedgerClientError("unexpected exit reliability cutoff".into()));
+        }
+        Ok(snapshot)
+    }
+
+    /// Read only exit-intent evidence that existed before a walk-forward OOS cutoff.
+    pub fn exit_reliability_before(
+        &self, account_id: &str, before_ms: u64,
+    ) -> Result<ExitReliabilitySnapshot, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 || before_ms == 0 || before_ms > i64::MAX as u64 {
+            return Err(PaperLedgerClientError("invalid pre-OOS exit reliability request".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid pre-OOS exit reliability account id".into()));
+        }
+        let path = format!(
+            "/internal/v1/paper/accounts/{}/exit-reliability/before/{}",
+            safe_id, before_ms,
+        );
+        let body = self.send("GET", &path, b"")?;
+        let snapshot = parse_exit_reliability(&body).map_err(PaperLedgerClientError)?;
+        if snapshot.as_of_before_ms != Some(before_ms) {
+            return Err(PaperLedgerClientError("pre-OOS exit reliability cutoff mismatch".into()));
+        }
+        Ok(snapshot)
+    }
+
 
     /// Persist an account-wide integrity pause. This latch survives process restarts.
     pub fn freeze_account(&self, account_id: &str, reason: &str) -> Result<(), PaperLedgerClientError> {

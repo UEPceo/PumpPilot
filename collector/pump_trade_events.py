@@ -180,10 +180,30 @@ def trade_events_enabled() -> bool:
     return value in {"true", "1"}
 
 
+def queue_bounded_trade_events_enabled() -> bool:
+    """Batch 55: bounded TradeEvent persistence for candidate-queue mints.
+
+    The full persistence flag above stays opt-in (it stores every
+    mint's events). The bounded mode is on by default and stores
+    only events whose mint is in the PAPER candidate queue, which is
+    what the curve-derived market observations consume; it exists so
+    no-pair curve tokens can have a fresh, honestly-typed
+    token_snapshot without persisting the whole stream.
+    """
+    value = os.getenv(
+        "COLLECTOR_PERSIST_TRADE_EVENTS_QUEUE_BOUNDED",
+        "true").strip().lower()
+    if value not in {"true", "false", "1", "0"}:
+        raise RuntimeError(
+            "collector_persist_trade_events_queue_bounded_flag_invalid")
+    return value in {"true", "1"}
+
+
 async def persist_trade_events(
     pool: Any, provider_id: str, signature: str, slot: int,
     observed_at: datetime | None, received_at: datetime, transaction: dict[str, Any],
     transaction_index: int | None = None,
+    mint_filter: Any = None,
 ) -> int:
     if (transaction_index is not None
             and (isinstance(transaction_index, bool)
@@ -191,6 +211,11 @@ async def persist_trade_events(
                  or not 0 <= transaction_index <= 2**63 - 1)):
         raise ValueError("trade_event_transaction_index_invalid")
     events = decode_transaction_trade_events(transaction)
+    if mint_filter is not None:
+        # Bounded mode (batch 55): only candidate-queue mints are
+        # persisted; every other mint's events are dropped here,
+        # before any database write.
+        events = [e for e in events if e["mint"] in mint_filter]
     if not events:
         return 0
     inserted = 0

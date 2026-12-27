@@ -65,8 +65,12 @@ class MembershipDemandTests(unittest.TestCase):
     def test_api_gate_uses_same_membership(self):
         source = (ROOT / "collector" / "api.py").read_text(encoding="utf-8")
         self.assertIn("related_membership_sql", source)
-        self.assertIn("related_actors AS", source)
         self.assertNotIn("creator_funding_links_sql", source)
+        # Batch 37: related_actors lives in the canonical chain
+        # that api.launch_flow_sql() renders.
+        from collector import api as collector_api
+        self.assertIn("related_actors AS",
+                      collector_api.launch_flow_sql())
 
 
 class FundingEnumerationBoundTests(unittest.TestCase):
@@ -128,7 +132,11 @@ class HotCoincidenceTests(unittest.TestCase):
             cd.HOT_ROUTER_SQL)
 
     def test_mature_surge_is_probed(self):
-        self.assertIn("(is_mature AND buys_m5 >= 40)", cd.HOT_ROUTER_SQL)
+        # Batch 37: the surge probe fires at any maturity (a young
+        # surging mint waited a full queue-refresh rotation).
+        self.assertIn("OR buys_m5 >= 40", cd.HOT_ROUTER_SQL)
+        self.assertNotIn("(is_mature AND buys_m5 >= 40)",
+                         cd.HOT_ROUTER_SQL)
 
     def test_expiry_mature_grace_and_last_seen_advance(self):
         source = inspect.getsource(cd.expire_stale_candidates)

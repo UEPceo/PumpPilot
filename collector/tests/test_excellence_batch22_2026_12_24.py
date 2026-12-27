@@ -185,7 +185,7 @@ class AnchoredClaimSourceTests(unittest.TestCase):
                       api)
         self.assertIn('"quote_not_due" if substitution', api)
         # Preparation does not arm the decision throttle.
-        self.assertEqual(api.count("if not substitution:"), 2)
+        self.assertEqual(api.count("if not substitution:"), 3)
 
     def test_route_quote_limit8_selection(self):
         api = (ROOT / "collector" / "api.py").read_text()

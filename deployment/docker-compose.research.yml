@@ -76,6 +76,10 @@ services:
       PAPER_LOCALNET_WORKER_ENABLED: "true"
       PAPER_LOCALNET_WORKER_ONCE: "false"
       PAPER_LOCALNET_WORKER_POLL_SECONDS: ${PAPER_LOCALNET_WORKER_POLL_SECONDS:-10}
+      # Batch 56: fast fork clock for the localnet validator so a
+      # claimed intent's round trip can finalize inside the sealed
+      # 3 s evidence window (default validator ticks cannot).
+      PAPER_LOCALNET_TICKS_PER_SLOT: ${PAPER_LOCALNET_TICKS_PER_SLOT:-4}
       PAPER_LOCALNET_LEDGER_ROOT: ${PAPER_LOCALNET_LEDGER_ROOT:-/data/localnet/intents}
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
@@ -96,6 +100,10 @@ services:
       - pumppilot-localnet:/data/localnet
     security_opt:
       - no-new-privileges:true
+      # See docker-compose.yml localnet-paper-worker: the Agave
+      # test-validator needs io_uring, blocked by the default
+      # seccomp profile (measured 2026-12-27).
+      - seccomp=unconfined
   # Wake both runtimes: paper-runtime-research spends decision
   # quotes and creates intents, so candidate/TradeEvent wakeups
   # that only reach paper-runtime leave the spender on its poll

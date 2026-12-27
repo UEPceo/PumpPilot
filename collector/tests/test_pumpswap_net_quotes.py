@@ -55,18 +55,25 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
         self.assertEqual(_pumpswap_quote_retry_delay("pool_decode_failed", 4), 960 if 960 < 900 else 900)
 
     def test_hot_pumpswap_refresh_and_backoff_inside_envelope_bound(self):
-        # Hot component bound is 120 s: refresh <=60 s and transient
-        # conflicts retry 15/30/60 s, never the generic 120-900 s.
+        # Hot component bound is 120 s: refresh <=60 s and failures
+        # never reach the generic 120-900 s schedule. Batch 43: the
+        # transient slot-timing class (state conflicts, slot gaps,
+        # limiter deadline expiries) retries flat at 15 s -- measured
+        # droughts of 300-550 s on an active hot pool showed the
+        # 15/30/60 exponent spaces attempts past the bound; other
+        # hot failures keep the bounded exponent.
         self.assertLessEqual(_pumpswap_quote_retry_delay("ok", 0, hot=True), 60)
         self.assertEqual(
             _pumpswap_quote_retry_delay(
                 "fee_account_provider_state_conflict", 1, hot=True), 15)
         self.assertEqual(
             _pumpswap_quote_retry_delay(
-                "fee_account_provider_state_conflict", 2, hot=True), 30)
+                "fee_account_provider_state_conflict", 2, hot=True), 15)
         self.assertEqual(
             _pumpswap_quote_retry_delay(
-                "fee_account_provider_state_conflict", 9, hot=True), 60)
+                "fee_account_provider_state_conflict", 9, hot=True), 15)
+        self.assertEqual(
+            _pumpswap_quote_retry_delay("some_other_error", 3, hot=True), 60)
 
     def test_migration_pool_pda_uses_pump_pool_authority_seed(self):
         mint = str(Pubkey.new_unique())

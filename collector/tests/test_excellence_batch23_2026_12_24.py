@@ -28,7 +28,12 @@ class Batch23Tests(unittest.TestCase):
 
     def test_failover_counts_completed_not_attempts(self):
         self.assertIn('"decoded_attempts": completed', self.worker)
-        self.assertIn("results[1] is False", self.worker)
+        # Batch 36: the single reserved graph slot became a batch;
+        # slots that finalized nothing (lease_held) still return to
+        # the other mint, now counted over every graph result.
+        self.assertIn("unused += graph_reserved_count - graph_completed",
+                      self.worker)
+        self.assertIn("if result is True", self.worker)
 
     def test_counted_actors_gate_identical_delta(self):
         self.assertIn("d.direction_consistent=TRUE", self.worker)

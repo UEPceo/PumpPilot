@@ -313,6 +313,11 @@ services:
       PUMPPILOT_PAPER_TAKER_PUBKEY: ${PUMPPILOT_PAPER_TAKER_PUBKEY:-}
       COLLECTOR_COMMITMENT: confirmed
       COLLECTOR_PERSIST_TRADE_EVENTS: ${COLLECTOR_PERSIST_TRADE_EVENTS:-false}
+      # Batch 55: bounded TradeEvent persistence (candidate-queue
+      # mints only) feeding curve-derived market observations. On by
+      # default; stores only already-decoded events for queued
+      # mints, no extra RPC calls, no execution authority.
+      COLLECTOR_PERSIST_TRADE_EVENTS_QUEUE_BOUNDED: ${COLLECTOR_PERSIST_TRADE_EVENTS_QUEUE_BOUNDED:-true}
       JITO_TIP_FLOOR_PROBE_ENABLED: ${JITO_TIP_FLOOR_PROBE_ENABLED:-false}
       JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS: ${JITO_TIP_FLOOR_PROBE_INTERVAL_SECONDS:-60}
       JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS: ${JITO_TIP_FLOOR_PROBE_TIMEOUT_SECONDS:-3}
@@ -514,6 +519,10 @@ services:
       PAPER_LOCALNET_WORKER_ENABLED: ${PAPER_LOCALNET_WORKER_ENABLED:-false}
       PAPER_LOCALNET_WORKER_ONCE: ${PAPER_LOCALNET_WORKER_ONCE:-false}
       PAPER_LOCALNET_WORKER_POLL_SECONDS: ${PAPER_LOCALNET_WORKER_POLL_SECONDS:-10}
+      # Batch 56: fast fork clock for the localnet validator so a
+      # claimed intent's round trip can finalize inside the sealed
+      # 3 s evidence window (default validator ticks cannot).
+      PAPER_LOCALNET_TICKS_PER_SLOT: ${PAPER_LOCALNET_TICKS_PER_SLOT:-4}
       PAPER_LOCALNET_LEDGER_ROOT: ${PAPER_LOCALNET_LEDGER_ROOT:-/data/localnet/intents}
       PUMPPILOT_INTERNAL_API_URL: http://api:8080
       PUMPPILOT_INTERNAL_PAPER_SECRET: ${PUMPPILOT_INTERNAL_PAPER_SECRET:?Set PUMPPILOT_INTERNAL_PAPER_SECRET}
@@ -534,6 +543,11 @@ services:
       - pumppilot-localnet:/data/localnet
     security_opt:
       - no-new-privileges:true
+      # Agave's test-validator probes io_uring for its accounts-db
+      # dirs and panics under Docker's default seccomp profile
+      # (io_uring EPERM, measured 2026-12-27); without this the
+      # validator cannot start in this service at all.
+      - seccomp=unconfined
 
   # Explicitly opt-in, one-shot local validator. It is never part of normal
   # production startup and has no path to a remote transaction RPC.
@@ -571,6 +585,9 @@ services:
       - pumppilot-localnet:/data/localnet
     security_opt:
       - no-new-privileges:true
+      # See localnet-paper-worker: the test-validator needs io_uring,
+      # which Docker's default seccomp profile blocks.
+      - seccomp=unconfined
 
 volumes:
   pumppilot-postgres:

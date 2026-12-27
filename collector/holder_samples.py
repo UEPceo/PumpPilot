@@ -15,7 +15,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from .funding_links_sql import creator_funding_links_sql
+from .funding_links_sql import creator_funding_links_sql, near_gate_sql
 from .provider_pair import configured_holder_providers, holder_provider_gap_reasons
 from .rpc_rate_limit import (
     provider_method_cooldown_remaining,
@@ -149,8 +149,9 @@ def holder_agreement(first: dict, second: dict) -> dict:
         return {"agreement": False, "reason": "holders_top10_unparseable",
                 "slot_spread": slot_spread, "top10_account_balance_pct": None,
                 "account_overlap": 0}
-    overlap = len(_account_addresses(first.get("accounts"))
-                  & _account_addresses(second.get("accounts")))
+    first_accounts = _account_addresses(first.get("accounts"))
+    second_accounts = _account_addresses(second.get("accounts"))
+    overlap = len(first_accounts & second_accounts)
     reasons = []
     if first.get("owner_program") != second.get("owner_program"):
         reasons.append("owner_program")
@@ -160,7 +161,24 @@ def holder_agreement(first: dict, second: dict) -> dict:
         reasons.append("slot_spread")
     if abs(top10_first - top10_second) > HOLDER_TOP10_TOLERANCE_PCT:
         reasons.append("top10_tolerance")
-    if overlap < HOLDER_ACCOUNT_OVERLAP_MIN:
+    # Small complete sets (batch 42, 2026-12-26): when both providers
+    # return the same number of accounts below the top-20 overlap
+    # floor, the samples enumerate the ENTIRE holder set (a mint with
+    # fewer than 18 token accounts in total), so the absolute floor
+    # is unreachable by construction and holder evidence stayed
+    # missing for the whole class (248/360 hot envelopes in one
+    # measured hour, every one a 1-account mint whose two samples
+    # were identical). Full-set equality is the strongest agreement
+    # possible there -- stricter than the 18/20 boundary-churn
+    # tolerance -- so it satisfies the overlap check; differing
+    # counts or any missing account still disagrees.
+    small_complete_set = (
+        0 < len(first_accounts) == len(second_accounts)
+        < HOLDER_ACCOUNT_OVERLAP_MIN)
+    if small_complete_set:
+        if overlap != len(first_accounts):
+            reasons.append("account_overlap")
+    elif overlap < HOLDER_ACCOUNT_OVERLAP_MIN:
         reasons.append("account_overlap")
     agreement = not reasons
     return {
@@ -291,7 +309,8 @@ def parse_token_account(mint: str, expected_program: str, account_address: str, 
     return {"token_account": account_address, "owner": owner, "amount_raw": str(amount)}
 
 
-async def _rpc(session, provider, method: str, params: list) -> dict:
+async def _rpc(session, provider, method: str, params: list,
+               aged: bool = False) -> dict:
     now = time.monotonic()
     denied_until = (
         _HOLDER_PROVIDER_FORBIDDEN_UNTIL.get(provider.provider_id)
@@ -319,6 +338,7 @@ async def _rpc(session, provider, method: str, params: list) -> dict:
         await wait_for_provider_slot(
             provider.provider_id, priority="evidence",
             caller="holder_samples", cu_cost=cu_cost, method=method,
+            aged=aged,
             deadline_seconds=HOLDER_EVIDENCE_DEADLINE_SECONDS)
     except TimeoutError as exc:
         # A grant that cannot land inside the evidence deadline is a
@@ -477,11 +497,31 @@ async def _fetch_holder_sample_locked(session, provider, mint: str, owner_progra
     addresses = [row["address"] for row in rows]
     if len(set(addresses)) != len(addresses):
         raise HolderSampleError("duplicate_largest_account")
+    # Batch 46: the mapping call is the second leg of THIS sample, an
+    # aligned re-read of the largest snapshot -- the same logical
+    # operation that already waited in the limiter queue. Born aged
+    # (like mint_authorities / pump_fee_evidence / curve quotes) it
+    # is granted next instead of queueing a full evidence wait behind
+    # unrelated callers. Measured in production: a fresh queue wait
+    # between the two legs lands the mapping 21-26 slots after the
+    # largest snapshot (tolerance 32), so any single interposed call
+    # pushed the pair past tolerance, the whole dual sample was
+    # discarded and the mint fell into backoff while its holder
+    # evidence aged past the 120 s bound. Pacing ceiling and the
+    # 32-slot tolerance itself are unchanged.
     mapped = await _rpc(session, provider, "getMultipleAccounts",
-                        [addresses, {"encoding": "base64", "commitment": "confirmed"}])
+                        [addresses, {"encoding": "base64", "commitment": "confirmed"}],
+                        aged=True)
     mapped_slot = mapped["context"].get("slot")
     accounts = mapped.get("value")
     if not isinstance(mapped_slot, int) or abs(mapped_slot - slot) > 32:
+        LOG.warning(
+            "holders_mapping_slot_mismatch provider=%s largest_slot=%s "
+            "mapped_slot=%s diff=%s",
+            provider.provider_id, slot, mapped_slot,
+            (abs(mapped_slot - slot)
+             if isinstance(mapped_slot, int) and isinstance(slot, int)
+             else None))
         raise HolderSampleError("holder_mapping_slot_mismatch")
     if not isinstance(accounts, list) or len(accounts) != len(rows):
         raise HolderSampleError("holder_mapping_count_mismatch")
@@ -604,6 +644,38 @@ async def observe_holder_sample_with_quorum(pool, session, providers, mint: str,
             failures.append({"provider_id": provider.provider_id, "reason": reason})
             continue
         samples.append(result)
+    if (len(samples) == 1 and charge_retry is not None
+            and len(failures) == 1
+            and failures[0]["reason"] == "holder_mapping_slot_mismatch"):
+        # Batch 46: a mapping slot mismatch is a timing artifact of
+        # one provider's own two legs (see _fetch_holder_sample_locked),
+        # not evidence about holders: the surviving sample proves
+        # nothing alone and the failed provider may simply have lost
+        # its inter-leg race against the limiter queue. Re-read the
+        # failed provider once, charged against the same monthly caps
+        # exactly like the slot-spread/overlap retry below, and judge
+        # the completed pair by the unchanged agreement bar. Any
+        # other failure class keeps the fail-closed partial.
+        failed_provider = next(
+            p for p in providers
+            if p.provider_id == failures[0]["provider_id"])
+        if await charge_retry(failed_provider):
+            try:
+                retry = await fetch_holder_sample(
+                    session, failed_provider, mint, owner_program,
+                    supply_raw)
+            except Exception as exc:
+                failures.append({
+                    "provider_id": failed_provider.provider_id,
+                    "reason": _safe_failure_reason(exc),
+                })
+            else:
+                samples.append(retry)
+                failures = []
+                LOG.info(
+                    "holders_mapping_retry mint=%s provider=%s "
+                    "recovered=true",
+                    mint[:10], failed_provider.provider_id)
     if len(samples) != 2:
         # Partial failure persists NEITHER side (2026-12-19): the
         # previous coherent pair stays intact for the API instead of
@@ -1255,6 +1327,10 @@ async def _observe_holder_census(pool, session, providers, mint, owner_program,
 # the first, and census-due SQL then re-bought the holder pair
 # only to re-enqueue. Freshness/digest are still judged in the
 # API at <=120 s; the deadline is self-imposed, not the gate's.
+# Batch 47: the dequeue revalidation (_census_mint_still_hot)
+# uses the batch-39 spend predicate (hot state OR near-gate),
+# not the hot state alone: near-gate censuses enqueued on a
+# proven spend were skipped at dequeue and re-bought in a loop.
 CENSUS_TOTAL_DEADLINE_SECONDS = 90.0
 _CENSUS_QUEUE: asyncio.Queue | None = None
 _CENSUS_PENDING: dict[str, tuple] = {}
@@ -1286,15 +1362,35 @@ def _enqueue_holder_census(pool, session, providers, mint, owner_program,
 
 
 async def _census_mint_still_hot(pool, mint: str) -> bool:
-    """Hot revalidation at dequeue; any doubt fails closed."""
+    """Census eligibility revalidation at dequeue; any doubt fails closed.
+
+    Batch 47: the predicate is the spend gate itself. Batch 39
+    extended holder/census spend to near-gate tier 1, re-proven at
+    spend time against the shared near_gate_sql (worker
+    _holder_spend_allowed), but this revalidation kept the pre-39
+    bar -- candidate_state exactly 'awaiting_engine_input' at the
+    dequeue instant. Only one mint holds that state at a time, so a
+    near-gate census was enqueued on a fresh dual sample and then
+    skipped, census-due re-bought the sample pair, and the loop
+    repeated without the census ever running (production
+    2026-12-26 post-batch-46: 18 of 51 census worker lines
+    skipped_not_hot, every one an awaiting_evidence mint). Judge
+    dequeue by the same definition that authorized the spend --
+    hot state OR near_gate_sql on the live queue row -- so a mint
+    that decayed out of both still skips, fail-closed, and a mint
+    still rising toward the gate gets its census completed before
+    promotion instead of starting it there.
+    """
     try:
         async with pool.acquire() as conn:
-            state = await conn.fetchval(
-                "SELECT candidate_state FROM paper_candidate_queue "
-                "WHERE mint=$1", mint)
+            allowed = await conn.fetchval(
+                f"""SELECT c.candidate_state='awaiting_engine_input'
+                          OR ({near_gate_sql('c')})
+                     FROM paper_candidate_queue c WHERE c.mint=$1""",
+                mint)
     except Exception:
         return False
-    return state == "awaiting_engine_input"
+    return allowed is True
 
 
 async def _holder_census_worker() -> None:

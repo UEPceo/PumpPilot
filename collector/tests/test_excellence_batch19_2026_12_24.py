@@ -32,23 +32,31 @@ class AlignmentCapTests(unittest.IsolatedAsyncioTestCase):
     async def test_evidence_caps_rereads_at_two_and_records_class(self):
         # Volatile churn: every aligned re-read overshoots with new
         # bytes, so the batch never converges.
+        # Batch 48 pin update: the cap counts alignment *rounds*;
+        # the final round is a concurrent dual re-read (2 grants)
+        # instead of a second sequential chase, so evidence spends
+        # 2 initial + 1 chase + 2 dual = 5 calls and reports
+        # rereads=3 (grants), still inside 2 rounds.
         sequence = [_rows(100, b"v1"), _rows(101, b"v2"),
                     _rows(102, b"v3"), _rows(103, b"v4"),
                     _rows(104, b"v5"), _rows(105, b"v6")]
         mock, message = await self._run("evidence", sequence)
-        # 2 initial + exactly 2 re-reads.
-        self.assertEqual(mock.await_count, 4)
+        self.assertEqual(mock.await_count, 5)
         self.assertIn("fee_account_provider_state_conflict_pool", message)
         self.assertIn("classes=pool", message)
-        self.assertIn("rereads=2", message)
+        self.assertIn("rereads=3", message)
 
     async def test_background_keeps_four_rereads(self):
+        # Batch 48 pin update: 4 rounds = 3 sequential chases + the
+        # final concurrent dual re-read; 2 initial + 3 + 2 = 7
+        # calls, rereads=5 grants.
         sequence = [_rows(100, b"v1"), _rows(101, b"v2"),
                     _rows(102, b"v3"), _rows(103, b"v4"),
-                    _rows(104, b"v5"), _rows(105, b"v6")]
+                    _rows(104, b"v5"), _rows(105, b"v6"),
+                    _rows(106, b"v7"), _rows(107, b"v8")]
         mock, message = await self._run("background", sequence)
-        self.assertEqual(mock.await_count, 6)
-        self.assertIn("rereads=4", message)
+        self.assertEqual(mock.await_count, 7)
+        self.assertIn("rereads=5", message)
 
     async def test_evidence_converges_within_cap(self):
         sequence = [_rows(100, b"v1"), _rows(101, b"v2"),
