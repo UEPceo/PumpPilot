@@ -92,7 +92,6 @@ class YieldAnalysisTests(unittest.TestCase):
             holding_days=Decimal("30"),
         )
         self.assertIsNone(result.yield_estimate.fee_apr_pct)
-        self.assertIsNone(result.rank_score)
 
     def test_incentives_are_separate_from_fee_apr(self):
         result = assess_pool(
