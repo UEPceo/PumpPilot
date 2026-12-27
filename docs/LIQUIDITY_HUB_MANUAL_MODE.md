@@ -4,7 +4,7 @@
 >
 > **Prepared by ChatGPT (OpenAI), 2026-12-27**, following the product/architecture discussion with the project owner. This specification and handoff document were authored by ChatGPT so Muse can find the task and implement it. It is not a claim that the feature has already been implemented.
 >
-> **Status:** specification / implementation task. No production code, deployment, wallet integration, or on-chain transaction has been performed by this PR.
+> **Status:** product specification plus isolated read-only Python starter modules and tests. The end-to-end feature is not implemented: no collector/API/DB/Android integration, deployment, wallet integration, or on-chain transaction has been performed by this PR.
 
 ## 1. Product decision
 
@@ -160,7 +160,7 @@ A quote, UI selection, app launch, notification tap, or prior approval must not 
 
 **This task was specified and the handoff document was created by ChatGPT (OpenAI) in PR `feat/liquidity-hub-manual-mode`. Muse should use this document as the implementation brief, inspect the current repository before coding, adapt names and integration points to existing architecture, and implement in small reviewable increments.**
 
-Do not treat this specification PR as feature completion. Before implementation, check for overlapping work or newer repository changes. Keep this PR separate from unrelated trading, BNB, notification, or VPS work. Do not merge or deploy without the normal CI/review process and owner approval.
+Do not treat this PR or its starter modules as end-to-end feature completion. Before implementation, check for overlapping work or newer repository changes. Keep this PR separate from unrelated trading, BNB, notification, or VPS work. Do not merge or deploy without the normal CI/review process and owner approval.
 
 
 ## 11. Implementation modules added by ChatGPT
