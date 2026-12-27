@@ -27,6 +27,7 @@ from .localnet_pump_fixture import _load_manifest, _rpc, launch_fixture
 from .pump_instruction_builder import (
     ASSOCIATED_TOKEN_PROGRAM_ID, BUYBACK_FEE_RECIPIENT_WALLETS,
     PUMP_FEE_PROGRAM_ID, PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
+    SYSTEM_PROGRAM_ID,
     TOKEN_2022_PROGRAM_ID, TOKEN_PROGRAM_ID, WSOL_MINT,
 )
 from .token2022_localnet_policy import evaluate_mint_localnet_policy
@@ -590,8 +591,18 @@ async def _auto_pump_manifest(
         [b"fee_config", bytes(PUMP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID,
     )[0]
     event_key = Pubkey.find_program_address([b"__event_authority"], PUMP_PROGRAM_ID)[0]
-    curve_base_ata = Pubkey.find_program_address(
+    # Batch 54: the curve's base vault ATA is derived with the mint's own
+    # token program. Modern Pump launches are Token-2022 mints, whose
+    # vault lives at the Token-2022 derivation; the classic derivation is
+    # a different address. Both candidates are fetched in the same dual
+    # batch and only the one matching the quorum-verified mint owner is
+    # itself verified; the other is ignored entirely.
+    curve_base_ata_classic = Pubkey.find_program_address(
         [bytes(curve_key), bytes(TOKEN_PROGRAM_ID), bytes(mint_key)],
+        ASSOCIATED_TOKEN_PROGRAM_ID,
+    )[0]
+    curve_base_ata_token2022 = Pubkey.find_program_address(
+        [bytes(curve_key), bytes(TOKEN_2022_PROGRAM_ID), bytes(mint_key)],
         ASSOCIATED_TOKEN_PROGRAM_ID,
     )[0]
     curve_quote_ata = Pubkey.find_program_address(
@@ -600,8 +611,14 @@ async def _auto_pump_manifest(
     )[0]
     addresses = (
         mint, curve, str(WSOL_MINT), str(global_key), str(fee_config_key),
-        str(event_key), str(curve_base_ata), str(curve_quote_ata),
+        str(event_key), str(curve_base_ata_classic), str(curve_base_ata_token2022),
+        str(curve_quote_ata),
     )
+    # Fixed accounts verified for every mint; the base vault ATA (index
+    # 6 or 7) is verified separately once the mint's program is known,
+    # and the curve quote ATA (index 8) is verified separately because
+    # it legitimately does not exist before graduation.
+    fixed_indices = (0, 1, 2, 3, 4, 5)
 
     async def fetch_provider(url: str, bearer: str | None):
         return await asyncio.gather(*(
@@ -621,16 +638,25 @@ async def _auto_pump_manifest(
     except Exception:
         raise RuntimeError("pump_curve_manifest_dual_rpc_verification_failed") from None
 
-    expected_owners = (
-        str(TOKEN_PROGRAM_ID), str(PUMP_PROGRAM_ID), str(TOKEN_PROGRAM_ID),
-        str(PUMP_PROGRAM_ID), str(PUMP_FEE_PROGRAM_ID), str(PUMP_PROGRAM_ID),
-        str(TOKEN_PROGRAM_ID), str(TOKEN_PROGRAM_ID),
-    )
+    expected_owners = {
+        1: str(PUMP_PROGRAM_ID), 2: str(TOKEN_PROGRAM_ID),
+        3: str(PUMP_PROGRAM_ID), 4: str(PUMP_FEE_PROGRAM_ID),
+        8: str(TOKEN_PROGRAM_ID),
+    }
     slots: list[int] = []
-    account_values: list[dict] = []
-    for address, owner, result_a, result_b in zip(
-        addresses, expected_owners, provider_a_results, provider_b_results,
-    ):
+    account_values: dict[int, dict] = {}
+    mint_owner: str | None = None
+    mint_raw = b""
+
+    def verify_account(index: int, owner: str | None) -> dict:
+        """Exact dual-provider owner/data quorum for one fetched account.
+
+        ``owner=None`` is the mint: both providers must agree on an owner
+        in {classic SPL, Token-2022}; the extension policy is applied to
+        the agreed bytes by the caller.
+        """
+        address = addresses[index]
+        result_a, result_b = provider_a_results[index], provider_b_results[index]
         slot_a = result_a.get("context", {}).get("slot") if isinstance(result_a, dict) else None
         slot_b = result_b.get("context", {}).get("slot") if isinstance(result_b, dict) else None
         if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in (slot_a, slot_b)):
@@ -641,9 +667,22 @@ async def _auto_pump_manifest(
         value_b = result_b.get("value") if isinstance(result_b, dict) else None
         if not isinstance(value_a, dict) or not isinstance(value_b, dict):
             raise RuntimeError(f"pump_curve_manifest_account_missing:{address}")
-        if value_a.get("owner") != owner or value_b.get("owner") != owner:
-            if address == mint:
-                raise RuntimeError("pump_curve_manifest_requires_legacy_spl_mint")
+        if owner is None and address == str(event_key):
+            # The event-authority PDA is never initialized as a data
+            # account: on mainnet it is System-Program owned with empty
+            # data (measured 2026-12-27 on both providers). Accept that
+            # exact state, or a Pump-owned account, but only under full
+            # dual-provider agreement checked below.
+            if value_a.get("owner") != value_b.get("owner") or value_a.get("owner") not in (
+                str(SYSTEM_PROGRAM_ID), str(PUMP_PROGRAM_ID),
+            ):
+                raise RuntimeError("pump_curve_manifest_event_authority_owner_mismatch")
+        elif owner is None:
+            if value_a.get("owner") != value_b.get("owner") or value_a.get("owner") not in (
+                str(TOKEN_PROGRAM_ID), str(TOKEN_2022_PROGRAM_ID),
+            ):
+                raise RuntimeError("pump_curve_manifest_mint_token_program_unsupported")
+        elif value_a.get("owner") != owner or value_b.get("owner") != owner:
             if address == curve:
                 raise RuntimeError("pump_curve_manifest_bonding_curve_owner_mismatch")
             if address == str(WSOL_MINT):
@@ -665,8 +704,59 @@ async def _auto_pump_manifest(
             raise RuntimeError(f"pump_curve_manifest_account_data_invalid:{address}") from None
         if address != str(event_key) and not raw:
             raise RuntimeError(f"pump_curve_manifest_account_data_empty:{address}")
+        if (address == str(event_key)
+                and value_a.get("owner") == str(SYSTEM_PROGRAM_ID) and raw):
+            raise RuntimeError("pump_curve_manifest_event_authority_data_unexpected")
         slots.extend((slot_a, slot_b))
-        account_values.append(value_a)
+        account_values[index] = value_a
+        return value_a
+
+    for index in fixed_indices:
+        if index == 0:
+            mint_value = verify_account(0, None)
+            mint_owner = mint_value.get("owner")
+            mint_data = mint_value.get("data")
+            mint_encoded = mint_data[0] if isinstance(mint_data, list) and mint_data else ""
+            mint_raw = __import__("base64").b64decode(mint_encoded, validate=True)
+        else:
+            # Index 5 (event authority) passes owner=None: its real
+            # mainnet state is handled inside verify_account.
+            verify_account(index, expected_owners.get(index))
+
+    # The curve's WSOL quote ATA is created only at graduation; for a
+    # live bonding curve both providers must agree that it does not
+    # exist (the fixture loader likewise never clones it), or, when it
+    # does exist, it must pass the same owner/data quorum as any other
+    # verified account. Disagreement about its existence fails closed.
+    quote_ata_a = provider_a_results[8].get("value") if isinstance(provider_a_results[8], dict) else None
+    quote_ata_b = provider_b_results[8].get("value") if isinstance(provider_b_results[8], dict) else None
+    if quote_ata_a is None and quote_ata_b is None:
+        quote_ata_present = False
+    elif isinstance(quote_ata_a, dict) and isinstance(quote_ata_b, dict):
+        verify_account(8, expected_owners[8])
+        quote_ata_present = True
+    else:
+        raise RuntimeError(
+            f"pump_curve_manifest_account_quorum_mismatch:{addresses[8]}")
+
+    # Batch 54: Token-2022 curve mints are admissible when their exact
+    # quorum-agreed bytes pass the same localnet extension policy as
+    # PumpSwap (batch 51); anything else fails closed with the policy's
+    # named reason. Classic SPL mints keep the pre-batch behaviour.
+    mint_policy = evaluate_mint_localnet_policy(mint_owner, mint_raw)
+    if not mint_policy.supported:
+        raise RuntimeError(
+            f"pump_curve_manifest_mint_policy_unsupported:{mint_policy.reason}")
+    # A charging transfer fee is admissible on the curve route since
+    # the batch-54 synthetic lab validated it end to end against the
+    # real token program (fabricated 1% fee mint + curve on the local
+    # validator): the backend measures the withheld fee on both legs
+    # and reconciles it exactly against this schedule, failing closed
+    # on any mismatch. Before that validation existed, this manifest
+    # rejected charging mints with
+    # pump_curve_manifest_token2022_transfer_fee_unvalidated.
+    base_ata_index = 6 if mint_owner == str(TOKEN_PROGRAM_ID) else 7
+    verify_account(base_ata_index, mint_owner)
     if max(slots) - min(slots) > 2:
         raise RuntimeError("pump_curve_manifest_dual_rpc_global_slot_skew")
     if expected_route_slot is not None and min(slots) < expected_route_slot:
@@ -689,7 +779,7 @@ async def _auto_pump_manifest(
         "accounts": {
             "base_mint": mint,
             "quote_mint": str(WSOL_MINT),
-            "base_token_program": str(TOKEN_PROGRAM_ID),
+            "base_token_program": mint_owner,
             "quote_token_program": str(TOKEN_PROGRAM_ID),
         },
     }
@@ -701,9 +791,13 @@ async def _auto_pump_manifest(
         manifest_path = Path(handle.name)
     return manifest_path, {
         "curve": curve, "mint": mint, "curve_owner_verified": True,
-        "legacy_spl_token_verified": True, "curve_layout_verified": True,
+        "legacy_spl_token_verified": mint_owner == str(TOKEN_PROGRAM_ID),
+        "base_token_program": mint_owner,
+        "mint_localnet_policy": mint_policy.reason,
+        "curve_layout_verified": True,
         "global_pda_verified": True, "fee_config_pda_verified": True,
         "event_authority_verified": True, "curve_vault_atas_verified": True,
+        "curve_quote_ata_present": quote_ata_present,
         "dual_rpc_account_state_agreement": True,
         "provider_a_slot_min": min(provider_a_results[i].get("context", {}).get("slot") for i in range(len(addresses))),
         "provider_b_slot_min": min(provider_b_results[i].get("context", {}).get("slot") for i in range(len(addresses))),

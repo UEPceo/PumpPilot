@@ -178,11 +178,23 @@ class AccountExtensionPolicyTests(unittest.TestCase):
         ])
         self.assertTrue(supported)
 
-    def test_withheld_malformed_rejected(self):
-        supported, _r, _w = evaluate_account_extensions([
-            {"extension": "transferFeeAmount", "state": {"withheldAmount": "abc"}},
+    def test_withheld_numeric_shape_accepted(self):
+        # Agave 4.4.2's jsonParsed renders withheldAmount as a JSON
+        # number, not a string (measured on the local validator with a
+        # fabricated fee-mint curve vault, batch 54 synthetic lab).
+        supported, _reason, withheld = evaluate_account_extensions([
+            {"extension": "immutableOwner"},
+            {"extension": "transferFeeAmount", "state": {"withheldAmount": 6789}},
         ])
-        self.assertFalse(supported)
+        self.assertTrue(supported)
+        self.assertEqual(withheld, 6789)
+
+    def test_withheld_malformed_rejected(self):
+        for bad in ("abc", "-5", -5, 1.5, True, None):
+            supported, _r, _w = evaluate_account_extensions([
+                {"extension": "transferFeeAmount", "state": {"withheldAmount": bad}},
+            ])
+            self.assertFalse(supported, bad)
 
 
 if __name__ == "__main__":

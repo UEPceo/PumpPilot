@@ -96,6 +96,10 @@ services:
       - pumppilot-localnet:/data/localnet
     security_opt:
       - no-new-privileges:true
+      # See docker-compose.yml localnet-paper-worker: the Agave
+      # test-validator needs io_uring, blocked by the default
+      # seccomp profile (measured 2026-12-27).
+      - seccomp=unconfined
   # Wake both runtimes: paper-runtime-research spends decision
   # quotes and creates intents, so candidate/TradeEvent wakeups
   # that only reach paper-runtime leave the spender on its poll

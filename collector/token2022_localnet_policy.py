@@ -201,8 +201,10 @@ def evaluate_account_extensions(extensions: object) -> tuple[bool, str, int]:
 
     Returns (supported, reason, withheld_raw). Withheld is the raw amount
     the TransferFeeAmount extension reports as retained in this account;
-    it is part of the account balance but not transferable, so delta
-    accounting must subtract it (see local_validator_paper).
+    it is disjoint from the account's transferable ``amount`` (the fee
+    was already deducted from the credited amount by the token
+    program), so delta accounting reports it separately as the leg's
+    transfer fee and never subtracts it from ``amount`` again.
     """
     if extensions is None:
         return True, "no_extensions", 0
@@ -218,9 +220,15 @@ def evaluate_account_extensions(extensions: object) -> tuple[bool, str, int]:
             continue
         if name == "transferFeeAmount":
             raw_amount = state.get("withheldAmount") if isinstance(state, dict) else None
-            if not isinstance(raw_amount, str) or not raw_amount.isdigit():
+            # Agave's jsonParsed renders withheldAmount as a JSON number
+            # (measured on the local validator, Agave 4.4.2); other RPC
+            # shapes use a decimal string. Accept exactly those two.
+            if isinstance(raw_amount, str) and raw_amount.isdigit():
+                withheld = int(raw_amount)
+            elif isinstance(raw_amount, int) and not isinstance(raw_amount, bool) and raw_amount >= 0:
+                withheld = raw_amount
+            else:
                 return False, "account_transfer_fee_amount_invalid", 0
-            withheld = int(raw_amount)
             continue
         if name == "memoTransfer":
             if not isinstance(state, dict) or state.get("requireIncomingTransferMemos") is not False:

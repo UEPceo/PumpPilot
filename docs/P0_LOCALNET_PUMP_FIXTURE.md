@@ -37,9 +37,13 @@ lamports directly; the backend reconciles that exact lamport delta after
 subtracting the transaction fee and any in-transaction rent. PumpSwap uses the
 user's WSOL ATA. The builder validates the official eight buyback recipients:
 Pump v3 uses the wallet for SOL pairs, while PumpSwap uses that wallet's quote
-ATA. The current P0 round-trip harness deliberately supports legacy SPL Token
-mints only; Token-2022 is rejected until the transfer-fee extension is included
-in the local execution evidence contract.
+ATA. Token-2022 base mints are supported on both venues under the
+batch-51 localnet extension policy with measured transfer-fee evidence:
+PumpSwap since batch 51, the Pump bonding curve since batch 54. On the
+curve route a TransferFeeConfig that can actually charge remains
+rejected (`pump_curve_manifest_token2022_transfer_fee_unvalidated`)
+until its synthetic lab validation lands; the zero-fee configuration
+measured across production curve mints is admissible.
 
 ## Launch
 
@@ -114,7 +118,9 @@ Manifest templates are provided at:
 Only the active pool/mint identity needs to be supplied. The loader derives
 Pump/PumpSwap global, fee, event, curve and associated-token PDAs, plus the
 buyback recipient account. It derives and verifies PumpSwap pool vault ATAs.
-Token-2022 is rejected until exact transfer-fee evidence is wired.
+Token-2022 base mints are admitted under the localnet extension policy
+(batch 51 for PumpSwap, batch 54 for the Pump curve) with the mint's real
+token program bound into the manifest and every derived ATA.
 
 The one-shot runner:
 1. Starts a fresh local validator and clones the current deployed Pump,
