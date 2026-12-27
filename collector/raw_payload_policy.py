@@ -24,6 +24,21 @@ Policy, fail-closed:
   so the stub changes no decode path. ``pending`` rows admitted as
   ``create`` -- or with no/unknown admission class, fail-closed -- keep
   the full payload, as do ``transaction_unavailable`` rows.
+- Batch 59 exception to the light stub: a ``trade``/``unknown`` pending
+  row whose reception scan was *inconclusive* (log stack truncated,
+  oversized -- >= 9,000 bytes of logs, typical of bundled creates -- or
+  structurally unscannable) is not a verdict: a create instruction may
+  sit in the part of the stack the scan could not read. Batch 58
+  measured only 31% of create signatures keeping their evidence in the
+  payload; the other ~63% had every row stubbed this way, so the
+  fresh-create claim phase could never see them. Such rows store a
+  logs-retained payload instead of the stub: only the
+  ``params.result.value.logs`` array (the single path the fresh-create
+  predicate reads) plus a ``_logs_retained`` marker -- not the full
+  notification. The row's lifetime is unchanged (terminal transitions
+  and retention prune it like any unpromoted payload), and the claim
+  side stays bounded by the fresh-create 300 s window, so retention
+  cannot grow the pending pool: the row existed either way.
 - ``decode_error`` rows keep ``raw_transaction``: they are decoder-bug
   evidence for operator review and are never expired or deleted by
   retention either. Their ``raw_payload`` is whatever insert stored
@@ -119,20 +134,56 @@ def pending_payload_stub(admission: str) -> dict:
     }
 
 
+def logs_retained_payload(payload: dict, admission: str) -> dict | None:
+    """Logs-only payload for a pending row with an inconclusive scan.
+
+    Batch 59: an inconclusive reception scan (truncated / oversized /
+    malformed log stack) is not a classification verdict, so the
+    batch-18 light stub must not destroy the one piece of evidence a
+    later path can still use: the logs array, read by the fresh-create
+    claim predicate at ``params.result.value.logs``. Only that path is
+    retained, under the same nesting the predicate expects; the rest
+    of the notification is dropped exactly like the stub drops it.
+    Returns None when the payload carries no usable logs array (the
+    caller then falls back to the light stub: nothing to retain).
+    """
+    params = payload.get("params") if isinstance(payload, dict) else None
+    result = params.get("result") if isinstance(params, dict) else None
+    value = result.get("value") if isinstance(result, dict) else None
+    logs = value.get("logs") if isinstance(value, dict) else None
+    if not isinstance(logs, list) or not logs:
+        return None
+    if any(not isinstance(line, str) for line in logs):
+        return None
+    return {
+        "_logs_retained": True,
+        "retain_reason": f"inconclusive_scan:admission={admission}",
+        "params": {"result": {"value": {"logs": list(logs)}}},
+    }
+
+
 def stored_payload(payload: dict, decode_status: str | None,
-                   admission: str | None = None) -> dict:
+                   admission: str | None = None,
+                   scan_inconclusive: bool = False) -> dict:
     """Payload to persist for a row inserted with ``decode_status``.
 
     Terminal-on-arrival rows (prefilter classification) store only the
     fingerprinted stub. Pending rows (``decode_status`` None or
-    'pending') admitted as trade/unknown store the light stub; create
-    admission, a missing/unrecognised admission, and every other
-    status (transaction_unavailable, decode_error, unknown) fail
-    closed by keeping the full payload.
+    'pending') admitted as trade/unknown store the light stub -- except
+    when the reception scan was inconclusive (batch 59), where the
+    logs-retained payload is stored instead so the create evidence a
+    truncated stack may hide stays recoverable; create admission, a
+    missing/unrecognised admission, and every other status
+    (transaction_unavailable, decode_error, unknown) fail closed by
+    keeping the full payload.
     """
     if decode_status in PRUNABLE_PAYLOAD_STATUSES:
         return payload_stub(payload, f"terminal_at_insert:{decode_status}")
     if (decode_status is None or decode_status == "pending") \
             and admission in PENDING_STUB_ADMISSIONS:
+        if scan_inconclusive:
+            retained = logs_retained_payload(payload, admission)
+            if retained is not None:
+                return retained
         return pending_payload_stub(admission)
     return payload
