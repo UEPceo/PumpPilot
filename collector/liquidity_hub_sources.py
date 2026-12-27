@@ -11,7 +11,7 @@ PoolObservation.identity_verified=True.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from time import monotonic, time
+from time import monotonic, sleep, time
 from threading import Lock
 from typing import Callable, Mapping, Optional
 from urllib.error import HTTPError, URLError
@@ -63,22 +63,15 @@ class SourcePage:
 def _throttle(provider: str, min_interval_seconds: float) -> None:
     if min_interval_seconds < 0:
         raise ValueError("min_interval_seconds cannot be negative")
+    # Serialize requests per provider so concurrent workers cannot bypass the
+    # local minimum interval. The wait is bounded by the configured interval.
     with _HOST_LOCK:
         now = monotonic()
         previous = _LAST_REQUEST.get(provider)
         if previous is not None:
             wait = min_interval_seconds - (now - previous)
             if wait > 0:
-                # Do not sleep under lock: update timestamp after the wait
-                # using a second lock acquisition.
-                pass
-            else:
-                _LAST_REQUEST[provider] = now
-                return
-    if previous is not None and wait > 0:
-        from time import sleep
-        sleep(wait)
-    with _HOST_LOCK:
+                sleep(wait)
         _LAST_REQUEST[provider] = monotonic()
 
 
