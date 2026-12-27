@@ -8,9 +8,13 @@ from collector.liquidity_hub_sources import (
 
 
 class _Response:
-    def __init__(self, payload, status=200):
+    def __init__(self, payload, status=200, final_url=None):
         self.body = json.dumps(payload).encode("utf-8")
         self.status = status
+        self.final_url = final_url
+
+    def geturl(self):
+        return self.final_url or "https://api-v3.raydium.io/pools/info/list-v2"
 
     def __enter__(self):
         return self
@@ -23,15 +27,16 @@ class _Response:
 
 
 class _Transport:
-    def __init__(self, payload):
+    def __init__(self, payload, final_url=None):
         self.payload = payload
+        self.final_url = final_url
         self.request = None
         self.timeout = None
 
     def __call__(self, request, timeout):
         self.request = request
         self.timeout = timeout
-        return _Response(self.payload)
+        return _Response(self.payload, final_url=self.final_url)
 
 
 class LiquiditySourceTests(unittest.TestCase):
@@ -103,6 +108,14 @@ class LiquiditySourceTests(unittest.TestCase):
         })
         page = fetch_pool_page("orca", transport=transport)
         self.assertNotIn("identity_verified", page.records[0])
+
+    def test_rejects_redirect_outside_pinned_provider_origin(self):
+        transport = _Transport(
+            {"success": True, "data": {"data": [], "nextPageId": None}},
+            final_url="https://attacker.example/collect",
+        )
+        with self.assertRaises(InvalidSourcePayload):
+            fetch_pool_page("raydium", transport=transport)
 
 
 if __name__ == "__main__":
