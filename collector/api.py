@@ -567,7 +567,11 @@ def _curve_snapshot_component(curve_observation, authority_data,
         buy_sell_ratio = str(Decimal(int(buys or 0)) / Decimal(int(sells)))
     return {
         "status": "partial",
-        "source": CURVE_OBSERVATION_SOURCE,
+        # Batch 57: the component carries the row's own typed
+        # provenance. Batch 55 only had the trade-stream source;
+        # quote-poll rows (source pump_curve_quote_poll) must not
+        # be relabelled as trade state.
+        "source": curve_observation.get("source") or CURVE_OBSERVATION_SOURCE,
         "observed_at_ms": event_ms,
         "field_path": "token_snapshot",
         "data": {
@@ -606,7 +610,8 @@ def _curve_snapshot_component(curve_observation, authority_data,
             "market_venue": CURVE_MARKET_VENUE,
             "liquidity_semantics": CURVE_LIQUIDITY_SEMANTICS,
             "price_semantics": CURVE_PRICE_SEMANTICS,
-            "state_as_of": CURVE_STATE_AS_OF,
+            "state_as_of": (
+                curve_observation.get("state_as_of") or CURVE_STATE_AS_OF),
         },
     }
 
@@ -2689,7 +2694,7 @@ async def internal_strategy_observation(request: web.Request) -> web.Response:
         # the pending-Watch decision the daemon persists before an entry does
         # not carry it either. When present it must be a boolean.
         # "cohort_source"/"edge_exception" are the optional bootstrap
-        # labels (migration 158): absent means a normal decision; when
+        # labels (migration 159): absent means a normal decision; when
         # either is present both must be, with the paired values the
         # schema CHECK enforces.
         if not set(decision) <= (expected | {"calibration_mode", "cohort_source", "edge_exception"}):
@@ -2788,7 +2793,7 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
     assessment_key = "pumpswap_assessment" if venue == "pumpswap" else (
         "pump_curve_assessment" if venue == "pump" else None
     )
-    # Bootstrap labels (migration 158) are optional and paired: older
+    # Bootstrap labels (migration 159) are optional and paired: older
     # daemons omit both (a normal intent); a bootstrap intent carries
     # both, fixed at creation and replayed into the ledger entry.
     label_keys = {"cohort_source", "edge_exception"}
@@ -8333,7 +8338,26 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                    SELECT 1 FROM paper_localnet_candidate_intents i
                    WHERE i.mint=c.mint AND i.status IN ('queued','claimed')
                  )
-               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,near_gate DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""".replace("NEAR_GATE_SQL", near_gate_sql("c")),
+               -- Batch 57: evaluation spread. The old deterministic
+               -- head (hot, near-gate, score, last_seen) meant the
+               -- runtime's fixed-size page re-evaluated the same
+               -- ~20 mints every cycle: 997k strategy ticks/day
+               -- landed on 636 mints while ~2.4k sat active in the
+               -- queue. Hot and near-gate keep absolute priority;
+               -- the tail is ordered by md5(mint, 10 s bucket): a
+               -- uniform reshuffle every bucket, so successive
+               -- pages walk the whole active queue (expected ~2-3
+               -- evaluations per mint per hour at today's sizes)
+               -- instead of camping on the head. A last-evaluated
+               -- lateral over paper_strategy_observations was
+               -- measured at ~2 s per poll on production data
+               -- (index probes over a tens-of-millions-row table)
+               -- against ~50 ms for this ordering: the rotation
+               -- must not become the next Postgres contention
+               -- source.
+               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,near_gate DESC,
+                        md5(c.mint||':'||(floor(extract(epoch from now())/10)::bigint)::text) ASC,
+                        c.mint ASC LIMIT $1""".replace("NEAR_GATE_SQL", near_gate_sql("c")),
             limit,
         )
         counts = await conn.fetchrow(
@@ -8400,7 +8424,7 @@ BOOTSTRAP_EDGE_VETO_CODES = {
 
 
 async def internal_paper_bootstrap_shadow(request: web.Request) -> web.Response:
-    """Persist one P2 shadow-eligibility record (migration 158).
+    """Persist one P2 shadow-eligibility record (migration 159).
 
     The daemon fires this for every deep evaluation whose blocking
     reasons are exactly a subset of the two unproven-edge annotations,

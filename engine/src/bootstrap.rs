@@ -19,7 +19,7 @@
 //!   be dropped or appear separately.
 //! - **Lane (P3):** fixed sizing, kill criteria and graduation are
 //!   codified here and in `paper_ledger`; the lane flag lives in the
-//!   `paper_bootstrap_mode` singleton (migration 158) and ships OFF.
+//!   `paper_bootstrap_mode` singleton (migration 159) and ships OFF.
 //!   Activation is phase P4, a separate operator decision. With the
 //!   flag off, every function in this module is inert: shadow
 //!   assessment is measurement only and `apply_bootstrap_lane` is

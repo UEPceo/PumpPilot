@@ -127,7 +127,7 @@ async def _calibration_mode_disable(conn, *, reason: str) -> None:
 # PAPER cohort bootstrap (P1-P3, proposal 2026-12-27): a bounded lane
 # inside calibration mode for entries whose only blocking reasons are
 # the two unproven-edge annotations. The singleton row ships DISABLED
-# (migration 158); activation is phase P4, a separate operator decision
+# (migration 159); activation is phase P4, a separate operator decision
 # this module never takes. The lane inherits the calibration window and
 # caps from paper_calibration_mode (enforced by the calibration gate in
 # the same transaction); its own row carries the fixed size, the kill

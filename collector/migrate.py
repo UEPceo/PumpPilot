@@ -161,9 +161,9 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_jupiter_route_quotes", "sell_transaction_sha256"),
     ("paper_calibration_mode", "enabled"),
     ("paper_decisions", "calibration_mode"),
-    # Migration 158 (cohort bootstrap P1-P3): labels, lane singleton and
+    # Migration 159 (cohort bootstrap P1-P3): labels, lane singleton and
     # the P2 shadow registry. Code that reads/writes them must never
-    # start against a pre-158 schema.
+    # start against a pre-159 schema.
     ("paper_decisions", "cohort_source"),
     ("paper_decisions", "edge_exception"),
     ("paper_positions", "cohort_source"),

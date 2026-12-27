@@ -1,4 +1,4 @@
-"""Cohort bootstrap (P1-P3, migration 158) tests.
+"""Cohort bootstrap (P1-P3, migration 159) tests.
 
 Unit tests pin the pure lane verdict (`bootstrap_mode_rejection`);
 integration tests pin the transactional behaviour against PostgreSQL:

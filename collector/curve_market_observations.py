@@ -19,6 +19,15 @@ no RPC calls are made here; everything comes from rows already in
 PostgreSQL. Rows live in ``collector_curve_market_observations``
 (migration 156), never in ``collector_market_snapshots``: that table
 feeds OHLCV/replay consumers that assume DEX pairs.
+
+Batch 57 adds a second derivation from the curve-quote producer's
+rows (``pumpfun_curve_quotes``): a dual-quorum poll of the bonding
+curve account sustains the same reserve state as of the poll, for
+queued mints whose trades were never persisted. Its provenance is
+typed separately (``pump_curve_quote_poll`` /
+``last_curve_quote_poll``) and trade-only fields stay NULL
+(migration 158): the row always describes the freshest curve state
+known, under the provenance of the source that observed it.
 """
 from __future__ import annotations
 
@@ -40,6 +49,20 @@ CURVE_LIQUIDITY_SEMANTICS = (
     "bonding_curve_real_quote_reserves_not_executable_depth")
 CURVE_PRICE_SEMANTICS = "curve_virtual_reserve_spot"
 CURVE_STATE_AS_OF = "last_trade_event"
+
+# Batch 57: second derivation source. The TradeEvent derivation
+# above only reaches queued mints whose curve trades were decoded
+# AND persisted while the mint sat in the candidate queue (83 of
+# 2,383 queue mints in 2 h on 2026-12-27; the decode backlog is
+# ~1.5M rows), yet the curve-quote producer already polls the
+# bonding-curve account of queued mints with dual-provider quorum:
+# 63 queue mints held a fresh quorum quote and no observation.
+# A quote sustains the same reserve state (price, liquidity) as of
+# its poll, but it is not a trade: volumes and buy/sell counts stay
+# NULL (migration 158) and the row carries its own typed
+# provenance so no consumer can mistake it for trade state.
+CURVE_QUOTE_OBSERVATION_SOURCE = "pump_curve_quote_poll"
+CURVE_QUOTE_STATE_AS_OF = "last_curve_quote_poll"
 
 # A derivation only matters while the observation can still be
 # fresh (strategy source-lag budget is 75 s and the component budget
@@ -156,6 +179,49 @@ WHERE collector_curve_market_observations.last_event_at
       < EXCLUDED.last_event_at
 """
 
+# Batch 57: latest dual-quorum curve quote per queued mint. Only
+# quotes on a still-open curve (curve_complete=FALSE) describe the
+# bonding-curve venue; a completed curve has graduated and its
+# market state belongs to the PumpSwap/DEX path. The quote's own
+# observed_at is the state's as-of; the shared upsert's monotonic
+# guard lets whichever derivation (trade or quote) holds the
+# fresher state own the row, each under its own provenance.
+_QUOTE_CANDIDATES_SQL = """
+WITH queue AS (
+  SELECT mint FROM paper_candidate_queue
+  WHERE candidate_state = ANY($1::text[])
+),
+latest_quote AS (
+  SELECT DISTINCT ON (q.mint) q.mint, q.curve_address, q.slot,
+         q.observed_at, q.virtual_quote_reserves,
+         q.virtual_token_reserves, q.real_quote_reserves,
+         q.real_token_reserves
+  FROM pumpfun_curve_quotes q
+  JOIN queue ON queue.mint = q.mint
+  WHERE q.provider_quorum = TRUE
+    AND q.curve_complete = FALSE
+    AND q.observed_at >= now() - interval '2 hours'
+    AND q.observed_at <= now()
+  ORDER BY q.mint, q.observed_at DESC, q.quote_id DESC
+),
+authority AS (
+  SELECT DISTINCT ON (a.mint) a.mint, a.decimals
+  FROM collector_mint_authority_observations a
+  JOIN queue q ON q.mint = a.mint
+  WHERE a.observed_at <= now()
+    AND a.observed_at >= now() - interval '24 hours'
+  ORDER BY a.mint, a.observed_at DESC
+)
+SELECT l.mint, l.curve_address, l.slot, l.observed_at,
+       l.virtual_quote_reserves, l.virtual_token_reserves,
+       l.real_quote_reserves, l.real_token_reserves, a.decimals
+FROM latest_quote l
+JOIN authority a ON a.mint = l.mint
+LEFT JOIN collector_curve_market_observations o ON o.mint = l.mint
+WHERE o.mint IS NULL
+   OR o.last_event_at < l.observed_at
+"""
+
 
 def derive_bonding_curve_address(mint: str) -> str:
     """Bonding-curve PDA for a mint (same derivation as the curve
@@ -247,6 +313,67 @@ async def derive_curve_market_observations(pool: Any) -> int:
     return written
 
 
+def _quote_observation_values(row: Any) -> tuple | None:
+    """Map one latest-quote row to upsert parameters, or None.
+
+    Trade-only fields (volumes, buy/sell counts, event count,
+    signature) stay None: a quote poll observes curve state, not
+    trades, and unknown must not be written as zero.
+    """
+    price = curve_price_sol(
+        row["virtual_quote_reserves"], row["virtual_token_reserves"],
+        row["decimals"])
+    if price is None:
+        return None
+    lamports = Decimal(10) ** 9
+    return (
+        row["mint"],
+        row["curve_address"],
+        CURVE_QUOTE_OBSERVATION_SOURCE,
+        CURVE_MARKET_VENUE,
+        CURVE_LIQUIDITY_SEMANTICS,
+        CURVE_PRICE_SEMANTICS,
+        CURVE_QUOTE_STATE_AS_OF,
+        row["virtual_quote_reserves"],
+        row["virtual_token_reserves"],
+        row["real_quote_reserves"],
+        row["real_token_reserves"],
+        int(row["decimals"]),
+        price,
+        Decimal(str(row["real_quote_reserves"])) / lamports,
+        None,
+        None,
+        None,
+        None,
+        None,
+        int(row["observed_at"].timestamp()),
+        int(row["slot"]),
+        None,
+    )
+
+
+async def derive_curve_observations_from_quotes(pool: Any) -> int:
+    """Upsert observations from latest dual-quorum curve quotes.
+
+    Returns the number of observations written. Same contract as
+    the trade derivation: mints without a usable authority
+    observation or a sustainable price are skipped, never filled.
+    """
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(_QUOTE_CANDIDATES_SQL, list(_QUEUE_STATES))
+        written = 0
+        async with conn.transaction():
+            for row in rows:
+                values = _quote_observation_values(row)
+                if values is None:
+                    continue
+                status = await conn.execute(_UPSERT_SQL, *values)
+                written += status.endswith(" 1")
+    if written:
+        LOG.info("curve_quote_observations_derived count=%s", written)
+    return written
+
+
 def derivation_interval_seconds() -> float:
     raw = os.getenv(
         "COLLECTOR_CURVE_OBSERVATION_INTERVAL_SECONDS", "").strip()
@@ -264,15 +391,22 @@ def derivation_interval_seconds() -> float:
 
 
 async def curve_market_observation_loop(pool: Any) -> None:
-    """Periodic derivation using the collector's shared DB pool."""
+    """Periodic derivation using the collector's shared DB pool.
+
+    Batch 57: the trade and quote derivations run independently
+    inside the cycle -- either source failing must not starve the
+    other, the same stage-isolation rule discovery follows.
+    """
     interval = derivation_interval_seconds()
     while True:
-        try:
-            await derive_curve_market_observations(pool)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            LOG.warning(
-                "curve_market_observation_failed error=%s",
-                type(exc).__name__)
+        for derive in (derive_curve_market_observations,
+                       derive_curve_observations_from_quotes):
+            try:
+                await derive(pool)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning(
+                    "curve_market_observation_failed source=%s error=%s",
+                    derive.__name__, type(exc).__name__)
         await asyncio.sleep(interval)

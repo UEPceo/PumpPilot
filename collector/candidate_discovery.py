@@ -1254,6 +1254,12 @@ async def discover_candidates(pool, *, limit: int = 100,
     marked missing, never fabricated. Stage timings ride along on
     DiscoveryStageError and in the success log. Returns rows
     upserted across scopes.
+
+    Batch 57: a failed refresh no longer aborts the cycle before
+    intake -- the new-mint scan (which also reads fresh
+    token_launches registrations as a catch-up branch) and
+    expire+route still run, and the refresh error is re-raised
+    afterwards so loop backoff/degraded semantics are unchanged.
     """
     if not 1 <= limit <= 500:
         raise ValueError("candidate_discovery_limit_out_of_range")
@@ -1296,6 +1302,19 @@ async def discover_candidates(pool, *, limit: int = 100,
         # New-mint scan: decoded mints not already awaiting (those
         # are the refresh scope's job). Blocked/expired mints may
         # re-enter here exactly as before the split.
+        # Batch 57 adds a second branch over the same lookback:
+        # launches registered in token_launches (stream-fed since
+        # batch 52/57) whose create has not produced a decoded
+        # event inside the lookback yet -- the decode backlog is
+        # ~1.5M rows, so a registered launch can wait far longer
+        # than 20 minutes for its first decoded event and the
+        # mint would never become a candidate. The launch row is
+        # durable registration evidence only: the candidate enters
+        # with whatever flow/candle/graph evidence exists (none
+        # fabricated; assess_candidate marks the rest missing) and
+        # every downstream gate judges it as usual. The outer
+        # GROUP BY merges a mint seen by both branches on
+        # MAX(last_seen).
         return """SELECT mint,max(COALESCE(observed_at,received_at)) AS last_seen,
                           max(slot) AS last_slot,0 AS queue_priority,
                           NULL::timestamptz AS buyers_as_of
@@ -1307,7 +1326,20 @@ async def discover_candidates(pool, *, limit: int = 100,
                        WHERE q.mint=collector_decoded_events.mint
                          AND q.candidate_state IN
                                ('awaiting_engine_input','awaiting_evidence'))
-                   GROUP BY mint"""
+                   GROUP BY mint
+                   UNION ALL
+                   SELECT l.mint,l.created_at AS last_seen,
+                          l.created_slot AS last_slot,0 AS queue_priority,
+                          NULL::timestamptz AS buyers_as_of
+                   FROM token_launches l
+                   WHERE l.created_at >= now()-($1::int*interval '1 minute')
+                     AND l.created_at <= now()
+                     AND l.mint <> ALL($2::text[])
+                     AND NOT EXISTS (
+                       SELECT 1 FROM paper_candidate_queue q
+                       WHERE q.mint=l.mint
+                         AND q.candidate_state IN
+                               ('awaiting_engine_input','awaiting_evidence'))"""
 
     def _fetch_sql(scope: str) -> str:
         return f"""-- discovery_scope:{scope}
@@ -1619,13 +1651,33 @@ async def discover_candidates(pool, *, limit: int = 100,
                 # for HOT_LEASE_MINUTES.
                 await route_hot_candidates(conn)
 
-        refresh_rows = await _run_scope("refresh", refresh_limit, 30)
-        total += refresh_rows
-        # Refresh success alone proves discovery healthy for expiry
-        # purposes, even if the new scan below then fails.
-        note_discovery_success()
+        refresh_error: DiscoveryStageError | None = None
+        try:
+            refresh_rows = await _run_scope("refresh", refresh_limit, 30)
+        except DiscoveryStageError as exc:
+            # Batch 57: a failing refresh must not starve intake.
+            # Production 2026-12-27 11:00-12:59 UTC: every cycle
+            # died before the new-mint scan for ~2 h (0 queue
+            # writes, 0 new candidates) while decode, snapshots
+            # and strategy kept flowing; the scan's 20-minute
+            # lookback then made the window's creates permanently
+            # invisible to discovery. The new scan and expire+route
+            # still run below; the refresh error is re-raised at
+            # the end so failure counting, backoff and the
+            # degraded switch behave exactly as before, and
+            # note_discovery_success is NOT called (expiry stays
+            # suspended while discovery is unhealthy).
+            refresh_error = exc
+            refresh_rows = 0
+        if refresh_error is None:
+            total += refresh_rows
+            # Refresh success alone proves discovery healthy for
+            # expiry purposes, even if the new scan below fails.
+            note_discovery_success()
         if degraded:
             await _stage("expire_route", _expire_and_route)
+            if refresh_error is not None:
+                raise refresh_error
             LOG.info(
                 "candidate_discovery_cycle degraded=true refresh_rows=%s "
                 "new_rows=0 stage_ms=%s", refresh_rows,
@@ -1640,6 +1692,8 @@ async def discover_candidates(pool, *, limit: int = 100,
             raise
         total += new_rows
         await _stage("expire_route", _expire_and_route)
+        if refresh_error is not None:
+            raise refresh_error
         LOG.info(
             "candidate_discovery_cycle degraded=false refresh_rows=%s "
             "new_rows=%s stage_ms=%s", refresh_rows, new_rows,

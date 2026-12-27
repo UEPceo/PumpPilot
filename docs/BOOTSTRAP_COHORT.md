@@ -11,7 +11,7 @@ situation explicit, bounded and measurable instead of implicit.
 phase P4 and requires a separate operator decision with the P2 shadow
 data in front of them. Nothing in this document authorizes a trade;
 `execution_ready=false` everywhere, as everywhere else in PAPER.
-Implemented in PR #770 (migration 158, `engine/src/bootstrap.rs`,
+Implemented in PR #770 (migration 159, `engine/src/bootstrap.rs`,
 `collector/tests/test_bootstrap_cohort_integration.py`).
 
 ## Eligibility (exact)
@@ -37,7 +37,7 @@ Eligible entries under the open lane carry
 `cohort_source="bootstrap"` and `edge_exception="bootstrap_no_cohort"`
 from intent (`paper_localnet_candidate_intents`) through decision and
 position to the sealed outcome v2 (`paper_edge_outcomes`). Schema
-CHECKs (migration 158) make the pair inseparable and restrict it to
+CHECKs (migration 159) make the pair inseparable and restrict it to
 calibration research entries; the ledger re-validates the pairing in
 `record_entry`. The learner counts bootstrap outcomes separately
 (`NetEdgeLearner::bootstrap_recorded_count`) but assesses them
@@ -64,7 +64,7 @@ authorizes nothing. Counters ride in the calibration payload
 
 ## P3 — the lane (flag OFF)
 
-State lives in the `paper_bootstrap_mode` singleton (migration 158),
+State lives in the `paper_bootstrap_mode` singleton (migration 159),
 seeded disabled with `disabled_reason='bootstrap_lane_not_activated'`.
 The daemon's pre-check is `lane_open` from the calibration payload
 (lane enabled AND calibration active AND no kill threshold reached);
