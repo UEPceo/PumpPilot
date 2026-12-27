@@ -119,8 +119,19 @@ class PoolObservation:
             object.__setattr__(self, "fee_bps", fee)
         if self.incentive_apr_pct is not None:
             object.__setattr__(self, "incentive_apr_pct", decimal_value(self.incentive_apr_pct, field_name="incentive_apr_pct"))
-        object.__setattr__(self, "token_risk_flags", tuple(sorted(set(self.token_risk_flags))))
-        object.__setattr__(self, "protocol_risk_flags", tuple(sorted(set(self.protocol_risk_flags))))
+        for name in ("identity_verified", "source_verified", "risk_checks_complete"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"{name} must be a boolean")
+        for name in ("token_risk_flags", "protocol_risk_flags"):
+            raw_flags = getattr(self, name)
+            if not isinstance(raw_flags, (tuple, list)) or any(
+                not isinstance(flag, str) or not flag.strip() or len(flag) > 96
+                for flag in raw_flags
+            ):
+                raise ValueError(f"{name} must contain non-empty strings of at most 96 characters")
+            object.__setattr__(self, name, tuple(sorted(set(flag.strip() for flag in raw_flags))))
+        if not isinstance(self.metadata, dict):
+            raise ValueError("metadata must be a dictionary")
 
 
 @dataclass(frozen=True)
@@ -259,9 +270,11 @@ def assess_pool(
     if age > max_age_ms:
         flags.add("stale_snapshot")
         risk_flags.add("stale_snapshot")
-    if future_skew > 30_000:
+    if future_skew > 5_000:
         flags.add("future_observation_timestamp")
         risk_flags.add("future_observation_timestamp")
+    elif future_skew > 0:
+        flags.add("clock_skew_within_tolerance")
     if not pool.identity_verified:
         flags.add("pool_identity_unverified")
         risk_flags.add("pool_identity_unverified")
@@ -297,7 +310,11 @@ def assess_pool(
         risk = RiskLevel.HIGH
     elif risk_flags:
         risk = RiskLevel.MODERATE
-    elif pool.identity_verified and pool.source_verified and pool.risk_checks_complete:
+    elif not pool.risk_checks_complete:
+        # Never label a pool LOW when the required token/protocol checks have
+        # not completed, even if no risk flag has been emitted yet.
+        risk = RiskLevel.UNKNOWN
+    elif pool.identity_verified and pool.source_verified:
         risk = RiskLevel.LOW
     else:
         risk = RiskLevel.UNKNOWN
