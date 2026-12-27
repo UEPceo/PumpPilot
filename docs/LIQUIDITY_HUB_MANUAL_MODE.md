@@ -167,7 +167,7 @@ Do not treat this specification PR as feature completion. Before implementation,
 
 **Authorship:** The following starter modules were implemented by ChatGPT (OpenAI) in this PR on 2026-12-27. They are reusable domain/source components, not a claim that the complete Android feature or production integration is finished.
 
-- `collector/liquidity_hub_core.py`: immutable normalized pool model, Decimal-only financial calculations, fee APR from a strictly matched 24-hour fee observation, explicit cost completeness, net APR using a declared capital and holding period, CPMM-only impermanent-loss formula, data freshness/identity gates, risk flags and transparent opportunity ordering. It intentionally does not generate a composite “AI score”.
+- `collector/liquidity_hub_core.py`: immutable normalized pool model, Decimal-only financial calculations, fee APR from a strictly matched 24-hour fee observation, explicit cost completeness, net APR using a declared capital and holding period, CPMM-only impermanent-loss formula, data freshness/identity gates, explicit `risk_checks_complete` gating, risk flags and transparent opportunity ordering. It intentionally does not generate a composite “AI score”.
 - `collector/liquidity_hub_sources.py`: bounded, read-only GET clients for Raydium API v3, Meteora DLMM Data API, Meteora DAMM v2 Data API and Orca public Solana API. Pagination is caller-driven, response bodies/timeouts are bounded, and HTTP 429/server errors are surfaced without aggressive retries.
 - `collector/tests/test_liquidity_hub_core.py` and `collector/tests/test_liquidity_hub_sources.py`: deterministic tests for model validation, annualization, missing costs, incentives separation, stale/future data, CPMM IL, source envelopes, endpoint hosts and pagination.
 
@@ -196,6 +196,8 @@ Official references:
 5. Supply cost estimates only when supported by measured/quoted values. Missing network fees, rent, swap costs or holding-period assumptions must remain unknown and keep net APR unrankable.
 6. Wire the authenticated read API to the native Android tab. Do not add a signer, transaction builder, broadcaster, or autonomous wallet permission.
 7. Run the collector test suite, Android build and all required CI checks; fix any integration regressions before asking for review.
+
+The core only ranks a pool when its snapshot and source are verified, the pool identity has been independently verified, the token/protocol risk checks are explicitly complete, 24-hour fee evidence is present, all round-trip cost fields are known, and capital plus holding-period assumptions are supplied. It does not infer a numeric risk score.
 
 ### Known deliberate limitations
 
