@@ -27,10 +27,13 @@ The Android dashboard reads the latest `paper_runtime` heartbeat from `/v1/strat
 `POST /v1/paper/control` requires the dedicated `strategy:control` device scope and accepts only `pause` or `resume` for an explicit PAPER account ID. Pause writes the account pause/freeze and an `operator_pause` integrity event transactionally. Resume delegates to the existing audited unpause path: configured dual-provider quorum must be healthy, LIVE must be disabled, integrity freezes require an operator reason, and risk-limit freezes require the separate reconciled risk-review workflow. It never starts/stops a container, signs a transaction, broadcasts, or enables LIVE. If the heartbeat is absent/stale, the app reports runtime state as unconfirmed.
 
 ## Wallet graph
-- In Radar, connect the authenticated feed.
-- In Mapa, enter a public Solana address and request its one-hop neighborhood.
-- The API returns edge evidence and a stream cursor. The live WSS feed resumes after that cursor.
-- The map is limited to the last 300 in-memory edges. It does not infer beneficial ownership or realized PnL.
+- Opening On-chain with a paired session auto-starts the authenticated read-only WSS feed: a cold feed bootstraps the latest 200 persisted source rows through the replay-safe cursor, then follows live events. Reconnects resume from the latest received cursor, never the initial one.
+- Wallet/token/pool node colors come from explicit entity kinds (stream actor wallet -> mint; neighborhood `nodes[].kind`; token -> curve/PumpSwap pool liquidity links), not from id prefixes. At most 24 entities are drawn; the buffer holds the last 300 deduplicated events in deterministic slot order, and a replayed copy never erases dual-provider quorum evidence.
+- A one-hop neighborhood query merges its richest evidence per edge and never lowers the stream cursor.
+- The map does not infer beneficial ownership or realized PnL; cluster candidates stay dashed hypotheses.
+
+## Parallel side-by-side app
+The `parallel` build type (`com.uepceo.pumppilot.parallel`, "PumpPilot Parallel") installs next to the standard app without replacing it and is permanently signed from GitHub Actions secrets. See `docs/ANDROID_PARALLEL_APP.md`.
 
 ## Virtual lab relay
 Sharing is disabled by default. In Laboratorio the user must tick the consent checkbox and press Iniciar compartición. Only allowlisted synthetic scenario events, sequence numbers and timestamps are sent. The user can stop the session; a WSS disconnect also closes the server session. Local scenario selection does not execute the Rust engine; authoritative engine tests remain in headless CI.

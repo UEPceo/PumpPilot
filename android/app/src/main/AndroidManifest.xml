@@ -8,7 +8,7 @@
     <application
         android:name=".PumpPilotApplication"
         android:allowBackup="false"
-        android:label="PumpPilot"
+        android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
         android:usesCleartextTraffic="false">
