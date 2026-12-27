@@ -202,12 +202,14 @@ def _yield_estimate(
     days = decimal_value(observation_days, field_name="observation_days", allow_zero=False)
     reasons: list[str] = []
     fee_apr = None
-    if pool.fees_24h_usd is None:
+    if days != ONE:
+        reasons.append("fee_window_must_match_24h_snapshot")
+    elif pool.fees_24h_usd is None:
         reasons.append("fee_revenue_missing")
     else:
         with localcontext() as ctx:
             ctx.prec = 32
-            fee_apr = pool.fees_24h_usd * DAYS_PER_YEAR / (pool.tvl_usd * days) * Decimal("100")
+            fee_apr = pool.fees_24h_usd * DAYS_PER_YEAR / pool.tvl_usd * Decimal("100")
     incentive = pool.incentive_apr_pct
     gross = fee_apr + (incentive or ZERO) if fee_apr is not None else None
     cost_total = costs.total_if_complete() if costs is not None else None
