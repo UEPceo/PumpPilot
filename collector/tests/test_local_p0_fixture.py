@@ -329,13 +329,23 @@ class LocalP0FixtureTests(unittest.TestCase):
         def rpc(url, _method, params, _bearer=None):
             address = params[0]
             encoded = data_by_address[address]
+            # Batch 56: model the real minContextSlot contract — a
+            # successful pinned response carries a context slot at or
+            # beyond the requested minimum (a node that has not
+            # reached it answers with an RPC error instead).
+            config = params[1] if len(params) > 1 and isinstance(params[1], dict) else {}
+            min_context = config.get("minContextSlot")
+
+            def context_slot(natural):
+                return max(natural, min_context) if isinstance(min_context, int) else natural
+
             if encoded is None:
-                return {"context": {"slot": 500}, "value": None}
+                return {"context": {"slot": context_slot(500)}, "value": None}
             if quote_ata == "absent_b" and "rpc-b" in url and address == curve_quote:
-                return {"context": {"slot": 501}, "value": None}
+                return {"context": {"slot": context_slot(501)}, "value": None}
             if disagree and "rpc-b" in url and address == fee_config:
                 encoded = base64.b64encode(b"DIFFERENT").decode("ascii")
-            slot = 500 if "rpc-a" in url else 501
+            slot = context_slot(500 if "rpc-a" in url else 501)
             return {
                 "context": {"slot": slot},
                 "value": {"owner": owners[address], "data": [encoded, "base64"]},
