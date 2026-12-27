@@ -15,7 +15,6 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation, localcontext
 from enum import Enum
 from typing import Iterable, Optional, Sequence
-import math
 
 
 ZERO = Decimal("0")
@@ -251,14 +250,22 @@ def assess_pool(
         raise ValueError("now_ms must be a positive integer")
     if max_age_ms <= 0:
         raise ValueError("max_age_ms must be positive")
+    future_skew = pool.observed_at_ms - now_ms
     age = max(0, now_ms - pool.observed_at_ms)
     flags = set(pool.token_risk_flags) | set(pool.protocol_risk_flags)
+    risk_flags = set(pool.token_risk_flags) | set(pool.protocol_risk_flags)
     if age > max_age_ms:
         flags.add("stale_snapshot")
+        risk_flags.add("stale_snapshot")
+    if future_skew > 30_000:
+        flags.add("future_observation_timestamp")
+        risk_flags.add("future_observation_timestamp")
     if not pool.identity_verified:
         flags.add("pool_identity_unverified")
+        risk_flags.add("pool_identity_unverified")
     if not pool.source_verified:
         flags.add("source_unverified")
+        risk_flags.add("source_unverified")
     if pool.fees_24h_usd is None:
         flags.add("fee_revenue_missing")
     if pool.kind == PoolKind.UNKNOWN:
@@ -274,26 +281,33 @@ def assess_pool(
 
     critical = {"mint_authority_unexpected", "freeze_authority_active", "program_id_unverified",
                 "pool_identity_unverified", "malicious_token_signal", "unsupported_token_extension"}
-    high = {"source_unverified", "stale_snapshot", "rug_signal", "creator_control_risk",
-            "liquidity_concentration", "exit_liquidity_weak"}
-    if flags & critical:
+    high = {"source_unverified", "stale_snapshot", "future_observation_timestamp",
+            "rug_signal", "creator_control_risk", "liquidity_concentration", "exit_liquidity_weak"}
+    if risk_flags & critical:
         risk = RiskLevel.CRITICAL
-    elif flags & high:
+    elif risk_flags & high:
         risk = RiskLevel.HIGH
-    elif flags:
+    elif risk_flags:
         risk = RiskLevel.MODERATE
+    elif pool.identity_verified and pool.source_verified:
+        risk = RiskLevel.LOW
     else:
         risk = RiskLevel.UNKNOWN
 
-    quality = DataQuality.STALE if "stale_snapshot" in flags else (
-        DataQuality.UNVERIFIED if "pool_identity_unverified" in flags or "source_unverified" in flags
-        else DataQuality.PARTIAL if flags else DataQuality.VERIFIED
-    )
+    if "future_observation_timestamp" in flags:
+        quality = DataQuality.INVALID
+    elif "stale_snapshot" in flags:
+        quality = DataQuality.STALE
+    elif "pool_identity_unverified" in flags or "source_unverified" in flags:
+        quality = DataQuality.UNVERIFIED
+    else:
+        quality = DataQuality.PARTIAL if flags else DataQuality.VERIFIED
     # A conservative score is available only when identity/source and snapshot
     # are verified. It is an explainable triage score, not a probability.
     rank_score = None
     if (yield_result.rankable and pool.identity_verified and pool.source_verified
-            and age <= max_age_ms and not (flags & critical)):
+            and age <= max_age_ms and future_skew <= 30_000
+            and not (risk_flags & critical) and "future_observation_timestamp" not in flags):
         with localcontext() as ctx:
             ctx.prec = 24
             # Cap fee-yield contribution; volume/TVL contributes only a bounded
