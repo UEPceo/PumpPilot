@@ -250,8 +250,8 @@ def assess_pool(
     """Assess one normalized pool; missing critical evidence makes it unrankable."""
     if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms <= 0:
         raise ValueError("now_ms must be a positive integer")
-    if max_age_ms <= 0:
-        raise ValueError("max_age_ms must be positive")
+    if isinstance(max_age_ms, bool) or not isinstance(max_age_ms, int) or max_age_ms <= 0:
+        raise ValueError("max_age_ms must be a positive integer")
     future_skew = pool.observed_at_ms - now_ms
     age = max(0, now_ms - pool.observed_at_ms)
     flags = set(pool.token_risk_flags) | set(pool.protocol_risk_flags)
@@ -277,6 +277,7 @@ def assess_pool(
         risk_flags.add("pool_kind_unknown")
     if pool.volume_24h_usd == ZERO:
         flags.add("zero_24h_volume")
+        risk_flags.add("zero_24h_volume")
     volume_to_tvl = pool.volume_24h_usd / pool.tvl_usd
     yield_result = _yield_estimate(
         pool, observation_days=decimal_value(observation_days, field_name="observation_days", allow_zero=False),
@@ -288,7 +289,8 @@ def assess_pool(
                 "pool_identity_unverified", "malicious_token_signal", "unsupported_token_extension",
                 "pool_kind_unknown"}
     high = {"source_unverified", "stale_snapshot", "future_observation_timestamp",
-            "rug_signal", "creator_control_risk", "liquidity_concentration", "exit_liquidity_weak"}
+            "zero_24h_volume", "rug_signal", "creator_control_risk",
+            "liquidity_concentration", "exit_liquidity_weak"}
     if risk_flags & critical:
         risk = RiskLevel.CRITICAL
     elif risk_flags & high:
