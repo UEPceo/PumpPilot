@@ -36,7 +36,7 @@ class _Transport:
     def __call__(self, request, timeout):
         self.request = request
         self.timeout = timeout
-        return _Response(self.payload, final_url=self.final_url)
+        return _Response(self.payload, final_url=self.final_url or request.full_url)
 
 
 class LiquiditySourceTests(unittest.TestCase):
