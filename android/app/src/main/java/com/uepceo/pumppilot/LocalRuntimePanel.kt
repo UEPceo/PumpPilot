@@ -25,9 +25,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 
-private val RuntimeCyan = Color(0xFF53D8E8)
-private val RuntimeMuted = Color(0xFF94A3B8)
-private val RuntimePanel = Color(0xFF111827)
+private val BrandNeon = Color(0xFFB0F000)
+private val BrandSilver = Color(0xFFA7ADB5)
+private val BrandPanel = Color(0xFF121417)
 
 @Composable
 fun LocalRuntimePanel() {
@@ -51,12 +51,12 @@ fun LocalRuntimePanel() {
     )
     DisposableEffect(repository) { onDispose { repository.close() } }
 
-    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = BrandPanel)) {
         Column(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("OBSERVACIÓN LOCAL · ANDROID", color = RuntimeCyan)
+            Text("OBSERVACIÓN LOCAL · ANDROID", color = BrandNeon)
             Text(
                 when (snapshot.status) {
                     LocalRuntimeStore.ACTIVE -> "FEED LOCAL ACTIVO · SOLO LECTURA"
@@ -65,8 +65,8 @@ fun LocalRuntimePanel() {
                 },
                 color = Color.White,
             )
-            Text(snapshot.reason, color = RuntimeMuted)
-            Text(configStatus, color = RuntimeMuted)
+            Text(snapshot.reason, color = BrandSilver)
+            Text(configStatus, color = BrandSilver)
             Button(
                 onClick = {
                     sendRuntimeCommand(
@@ -82,19 +82,19 @@ fun LocalRuntimePanel() {
             }
             Text(
                 "Este control solo inicia o detiene la observación local de Solana en el teléfono. No controla el runtime VPS ni autoriza operaciones. Esta versión no firma ni envía transacciones: el modo de ejecución LIVE permanece bloqueado hasta superar sus verificaciones.",
-                color = RuntimeMuted,
+                color = BrandSilver,
             )
             OutlinedButton(onClick = { expanded = !expanded }, modifier = Modifier.fillMaxWidth()) {
                 Text(if (expanded) "OCULTAR PROVEEDORES" else "CONFIGURAR PROVEEDORES SOLANA")
             }
             if (expanded) {
-                Text("Proveedor principal", color = RuntimeCyan)
+                Text("Proveedor principal", color = BrandNeon)
                 OutlinedTextField(primaryRpc, { primaryRpc = it }, label = { Text("RPC HTTPS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(primaryWs, { primaryWs = it }, label = { Text("WebSocket WSS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Text("Proveedor secundario (debe ser independiente)", color = RuntimeCyan)
+                Text("Proveedor secundario (debe ser independiente)", color = BrandNeon)
                 OutlinedTextField(secondaryRpc, { secondaryRpc = it }, label = { Text("RPC HTTPS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
                 OutlinedTextField(secondaryWs, { secondaryWs = it }, label = { Text("WebSocket WSS") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                Text("Las URL, incluidas las claves de proveedor, se cifran con Android Keystore. No introduzcas aquí claves privadas ni frases semilla.", color = RuntimeMuted)
+                Text("Las URL, incluidas las claves de proveedor, se cifran con Android Keystore. No introduzcas aquí claves privadas ni frases semilla.", color = BrandSilver)
                 Button(
                     onClick = {
                         runCatching {
@@ -118,32 +118,32 @@ fun LocalRuntimePanel() {
             }
             Text(
                 "Feed de solo lectura: recibe eventos Pump/PumpSwap, recupera firmas perdidas y decodifica instrucciones compatibles. No firma ni envía operaciones.",
-                color = RuntimeMuted,
+                color = BrandSilver,
             )
-            Text(NativeEngine.status(), color = if (NativeEngine.status().startsWith("Motor Rust JNI cargado")) RuntimeCyan else RuntimeMuted)
+            Text(NativeEngine.status(), color = if (NativeEngine.status().startsWith("Motor Rust JNI cargado")) BrandNeon else BrandSilver)
         }
     }
-    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
+    Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = BrandPanel)) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("MEMORIA LOCAL · DATOS PERSISTENTES", color = RuntimeCyan)
+            Text("MEMORIA LOCAL · DATOS PERSISTENTES", color = BrandNeon)
             Text(
                 "Aprendizajes: ${memorySummary.learnedRecords} · Decisiones: ${memorySummary.decisions}",
                 color = Color.White,
             )
             Text(
                 "Eventos: ${memorySummary.observedEvents} · Paper fills: ${memorySummary.paperFills} · Posiciones abiertas: ${memorySummary.openPositions}",
-                color = RuntimeMuted,
+                color = BrandSilver,
             )
             Text(
                 "Estos registros permanecen en el dispositivo. Para sobrevivir a una desinstalación, exporta la copia cifrada en el panel inferior.",
-                color = RuntimeMuted,
+                color = BrandSilver,
             )
         }
     }
     if (recentEvents.isNotEmpty()) {
-        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = RuntimePanel)) {
+        Card(modifier = Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = BrandPanel)) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("EVIDENCIA LOCAL RECIENTE · ${recentEvents.size}", color = RuntimeCyan)
+                Text("EVIDENCIA LOCAL RECIENTE · ${recentEvents.size}", color = BrandNeon)
                 recentEvents.take(6).forEach { event ->
                     Text(
                         "${event.eventType} · ${event.providerId} · slot ${event.slot} · ${event.signature.take(12)}…",
@@ -153,7 +153,7 @@ fun LocalRuntimePanel() {
             }
         }
     } else {
-        Text("Aún no hay eventos locales guardados. Configura los dos RPC e inicia el feed.", color = RuntimeMuted)
+        Text("Aún no hay eventos locales guardados. Configura los dos RPC e inicia el feed.", color = BrandSilver)
     }
     PortableLearningMemoryPanel()
 }
