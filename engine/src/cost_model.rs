@@ -63,6 +63,99 @@ pub fn net_edge_clears(
         && expected_gross_edge_fraction > all_in_cost_fraction + minimum_net_edge_buffer
 }
 
+
+pub const MIN_EXIT_RELIABILITY_RESOLVED_POSITIONS: u64 = 50;
+pub const MAX_EXIT_RELIABILITY_CENSOR_RATE: f64 = 0.20;
+
+/// Conservative lower confidence bound from terminal PAPER exit-intent outcomes.
+/// Pending/unknown positions remain censored and excessive censoring invalidates
+/// calibration. This measures the PAPER intent model only, not chain execution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExitReliabilityCalibration {
+    pub successful_positions: u64,
+    pub failed_positions: u64,
+    pub censored_positions: u64,
+    pub success_probability_lcb95: f64,
+}
+
+pub fn calibrate_exit_reliability(
+    successful_positions: u64,
+    failed_positions: u64,
+    censored_positions: u64,
+) -> Option<ExitReliabilityCalibration> {
+    let resolved = successful_positions.checked_add(failed_positions)?;
+    let total = resolved.checked_add(censored_positions)?;
+    if resolved < MIN_EXIT_RELIABILITY_RESOLVED_POSITIONS || total == 0 {
+        return None;
+    }
+    let censor_rate = censored_positions as f64 / total as f64;
+    if !censor_rate.is_finite() || censor_rate > MAX_EXIT_RELIABILITY_CENSOR_RATE {
+        return None;
+    }
+    let n = resolved as f64;
+    let p = successful_positions as f64 / n;
+    // One-sided 95% Wilson lower bound (z = 1.6448536269514722).
+    const Z: f64 = 1.644_853_626_951_472_2;
+    let z2 = Z * Z;
+    let denominator = 1.0 + z2 / n;
+    let center = p + z2 / (2.0 * n);
+    let margin = Z * (p * (1.0 - p) / n + z2 / (4.0 * n * n)).sqrt();
+    let lower = ((center - margin) / denominator).clamp(0.0, 1.0);
+    if !lower.is_finite() { return None; }
+    Some(ExitReliabilityCalibration {
+        successful_positions, failed_positions, censored_positions,
+        success_probability_lcb95: lower,
+    })
+}
+
+/// Research-only estimate of the two mutually exclusive exit outcomes.
+/// `failure_net_return_fraction` must include the loss and costs incurred
+/// when a position cannot be exited as planned; it is never assumed to be 0.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExitOutcomeEstimate {
+    pub successful_exit_probability: f64,
+    /// Gross return conditional on a successful exit, before round-trip costs.
+    pub gross_return_if_exited_fraction: f64,
+    pub all_in_cost_fraction: f64,
+    /// Net return in the failed/unsellable exit scenario, including incurred costs.
+    pub failure_net_return_fraction: f64,
+    /// Conservative model/estimation uncertainty haircut.
+    pub uncertainty_buffer_fraction: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExpectedNetOutcome {
+    pub conditional_success_net_return_fraction: f64,
+    pub expected_net_return_fraction: f64,
+}
+
+/// Probability-weighted net outcome. This is an analytical primitive only:
+/// callers must calibrate exit probabilities and failure outcomes from
+/// chronological, size-specific, reconciled evidence before using it in a gate.
+pub fn expected_net_outcome(input: ExitOutcomeEstimate) -> Option<ExpectedNetOutcome> {
+    let p = input.successful_exit_probability;
+    let gross = input.gross_return_if_exited_fraction;
+    let costs = input.all_in_cost_fraction;
+    let failure = input.failure_net_return_fraction;
+    let uncertainty = input.uncertainty_buffer_fraction;
+    if !p.is_finite() || !(0.0..=1.0).contains(&p)
+        || !gross.is_finite() || !(-1.0..=10.0).contains(&gross)
+        || !costs.is_finite() || !(0.0..=5.0).contains(&costs)
+        || !failure.is_finite() || !(-6.0..=0.0).contains(&failure)
+        || !uncertainty.is_finite() || !(0.0..=0.10).contains(&uncertainty) {
+        return None;
+    }
+    let conditional = gross - costs;
+    let expected = p * conditional + (1.0 - p) * failure - uncertainty;
+    if !conditional.is_finite() || !expected.is_finite() {
+        return None;
+    }
+    Some(ExpectedNetOutcome {
+        conditional_success_net_return_fraction: conditional,
+        expected_net_return_fraction: expected,
+    })
+}
+
 pub fn recommended_buffer(strategy_type: &str) -> f64 {
     match strategy_type {
         "liquidity_range" => 0.002,
@@ -88,6 +181,96 @@ mod tests {
             rent_and_ata_lamports: 0, tip_lamports: 0,
             quote_age_ms: 500,
         }
+    }
+
+    #[test]
+    fn exit_reliability_requires_minimum_resolved_sample_and_bounds_censoring() {
+        assert!(calibrate_exit_reliability(48, 1, 0).is_none());
+        assert!(calibrate_exit_reliability(50, 0, 13).is_none());
+        let calibrated = calibrate_exit_reliability(50, 0, 0).unwrap();
+        assert!(calibrated.success_probability_lcb95 < 1.0);
+        assert!(calibrated.success_probability_lcb95 > 0.8);
+        assert_eq!(calibrated.successful_positions, 50);
+    }
+
+    #[test]
+    fn exit_reliability_penalizes_failures_and_rejects_over_censoring() {
+        let clean = calibrate_exit_reliability(90, 10, 0).unwrap();
+        let lower = calibrate_exit_reliability(80, 20, 0).unwrap();
+        assert!(clean.success_probability_lcb95 > lower.success_probability_lcb95);
+        assert!(calibrate_exit_reliability(90, 10, 26).is_none());
+    }
+
+    #[test]
+    fn expected_net_outcome_weights_success_and_failed_exit() {
+        let outcome = expected_net_outcome(ExitOutcomeEstimate {
+            successful_exit_probability: 0.8,
+            gross_return_if_exited_fraction: 0.10,
+            all_in_cost_fraction: 0.03,
+            failure_net_return_fraction: -0.40,
+            uncertainty_buffer_fraction: 0.01,
+        }).unwrap();
+        assert!((outcome.conditional_success_net_return_fraction - 0.07).abs() < 1e-12);
+        // 0.8 * 0.07 + 0.2 * -0.40 - 0.01 = -0.034
+        assert!((outcome.expected_net_return_fraction - (-0.034)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn expected_net_outcome_fails_closed_on_missing_or_invalid_probabilities() {
+        let base = ExitOutcomeEstimate {
+            successful_exit_probability: 0.8,
+            gross_return_if_exited_fraction: 0.10,
+            all_in_cost_fraction: 0.03,
+            failure_net_return_fraction: -0.40,
+            uncertainty_buffer_fraction: 0.01,
+        };
+        let mut invalid = base;
+        invalid.successful_exit_probability = f64::NAN;
+        assert_eq!(expected_net_outcome(invalid), None);
+        invalid = base;
+        invalid.successful_exit_probability = 1.01;
+        assert_eq!(expected_net_outcome(invalid), None);
+        invalid = base;
+        invalid.failure_net_return_fraction = 0.01;
+        assert_eq!(expected_net_outcome(invalid), None);
+    }
+
+    #[test]
+    fn expected_net_outcome_includes_quoted_cost_proxy_in_failed_exit_case() {
+        let outcome = expected_net_outcome(ExitOutcomeEstimate {
+            successful_exit_probability: 0.0,
+            gross_return_if_exited_fraction: 0.10,
+            all_in_cost_fraction: 0.025,
+            failure_net_return_fraction: -1.025,
+            uncertainty_buffer_fraction: 0.0,
+        }).unwrap();
+        assert!((outcome.expected_net_return_fraction - (-1.025)).abs() < 1e-12);
+        let mut invalid = ExitOutcomeEstimate {
+            successful_exit_probability: 0.0,
+            gross_return_if_exited_fraction: 0.10,
+            all_in_cost_fraction: 0.025,
+            failure_net_return_fraction: -6.01,
+            uncertainty_buffer_fraction: 0.0,
+        };
+        assert_eq!(expected_net_outcome(invalid), None);
+        invalid.failure_net_return_fraction = -1.025;
+        assert!(expected_net_outcome(invalid).is_some());
+    }
+
+    #[test]
+    fn expected_net_outcome_penalizes_unsellable_scenario() {
+        let base = ExitOutcomeEstimate {
+            successful_exit_probability: 1.0,
+            gross_return_if_exited_fraction: 0.05,
+            all_in_cost_fraction: 0.02,
+            failure_net_return_fraction: -0.50,
+            uncertainty_buffer_fraction: 0.0,
+        };
+        let certain = expected_net_outcome(base).unwrap().expected_net_return_fraction;
+        let mut uncertain = base;
+        uncertain.successful_exit_probability = 0.5;
+        let uncertain_value = expected_net_outcome(uncertain).unwrap().expected_net_return_fraction;
+        assert!(uncertain_value < certain);
     }
 
     #[test]

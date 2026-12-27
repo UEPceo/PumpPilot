@@ -56,11 +56,15 @@ pub struct GraphEdge {
 pub struct WalletGraph {
     nodes: BTreeMap<EntityId, GraphNode>,
     edges: BTreeMap<(EntityId, EntityId, Relation), GraphEdge>,
-    seen_events: BTreeSet<(String, u32)>,
+    /// Canonical event identity maps to exactly one relationship. Provider
+    /// observations are tracked separately so quorum evidence is retained
+    /// without double-counting event volume.
+    seen_events: BTreeMap<(String, u32), (EntityId, EntityId, Relation)>,
+    seen_provider_events: BTreeSet<(String, u32, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum GraphError { EmptyId, EmptyProvider, EmptySignature, InvalidConfidence, InvalidAmount }
+pub enum GraphError { EmptyId, EmptyProvider, EmptySignature, InvalidConfidence, InvalidAmount, ConflictingDuplicateEvent }
 
 impl WalletGraph {
     pub fn upsert_node(&mut self, node: GraphNode) -> Result<(), GraphError> {
@@ -77,7 +81,12 @@ impl WalletGraph {
         Ok(())
     }
 
-    /// Add one observed relationship. Idempotency key is (signature,event_index).
+    /// Add one observed relationship.
+    ///
+    /// The canonical event is counted once by (signature,event_index), while
+    /// each provider's attestation is retained independently. A second
+    /// provider observation therefore enriches provenance without inflating
+    /// event counts or quote-volume totals.
     pub fn observe(
         &mut self, from: EntityId, to: EntityId, relation: Relation,
         event_index: u32, evidence: Evidence,
@@ -90,10 +99,32 @@ impl WalletGraph {
         }
         let amount = evidence.amount_quote.unwrap_or(0.0);
         if !amount.is_finite() || amount < 0.0 { return Err(GraphError::InvalidAmount); }
-        let dedupe = (evidence.signature.clone(), event_index);
-        if !self.seen_events.insert(dedupe) { return Ok(false); }
-        let key = (from.clone(), to.clone(), relation.clone());
-        let edge = self.edges.entry(key).or_insert_with(|| GraphEdge {
+        let event_id = (evidence.signature.clone(), event_index);
+        let provider_id = evidence.provider_id.clone();
+        let provider_event_id = (event_id.0.clone(), event_index, provider_id);
+        let edge_key = (from.clone(), to.clone(), relation.clone());
+
+        if let Some(existing_key) = self.seen_events.get(&event_id) {
+            if existing_key != &edge_key {
+                return Err(GraphError::ConflictingDuplicateEvent);
+            }
+            if !self.seen_provider_events.insert(provider_event_id) {
+                return Ok(false);
+            }
+            let edge = self.edges.get_mut(existing_key)
+                .ok_or(GraphError::ConflictingDuplicateEvent)?;
+            edge.first_seen_ms = edge.first_seen_ms.min(evidence.observed_at_ms);
+            edge.last_seen_ms = edge.last_seen_ms.max(evidence.observed_at_ms);
+            edge.confidence = edge.confidence.max(evidence.confidence);
+            // Preserve provider-specific amounts as evidence. Do not add them
+            // to the canonical edge total: that would double-count one swap.
+            edge.evidence.push(evidence);
+            return Ok(false);
+        }
+
+        self.seen_events.insert(event_id.clone(), edge_key.clone());
+        self.seen_provider_events.insert(provider_event_id);
+        let edge = self.edges.entry(edge_key).or_insert_with(|| GraphEdge {
             from, to, relation, first_seen_ms: evidence.observed_at_ms,
             last_seen_ms: evidence.observed_at_ms, event_count: 0,
             amount_quote_total: 0.0, confidence: evidence.confidence, evidence: Vec::new(),
@@ -102,7 +133,6 @@ impl WalletGraph {
         edge.last_seen_ms = edge.last_seen_ms.max(evidence.observed_at_ms);
         edge.event_count += 1;
         edge.amount_quote_total += amount;
-        // Keep strongest evidence, but retain each observation for audit.
         edge.confidence = edge.confidence.max(evidence.confidence);
         edge.evidence.push(evidence);
         Ok(true)
@@ -128,6 +158,36 @@ mod tests {
     fn node(id:&str, kind:EntityKind)->GraphNode {
         GraphNode { id:EntityId(id.into()), kind, first_seen_ms:1, last_seen_ms:1, label:None }
     }
+    #[test] fn second_provider_attestation_is_retained_without_double_counting() {
+        let mut g=WalletGraph::default();
+        let from=EntityId("wallet:a".into());
+        let to=EntityId("token:x".into());
+        let mut first=ev("same-tx",100,2.0);
+        first.provider_id="rpc-a".into();
+        let mut second=ev("same-tx",101,2.0);
+        second.provider_id="rpc-b".into();
+        assert!(g.observe(from.clone(),to.clone(),Relation::Bought,3,first).unwrap());
+        assert!(!g.observe(from,to,Relation::Bought,3,second).unwrap());
+        let edge=g.edges()[0];
+        assert_eq!(edge.event_count,1);
+        assert_eq!(edge.amount_quote_total,2.0);
+        assert_eq!(edge.evidence.len(),2);
+        assert_eq!(edge.evidence.iter().map(|e|e.provider_id.as_str()).collect::<BTreeSet<_>>(),
+                   BTreeSet::from(["rpc-a","rpc-b"]));
+    }
+
+    #[test] fn duplicate_event_with_conflicting_relationship_fails_closed() {
+        let mut g=WalletGraph::default();
+        let first=ev("same-tx",100,2.0);
+        assert!(g.observe(EntityId("wallet:a".into()),EntityId("token:x".into()),
+                          Relation::Bought,3,first).unwrap());
+        let mut second=ev("same-tx",101,2.0);
+        second.provider_id="rpc-b".into();
+        assert_eq!(g.observe(EntityId("wallet:a".into()),EntityId("token:y".into()),
+                             Relation::Bought,3,second),
+                   Err(GraphError::ConflictingDuplicateEvent));
+    }
+
     #[test] fn stores_time_aware_nodes_and_relationships() {
         let mut g=WalletGraph::default();
         g.upsert_node(node("wallet:a",EntityKind::Wallet)).unwrap();

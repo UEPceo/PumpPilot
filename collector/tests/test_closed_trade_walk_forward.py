@@ -137,6 +137,18 @@ def test_walk_forward_uses_only_training_selected_buckets_and_disjoint_oos():
     assert report["pooled_selected_oos"]["mean_net_return"] > 0
     assert report["pooled_selected_oos"]["profit_factor"] is None
     assert report["pooled_selected_oos"]["profit_factor_infinite"] is True
+    series = report["selected_oos_series"]
+    assert len(series) == 300
+    assert all(
+        item["gross_return_fraction"] is not None
+        and item["all_in_cost_fraction"] is not None
+        and abs(
+            item["gross_return_fraction"]
+            - item["all_in_cost_fraction"]
+            - item["net_return_fraction"]
+        ) <= 2e-9
+        for item in series
+    )
     json.dumps(report, allow_nan=False)
 
 

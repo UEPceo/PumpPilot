@@ -60,7 +60,12 @@ class CompleteOnlyDualTests(unittest.IsolatedAsyncioTestCase):
         conn = await self._record(False)
         self.assertEqual(conn.args[6], "partial")
         self.assertEqual(conn.args[1], "Creator")
-        self.assertIsNone(conn.args[3])
+        # Batch 52 supersedes the batch-9 withholding of the
+        # timestamp: a partial row now carries the creation time its
+        # own create event supplies. Completeness (the quorum
+        # property this test pins) is unchanged: still partial.
+        self.assertEqual(
+            conn.args[3], datetime(2026, 12, 3, tzinfo=timezone.utc))
 
     async def test_dual_view_completes_atomically(self):
         conn = await self._record(True)

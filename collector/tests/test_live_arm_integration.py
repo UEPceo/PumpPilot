@@ -9,11 +9,12 @@ from unittest.mock import patch
 import asyncpg
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.live_arm import arm_account
 from collector.live_risk import initialize_live_calibration_risk
 
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = integration_database_url()
 
 OPERATOR = "live-arm-integration"
 REASON = "two month live calibration, approved 2026-12-09"

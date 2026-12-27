@@ -38,6 +38,38 @@ def _required_account_id() -> UUID:
         raise RuntimeError("PAPER_ACCOUNT_ID_must_be_an_existing_UUID") from None
 
 
+# Batch 56: the local validator's fork clock on the production worker
+# path. At the Agave default of 64 ticks/slot a transaction needs
+# ~13-28 s of wall time to finalize on this host, beyond both the
+# backend's 5 s confirmation budget (20 polls x 0.25 s) and the sealed
+# 3 s simulation-to-finalized evidence window, so no production-path
+# round trip could ever seal (measured 2026-12-27 on the pre-batch
+# image: airdrop finalization 28.5 s; the buy leg died with
+# local_validator_confirmation_timeout). Four ticks/slot (~25 ms
+# slots) is the value the batch-54 lab validated end to end (12/12
+# real curve round trips plus the synthetic 1% transfer-fee mint,
+# exact fee reconciliation on both legs) and the batch-56 lab
+# re-validates through this worker's own runner chain. The tick rate
+# changes only wall-clock slot duration: account state, the transfer
+# fee schedule (selected by the validator's own epoch, a slot count,
+# read from the same validator that executes) and every evidence
+# check are tick-independent.
+LOCALNET_TICKS_PER_SLOT_DEFAULT = 4
+
+
+def _localnet_ticks_per_slot() -> int:
+    raw = os.environ.get("PAPER_LOCALNET_TICKS_PER_SLOT", "").strip()
+    if not raw:
+        return LOCALNET_TICKS_PER_SLOT_DEFAULT
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError("PAPER_LOCALNET_TICKS_PER_SLOT_invalid") from None
+    if not 1 <= value <= 64:
+        raise RuntimeError("PAPER_LOCALNET_TICKS_PER_SLOT_must_be_1_to_64")
+    return value
+
+
 async def _expire_stale(pool: asyncpg.Pool, account_id: UUID) -> int:
     async with pool.acquire() as conn:
         result = await conn.execute(
@@ -167,6 +199,10 @@ async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
         # every other intent expire; the daemon imports asynchronously
         # and the journaled pair stays available until it does.
         "--execute-only",
+        # Batch 56: fast fork clock (see _localnet_ticks_per_slot);
+        # without it the runner's validator finalizes too slowly for
+        # the sealed evidence window and every intent times out.
+        "--ticks-per-slot", str(_localnet_ticks_per_slot()),
     ]
     if intent["route_venue"] == "pumpswap":
         if not intent["pool_address"] or intent["bonding_curve_address"] is not None:
@@ -259,6 +295,9 @@ async def main() -> None:
         raise RuntimeError("PAPER_LOCALNET_WORKER_POLL_SECONDS_invalid") from None
     if not 5 <= poll_seconds <= 120:
         raise RuntimeError("PAPER_LOCALNET_WORKER_POLL_SECONDS_must_be_5_to_120")
+    # Fail fast on an invalid fork-clock override instead of after
+    # the first intent has already been claimed.
+    _localnet_ticks_per_slot()
 
     pool = await asyncpg.create_pool(database_url, min_size=1, max_size=3, command_timeout=30)
     try:

@@ -27,9 +27,10 @@ from solders.pubkey import Pubkey
 from .pump_fee_quote_integration import (
     fetch_bonding_curve_fee_schedule, persist_fee_schedule_evidence,
 )
+from .pump_fee_evidence import is_transient_slot_timing_result
 from .candidate_discovery import (
     activity_buys_m5_sql, is_terminal_quote_outcome,
-    maturity_reachable_sql,
+    maturity_reachable_sql, near_gate_sql,
 )
 from .rpc_rate_limit import wait_for_provider_slot, record_provider_rate_limit
 from .pumpswap_quotes import BASE_FEE_LAMPORTS_PER_SIGNATURE
@@ -771,7 +772,7 @@ async def record_quote_poll_result(
                          $5::int)*interval '1 second'
                    ELSE now()+CASE
                      WHEN $2='ok' THEN $3::int
-                     WHEN $6='decision_endpoint' THEN $3::int
+                     WHEN $6='decision_endpoint' AND $2='ok' THEN $3::int
                      ELSE LEAST($4::int * (1 << LEAST(
                        pump_quote_poll_state.consecutive_failures,3)),
                        $5::int)
@@ -794,7 +795,17 @@ async def record_quote_poll_result(
             mint, result, refresh_seconds,
             (QUOTE_RETRY_BASE_SECONDS if rate_limited else 120)
             if not hot else HOT_QUOTE_RETRY_BASE_SECONDS,
-            HOT_QUOTE_RETRY_MAX_SECONDS if hot else QUOTE_RETRY_MAX_SECONDS,
+            # Batch 43: hot/near-gate transient slot-timing failures
+            # (state conflicts, slot gaps, limiter deadline expiries)
+            # retry flat at the base delay -- max == base makes the
+            # SQL exponent a no-op for this class only. The class is
+            # a per-attempt timing lottery on active curves; other
+            # failures keep the bounded 15/30/60 s exponent and the
+            # generic schedule is unchanged.
+            (HOT_QUOTE_RETRY_BASE_SECONDS
+             if hot and is_transient_slot_timing_result(result)
+             else HOT_QUOTE_RETRY_MAX_SECONDS if hot
+             else QUOTE_RETRY_MAX_SECONDS),
             source, claim_token,
             substitution_next_seconds is not None,
         )
@@ -955,7 +966,8 @@ async def _observe_pumpswap_mint(pool, session, mint: str, *, hot: bool,
 
 
 async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
-                             *, hot: bool = False, source: str = "poller",
+                             *, hot: bool = False, prewarm: bool = False,
+                             source: str = "poller",
                              min_attempt_age_seconds: int = 0,
                              substitution_period_seconds: int = 0,
                              substitution_advance_seconds: int = 0) -> str:
@@ -986,7 +998,7 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
     _QUOTE_CLAIM_CONTEXT.set((mint, token))
     try:
         return await _observe_curve_mint_claimed(
-            pool, session, mint, hot=hot)
+            pool, session, mint, hot=hot, prewarm=prewarm)
     except asyncio.CancelledError:
         try:
             await release_quote_claim(pool, mint, token)
@@ -996,7 +1008,8 @@ async def observe_curve_mint(pool: asyncpg.Pool, session: aiohttp.ClientSession,
 
 
 async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.ClientSession, mint: str,
-                             *, hot: bool = False) -> str:
+                             *, hot: bool = False,
+                             prewarm: bool = False) -> str:
     """Fetch and persist one quorum curve/PumpSwap quote; return outcome code.
 
     Shared by the background quote loop and the decision-boundary
@@ -1009,7 +1022,16 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
     new (fail-closed); CancelledError propagates.
     """
     outcome = "ok"
-    rpc_priority = "evidence" if hot else "background"
+    # Batch 32 near-gate pre-warm: a mature awaiting mint with
+    # fresh unique>=20 (candidate tier 1) shares the hot RPC
+    # priority class. Production 2026-12-25: non-hot curve quotes
+    # expired on the 45 s background slot deadline in 54/56
+    # attempts, so the pre-warm tier batch 27 added never landed
+    # a quote before promotion. Evidence priority is share-bounded
+    # inside the same 40/min/provider ceiling (rpc_rate_limit);
+    # batch, due override and poll scheduling are unchanged --
+    # only ordering inside the existing budget.
+    rpc_priority = "evidence" if (hot or prewarm) else "background"
     graduated = False
     fast_path = False
     started = time.monotonic()
@@ -1021,19 +1043,19 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
     priority_task = None
     epoch_task = None
     try:
-        if hot and await _known_pumpswap_venue(pool, mint):
+        if (hot or prewarm) and await _known_pumpswap_venue(pool, mint):
             # Known-venue fast path: no curve batch, no curve-scoped
             # priority/epoch grants; PumpSwap failure is the outcome,
             # never a fallback that spends more (fail-closed).
             graduated = True
             fast_path = True
             outcome = await _observe_pumpswap_mint(
-                pool, session, mint, hot=hot,
+                pool, session, mint, hot=hot or prewarm,
                 rpc_a=rpc_a, rpc_b=rpc_b,
                 bearer_a=bearer_a, bearer_b=bearer_b,
                 stage_ms=stage_ms)
         else:
-            if hot:
+            if hot or prewarm:
                 # Priority fee in parallel with the pricing batch: the
                 # writable account (curve PDA) is known upfront and the
                 # sample-age bar is judged post-hoc against the batch
@@ -1085,7 +1107,7 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
                     epoch_task.cancel()
                     epoch_task = None
                 outcome = await _observe_pumpswap_mint(
-                    pool, session, state.mint, hot=hot,
+                    pool, session, state.mint, hot=hot or prewarm,
                     rpc_a=rpc_a, rpc_b=rpc_b,
                     bearer_a=bearer_a, bearer_b=bearer_b,
                     stage_ms=stage_ms)
@@ -1179,10 +1201,10 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
             mint[:10], outcome,
         )
     LOG.info(
-        "quote_fetch mint=%s hot=%s graduated=%s fast_path=%s outcome=%s "
+        "quote_fetch mint=%s hot=%s prewarm=%s graduated=%s fast_path=%s outcome=%s "
         "total_ms=%d batch_ms=%s pumpswap_ms=%s snapshot_ms=%s "
         "priority_wait_ms=%s persist_ms=%s",
-        mint[:10], hot, graduated, fast_path, outcome,
+        mint[:10], hot, prewarm, graduated, fast_path, outcome,
         int((time.monotonic() - started) * 1000),
         stage_ms.get("batch"), stage_ms.get("pumpswap"),
         stage_ms.get("snapshot"), stage_ms.get("priority_wait"),
@@ -1196,8 +1218,11 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
         # verdict is still shared for KNOWN_NONQUOTABLE.
         try:
             from .pumpswap_quotes import record_pumpswap_quote_poll_result
+            # Batch 40: a terminal verdict observed on a near-gate
+            # (prewarm) fetch cross-records with the same hot
+            # scheduling class the owner poller would have used.
             await record_pumpswap_quote_poll_result(
-                pool, mint, outcome, hot=hot)
+                pool, mint, outcome, hot=hot or prewarm)
         except Exception:
             LOG.warning(
                 "pumpswap_poll_state_cross_record_failed mint=%s",
@@ -1215,7 +1240,9 @@ async def _observe_curve_mint_claimed(pool: asyncpg.Pool, session: aiohttp.Clien
 # HOT_QUOTE_DUE_OVERRIDE_SECONDS after their last attempt even when a
 # pre-promotion non-hot schedule stored a later next_attempt_at.
 CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
-          COALESCE(c.candidate_state='awaiting_engine_input',FALSE) AS is_hot
+          COALESCE(c.candidate_state='awaiting_engine_input',FALSE) AS is_hot,
+          COALESCE({near_gate_sql('c')},FALSE)
+            AS is_near_gate
    FROM token_launches l
    LEFT JOIN pump_quote_poll_state p ON p.mint=l.mint
    LEFT JOIN paper_candidate_queue c ON c.mint=l.mint
@@ -1235,11 +1262,7 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
                -- with fresh unique>=20 shares the hot due
                -- override (sub-tier below hot in ORDER BY), so
                -- its quote is already fresh at promotion.
-               OR (c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds'))
+               OR ({near_gate_sql('c')}))
               -- Source-aware due-override: a decision-endpoint
               -- attempt pushed next_attempt_at +90 s on purpose;
               -- overriding it would re-spend the mint the
@@ -1249,11 +1272,7 @@ CURVE_QUOTE_CANDIDATE_SQL = f"""SELECT l.mint,
                     <= now()-interval '{HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
    ORDER BY CASE
               WHEN c.candidate_state='awaiting_engine_input' THEN 0
-              WHEN c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds' THEN 1
+              WHEN {near_gate_sql('c')} THEN 1
               WHEN c.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL
@@ -1291,16 +1310,23 @@ async def _dispatch_quote_batch(rows, observe, in_flight: dict,
     for hot observes. A mint already in flight is never dispatched
     twice (its claim may not be taken yet while it queues on the
     semaphore, so the SQL claim guard alone cannot dedupe it).
-    ``rows`` is an iterable of (mint, is_hot); ``in_flight`` maps
-    mint -> Task and is owned by the loop.
+    ``rows`` is an iterable of (mint, is_hot, is_near_gate);
+    ``in_flight`` maps mint -> Task and is owned by the loop.
+    Batch 32: near-gate pre-warm observes do not block the cycle
+    wait (only true hot does), but they bypass the non-hot
+    semaphore in the loop so a slow background fetch cannot hold
+    the pre-warm behind its 45 s deadline expiry.
     """
     for mint in [m for m, task in in_flight.items() if task.done()]:
         in_flight.pop(mint, None)
     hot_tasks = []
-    for mint, is_hot in rows:
+    for row in rows:
+        mint, is_hot = row[0], row[1]
+        is_near_gate = bool(row[2]) if len(row) > 2 else False
         task = in_flight.get(mint)
         if task is None:
-            task = asyncio.create_task(observe(mint, is_hot))
+            task = asyncio.create_task(
+                observe(mint, is_hot, is_near_gate))
             in_flight[mint] = task
 
             def _done(done_task, _mint=mint):
@@ -1341,10 +1367,12 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
     nonhot_semaphore = asyncio.Semaphore(1)
     in_flight: dict[str, asyncio.Task] = {}
     async with aiohttp.ClientSession(timeout=timeout, connector=connector) as session:
-        async def observe(mint: str, is_hot: bool) -> None:
-            if is_hot:
+        async def observe(mint: str, is_hot: bool,
+                          is_near_gate: bool = False) -> None:
+            if is_hot or is_near_gate:
                 await _observe_quoted(pool, session, mint, is_hot,
-                                      semaphore)
+                                      semaphore,
+                                      prewarm=is_near_gate and not is_hot)
             else:
                 async with nonhot_semaphore:
                     await _observe_quoted(pool, session, mint, is_hot,
@@ -1360,7 +1388,8 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
                             PUMP_PROGRAM_ID, BATCH_LIMIT,
                         )
                     await _dispatch_quote_batch(
-                        [(row["mint"], bool(row["is_hot"]))
+                        [(row["mint"], bool(row["is_hot"]),
+                          bool(row["is_near_gate"]))
                          for row in rows],
                         observe, in_flight,
                         wait_seconds=float(POLL_SECONDS))
@@ -1380,7 +1409,8 @@ async def quote_loop(pool: asyncpg.Pool) -> None:
 
 
 async def _observe_quoted(pool, session, mint: str, is_hot: bool,
-                          semaphore: asyncio.Semaphore) -> None:
+                          semaphore: asyncio.Semaphore,
+                          prewarm: bool = False) -> None:
     async with semaphore:
         observe_started = time.monotonic()
 
@@ -1391,15 +1421,28 @@ async def _observe_quoted(pool, session, mint: str, is_hot: bool,
             # Recording here clears exactly our claim; claim loser
             # records nothing (winner's schedule untouched).
             outcome = await observe_curve_mint(
-                pool, session, mint, hot=is_hot)
+                pool, session, mint, hot=is_hot, prewarm=prewarm)
             if outcome != QUOTE_CLAIM_HELD:
+                # Batch 40: a near-gate (prewarm) observe records
+                # with the hot scheduling class, like the PumpSwap
+                # poller. Selection/fetch already treated prewarm
+                # as hot-class (due override, tier-1 order,
+                # evidence priority, 45 s deadline), but the
+                # recorded schedule used the generic class:
+                # success refreshed at 180 s (past the 120 s
+                # envelope component bound) and failures backed
+                # off 120-1800 s, so the quote the gate would
+                # judge aged out between successes. Scheduling
+                # class only: batch size, pacing and the
+                # decision-endpoint +90 s guard are unchanged.
                 await record_quote_poll_result(
-                    pool, mint, outcome, hot=is_hot)
+                    pool, mint, outcome, hot=is_hot or prewarm)
             return outcome
 
         try:
             outcome = await asyncio.wait_for(
-                fetch_and_record(), timeout=45 if is_hot else 60)
+                fetch_and_record(),
+                timeout=45 if (is_hot or prewarm) else 60)
         except asyncio.TimeoutError:
             # Head-of-line guard: one slow fetch must not hold its
             # slot past the freshness window. Cancellation releases
@@ -1408,7 +1451,7 @@ async def _observe_quoted(pool, session, mint: str, is_hot: bool,
             # so a newer claim is untouched).
             outcome = "observe_timeout"
             await record_quote_poll_result(
-                pool, mint, outcome, hot=is_hot)
+                pool, mint, outcome, hot=is_hot or prewarm)
         from .acceptance import record_acceptance_event
         await record_acceptance_event(
             pool, kind="quote_attempt", mint=mint,
@@ -1417,7 +1460,7 @@ async def _observe_quoted(pool, session, mint: str, is_hot: bool,
             fetch_ms=int((time.monotonic() - observe_started) * 1000),
             reused=False,
             duplicate=outcome == QUOTE_CLAIM_HELD,
-            detail={"hot": is_hot})
+            detail={"hot": is_hot, "prewarm": prewarm})
 
 
 async def start_quote_task(pool: asyncpg.Pool) -> asyncio.Task:

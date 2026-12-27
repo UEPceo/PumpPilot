@@ -30,7 +30,9 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($3::text[])"), 1)
         # Holders CTE + census CTE, both scoped to configured ids.
         self.assertEqual(TOKEN_RISK_CANDIDATE_SQL.count("provider_id = ANY($4::text[])"), 2)
-        self.assertIn("r.priority=0 AND", TOKEN_RISK_CANDIDATE_SQL)
+        # Batch 39: holder/census due extends from hot (0) to the
+        # near-gate pre-arm tier (1).
+        self.assertIn("r.priority<=1 AND", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_mint_authority_observations", TOKEN_RISK_CANDIDATE_SQL)
         self.assertIn("collector_holder_sample_observations", TOKEN_RISK_CANDIDATE_SQL)
         # Maturity-reachable before young within each priority, so
@@ -58,8 +60,9 @@ class TokenRiskObserverTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(
             "hs.census_supply_raw IS DISTINCT FROM hs.supply_raw",
             TOKEN_RISK_CANDIDATE_SQL)
-        # Census CTE is restricted to the hot set.
-        self.assertIn("JOIN recent r ON r.mint=hs.mint AND r.priority=0",
+        # Census CTE is restricted to hot + near-gate pre-arm
+        # tiers (batch 39; was hot-only before).
+        self.assertIn("JOIN recent r ON r.mint=hs.mint AND r.priority<=1",
                       TOKEN_RISK_CANDIDATE_SQL)
         order = TOKEN_RISK_CANDIDATE_SQL[
             TOKEN_RISK_CANDIDATE_SQL.index("ORDER BY r.priority ASC,"):]

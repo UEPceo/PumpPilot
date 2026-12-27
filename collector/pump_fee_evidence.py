@@ -19,13 +19,53 @@ from .rpc_rate_limit import wait_for_rpc_url, record_rpc_rate_limit
 
 LOG = logging.getLogger(__name__)
 
-# Batch 19: evidence-priority alignment re-reads are capped at 2
-# (background keeps 4). Volatile pool/vault bytes keep changing
-# under a hot mint, so re-reads 3-4 mostly burned evidence grants
+# Batch 19: evidence-priority alignment re-read rounds are capped
+# at 2 (background keeps 4). Volatile pool/vault bytes keep changing
+# under a hot mint, so rounds 3-4 mostly burned evidence grants
 # and aged the quote past freshness without converging; the
 # byte-identity + slot-gap bars are unchanged either way.
+# Batch 48: the cap counts alignment *rounds*. The final round,
+# when the two sides still hold different bytes at different
+# slots, is a concurrent dual re-read of BOTH sides pinned at
+# minContextSlot=max(slots) instead of another sequential chase:
+# measured on the near-gate PumpSwap mint (2026-12-26), sequential
+# chases landed the re-read ~10-30 slots past the side it chased
+# (one full limiter wait on an actively trading pool), so the
+# final pair still differed in bytes in 13 of 28 poll attempts and
+# no valid quote landed inside the 120 s component bound. A dual
+# pin makes both providers answer at their heads at nearly the
+# same wall time, which is the only way byte identity of volatile
+# accounts can hold without relaxing it. Worst-case grants per
+# attempt rise by one (evidence 4 -> 5, background 6 -> 7) and
+# only on attempts that would otherwise fail; bars unchanged.
 EVIDENCE_ALIGNMENT_REREAD_CAP = 2
 BACKGROUND_ALIGNMENT_REREAD_CAP = 4
+
+# Batch 43: transient slot-timing failure classes. These tokens mean
+# the dual read lost a timing lottery -- volatile pool/vault bytes
+# moved between the two providers' slots, the aligned re-reads did
+# not converge inside the slot-gap bar, or the RPC limiter deadline
+# expired before the grants landed. They are not provider illness
+# (429/transport has its own schedule) and not evidence against the
+# mint: a fresh attempt is a brand-new dual read that must still
+# pass byte identity and the slot-gap bar, unchanged. Measured on
+# the hot PumpSwap mint 3oUZobaF (2026-12-26): successful quotes
+# landed in pairs ~60 s apart, then droughts of 300-550 s while
+# attempts failed with this class and the hot retry exponent
+# (15/30/60 s) plus 10-45 s failed-fetch durations spaced attempts
+# past the 120 s envelope component bound. Hot/near-gate pollers
+# retry this class on the flat base delay; the failure counter
+# still increments for observability.
+TRANSIENT_SLOT_TIMING_TOKENS = (
+    "state_conflict", "slot_gap", "slot_deadline_expired",
+)
+
+
+def is_transient_slot_timing_result(result) -> bool:
+    """True when a recorded poll result is the transient timing class."""
+    if not isinstance(result, str):
+        return False
+    return any(token in result for token in TRANSIENT_SLOT_TIMING_TOKENS)
 
 from .pump_account_decoders import (
     PUMP_FEES_PROGRAM_ID,
@@ -200,8 +240,19 @@ async def _rpc_multiple_accounts(
         if value is None and address in allow_missing:
             rows.append(None)
             continue
+        if value is None:
+            # Batch 49: a missing non-candidate account is NOT
+            # raised here. Existence is a dual-provider judgement:
+            # both sides missing is a confirmed nonexistence, one
+            # side missing is an existence disagreement. The batch
+            # caller judges the pair together; raising inside one
+            # provider's read made every rpc_account_missing
+            # unattributable (which account, which side) and
+            # indistinguishable from a single lagging provider.
+            rows.append(None)
+            continue
         if not isinstance(value, dict):
-            raise PumpFeeEvidenceError("rpc_account_missing")
+            raise PumpFeeEvidenceError("rpc_account_encoding_invalid")
         owner, data = value.get("owner"), value.get("data")
         if not isinstance(owner, str) or not isinstance(data, list) or len(data) != 2 or data[1] != "base64":
             raise PumpFeeEvidenceError("rpc_account_encoding_invalid")
@@ -240,10 +291,13 @@ async def fetch_dual_rpc_account_batch(
     granted the two sides minutes apart, so PumpSwap batches failed
     slot_gap 100% while states agreed. Hot callers pass
     priority="evidence"; if the gap still exceeds the unchanged
-    max_slot_gap, the lagging side is re-read once with
+    max_slot_gap, the lagging side is re-read with
     minContextSlot=<leading slot> (one extra grant on one provider,
-    same pacing ceiling) and byte identity + gap are re-judged. A
-    state conflict is never retried into agreement.
+    same pacing ceiling) and byte identity + gap are re-judged.
+    Batch 48: the final alignment round re-reads both sides
+    concurrently pinned at the leading slot when bytes still
+    differ. A state conflict is never retried into agreement: the
+    same byte-identity and slot-gap bars judge every round.
     """
     _validate_rpc_pair(rpc_a, rpc_b)
     if (not isinstance(addresses, list) or not addresses or len(addresses) > 100
@@ -267,6 +321,8 @@ async def fetch_dual_rpc_account_batch(
                   if priority == "evidence"
                   else BACKGROUND_ALIGNMENT_REREAD_CAP)
     rereads = 0
+    rounds = 0
+    dual_reread = False
     rows_a, rows_b = await asyncio.gather(
         _rpc_multiple_accounts(session, rpc_a, bearer_a, addresses,
                                min_context_slot, priority=priority,
@@ -275,12 +331,67 @@ async def fetch_dual_rpc_account_batch(
                                min_context_slot, priority=priority,
                                allow_missing=allow_missing),
     )
+
+    def _missing_indexes():
+        both, one = [], []
+        for i, address in enumerate(addresses):
+            if address in allow_missing:
+                continue
+            if rows_a[i] is None and rows_b[i] is None:
+                both.append(i)
+            elif rows_a[i] is None or rows_b[i] is None:
+                one.append(i)
+        return both, one
+
+    def _raise_confirmed_missing(indexes):
+        classes = ",".join(
+            account_classes[i] if account_classes else "unknown"
+            for i in indexes)
+        first = account_classes[indexes[0]] if account_classes else "unknown"
+        LOG.warning(
+            "rpc_account_batch_confirmed_missing classes=%s priority=%s",
+            classes, priority)
+        raise PumpFeeEvidenceError(
+            f"rpc_account_confirmed_missing:{first}"
+            f":classes={classes}")
+
+    def _raise_existence_conflict(index):
+        # One provider holds the primary account and the other
+        # reports it missing: existence disagreement, judged with
+        # the same state-conflict token as byte disagreement.
+        account_class = account_classes[index] if account_classes else "unknown"
+        address = addresses[index]
+        account_a, account_b = rows_a[index], rows_b[index]
+        raise PumpFeeEvidenceError(
+            f"fee_account_provider_state_conflict_{account_class}"
+            f":{address[:10]}:classes={account_class}"
+            f":slots={account_a.slot if account_a else None}"
+            f"/{account_b.slot if account_b else None}"
+            f":rereads=0")
+
+    # Batch 49: existence is judged on the pair before any
+    # alignment chase. Both providers missing a required account
+    # in the same batch is the only confirmed-nonexistence proof
+    # (a single provider's None can be lag or a just-closed
+    # account and stays a disagreement). No extra grants are spent
+    # aligning a batch whose required account does not exist.
+    _both, _one = _missing_indexes()
+    if _both:
+        _raise_confirmed_missing(_both)
+    if 0 in _one:
+        _raise_existence_conflict(0)
     # Volatile accounts (pool/vault/supply) change between reads:
     # differing bytes at differing slots is timing, not disagreement.
-    # Re-read the lagging side aligned (evidence cap 2, background
-    # 4, alternating on overshoot); final byte-identity + gap bar
-    # unchanged, same-slot disagreement fails closed without retry.
-    for _ in range(reread_cap):
+    # Re-read the lagging side aligned (evidence cap 2 rounds,
+    # background 4, alternating on overshoot); final byte-identity
+    # + gap bar unchanged, same-slot disagreement fails closed
+    # without retry. Batch 48: on the final round, when bytes
+    # still differ at differing slots, re-read BOTH sides
+    # concurrently pinned at the leading slot instead of chasing
+    # one side past the other (see cap comment above).
+    while rounds < reread_cap:
+        if rows_a[0] is None or rows_b[0] is None:
+            break
         identical = all(
             (account_a is None and account_b is None)
             or (account_a is not None and account_b is not None
@@ -290,6 +401,26 @@ async def fetch_dual_rpc_account_batch(
         if rows_a[0].slot == rows_b[0].slot:
             break
         if identical and abs(rows_a[0].slot - rows_b[0].slot) <= max_slot_gap:
+            break
+        rounds += 1
+        if not identical and rounds >= reread_cap:
+            dual_reread = True
+            rereads += 2
+            pin_slot = max(rows_a[0].slot, rows_b[0].slot)
+            rows_a, rows_b = await asyncio.gather(
+                _aligned_reread(
+                    _rpc_multiple_accounts(
+                        session, rpc_a, bearer_a, addresses, pin_slot,
+                        priority=priority, aged=True,
+                        allow_missing=allow_missing),
+                    "rpc_account_batch_provider_slot_gap"),
+                _aligned_reread(
+                    _rpc_multiple_accounts(
+                        session, rpc_b, bearer_b, addresses, pin_slot,
+                        priority=priority, aged=True,
+                        allow_missing=allow_missing),
+                    "rpc_account_batch_provider_slot_gap"),
+            )
             break
         rereads += 1
         if rows_a[0].slot < rows_b[0].slot:
@@ -306,6 +437,14 @@ async def fetch_dual_rpc_account_batch(
                     priority=priority, aged=True,
                     allow_missing=allow_missing),
                 "rpc_account_batch_provider_slot_gap")
+    # A re-read can itself land on a just-closed account: re-judge
+    # existence on the final pair before the conflict accounting
+    # below dereferences slots.
+    _both, _one = _missing_indexes()
+    if _both:
+        _raise_confirmed_missing(_both)
+    if 0 in _one:
+        _raise_existence_conflict(0)
     # Batch 19: record every conflicting account class. The
     # primary class rides in the error token before the first
     # colon so existing sanitizers keep it and poll-state /
@@ -325,9 +464,9 @@ async def fetch_dual_rpc_account_batch(
     if abs(rows_a[0].slot - rows_b[0].slot) > max_slot_gap:
         LOG.warning(
             "rpc_account_batch_slot_gap classes=%s slots=%s/%s "
-            "rereads=%d cap=%d priority=%s",
+            "rereads=%d cap=%d rounds=%d dual=%s priority=%s",
             conflict_classes or "none", rows_a[0].slot, rows_b[0].slot,
-            rereads, reread_cap, priority)
+            rereads, reread_cap, rounds, dual_reread, priority)
         raise PumpFeeEvidenceError(
             "rpc_account_batch_provider_slot_gap"
             f":classes={conflict_classes or 'none'}"
@@ -337,11 +476,12 @@ async def fetch_dual_rpc_account_batch(
         account_class, address, account_a, account_b = conflicts[0]
         LOG.warning(
             "rpc_account_batch_conflict class=%s classes=%s "
-            "address=%s slots=%s/%s rereads=%d cap=%d priority=%s",
+            "address=%s slots=%s/%s rereads=%d cap=%d rounds=%d "
+            "dual=%s priority=%s",
             account_class, conflict_classes, address[:10],
             account_a.slot if account_a else None,
             account_b.slot if account_b else None,
-            rereads, reread_cap, priority)
+            rereads, reread_cap, rounds, dual_reread, priority)
         raise PumpFeeEvidenceError(
             f"fee_account_provider_state_conflict_{account_class}"
             f":{address[:10]}:classes={conflict_classes}"

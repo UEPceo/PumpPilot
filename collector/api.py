@@ -45,13 +45,21 @@ from .provider_pair import (
     configured_holder_provider_ids, configured_provider_ids,
     healthy_provider_ids, pair_slot_dispersion, provider_pair_healthy,
 )
-from .onchain_flows import MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL
+from .onchain_flows import (
+    MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY,
+    MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+)
 from .pump_trade_events import PUMP_PROGRAM_ID
+from .curve_market_observations import (
+    CURVE_LIQUIDITY_SEMANTICS, CURVE_MARKET_VENUE, CURVE_OBSERVATION_SOURCE,
+    CURVE_PRICE_SEMANTICS, CURVE_STATE_AS_OF,
+)
 from .sell_depth import (
     LADDER_WAIT_CAP_SECONDS, cached_sell_depth_ratio,
     intended_position_lamports, quote_sell_depth_ladder,
 )
-from .funding_links_sql import related_membership_sql
+from .funding_links_sql import (
+    demand_flow_ctes_sql, near_gate_sql, related_membership_sql)
 from .gecko_ohlcv import sticky_best_pair_sql
 from .hot_coincidence import (
     HotCoincidenceTracker, TYPED_COMPONENTS, TypedCompleteLogGate,
@@ -100,6 +108,7 @@ WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112"
 LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
 PAPER_LOCALNET_SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+PAPER_LOCALNET_TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
 INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 # Audit §6 F3: one HMAC secret per execution surface. The PAPER secret must
@@ -132,10 +141,47 @@ EVIDENCE_SECTIONS = (
     "auth", "launch", "market", "checkpoint", "graph", "candles",
     "authority", "holder", "cohort", "route_quote", "curve_quote", "feeds",
     "account_risk", "launch_flow", "evidence_rows", "sell_depth",
-    "vault_identity", "pumpswap_quote", "hot_candidate",
+    "vault_identity", "pumpswap_quote", "hot_candidate", "curve_observation",
 )
 
 LOG = logging.getLogger(__name__)
+
+# Batch 42: typed fields whose producer window is physically
+# age-gated -- the value is a full-window measurement, so before
+# the window elapses the field is None by construction, not by a
+# producer omission (strategy_evidence: wash/related-sold need the
+# full first 5 minutes plus launch coverage; the 60 s family needs
+# a full minute of market/launch history). hot_evidence_gaps
+# attributes those gaps to mint age so a young mint's incompleteness
+# is measured as physics, and only gaps older than their window
+# count as producer failures. Observability only.
+_AGE_GATED_5M_FIELDS = frozenset({
+    "launch_behaviour.wash_trade_suspected",
+    "token_control.wash_trade_suspected",
+    "token_control.related_wallet_sold_supply_pct_5m",
+    "token_control.creator_sold_supply_pct_5m",
+})
+_AGE_GATED_60S_FIELDS = frozenset({
+    "launch_behaviour.creator_sold_within_60s",
+    "token_control.creator_sold_supply_pct_60s",
+    "token_control.liquidity_60s_ago_quote",
+    "token_control.price_drawdown_60s_pct",
+})
+
+
+def age_gated_missing_fields(missing_fields, mint_age_ms) -> list[str]:
+    """Subset of missing typed fields explained by mint age alone."""
+    if mint_age_ms is None or mint_age_ms < 0:
+        return []
+    age_seconds = mint_age_ms // 1000
+    gated = []
+    for field in missing_fields or ():
+        if age_seconds < 300 and field in _AGE_GATED_5M_FIELDS:
+            gated.append(field)
+        elif age_seconds < 60 and field in _AGE_GATED_60S_FIELDS:
+            gated.append(field)
+    return sorted(gated)
+
 
 # Batch 6 hot coincidence ledger state (observability only).
 _HOT_COINCIDENCE_TRACKER = HotCoincidenceTracker()
@@ -436,6 +482,132 @@ def _sol_market_metrics(market: dict | None, authority_data: dict | None) -> dic
         "liquidity_sol": str(liquidity),
         "market_cap_sol": market_cap,
         "price_sol": str(price),
+    }
+
+
+# Batch 55: curve-derived token_snapshot fallback for no-pair mints.
+# Provenance strings are shared with the derivation module so the
+# component can never drift from the stored observation's typing.
+
+# The strategy judges token_snapshot freshness at a 75 s source lag;
+# a DEX snapshot inside that budget always wins over the curve
+# observation (DEX precedence). Beyond it, whichever state is newer
+# wins: a stale DEX row must not mask fresher curve state, and a
+# fresher DEX row is never displaced by older curve state.
+CURVE_FALLBACK_DEX_FRESH_SECONDS = 75
+
+
+def _curve_observation_preferred(market, curve_observation, now) -> bool:
+    """True when the token_snapshot component should come from the
+    curve observation instead of the DEX market row."""
+    if curve_observation is None:
+        return False
+    last_event_at = curve_observation.get("last_event_at")
+    if not isinstance(last_event_at, datetime):
+        return False
+    if market is None:
+        return True
+    observed_at = market.get("observed_at")
+    if not isinstance(observed_at, datetime):
+        return True
+    dex_age = (now - observed_at).total_seconds()
+    if 0 <= dex_age <= CURVE_FALLBACK_DEX_FRESH_SECONDS:
+        return False
+    return last_event_at > observed_at
+
+
+def _curve_snapshot_component(curve_observation, authority_data,
+                              holder_data, holder_gap_reason, now):
+    """Build the token_snapshot component from a curve observation.
+
+    Only fields the curve state can honestly sustain are filled:
+    price from virtual reserves, liquidity from real quote reserves
+    (typed as bonding-curve reserves, not executable DEX depth),
+    market cap from the price and the dual-agreed mint supply (same
+    formula as the DEX path), and the authority/holder fields merged
+    from their own producers exactly as the DEX path merges them.
+    Anything else stays None: the component remains incomplete for
+    that mint instead of being padded.
+    """
+    last_event_at = curve_observation.get("last_event_at")
+    if not isinstance(last_event_at, datetime):
+        return None
+    now_ms = int(now.timestamp() * 1000)
+    event_ms = int(last_event_at.timestamp() * 1000)
+    price_sol = None
+    market_cap_sol = None
+    if authority_data is not None:
+        try:
+            decimals = int(authority_data["decimals"])
+            supply_raw = Decimal(str(authority_data["supply_raw"]))
+            virtual_sol = Decimal(
+                str(curve_observation["virtual_sol_reserves_raw"]))
+            virtual_token = Decimal(
+                str(curve_observation["virtual_token_reserves_raw"]))
+            if virtual_token > 0 and 0 <= decimals <= 18:
+                candidate = (virtual_sol / Decimal(10) ** 9) / (
+                    virtual_token / Decimal(10) ** decimals)
+                if candidate.is_finite() and candidate >= 0:
+                    price_sol = str(candidate)
+                    if supply_raw > 0:
+                        cap = candidate * supply_raw / (
+                            Decimal(10) ** decimals)
+                        if cap.is_finite() and cap > 0:
+                            market_cap_sol = str(cap)
+        except (KeyError, InvalidOperation, TypeError, ValueError):
+            price_sol = None
+            market_cap_sol = None
+    if price_sol is None:
+        stored_price = curve_observation.get("price_sol")
+        price_sol = str(stored_price) if stored_price is not None else None
+    buys = curve_observation.get("buys_5m")
+    sells = curve_observation.get("sells_5m")
+    buy_sell_ratio = None
+    if sells is not None and int(sells) > 0:
+        buy_sell_ratio = str(Decimal(int(buys or 0)) / Decimal(int(sells)))
+    return {
+        "status": "partial",
+        "source": CURVE_OBSERVATION_SOURCE,
+        "observed_at_ms": event_ms,
+        "field_path": "token_snapshot",
+        "data": {
+            "age_seconds": max(0, (now_ms - event_ms) // 1000),
+            "price_usd": None,
+            "liquidity_usd": None,
+            "volume_m5_usd": None,
+            "volume_h1_usd": None,
+            "price_sol": price_sol,
+            "liquidity_sol": str(curve_observation["liquidity_sol"]),
+            "market_cap_sol": market_cap_sol,
+            "market_quote_mint": WRAPPED_SOL_MINT,
+            "buy_sell_ratio": buy_sell_ratio,
+            "buys_m5": buys,
+            "sells_m5": sells,
+            "volume_5m_sol": (
+                str(curve_observation["volume_5m_sol"])
+                if curve_observation.get("volume_5m_sol") is not None
+                else None),
+            "volume_1h_sol": (
+                str(curve_observation["volume_1h_sol"])
+                if curve_observation.get("volume_1h_sol") is not None
+                else None),
+            "mint_authority_active": authority_data["mint_authority_active"] if authority_data else None,
+            "freeze_authority_active": authority_data["freeze_authority_active"] if authority_data else None,
+            "top10_holder_pct": (
+                float(holder_data["top10_account_balance_pct"])
+                if holder_data and holder_data.get("top10_account_balance_pct") is not None
+                else None),
+            "top10_account_balance_pct": authority_data["top10_account_balance_pct"] if authority_data else None,
+            "holder_sample_scope": authority_data["ownership_distribution_status"] if authority_data else "missing",
+            "holder_gap_reason": authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason,
+            "creator_rug_rate": None,
+            "source_lag_ms": max(0, now_ms - event_ms),
+            "pair_address": curve_observation["curve_address"],
+            "market_venue": CURVE_MARKET_VENUE,
+            "liquidity_semantics": CURVE_LIQUIDITY_SEMANTICS,
+            "price_semantics": CURVE_PRICE_SEMANTICS,
+            "state_as_of": CURVE_STATE_AS_OF,
+        },
     }
 
 
@@ -1633,14 +1805,14 @@ async def internal_market_context(request: web.Request) -> web.Response:
                                    AND provider_count=2) AS valid_events_5m,
                  COUNT(*) AS all_events_5m,
                  COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                  ) AS unattributable_by_construction_events_5m,
                  COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2
                  ) AS coverage_excluded_events_5m,
                  COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2)
                  ) AS coverage_denominator_events_5m,
                  COUNT(DISTINCT actor_wallet) FILTER (
@@ -1666,15 +1838,15 @@ async def internal_market_context(request: web.Request) -> web.Response:
                    WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                  ) AS latest_valid_event_at,
                  CASE WHEN COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2))=0 THEN NULL
                       ELSE COUNT(*) FILTER (
                         WHERE attribution_status IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact') AND provider_count=2
                       )*100.0/COUNT(*) FILTER (WHERE NOT (attribution_status='missing_quote'
-                                   AND details->>'missing_quote_kind'=$3
+                                   AND details->>'missing_quote_kind'=ANY($3::text[])
                                    AND provider_count=2)) END AS provider_coverage_pct
                FROM evidence""",
-            mint, list(provider_ids), MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+            mint, list(provider_ids), [MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL, MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY],
         )
         flow_metrics = await conn.fetchrow(
             """WITH valid AS (
@@ -2029,10 +2201,10 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                       COUNT(*) FILTER (WHERE attribution_status NOT IN ('single_swap_quote_reconciled','single_swap_instruction_quote_exact')
                                         OR matching_provider_count<>2) AS excluded_events,
                       COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                        AND details->>'missing_quote_kind'=$4
+                                        AND details->>'missing_quote_kind'=ANY($4::text[])
                       ) AS unattributable_by_construction_events,
                       COUNT(*) FILTER (WHERE attribution_status='missing_quote'
-                                        AND details->>'missing_quote_kind'=$4
+                                        AND details->>'missing_quote_kind'=ANY($4::text[])
                                         AND matching_provider_count=2
                       ) AS coverage_excluded_events,
                       COALESCE(SUM(quote_amount_raw) FILTER (
@@ -2056,7 +2228,8 @@ async def internal_capital_flows(request: web.Request) -> web.Response:
                GROUP BY quote_mint,quote_decimals
                ORDER BY COALESCE(SUM(quote_amount_raw),0) DESC""",
             mint, window_seconds, list(provider_ids),
-            MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+            [MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
+             MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY],
         )
         top_wallets = await conn.fetch(
             """SELECT f.actor_wallet,f.quote_mint,f.quote_decimals,
@@ -2753,8 +2926,10 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 quote = route.get("quote") if isinstance(route, dict) else None
                 provenance = route.get("fee_provenance") if isinstance(route, dict) else None
                 if (not isinstance(provenance, dict)
-                        or provenance.get("base_mint_owner") != PAPER_LOCALNET_SPL_TOKEN_PROGRAM):
-                    raise web.HTTPConflict(text="localnet_intent_requires_classic_spl_mint")
+                        or provenance.get("base_mint_owner") not in (
+                            PAPER_LOCALNET_SPL_TOKEN_PROGRAM,
+                            PAPER_LOCALNET_TOKEN_2022_PROGRAM)):
+                    raise web.HTTPConflict(text="localnet_intent_mint_token_program_unsupported")
                 slots = (provenance.get("provider_a_slot"), provenance.get("provider_b_slot"))
                 if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in slots) or any(abs(v-route_slot)>2 for v in slots) or abs(slots[0]-slots[1])>2:
                     raise web.HTTPConflict(text="localnet_intent_dual_rpc_slot_quorum_invalid")
@@ -2764,13 +2939,25 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                         int(route.get("quote_input_raw")), int(quote.get("buy_base_gross_raw")),
                         int(quote.get("base_received_raw")), int(quote.get("sell_quote_net_raw")),
                         int(quote.get("buy_transfer_fee_raw")), int(quote.get("sell_transfer_fee_raw")),
+                        int(quote.get("base_delivered_to_pool_raw")),
                     )
                 except (TypeError, ValueError, AttributeError):
                     values = ()
+                # Batch 51: Token-2022 mints (with or without a transfer
+                # fee) are admissible when the quote's fee arithmetic is
+                # internally consistent: gross - buy fee = received and
+                # received - sell fee = delivered to pool, with the gross
+                # and received amounts bound to the intent's buy/minimum
+                # amounts exactly as before. Extension-level policy is
+                # enforced by the runner on the cloned mint bytes.
                 if (not isinstance(route, dict) or not isinstance(quote, dict)
                         or route.get("source") != "pumpfun_pumpswap_dual_rpc"
                         or route.get("pool_address") != route_address
-                        or values != (route_slot, route_observed_at_ms, quote_input_raw, buy_amount, minimum_buy, minimum_sell, 0, 0)
+                        or len(values) != 9
+                        or values[:6] != (route_slot, route_observed_at_ms, quote_input_raw, buy_amount, minimum_buy, minimum_sell)
+                        or values[6] < 0 or values[7] < 0
+                        or values[3] - values[6] != values[4]
+                        or values[4] - values[7] != values[8]
                         or quote.get("costs_complete") is not True):
                     raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
             else:
@@ -3410,7 +3597,7 @@ async def _persisted_decision_quote(pool, mint: str, expected_size: int = 30_000
     """Fresh persisted curve/PumpSwap quote as decision response.
 
     Serving it costs zero RPC and lets the second runtime consume
-    the first runtime's fetch inside the 1.5 s gate instead of a
+    the first runtime's fetch inside the 3 s gate instead of a
     throttled 409 (2026-12-18). Same completeness bars as fetch.
     """
     async def fetch_curve_row():
@@ -3443,12 +3630,12 @@ async def _persisted_decision_quote(pool, mint: str, expected_size: int = 30_000
                 mint, expected_size)
 
     # Independent venue reads in parallel: sequential re-reads aged
-    # the quote inside the 1.5 s gate for no ordering benefit.
+    # the quote inside the 3 s gate for no ordering benefit.
     row, pool_row = await asyncio.gather(
         fetch_curve_row(), fetch_pool_row())
     candidates = []
     if row is not None and row["curve_complete"] is False \
-            and row["age_ms"] <= 1_500:
+            and row["age_ms"] <= 3_000:
         net = _json_object(row["net_quote_payload"])
         sell_net = net.get("sell_quote_net_lamports")
         chain = net.get("chain_costs") if isinstance(
@@ -3481,7 +3668,7 @@ async def _persisted_decision_quote(pool, mint: str, expected_size: int = 30_000
                 "transfer_fee_complete": True, "quote_only": True,
                 "transaction_built": False, "simulated": False,
                 "execution_ready": False, "indicative_only": True, "reused_persisted_quote": True}))
-    if pool_row is not None and pool_row["age_ms"] <= 1_500:
+    if pool_row is not None and pool_row["age_ms"] <= 3_000:
         pool_data = pumpswap_execution_data(
             dict(pool_row), now=datetime.now(timezone.utc),
             quorum_fields={})
@@ -3675,6 +3862,16 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
             # else 409; never record over the winner's schedule.
             persisted = await _persisted_decision_quote(
                 pool, mint, producer_size)
+            # Batch 30: demand-confirmed ask waits briefly (DB
+            # only, zero RPC) for the claim winner to land instead
+            # of 409-ing away the 30 s organic window.
+            if persisted is None and demand_confirmed and not substitution:
+                for _ in range(12):
+                    await asyncio.sleep(0.25)
+                    persisted = await _persisted_decision_quote(
+                        pool, mint, producer_size)
+                    if persisted is not None:
+                        break
             if persisted is not None:
                 await record_acceptance_event(
                     pool, kind="quote_attempt", mint=mint,
@@ -3740,6 +3937,30 @@ async def internal_paper_curve_round_trip_quote(request: web.Request) -> web.Res
                 substitution_next_seconds=substitution_next),
             fetch_latest_curve_row(),
             fetch_latest_pool_row())
+        # Batch 30 venue fallback: a newer PumpSwap row that is
+        # stale/incomplete must not hide a fresh complete curve
+        # tuple (and vice versa). _persisted_decision_quote
+        # already chooses only among valid complete candidates
+        # inside the same 3 s gate; serve it when the fixed
+        # newest-row branch below would pick the other venue.
+        if (row is None or row["curve_complete"] is not False
+                or (pool_row is not None
+                    and pool_row["observed_at"] > row["observed_at"])):
+            persisted = await _persisted_decision_quote(
+                pool, mint, producer_size)
+            if persisted is not None and persisted.get("venue") != VENUE_PUMPSWAP:
+                if not substitution:
+                    _arm_decision_quote_throttle(
+                        mint, int(persisted.get("age_ms") or 0))
+                await record_acceptance_event(
+                    pool, kind="quote_attempt", mint=mint,
+                    venue=persisted.get("venue"),
+                    source="decision_endpoint", outcome="served_reused",
+                    quote_id=persisted.get("quote_id"),
+                    age_ms=persisted.get("age_ms"), fetch_ms=fetch_ms,
+                    lock_wait_ms=lock_wait_ms, reused=True,
+                    duplicate=False, detail={"venue_fallback": True})
+                return web.json_response(persisted)
         # Lock held through selection/throttle/response: releasing
         # it after fetch let a concurrent request start a second
         # fetch or misattribute this row (audit 2026-12-19).
@@ -4569,6 +4790,149 @@ async def internal_paper_edge_history(request: web.Request) -> web.Response:
     })
 
 
+async def internal_paper_exit_reliability(request: web.Request) -> web.Response:
+    """Read-only terminal PAPER exit-intent outcomes, optionally as of a cutoff."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+        before_ms_raw = request.match_info.get("before_ms")
+        before_ms = int(before_ms_raw) if before_ms_raw is not None else None
+        if before_ms is not None and (before_ms <= 0 or before_ms > 9_223_372_036_854_775_807):
+            raise ValueError("before_ms must be positive")
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_exit_reliability_account_or_cutoff")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            """WITH per_position AS (
+                 SELECT p.position_id,p.status,
+                        CASE WHEN $2::BIGINT IS NULL THEN p.status='closed'
+                             ELSE p.closed_at IS NOT NULL
+                                  AND p.closed_at < to_timestamp($2::DOUBLE PRECISION / 1000.0)
+                        END AS closed_as_of,
+                        CASE WHEN $2::BIGINT IS NULL THEN p.status='open'
+                             ELSE p.closed_at IS NULL
+                                  OR p.closed_at >= to_timestamp($2::DOUBLE PRECISION / 1000.0)
+                        END AS open_as_of,
+                        CASE WHEN d.evidence->'adaptive_edge'->>'regime' ~ '^[0-9]{1,3}$'
+                             THEN (d.evidence->'adaptive_edge'->>'regime')::INTEGER END AS regime,
+                        CASE WHEN d.evidence->'adaptive_edge'->>'setup' ~ '^[0-9]{1,5}$'
+                             THEN (d.evidence->'adaptive_edge'->>'setup')::INTEGER END AS setup,
+                        COALESCE(BOOL_OR(i.state='reconciled'
+                            AND ($2::BIGINT IS NULL OR i.updated_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))),FALSE) AS has_reconciled,
+                        COALESCE(BOOL_OR(i.state='failed'
+                            AND ($2::BIGINT IS NULL OR i.updated_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))),FALSE) AS has_failed,
+                        COALESCE(BOOL_OR(i.exit_intent_id IS NOT NULL AND (
+                            ($2::BIGINT IS NOT NULL AND i.updated_at >= to_timestamp($2::DOUBLE PRECISION / 1000.0))
+                            OR i.state NOT IN ('reconciled','failed')
+                        )),FALSE) AS has_nonterminal,
+                        COUNT(i.exit_intent_id)::BIGINT AS intent_count,
+                        MAX(i.updated_at) FILTER (
+                            WHERE $2::BIGINT IS NULL
+                               OR i.updated_at < to_timestamp($2::DOUBLE PRECISION / 1000.0)
+                        ) AS latest_intent_at
+                 FROM paper_positions p
+                 JOIN paper_decisions d
+                   ON d.decision_id=p.decision_id AND d.account_id=p.account_id
+                 LEFT JOIN paper_exit_intents i
+                   ON i.position_id=p.position_id AND i.account_id=p.account_id
+                  AND ($2::BIGINT IS NULL
+                       OR i.created_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))
+                 WHERE p.account_id=$1
+                   AND ($2::BIGINT IS NULL
+                        OR p.opened_at < to_timestamp($2::DOUBLE PRECISION / 1000.0))
+                 GROUP BY p.position_id,p.status,p.closed_at,p.opened_at,d.evidence
+               ), classified AS (
+                 SELECT *,
+                        CASE
+                          WHEN closed_as_of AND has_reconciled THEN 'success'
+                          WHEN open_as_of AND has_failed AND NOT has_reconciled AND NOT has_nonterminal THEN 'failure'
+                          ELSE 'censored'
+                        END AS outcome
+                 FROM per_position
+                 WHERE regime IS NOT NULL AND setup IS NOT NULL
+               )
+               SELECT regime,setup,
+                      COUNT(*) FILTER (WHERE outcome='success')::BIGINT AS successful_positions,
+                      COUNT(*) FILTER (WHERE outcome='failure')::BIGINT AS failed_positions,
+                      COUNT(*) FILTER (WHERE outcome='censored')::BIGINT AS censored_positions,
+                      SUM(intent_count)::BIGINT AS exit_intent_count,
+                      MAX(latest_intent_at) AS latest_observed_at
+               FROM classified
+               GROUP BY regime,setup
+               ORDER BY regime,setup""",
+            account_id, before_ms,
+        )
+    return web.json_response({
+        "source": "postgresql_paper_exit_intents",
+        "scope": "position_level_terminal_intent_outcomes",
+        "execution_semantics": "paper_model_intent_not_onchain_fill_probability",
+        "as_of_before_ms": before_ms,
+        "items": [{
+            "regime": row["regime"],
+            "setup": row["setup"],
+            "successful_positions": row["successful_positions"],
+            "failed_positions": row["failed_positions"],
+            "censored_positions": row["censored_positions"],
+            "exit_intent_count": row["exit_intent_count"],
+            "latest_observed_at": row["latest_observed_at"].isoformat()
+                if row["latest_observed_at"] else None,
+        } for row in rows],
+    })
+
+
+async def internal_paper_quant_research_evidence(request: web.Request) -> web.Response:
+    """Bounded, read-only chronological OOS evidence for the Rust PAPER allocator."""
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_quant_research_account")
+    from collector.closed_trade_walk_forward import FETCH_CLOSED_LEDGER_SQL, build_report
+    # A truncated cohort is never a valid allocator input.
+    max_rows = 3_000
+    async with request.app[POOL_KEY].acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        rows = await conn.fetch(
+            FETCH_CLOSED_LEDGER_SQL, account_id, None, None, max_rows + 1
+        )
+    if len(rows) > max_rows:
+        return web.json_response({
+            "source": "postgresql_reconciled_paper_fill_ledger",
+            "method": "expanding_walk_forward_realized_closed_paper_ledger",
+            "status": "row_cap_exceeded",
+            "eligible_closed_trades": None,
+            "oos_selected_closed_trades": None,
+            "oos_start_at_ms": None,
+            "graduation_passed": False,
+            "graduation_failures": ["quant_research_row_cap_exceeded"],
+            "selected_oos_series": [],
+        })
+    report = build_report([dict(row) for row in rows])
+    return web.json_response({
+        "source": "postgresql_reconciled_paper_fill_ledger",
+        "method": report.get("method"),
+        "status": report.get("status", "insufficient_data"),
+        "eligible_closed_trades": report.get("eligible_closed_trades", 0),
+        "oos_selected_closed_trades": report.get("oos_selected_closed_trades", 0),
+        "oos_start_at_ms": report.get("oos_start_at_ms"),
+        "graduation_passed": bool(report.get("graduation", {}).get("passed", False)),
+        "graduation_failures": report.get("graduation", {}).get("failures", []),
+        "selected_oos_series": report.get("selected_oos_series", []),
+    })
+
+
 async def internal_paper_learner_snapshot(request: web.Request) -> web.Response:
     """Return the latest durable learner snapshot for the account (D6).
 
@@ -5102,6 +5466,78 @@ async def internal_strategy_input_evidence(request: web.Request) -> web.Response
         _strategy_input_inflight.pop(key, None)
 
 
+def launch_flow_sql() -> str:
+    """Strategy-envelope demand query (batch 37, 2026-12-26).
+
+    Built on the canonical demand_flow_ctes_sql chain shared
+    verbatim with candidate_discovery.demand_flow_lateral_sql
+    (router / hot-activity view), so the envelope the Rust gate
+    judges and the shadow/router view cannot drift apart. This
+    final SELECT only adds envelope telemetry (reconciled, raw
+    and excluded counts, creator_sold_60s, demand_as_of_ms) on
+    top of the same events CTE. Params: $1 mint, $2 creator,
+    $3 provider id array.
+    """
+    return f"""{demand_flow_ctes_sql(
+        "$1", "$2::text", "($3::text[])[1]", "($3::text[])[2]")}
+               SELECT
+                 COUNT(DISTINCT (e.signature,e.event_index,e.program_id))
+                   AS reconciled_events_5m,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.observed_at >= now()-interval '30 seconds'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
+                   ) END AS organic_buyers_30s,
+                 CASE WHEN (SELECT known FROM related_known) THEN
+                   COUNT(DISTINCT e.actor_wallet) FILTER (
+                     WHERE e.relation='bought'
+                       AND e.actor_wallet <> $2
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
+                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
+                   ) END AS unique_buyers_5m,
+                 (SELECT known FROM related_known) AS demand_related_known,
+                 -- Demand attribution funnel (batch 9): every dual
+                 -- buyer is accounted raw -> excluded -> counted, so
+                 -- a non-pass reads as market vs unmeasurable.
+                 -- Telemetry only; gate counts above are unchanged.
+                 (EXTRACT(EPOCH FROM now())*1000)::bigint
+                   AS demand_as_of_ms,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought'
+                     AND e.observed_at >= now()-interval '30 seconds')
+                   AS raw_dual_buyers_30s,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought') AS raw_dual_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet=$2)
+                   AS excluded_creator_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM related_actors))
+                   AS excluded_related_buyers_5m,
+                 COUNT(DISTINCT e.actor_wallet) FILTER (
+                   WHERE e.relation='bought' AND e.actor_wallet<>$2
+                     AND e.actor_wallet NOT IN
+                       (SELECT actor_wallet FROM related_actors)
+                     AND e.actor_wallet IN
+                       (SELECT actor_wallet FROM wash))
+                   AS excluded_wash_buyers_5m,
+                 BOOL_OR(
+                   e.relation='sold' AND e.actor_wallet=$2
+                   AND e.observed_at >= now()-interval '60 seconds'
+                 ) AS creator_sold_60s,
+                 MAX(e.observed_at) AS latest_observed_at
+               FROM events e"""
+
+
 async def _internal_strategy_input_evidence_uncached(
         request: web.Request, *, authenticated: bool = False) -> web.Response:
     """Versioned, HMAC-authenticated evidence envelope. Partial observations stay partial."""
@@ -5195,6 +5631,25 @@ async def _internal_strategy_input_evidence_uncached(
                                    + interval '2 seconds')
                          THEN 0 ELSE 1 END),
                         branch DESC LIMIT 1""", mint,
+        )
+    async def _sec_curve_observation(conn):
+        # Batch 55: latest curve-derived observation for no-pair
+        # mints (migration 156). Read unconditionally; the fallback
+        # precedence helper decides whether it may stand in for the
+        # DEX snapshot, and only with its typed curve provenance.
+        return await conn.fetchrow(
+            """SELECT mint,curve_address,source,market_venue,
+                      liquidity_semantics,price_semantics,state_as_of,
+                      virtual_sol_reserves_raw,virtual_token_reserves_raw,
+                      real_sol_reserves_raw,real_token_reserves_raw,
+                      token_decimals,price_sol::text AS price_sol,
+                      liquidity_sol::text AS liquidity_sol,
+                      volume_5m_sol::text AS volume_5m_sol,
+                      volume_1h_sol::text AS volume_1h_sol,
+                      buys_5m,sells_5m,event_count_1h,
+                      last_event_at,last_slot,last_signature
+               FROM collector_curve_market_observations
+               WHERE mint=$1""", mint,
         )
     async def _sec_checkpoint(conn):
         return await conn.fetchrow(
@@ -5595,231 +6050,25 @@ async def _internal_strategy_input_evidence_uncached(
         # NULL (missing evidence, fail-closed), never a partial
         # count and never 0.
         # Related membership, not enumeration (2026-12-23 batch
-        # 8, twin of candidate_discovery.demand_flow_lateral_sql):
-        # enumeration truncated permanently for hyperactive
+        # 8): enumeration truncated permanently for hyperactive
         # creators (>2000 funding pairs / >500 graph edges, table
         # only grows), reading demand NULL forever. Membership
         # classifies each distinct observed buyer exactly; unknown
-        # means only an unknown creator.
-        membership_sql = related_membership_sql("$2::text", "b.actor_wallet")
+        # means only an unknown creator. Batch 37: the SQL itself
+        # is launch_flow_sql(), built on the canonical
+        # demand_flow_ctes_sql chain shared with the router /
+        # hot-activity lateral.
         return await conn.fetchrow(
-            f"""WITH related_known AS (
-                 SELECT ($2::text IS NOT NULL AND $2::text <> '')
-                        AS known
-               ), events AS (
-                 SELECT e.signature, e.event_index, e.program_id,
-                        e.actor_wallet, e.relation, e.slot,
-                        COALESCE(e.observed_at,e.received_at) AS observed_at,
-                        d.token_delta_raw, d.fee_payer_wallet
-                 FROM collector_decoded_events e
-                 JOIN collector_event_balance_deltas d
-                   ON d.signature=e.signature AND d.event_index=e.event_index
-                  AND d.program_id=e.program_id AND d.mint=e.mint
-                  AND d.actor_wallet=e.actor_wallet AND d.relation=e.relation
-                  AND d.direction_consistent=TRUE
-                  AND d.balance_status IN ('complete','quote_delta_missing')
-                  AND ((e.relation='bought' AND d.token_delta_raw>0)
-                       OR (e.relation='sold' AND d.token_delta_raw<0))
-                 WHERE e.mint=$1
-                   AND e.relation IN ('bought','sold')
-                   AND COALESCE(e.observed_at,e.received_at)
-                         >= now()-interval '5 minutes'
-                   AND COALESCE(e.observed_at,e.received_at) <= now()
-                   AND EXISTS (SELECT 1
-                        FROM collector_decoded_event_sources s
-                        WHERE s.signature=e.signature AND s.event_index=e.event_index
-                          AND s.program_id=e.program_id
-                          AND s.provider_id=($3::text[])[1] AND s.slot=e.slot
-                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
-                          AND s.relation=e.relation)
-                   AND EXISTS (SELECT 1
-                        FROM collector_decoded_event_sources s
-                        WHERE s.signature=e.signature AND s.event_index=e.event_index
-                          AND s.program_id=e.program_id
-                          AND s.provider_id=($3::text[])[2] AND s.slot=e.slot
-                          AND s.mint=e.mint AND s.actor_wallet=e.actor_wallet
-                          AND s.relation=e.relation)
-               ), quarantined AS (
-                 -- Batch 10 intra-tx wash: the delta is net per
-                 -- owner/tx, so buy+sell in one signature used to
-                 -- count the buy as organic and silently drop the
-                 -- sell. Any actor with >1 swap of this mint in one
-                 -- signature, or swaps on both sides of one
-                 -- signature, is quarantined from demand entirely.
-                 -- Judged on raw decoded swaps, not the filtered
-                 -- events: the intra-tx sell is direction_mismatch
-                 -- and never reaches events, which is exactly how
-                 -- it used to hide.
-                 SELECT actor_wallet FROM collector_decoded_events
-                 WHERE mint=$1 AND relation IN ('bought','sold')
-                   AND COALESCE(observed_at,received_at)
-                         >= now()-interval '5 minutes'
-                 GROUP BY signature, actor_wallet
-                 HAVING COUNT(*) > 1
-                     OR COUNT(DISTINCT relation) > 1
-                 UNION
-                 -- Batch 11: a known sell that is single-source or
-                 -- delta-incomplete never reaches events, so the
-                 -- actor counted organic while the sell was known.
-                 -- Quarantine until dual proof completes it (then
-                 -- it enters matched_sold and judges wash itself).
-                 SELECT actor_wallet FROM collector_decoded_events e2
-                 WHERE e2.mint=$1 AND e2.relation='sold'
-                   AND COALESCE(e2.observed_at,e2.received_at)
-                         >= now()-interval '5 minutes'
-                   AND NOT EXISTS (SELECT 1 FROM events ev
-                     WHERE ev.signature=e2.signature
-                       AND ev.actor_wallet=e2.actor_wallet
-                       AND ev.relation='sold')
-               ), deduped AS (
-                 -- One net delta per (signature, actor): the same
-                 -- owner-net delta attached to N instructions used
-                 -- to multiply bought/matched_sold by N.
-                 SELECT DISTINCT ON (signature, actor_wallet, relation)
-                        signature, event_index, program_id,
-                        actor_wallet, relation, slot, observed_at,
-                        token_delta_raw, fee_payer_wallet
-                 FROM events
-                 ORDER BY signature, actor_wallet, relation,
-                          event_index, program_id
-               ), ordered AS (
-                 SELECT actor_wallet, relation, token_delta_raw,
-                        SUM(token_delta_raw) OVER (
-                          PARTITION BY actor_wallet
-                          ORDER BY slot, observed_at,
-                            CASE WHEN relation='bought' THEN 0 ELSE 1 END,
-                            signature, event_index, program_id
-                          ROWS UNBOUNDED PRECEDING) AS prefix
-                 FROM deduped
-               ), per_actor AS (
-                 SELECT actor_wallet,
-                        COALESCE(SUM(token_delta_raw) FILTER (
-                          WHERE relation='bought'),0) AS bought,
-                        LEAST(
-                          COALESCE(SUM(token_delta_raw) FILTER (
-                            WHERE relation='bought'),0),
-                          COALESCE(-SUM(token_delta_raw) FILTER (
-                            WHERE relation='sold'),0)
-                            + LEAST(MIN(prefix),0)) AS matched_sold
-                 FROM ordered GROUP BY actor_wallet
-               ), transfer_out AS (
-                 -- Batch 11 cross-wallet: buy -> transfer -> sell
-                 -- elsewhere. Dual-agreement SPL transfers out of
-                 -- an observed buyer count as exit (excluding the
-                 -- SPL leg of a deduped sell signature itself).
-                 SELECT fl.source_wallet AS actor_wallet,
-                        SUM(fl.amount_raw) AS amount
-                 FROM collector_wallet_funding_links fl
-                 WHERE fl.transfer_kind='spl_token'
-                   AND fl.asset_mint=$1
-                   AND fl.provider_agreement_count>=2
-                   AND fl.observed_at >= now()-interval '5 minutes'
-                   AND fl.source_wallet IN (SELECT actor_wallet FROM per_actor)
-                   AND NOT EXISTS (SELECT 1 FROM deduped dd
-                     WHERE dd.signature=fl.signature
-                       AND dd.actor_wallet=fl.source_wallet
-                       AND dd.relation='sold')
-                 GROUP BY fl.source_wallet
-               ), wash AS (
-                 SELECT actor_wallet FROM per_actor
-                 WHERE bought > 0 AND matched_sold * 100 >= bought * 80
-                 UNION
-                 SELECT pa.actor_wallet FROM per_actor pa
-                 JOIN transfer_out t ON t.actor_wallet=pa.actor_wallet
-                 WHERE pa.bought > 0
-                   AND LEAST(pa.bought, pa.matched_sold + t.amount)
-                         * 100 >= pa.bought * 80
-               ), cross_wash AS (
-                 -- Fee-payer cluster: >=2 buyers sharing a payer
-                 -- whose aggregate exit is >=80% of aggregate
-                 -- bought (A buys, B sells, one payer), plus any
-                 -- buyer whose payer is the creator.
-                 SELECT DISTINCT dd.actor_wallet
-                 FROM deduped dd
-                 WHERE dd.relation='bought'
-                   AND dd.fee_payer_wallet IS NOT NULL
-                   AND (dd.fee_payer_wallet = $2
-                        OR dd.fee_payer_wallet IN (
-                          SELECT d2.fee_payer_wallet FROM deduped d2
-                          JOIN per_actor pa2
-                            ON pa2.actor_wallet=d2.actor_wallet
-                          WHERE d2.relation='bought'
-                            AND d2.fee_payer_wallet IS NOT NULL
-                          GROUP BY d2.fee_payer_wallet
-                          HAVING COUNT(DISTINCT d2.actor_wallet) >= 2
-                             AND SUM(pa2.bought) > 0
-                             AND SUM(pa2.matched_sold) * 100
-                                   >= SUM(pa2.bought) * 80))
-               ), related_actors AS (
-                 SELECT b.actor_wallet FROM (
-                   SELECT DISTINCT actor_wallet FROM events
-                   WHERE relation='bought') b
-                 WHERE {membership_sql}
-               )
-               SELECT
-                 COUNT(DISTINCT (e.signature,e.event_index,e.program_id))
-                   AS reconciled_events_5m,
-                 CASE WHEN (SELECT known FROM related_known) THEN
-                   COUNT(DISTINCT e.actor_wallet) FILTER (
-                     WHERE e.relation='bought'
-                       AND e.observed_at >= now()-interval '30 seconds'
-                       AND e.actor_wallet <> $2
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
-                   ) END AS organic_buyers_30s,
-                 CASE WHEN (SELECT known FROM related_known) THEN
-                   COUNT(DISTINCT e.actor_wallet) FILTER (
-                     WHERE e.relation='bought'
-                       AND e.actor_wallet <> $2
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM related_actors)
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM wash)
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM quarantined)
-                       AND e.actor_wallet NOT IN (SELECT actor_wallet FROM cross_wash)
-                   ) END AS unique_buyers_5m,
-                 (SELECT known FROM related_known) AS demand_related_known,
-                 -- Demand attribution funnel (batch 9): every dual
-                 -- buyer is accounted raw -> excluded -> counted, so
-                 -- a non-pass reads as market vs unmeasurable.
-                 -- Telemetry only; gate counts above are unchanged.
-                 (EXTRACT(EPOCH FROM now())*1000)::bigint
-                   AS demand_as_of_ms,
-                 COUNT(DISTINCT e.actor_wallet) FILTER (
-                   WHERE e.relation='bought'
-                     AND e.observed_at >= now()-interval '30 seconds')
-                   AS raw_dual_buyers_30s,
-                 COUNT(DISTINCT e.actor_wallet) FILTER (
-                   WHERE e.relation='bought') AS raw_dual_buyers_5m,
-                 COUNT(DISTINCT e.actor_wallet) FILTER (
-                   WHERE e.relation='bought' AND e.actor_wallet=$2)
-                   AS excluded_creator_buyers_5m,
-                 COUNT(DISTINCT e.actor_wallet) FILTER (
-                   WHERE e.relation='bought' AND e.actor_wallet<>$2
-                     AND e.actor_wallet IN
-                       (SELECT actor_wallet FROM related_actors))
-                   AS excluded_related_buyers_5m,
-                 COUNT(DISTINCT e.actor_wallet) FILTER (
-                   WHERE e.relation='bought' AND e.actor_wallet<>$2
-                     AND e.actor_wallet NOT IN
-                       (SELECT actor_wallet FROM related_actors)
-                     AND e.actor_wallet IN
-                       (SELECT actor_wallet FROM wash))
-                   AS excluded_wash_buyers_5m,
-                 BOOL_OR(
-                   e.relation='sold' AND e.actor_wallet=$2
-                   AND e.observed_at >= now()-interval '60 seconds'
-                 ) AS creator_sold_60s,
-                 MAX(e.observed_at) AS latest_observed_at
-               FROM events e""",
-            mint, launch["creator"] if launch else None, list(provider_ids),
+            launch_flow_sql(),
+            mint, launch["creator"] if launch else None,
+            list(provider_ids),
         )
 
     # Phase 1: independent sections concurrently, slot-bounded globally.
     (launch, market, checkpoint, graph, candles, authority_rows,
      holder_rows, cohort_result, route_quote_rows, curve_quote_rows, feed_rows,
      account_risk, vault_identity_rows, pumpswap_quote_rows,
-     hot_candidate) = await asyncio.gather(
+     hot_candidate, curve_observation) = await asyncio.gather(
         _evidence_section(pool, slots, timings, "launch", _sec_launch),
         _evidence_section(pool, slots, timings, "market", _sec_market),
         _evidence_section(pool, slots, timings, "checkpoint", _sec_checkpoint),
@@ -5840,6 +6089,8 @@ async def _internal_strategy_input_evidence_uncached(
                           _sec_pumpswap_quote),
         _evidence_section(pool, slots, timings, "hot_candidate",
                           _sec_hot_candidate),
+        _evidence_section(pool, slots, timings, "curve_observation",
+                          _sec_curve_observation),
     )
     # Graduation is terminal: a fresh pool identity wins over a curve
     # identity from before migration; otherwise the freshest row.
@@ -5857,6 +6108,8 @@ async def _internal_strategy_input_evidence_uncached(
                           else fresh_rows[0] if fresh_rows
                           else dict(vault_identity_rows[0]))
     account_risk_data, account_risk_missing_reason = account_risk
+    curve_observation = (
+        dict(curve_observation) if curve_observation is not None else None)
     # Batch 22 route-quote selection: first admissible row wins;
     # newest row is the fallback so age/no-spend telemetry still
     # names the latest observation. Same admissibility bars.
@@ -6618,6 +6871,46 @@ async def _internal_strategy_input_evidence_uncached(
                 if sol_metrics["liquidity_sol"] is not None
                 else "displayed_market_liquidity_not_executable_depth"),
         })
+        # Batch 31: a snapshot rescued by this re-read (phase 1 had
+        # no market row) was created with market fields only, so
+        # authority/top10/holder fields stayed absent and the
+        # builder blocked on complete_token_snapshot_controls_and_
+        # market in exactly the cycle the re-read rescued. Fill
+        # them from the same authority/holder evidence phase 1
+        # uses; never overwrite a present value, never invent one.
+        for _key, _value in (
+            ("mint_authority_active",
+             authority_data["mint_authority_active"] if authority_data else None),
+            ("freeze_authority_active",
+             authority_data["freeze_authority_active"] if authority_data else None),
+            ("top10_holder_pct",
+             float(holder_data["top10_account_balance_pct"])
+             if holder_data and holder_data.get("top10_account_balance_pct") is not None
+             else None),
+            ("top10_account_balance_pct",
+             authority_data["top10_account_balance_pct"] if authority_data else None),
+            ("holder_sample_scope",
+             authority_data["ownership_distribution_status"] if authority_data else "missing"),
+            ("holder_gap_reason",
+             authority_data.get("holder_gap_reason") if authority_data else holder_gap_reason),
+            ("creator_rug_rate", None),
+        ):
+            if snapshot_data.get(_key) is None:
+                snapshot_data[_key] = _value
+    # Batch 55: curve-derived fallback for no-pair mints. Runs after
+    # the final market re-read so it judges the freshest DEX row:
+    # a fresh DEX snapshot always keeps precedence; only when the
+    # DEX row is missing or staler than the curve state does the
+    # component switch to the curve observation, with its typed
+    # provenance (venue/semantics/state-as-of) intact. The strategy
+    # evidence market numbers below keep using the DEX row (or
+    # None): curve reserves never pose as DEX liquidity there.
+    if _curve_observation_preferred(market, curve_observation, now):
+        curve_component = _curve_snapshot_component(
+            curve_observation, authority_data, holder_data,
+            holder_gap_reason, now)
+        if curve_component is not None:
+            components["token_snapshot"] = curve_component
     # Batch 21 single evidence clock: market_final is re-read
     # after `now` was fixed, so judging the newer snapshot
     # against the older clock made market_age negative and
@@ -6862,6 +7155,12 @@ async def _internal_strategy_input_evidence_uncached(
                 elif not row.get("complete"):
                     parts.append(f"+{offset}:{row.get('gap_reason') or 'incomplete'}")
             coverage_gap_reason = ",".join(parts) or "complete"
+        mint_age_ms = (
+            max(0, int((now - launch["created_at"]).total_seconds() * 1000))
+            if launch and launch["created_at"] is not None else None
+        )
+        age_gated = age_gated_missing_fields(
+            rust_completeness_gaps, mint_age_ms)
         LOG.warning(
             "hot_evidence_gaps mint=%s missing_components=%s "
             "component_statuses=%s "
@@ -6875,7 +7174,8 @@ async def _internal_strategy_input_evidence_uncached(
             "creator_prior_detail_examined=%s permanent_delegate=%s "
             "unique_buyers_5m=%s organic_buyers_30s=%s "
             "dual_flow_events_5m=%s execution_venue=%s "
-            "execution_quote_age_ms=%s",
+            "execution_quote_age_ms=%s mint_age_ms=%s "
+            "age_gated_missing_fields=%s",
             mint[:8],
             ",".join(missing_components) or "-",
             ",".join(f"{k}={v}" for k, v in sorted(component_statuses.items())) or "-",
@@ -6910,6 +7210,8 @@ async def _internal_strategy_input_evidence_uncached(
             execution_venue,
             (max(0, int((now - execution_observed_at).total_seconds() * 1000))
              if execution_observed_at is not None else None),
+            mint_age_ms if mint_age_ms is not None else "-",
+            ",".join(age_gated) or "-",
         )
 
     return web.json_response({
@@ -7832,6 +8134,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                           'snapshot_source','persisted_discovery_snapshot'
                         ),TRUE) AS readiness_evidence,
                       c.strategy_input_ready,c.entry_authorized,
+                      COALESCE((NEAR_GATE_SQL),FALSE) AS near_gate,
                       (EXTRACT(EPOCH FROM c.last_seen_at)*1000)::BIGINT AS last_seen_at_ms,
                       q.curve_address,q.slot AS curve_slot,q.quote_size_lamports,
                       q.buy_tokens_raw_gross::text AS buy_tokens_raw_gross,
@@ -7867,14 +8170,15 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
                    SELECT 1 FROM paper_localnet_candidate_intents i
                    WHERE i.mint=c.mint AND i.status IN ('queued','claimed')
                  )
-               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""",
+               ORDER BY (c.candidate_state='awaiting_engine_input') DESC,near_gate DESC,c.preselection_score DESC,c.last_seen_at DESC LIMIT $1""".replace("NEAR_GATE_SQL", near_gate_sql("c")),
             limit,
         )
         counts = await conn.fetchrow(
             """SELECT count(*) FILTER (WHERE candidate_state='awaiting_evidence') AS awaiting_evidence,
                       count(*) FILTER (WHERE candidate_state='awaiting_engine_input') AS awaiting_engine_input,
-                      count(*) FILTER (WHERE candidate_state='blocked') AS blocked
-               FROM paper_candidate_queue WHERE candidate_state<>'expired'"""
+                      count(*) FILTER (WHERE candidate_state='blocked') AS blocked,
+                      count(*) FILTER (WHERE NEAR_GATE_SQL) AS near_gate
+               FROM paper_candidate_queue c WHERE c.candidate_state<>'expired'""".replace("NEAR_GATE_SQL", near_gate_sql("c"))
         )
     return web.json_response({
         "source": "collector_autonomous_candidate_preselection",
@@ -7882,6 +8186,7 @@ async def internal_candidate_queue(request: web.Request) -> web.Response:
         "counts": dict(counts),
         "candidates": [{
             "mint": row["mint"], "state": row["candidate_state"],
+            "near_gate": row["near_gate"],
             "preselection_score": row["preselection_score"],
             "dual_provider_flow_events": row["dual_provider_flow_events"],
             "unique_buyers_5m": row["unique_buyers_5m"],
@@ -8546,6 +8851,9 @@ def create_app(
     app.router.add_post("/internal/v1/paper/exit", internal_paper_exit)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/snapshot", internal_paper_account_snapshot)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/edge-history", internal_paper_edge_history)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-reliability", internal_paper_exit_reliability)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/exit-reliability/before/{before_ms}", internal_paper_exit_reliability)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/quant-research-evidence", internal_paper_quant_research_evidence)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/learner-snapshot", internal_paper_learner_snapshot)
     app.router.add_post("/internal/v1/paper/learner-snapshot", internal_paper_learner_snapshot_update)
     app.router.add_get("/internal/v1/paper/accounts/{account_id}/trade-scores", internal_paper_trade_scores)

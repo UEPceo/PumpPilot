@@ -10,12 +10,13 @@ import asyncpg
 from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
+from collector.test_database_guard import integration_database_url
 from collector.api import create_app
 from collector.auth import internal_request_signature
 from collector.decoder import b58encode
 from collector.paper_ledger import create_paper_account
 
-DATABASE_URL = os.getenv("DATABASE_URL")
+DATABASE_URL = integration_database_url()
 JWT_SECRET = "paper-quote-api-jwt-" + ("j" * 40)
 INTERNAL_SECRET = "paper-quote-api-hmac-" + ("h" * 40)
 

@@ -26,7 +26,7 @@ from .pump_instruction_builder import BUYBACK_FEE_RECIPIENT_WALLETS
 
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
-PUMP_FEE_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojZV"
+PUMP_FEE_PROGRAM_ID = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ"
 TOKEN_PROGRAM_ID = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 SYSTEM_PROGRAM_ID = "11111111111111111111111111111111"
@@ -76,6 +76,15 @@ def _ata(owner: str | Pubkey, mint: str | Pubkey, token_program: str | Pubkey) -
     return _pda([bytes(owner_key), bytes(token_key), bytes(mint_key)], ASSOCIATED_TOKEN_PROGRAM_ID)
 
 
+# The PumpSwap global config is cloned even for pump-curve fixtures
+# (graduation can CPI into PumpSwap). It was referenced by
+# launch_fixture without ever being defined, so every pump-venue
+# fixture launch raised NameError; the pumpswap venue never hit the
+# branch. Derived, not hardcoded: seeds [b"global_config"] under the
+# PumpSwap program (ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw).
+PUMPSWAP_GLOBAL_CONFIG = _pda([b"global_config"], PUMPSWAP_PROGRAM_ID)
+
+
 def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
     manifest = json.loads(path.read_text(encoding="utf-8"))
     venue = manifest.get("venue")
@@ -90,8 +99,12 @@ def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
         raise ValueError("p0_localnet_requires_wrapped_sol_quote")
     base_token_program = accounts.get("base_token_program", TOKEN_PROGRAM_ID)
     quote_token_program = accounts.get("quote_token_program", TOKEN_PROGRAM_ID)
-    if base_token_program != TOKEN_PROGRAM_ID or quote_token_program != TOKEN_PROGRAM_ID:
-        raise ValueError("p0_localnet_legacy_spl_token_only_token2022_fee_evidence_not_wired")
+    # Batch 51: the base mint may be Token-2022 (policy + fee accounting
+    # are enforced by the runner/backend on the cloned bytes). The quote
+    # mint is WSOL and must stay classic SPL.
+    if base_token_program not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID) \
+            or quote_token_program != TOKEN_PROGRAM_ID:
+        raise ValueError("p0_localnet_base_token_program_or_wsol_quote_unsupported")
     accounts["base_token_program"] = base_token_program
     accounts["quote_token_program"] = quote_token_program
 
@@ -229,7 +242,8 @@ def _start_source_proxy(
 
 
 def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 8899,
-                   fresh: bool = False, startup_timeout: float = 90.0) -> subprocess.Popen:
+                   fresh: bool = False, startup_timeout: float = 90.0,
+                   ticks_per_slot: int | None = None) -> subprocess.Popen:
     source_rpc = os.environ.get("PUMP_LOCALNET_SOURCE_RPC", "").strip()
     if not source_rpc.startswith("https://"):
         raise ValueError("PUMP_LOCALNET_SOURCE_RPC_must_be_https_read_only_clone_source")
@@ -257,6 +271,18 @@ def launch_fixture(manifest_path: Path, ledger_path: Path, *, rpc_port: int = 88
     ]
     for address in clone_accounts:
         command.extend(["--clone", address])
+    if ticks_per_slot is not None:
+        # Fork clock speed only: at the default 64 ticks/slot the local
+        # validator needs ~13-21 s to finalize, beyond the backend's
+        # sealed 3 s simulation-to-finalized evidence window, so no
+        # round trip can ever seal on this host. Fewer ticks per slot
+        # shorten slot time (8 ticks ~= 50 ms) without changing any
+        # account state, fee schedule epoch at these slot counts, or
+        # the evidence checks themselves.
+        if isinstance(ticks_per_slot, bool) or not isinstance(ticks_per_slot, int) \
+                or not 1 <= ticks_per_slot <= 64:
+            raise ValueError("ticks_per_slot_out_of_range")
+        command.extend(["--ticks-per-slot", str(ticks_per_slot)])
     if fresh:
         command.append("--reset")
     log_path = ledger_path / "validator.log"

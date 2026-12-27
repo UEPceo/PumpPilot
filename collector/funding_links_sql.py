@@ -135,3 +135,257 @@ def related_membership_sql(creator_expr: str, wallet_expr: str) -> str:
                           FROM wallet_graph_evidence ev
                           WHERE ev.edge_id=e.id) >= 2)
       )"""
+
+
+def demand_flow_ctes_sql(mint_expr: str, creator_expr: str,
+                         provider_a_expr: str,
+                         provider_b_expr: str) -> str:
+    """Canonical gate demand CTE chain (batch 37, 2026-12-26).
+
+    THE definition of organic_buyers_30s / unique_buyers_5m: dual-
+    provider decoded events with direction-consistent deltas,
+    creator / creator-related / wash / intra-tx-quarantined /
+    fee-payer-cluster buyers excluded, NULL counts when the creator
+    is unknown. It used to be hand-copied in two places
+    (candidate_discovery.demand_flow_lateral_sql for the router and
+    hot-activity focus, api._sec_launch_flow for the strategy
+    envelope the Rust gate judges); the copies claimed to mirror
+    each other but nothing enforced it, and the views could drift
+    apart silently. Both callers now build their final SELECT on
+    this one chain; a parity test renders both queries and compares
+    the chain verbatim. Expressions are trusted SQL fragments
+    (columns/params), never user input. The chain ends at the
+    related_actors CTE; the caller appends its SELECT FROM events e.
+    """
+    membership_sql = related_membership_sql(creator_expr, "b.actor_wallet")
+    return f"""WITH related_known AS (
+                 SELECT ({creator_expr} IS NOT NULL
+                         AND {creator_expr} <> '') AS known
+               ), events AS (
+                 SELECT e.signature, e.event_index, e.program_id,
+                        e.actor_wallet, e.relation, e.slot,
+                        COALESCE(e.observed_at,e.received_at)
+                          AS observed_at,
+                        d.token_delta_raw, d.fee_payer_wallet
+                 FROM collector_decoded_events e
+                 JOIN collector_event_balance_deltas d
+                   ON d.signature=e.signature
+                  AND d.event_index=e.event_index
+                  AND d.program_id=e.program_id AND d.mint=e.mint
+                  AND d.actor_wallet=e.actor_wallet
+                  AND d.relation=e.relation
+                  AND d.direction_consistent=TRUE
+                  AND d.balance_status IN ('complete','quote_delta_missing')
+                  AND ((e.relation='bought' AND d.token_delta_raw>0)
+                       OR (e.relation='sold' AND d.token_delta_raw<0))
+                 WHERE e.mint={mint_expr}
+                   AND e.relation IN ('bought','sold')
+                   AND COALESCE(e.observed_at,e.received_at)
+                         >= now()-interval '5 minutes'
+                   AND COALESCE(e.observed_at,e.received_at) <= now()
+                   AND EXISTS (SELECT 1
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature
+                          AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id
+                          AND s.provider_id={provider_a_expr}
+                          AND s.slot=e.slot
+                          AND s.mint=e.mint
+                          AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation)
+                   AND EXISTS (SELECT 1
+                        FROM collector_decoded_event_sources s
+                        WHERE s.signature=e.signature
+                          AND s.event_index=e.event_index
+                          AND s.program_id=e.program_id
+                          AND s.provider_id={provider_b_expr}
+                          AND s.slot=e.slot
+                          AND s.mint=e.mint
+                          AND s.actor_wallet=e.actor_wallet
+                          AND s.relation=e.relation)
+               ), quarantined AS (
+                 -- Batch 10 intra-tx wash: the delta is net per
+                 -- owner/tx, so buy+sell in one signature used to
+                 -- count the buy as organic and silently drop the
+                 -- sell. Any actor with >1 swap of this mint in one
+                 -- signature, or swaps on both sides of one
+                 -- signature, is quarantined from demand entirely.
+                 -- Judged on raw decoded swaps, not the filtered
+                 -- events: the intra-tx sell is direction_mismatch
+                 -- and never reaches events, which is exactly how
+                 -- it used to hide.
+                 SELECT actor_wallet FROM collector_decoded_events
+                 WHERE mint={mint_expr} AND relation IN ('bought','sold')
+                   AND COALESCE(observed_at,received_at)
+                         >= now()-interval '5 minutes'
+                 GROUP BY signature, actor_wallet
+                 HAVING COUNT(*) > 1
+                     OR COUNT(DISTINCT relation) > 1
+                 UNION
+                 -- Batch 11: a known sell that is single-source or
+                 -- delta-incomplete never reaches events, so the
+                 -- actor counted organic while the sell was known.
+                 -- Quarantine until dual proof completes it (then
+                 -- it enters matched_sold and judges wash itself).
+                 SELECT actor_wallet FROM collector_decoded_events e2
+                 WHERE e2.mint={mint_expr} AND e2.relation='sold'
+                   AND COALESCE(e2.observed_at,e2.received_at)
+                         >= now()-interval '5 minutes'
+                   AND NOT EXISTS (SELECT 1 FROM events ev
+                     WHERE ev.signature=e2.signature
+                       AND ev.actor_wallet=e2.actor_wallet
+                       AND ev.relation='sold')
+               ), deduped AS (
+                 -- One net delta per (signature, actor): the same
+                 -- owner-net delta attached to N instructions used
+                 -- to multiply bought/matched_sold by N.
+                 SELECT DISTINCT ON (signature, actor_wallet, relation)
+                        signature, event_index, program_id,
+                        actor_wallet, relation, slot, observed_at,
+                        token_delta_raw, fee_payer_wallet
+                 FROM events
+                 ORDER BY signature, actor_wallet, relation,
+                          event_index, program_id
+               ), ordered AS (
+                 SELECT actor_wallet, relation, token_delta_raw,
+                        SUM(token_delta_raw) OVER (
+                          PARTITION BY actor_wallet
+                          ORDER BY slot, observed_at,
+                            CASE WHEN relation='bought' THEN 0 ELSE 1 END,
+                            signature, event_index, program_id
+                          ROWS UNBOUNDED PRECEDING) AS prefix
+                 FROM deduped
+               ), per_actor AS (
+                 SELECT actor_wallet,
+                        COALESCE(SUM(token_delta_raw) FILTER (
+                          WHERE relation='bought'),0) AS bought,
+                        LEAST(
+                          COALESCE(SUM(token_delta_raw) FILTER (
+                            WHERE relation='bought'),0),
+                          COALESCE(-SUM(token_delta_raw) FILTER (
+                            WHERE relation='sold'),0)
+                            + LEAST(MIN(prefix),0)) AS matched_sold
+                 FROM ordered GROUP BY actor_wallet
+               ), transfer_out AS (
+                 -- Batch 11 cross-wallet: buy -> transfer -> sell
+                 -- elsewhere. Dual-agreement SPL transfers out of
+                 -- an observed buyer count as exit (excluding the
+                 -- SPL leg of a deduped sell signature itself).
+                 SELECT fl.source_wallet AS actor_wallet,
+                        SUM(fl.amount_raw) AS amount
+                 FROM collector_wallet_funding_links fl
+                 WHERE fl.transfer_kind='spl_token'
+                   AND fl.asset_mint={mint_expr}
+                   AND fl.provider_agreement_count>=2
+                   AND fl.observed_at >= now()-interval '5 minutes'
+                   AND fl.source_wallet IN (SELECT actor_wallet FROM per_actor)
+                   AND NOT EXISTS (SELECT 1 FROM deduped dd
+                     WHERE dd.signature=fl.signature
+                       AND dd.actor_wallet=fl.source_wallet
+                       AND dd.relation='sold')
+                 GROUP BY fl.source_wallet
+               ), wash AS (
+                 SELECT actor_wallet FROM per_actor
+                 WHERE bought > 0 AND matched_sold * 100 >= bought * 80
+                 UNION
+                 SELECT pa.actor_wallet FROM per_actor pa
+                 JOIN transfer_out t ON t.actor_wallet=pa.actor_wallet
+                 WHERE pa.bought > 0
+                   AND LEAST(pa.bought, pa.matched_sold + t.amount)
+                         * 100 >= pa.bought * 80
+               ), cross_wash AS (
+                 -- Fee-payer cluster: >=2 buyers sharing a payer
+                 -- whose aggregate exit is >=80% of aggregate
+                 -- bought (A buys, B sells, one payer), plus any
+                 -- buyer whose payer is the creator.
+                 SELECT DISTINCT dd.actor_wallet
+                 FROM deduped dd
+                 WHERE dd.relation='bought'
+                   AND dd.fee_payer_wallet IS NOT NULL
+                   AND (dd.fee_payer_wallet = {creator_expr}
+                        OR dd.fee_payer_wallet IN (
+                          SELECT d2.fee_payer_wallet FROM deduped d2
+                          JOIN per_actor pa2
+                            ON pa2.actor_wallet=d2.actor_wallet
+                          WHERE d2.relation='bought'
+                            AND d2.fee_payer_wallet IS NOT NULL
+                          GROUP BY d2.fee_payer_wallet
+                          HAVING COUNT(DISTINCT d2.actor_wallet) >= 2
+                             AND SUM(pa2.bought) > 0
+                             AND SUM(pa2.matched_sold) * 100
+                                   >= SUM(pa2.bought) * 80))
+               ), related_actors AS (
+                 -- Classify each distinct observed buyer once, not
+                 -- per event row and never by enumerating the
+                 -- creator's whole related set (batch 8).
+                 SELECT b.actor_wallet FROM (
+                   SELECT DISTINCT actor_wallet FROM events
+                   WHERE relation='bought') b
+                 WHERE {membership_sql}
+               )"""
+
+def activity_buys_m5_sql(queue_alias: str = "q") -> str:
+    """Proven-activity buys_m5: max over liquid pairs, latest window.
+
+    The old latest-snapshot-any-pair read let a dust pair's stale/low
+    buys_m5 (or a dust pair's inflated count) rank the mint
+    (2026-12-18). Only pairs with real liquidity count
+    (liquidity_usd>=50, the PumpSwap producer's own floor), only
+    snapshots within 60 s of the mint's latest snapshot (one poll
+    batch, not a 10-minute-old spike), and the max across those
+    liquid pairs is the mint's proven activity. NULL when no liquid
+    pair snapshot is fresh: unknown never evicts or demotes.
+
+    Batch 41: moved here from candidate_discovery so every consumer
+    (discovery, quote pollers, worker, candidate queue API) shares
+    one definition from the same SQL home as the demand CTEs.
+    """
+    if not queue_alias.isidentifier():
+        raise ValueError("activity_buys_alias_invalid")
+    return f"""(SELECT MAX(ms.buys_m5)
+            FROM collector_market_snapshots ms
+            WHERE ms.token_mint={queue_alias}.mint
+              AND ms.target_is_base=TRUE
+              AND ms.liquidity_usd>=50
+              AND ms.observed_at >= now()-interval '10 minutes'
+              AND ms.observed_at <= now()
+              AND ms.observed_at >= (
+                SELECT MAX(ms2.observed_at)
+                FROM collector_market_snapshots ms2
+                WHERE ms2.token_mint={queue_alias}.mint
+                  AND ms2.target_is_base=TRUE
+                  AND ms2.observed_at <= now())
+                - interval '60 seconds')"""
+
+
+def near_gate_sql(queue_alias: str = "c") -> str:
+    """Near-gate predicate shared by quote pollers and the queue API.
+
+    Batch 37: one definition for the curve and PumpSwap pollers
+    (they had drifted into separate hand copies). A mature
+    awaiting mint is near the gate when the queue's exact unique
+    count is fresh at the entry bar, OR when snapshot-proven
+    activity is at the router's own surge bar (buys_m5>=120):
+    the queue count is refreshed by a 70-row rotation over
+    ~2.4 k awaiting mints, so its as_of can be minutes old
+    exactly while a mint surges, and the pre-warm then missed
+    the mint whose sell quote had to be fresh at promotion
+    (first post-batch-36 trace: sell quote 26-78 s old at the
+    coincidence). Snapshot activity is fresh by construction.
+    Pre-warm/selection only: it orders work inside existing
+    batches and pacing; it never authorizes a spend the gate
+    would not already allow, and thresholds are unchanged.
+
+    Batch 41: also the candidate queue's second ordering tier
+    (after hot), so a near-gate mint is always inside the daemon's
+    per-cycle batch and its StrategyInput envelope is constructed
+    and evaluated every cycle.
+    """
+    if not queue_alias.isidentifier():
+        raise ValueError("near_gate_alias_invalid")
+    return f"""({queue_alias}.candidate_state='awaiting_evidence'
+       AND {queue_alias}.candles_1m_count>=29
+       AND ((COALESCE({queue_alias}.unique_buyers_5m,0)>=20
+             AND {queue_alias}.unique_buyers_as_of
+                   >= now()-interval '60 seconds')
+            OR COALESCE({activity_buys_m5_sql(queue_alias)},0)>=120))"""

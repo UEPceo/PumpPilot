@@ -312,3 +312,137 @@ mod tests {
     assert!(!r.allowed);assert_eq!(r.reject,Some(SizingReject::InvalidInput));
  }
 }
+
+/// Evidence-confidence sizing (batch 31). Confidence is measured
+/// evidence quality only -- demand margin over the entry bars,
+/// sell-depth multiple, quote freshness and round-trip cost. It is
+/// NOT an edge estimate and never authorizes an entry: gates judge
+/// first, confidence only scales capital inside the existing risk,
+/// calibration, sell-depth and cost caps. Lower confidence, less
+/// capital; the multiplier never exceeds 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfidenceInputs {
+    pub organic_buyers_30s: Option<u32>,
+    pub unique_buyers_5m: Option<u32>,
+    pub sell_depth_to_position_ratio: Option<f64>,
+    pub sell_quote_age_ms: Option<u64>,
+    pub round_trip_cost_fraction: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfidenceSizing {
+    /// 0..=1 measured evidence quality.
+    pub score: f64,
+    /// Capital multiplier in [0.25, 1.0]; never above the caps.
+    pub capital_multiplier: f64,
+    /// Gross move required just to break even after measured
+    /// round-trip costs (the profit hurdle, not a forecast).
+    pub break_even_gross_move_fraction: Option<f64>,
+}
+
+pub fn confidence_sizing(input: ConfidenceInputs) -> ConfidenceSizing {
+    // Each component saturates at a strong-but-observed level;
+    // missing evidence scores zero for that component (fail-closed
+    // on capital, gates already fail-closed on entry).
+    let organic = input.organic_buyers_30s
+        .map(|v| (v as f64 / 16.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let unique = input.unique_buyers_5m
+        .map(|v| (v as f64 / 60.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let depth = input.sell_depth_to_position_ratio
+        .filter(|v| v.is_finite())
+        .map(|v| ((v - 2.0) / 6.0).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let freshness = input.sell_quote_age_ms
+        .map(|age| (1.0 - age as f64 / 3_000.0).clamp(0.0, 1.0))
+        .unwrap_or(0.0);
+    let cost = input.round_trip_cost_fraction
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map(|v| (1.0 - v / 0.10).clamp(0.0, 1.0)).unwrap_or(0.0);
+    let score = 0.30 * organic + 0.25 * unique + 0.20 * depth
+        + 0.10 * freshness + 0.15 * cost;
+    ConfidenceSizing {
+        score,
+        capital_multiplier: 0.25 + 0.75 * score,
+        break_even_gross_move_fraction: input.round_trip_cost_fraction
+            .filter(|v| v.is_finite() && *v >= 0.0),
+    }
+}
+
+/// Scale a research risk fraction by confidence without making the
+/// exact quote minimum unreachable: if the unscaled risk cap could
+/// fund the minimum notional, the scaled fraction is floored so it
+/// still can (smaller capital above the minimum, never a forced
+/// reject and never above the base fraction).
+pub fn confidence_scaled_risk_fraction(
+    base_risk_fraction: f64, capital_multiplier: f64,
+    equity_sol: f64, stop_loss_fraction: f64,
+    variable_round_trip_cost_fraction: f64,
+    fixed_round_trip_cost_sol: f64, minimum_notional_sol: f64,
+) -> f64 {
+    if !base_risk_fraction.is_finite() || base_risk_fraction <= 0.0 {
+        return base_risk_fraction;
+    }
+    let multiplier = if capital_multiplier.is_finite() {
+        capital_multiplier.clamp(0.0, 1.0)
+    } else { 0.0 };
+    let scaled = base_risk_fraction * multiplier;
+    let risk_cost = stop_loss_fraction + variable_round_trip_cost_fraction;
+    if equity_sol <= 0.0 || risk_cost <= 0.0 || minimum_notional_sol <= 0.0 {
+        return scaled;
+    }
+    // Fraction whose risk cap exactly funds the minimum notional.
+    let floor_fraction = (minimum_notional_sol * risk_cost
+        + fixed_round_trip_cost_sol) / equity_sol;
+    if floor_fraction.is_finite() && floor_fraction <= base_risk_fraction {
+        scaled.max(floor_fraction).min(base_risk_fraction)
+    } else {
+        scaled
+    }
+}
+
+#[cfg(test)]
+mod confidence_tests {
+    use super::*;
+    fn strong() -> ConfidenceInputs {
+        ConfidenceInputs { organic_buyers_30s: Some(16),
+            unique_buyers_5m: Some(60),
+            sell_depth_to_position_ratio: Some(8.0),
+            sell_quote_age_ms: Some(0),
+            round_trip_cost_fraction: Some(0.0) }
+    }
+    #[test] fn strong_evidence_full_capital() {
+        let c = confidence_sizing(strong());
+        assert!((c.score - 1.0).abs() < 1e-12);
+        assert!((c.capital_multiplier - 1.0).abs() < 1e-12);
+    }
+    #[test] fn missing_evidence_minimum_capital_never_above_caps() {
+        let c = confidence_sizing(ConfidenceInputs {
+            organic_buyers_30s: None, unique_buyers_5m: None,
+            sell_depth_to_position_ratio: None, sell_quote_age_ms: None,
+            round_trip_cost_fraction: None });
+        assert_eq!(c.score, 0.0);
+        assert_eq!(c.capital_multiplier, 0.25);
+        assert!(c.break_even_gross_move_fraction.is_none());
+    }
+    #[test] fn bar_level_demand_sizes_below_strong() {
+        let mut x = strong();
+        x.organic_buyers_30s = Some(8);
+        x.unique_buyers_5m = Some(20);
+        x.sell_depth_to_position_ratio = Some(2.0);
+        x.sell_quote_age_ms = Some(3_000);
+        x.round_trip_cost_fraction = Some(0.05);
+        let c = confidence_sizing(x);
+        assert!(c.capital_multiplier > 0.25 && c.capital_multiplier < 0.75);
+        assert_eq!(c.break_even_gross_move_fraction, Some(0.05));
+    }
+    #[test] fn scaled_risk_never_exceeds_base_and_funds_minimum() {
+        // Base cap funds the 0.03 minimum; low confidence must not
+        // push the cap below it, high confidence keeps the base.
+        let low = confidence_scaled_risk_fraction(
+            0.001, 0.25, 10.0, 0.2, 0.025, 0.001, 0.03);
+        let cap = (10.0 * low - 0.001) / 0.225;
+        assert!(cap >= 0.03 - 1e-12 && low <= 0.001);
+        let high = confidence_scaled_risk_fraction(
+            0.001, 1.0, 10.0, 0.2, 0.025, 0.001, 0.03);
+        assert_eq!(high, 0.001);
+    }
+}

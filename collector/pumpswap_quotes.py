@@ -50,13 +50,14 @@ from .pump_account_decoders import (
 from .pump_fee_evidence import (
     PumpFeeEvidenceError, _post_rpc_json, _validate_rpc_pair,
     fetch_dual_rpc_account_batch, fetch_dual_rpc_epoch,
+    is_transient_slot_timing_result,
 )
 from .pumpfun_net_quote import (
     FeeTier, PumpFeeRates, pump_swap_fee_rates,
 )
 from .candidate_discovery import (
     activity_buys_m5_sql, is_terminal_quote_outcome,
-    maturity_reachable_sql,
+    maturity_reachable_sql, near_gate_sql,
 )
 from .economic_contract import (
     economic_contract, post_buy_sell_proof, rent_assessment)
@@ -88,11 +89,32 @@ PUMPSWAP_QUOTE_RETRY_MAX_SECONDS = max(120, int(os.getenv("PUMPSWAP_QUOTE_RETRY_
 # 45 s after their last attempt regardless of a pre-promotion
 # schedule, and retry failures at 15/30/60 s. Same RPC pacing grants;
 # batch size unchanged, so free-tier spend does not grow.
+# Batch 40: near-gate mints (shared near_gate_sql) record with this
+# same hot scheduling class. They already shared the due override,
+# tier-1 order and evidence-priority fetch, but their recorded
+# schedule used the generic 180 s refresh / 120-900 s backoff, which
+# exceeds the 120 s envelope component bound between successes.
 PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS = max(
     30, min(60, int(os.getenv("PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS", "60"))))
 PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS = 45
 PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS = 15
 PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS = 60
+# Batch 49: a pool account missing on BOTH providers in the same
+# dual batch (rpc_account_confirmed_missing) is a proven
+# nonexistence, not a transient failure: the derived pool does not
+# exist (unmigrated mint, closed pool, or a DexScreener pair the
+# canonical derivation cannot name). Retrying it on the failure
+# cadence burned ~13 % of all PumpSwap poll attempts on a single
+# dead mint (30/239 in 60 min, 2026-12-26). Park it instead: the
+# generic park is long, the hot park shorter, and the candidate
+# SQL voids the park the moment any PumpSwap quote for the mint
+# lands after the verdict (the pool appeared and another producer
+# proved it), so a live mint always has a way back.
+PUMPSWAP_POOL_MISSING_PARK_SECONDS = max(
+    600, int(os.getenv("PUMPSWAP_POOL_MISSING_PARK_SECONDS", "3600")))
+PUMPSWAP_HOT_POOL_MISSING_PARK_SECONDS = max(
+    60, min(600, int(os.getenv(
+        "PUMPSWAP_HOT_POOL_MISSING_PARK_SECONDS", "300"))))
 # Use the protocol maximum CU limit as a conservative cost ceiling until the
 # exact transaction builder supplies a simulation-derived limit.
 PUMPSWAP_PRIORITY_FEE_CU_LIMIT = 1_400_000
@@ -1063,7 +1085,23 @@ def _pumpswap_quote_retry_delay(result: str, failures: int,
     if result == "ok":
         return (PUMPSWAP_HOT_QUOTE_REFRESH_SECONDS if hot
                 else PUMPSWAP_QUOTE_REFRESH_SECONDS)
+    if result == "rpc_account_confirmed_missing":
+        # Batch 49: dual-proven pool nonexistence parks the mint
+        # (see constants). It is not counted into the exponential
+        # failure ladder; the park IS the schedule.
+        return (PUMPSWAP_HOT_POOL_MISSING_PARK_SECONDS if hot
+                else PUMPSWAP_POOL_MISSING_PARK_SECONDS)
     if hot:
+        # Batch 43: the transient slot-timing class (fee-account
+        # state conflicts, slot gaps, limiter deadline expiries) is
+        # a per-attempt timing lottery on active pools, not a
+        # decaying failure: retry it on the flat base delay so a
+        # hot/near-gate mint keeps drawing attempts inside the
+        # 120 s component bound instead of spacing them 30/60 s
+        # apart after expensive failed fetches. Other hot failures
+        # keep the bounded exponent.
+        if is_transient_slot_timing_result(result):
+            return PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS
         exponent = min(max(failures - 1, 0), 2)
         return min(PUMPSWAP_HOT_QUOTE_RETRY_MAX_SECONDS,
                    PUMPSWAP_HOT_QUOTE_RETRY_BASE_SECONDS * (2 ** exponent))
@@ -1169,7 +1207,9 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
      LEFT JOIN paper_candidate_queue c ON c.mint=u.mint
      GROUP BY u.mint
    )
-   SELECT cand.mint,cand.is_hot
+   SELECT cand.mint,cand.is_hot,
+          COALESCE({near_gate_sql('c')},FALSE)
+            AS is_near_gate
    FROM candidates cand
    LEFT JOIN paper_candidate_queue c ON c.mint=cand.mint
    LEFT JOIN token_launches l ON l.mint=cand.mint
@@ -1184,22 +1224,26 @@ PUMPSWAP_QUOTE_CANDIDATE_SQL = f"""WITH eligible AS (
           OR s.last_attempt_source IS DISTINCT FROM 'decision_endpoint'
           OR s.next_attempt_at<=now())
      AND (p.mint IS NULL OR p.next_attempt_at<=now()
+      -- Batch 49 return path: a quote that landed after a
+      -- confirmed-missing verdict proves the pool now exists
+      -- (e.g. graduation discovered by the curve producer), so
+      -- the park is void and this poller resumes at once.
+      OR EXISTS (SELECT 1 FROM pumpfun_pumpswap_quotes pq3
+                 WHERE pq3.mint=p.mint
+                   AND pq3.observed_at>p.last_attempt_at)
       OR ((cand.is_hot
            -- Batch 27 near-gate pre-warm shares hot due override.
-           OR (c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds'))
+           OR ({near_gate_sql('c')}))
           AND p.last_attempt_at
-            <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'))
+            <= now()-interval '{PUMPSWAP_HOT_QUOTE_DUE_OVERRIDE_SECONDS} seconds'
+          -- Batch 49: the hot due override must not defeat the
+          -- confirmed-missing park; a dual-proven nonexistent
+          -- pool gains nothing from a 45 s re-check.
+          AND p.last_result IS DISTINCT FROM
+            'rpc_account_confirmed_missing'))
    ORDER BY CASE
               WHEN cand.is_hot THEN 0
-              WHEN c.candidate_state='awaiting_evidence'
-                   AND c.candles_1m_count>=29
-                   AND COALESCE(c.unique_buyers_5m,0)>=20
-                   AND c.unique_buyers_as_of
-                       >= now()-interval '60 seconds' THEN 1
+              WHEN {near_gate_sql('c')} THEN 1
               WHEN cand.candidate_state='awaiting_evidence'
                    AND l.completeness='complete'
                    AND l.created_slot IS NOT NULL
@@ -1247,7 +1291,8 @@ async def pumpswap_quote_loop(pool) -> None:
                         WSOL_MINT, PUMPSWAP_QUOTE_BATCH,
                     )
 
-                async def observe(mint: str, is_hot: bool) -> None:
+                async def observe(mint: str, is_hot: bool,
+                                  is_near_gate: bool = False) -> None:
                     async with semaphore:
                         observe_started = time.monotonic()
                         outcome = "ok"
@@ -1289,7 +1334,10 @@ async def pumpswap_quote_loop(pool) -> None:
                                         rpc_b=rpc_b,
                                         bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
                                         bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
-                                        hot=is_hot))
+                                        # Batch 32: near-gate pre-warm
+                                        # shares evidence priority;
+                                        # scheduling stays non-hot.
+                                        hot=is_hot or is_near_gate))
                             except PumpSwapVaultIdentityError as identity_exc:
                                 async with pool.acquire() as conn:
                                     await persist_pool_vault_identity(
@@ -1332,15 +1380,30 @@ async def pumpswap_quote_loop(pool) -> None:
                             outcome = _safe_pumpswap_error(exc)
                             LOG.warning("pumpswap_quote_unavailable mint=%s reason=%s",
                                         mint[:10], outcome)
+                        # Batch 40: near-gate records with the
+                        # hot scheduling class. Selection already
+                        # treated near-gate as hot-class (due
+                        # override, tier-1 order, evidence-priority
+                        # fetch), but the recorded schedule used the
+                        # generic class: success refreshed at 180 s
+                        # (past the 120 s envelope component bound)
+                        # and failures backed off 120-900 s, so a
+                        # near-gate quote aged out between successes
+                        # (measured near-gate ages 100-150 s with
+                        # next_attempt 200+ s out). Same batch size
+                        # and pacing grants; only the per-mint
+                        # schedule class changes.
                         await _record_pumpswap_quote_poll_result(
-                            pool, mint, outcome, hot=is_hot)
+                            pool, mint, outcome,
+                            hot=is_hot or is_near_gate)
                         from .acceptance import record_acceptance_event
                         await record_acceptance_event(
                             pool, kind="quote_attempt", mint=mint,
                             venue="pumpswap", source="poller",
                             outcome="served_fresh" if outcome == "ok" else outcome,
                             fetch_ms=int((time.monotonic() - observe_started) * 1000),
-                            reused=False, detail={"hot": is_hot})
+                            reused=False, detail={"hot": is_hot,
+                                                  "near_gate": is_near_gate})
                         # Cross-record only terminal verdicts
                         # (2026-12-23 batch 3): a special-fee /
                         # non-SOL verdict must be visible to
@@ -1370,7 +1433,8 @@ async def pumpswap_quote_loop(pool) -> None:
                                 "mint=%s", mint[:10])
 
                 await asyncio.gather(*(
-                    observe(row["mint"], bool(row["is_hot"])) for row in rows))
+                    observe(row["mint"], bool(row["is_hot"]),
+                            bool(row["is_near_gate"])) for row in rows))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:

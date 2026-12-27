@@ -34,8 +34,10 @@ class NearGatePrewarmTests(unittest.TestCase):
         sql = worker.TOKEN_RISK_CANDIDATE_SQL
         self.assertIn("THEN 1 ELSE 2 END AS priority", sql)
         self.assertIn("COALESCE(q.unique_buyers_5m,0)>=20", sql)
-        # Holder/census spend stays hot-only (priority 0).
-        self.assertIn("r.priority=0", sql)
+        # Batch 39: holder/census due extends to the near-gate
+        # pre-arm tier (priority<=1); spend is re-proven against
+        # near_gate_sql at spend time.
+        self.assertIn("r.priority<=1", sql)
 
     def test_quote_pollers_near_gate_tier(self):
         for sql in (CURVE_QUOTE_CANDIDATE_SQL,

@@ -58,7 +58,7 @@ class SharedRpcLimiterObserverTests(unittest.IsolatedAsyncioTestCase):
         # (batch 5); share-bounded inside the same provider ceiling.
         wait.assert_awaited_once_with("helius", priority="evidence", caller="holder_samples",
                                       cu_cost=1, method="getTokenLargestAccounts",
-                                      deadline_seconds=20.0)
+                                      aged=False, deadline_seconds=20.0)
         record.assert_not_called()
 
 

@@ -92,7 +92,7 @@ class MarketObserverShadowPriorityTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("paper_strategy_observations", query)
         self.assertIn("paper_strategy_shadow_outcomes", query)
         self.assertIn("COALESCE(e.observed_at,e.received_at) >= now()-interval '62 minutes'", query)
-        self.assertIn("c.priority ASC,p.last_polled_at ASC NULLS FIRST", query)
+        self.assertIn("ORDER BY lane ASC,priority ASC", query)  # batch32 lanes
         self.assertIn("awaiting_engine_input' THEN 0", query)
         self.assertEqual(pool.conn.params[1], 30)
         # Hot due window is 2 s minus the 250 ms boundary-jitter

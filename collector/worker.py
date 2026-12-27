@@ -42,7 +42,11 @@ from .balance_deltas import QUOTE_MINTS, extract_event_balance_deltas
 from .demand_shadow import shadow_floors
 from .onchain_flows import classify_capital_flow_event
 from .onchain_transfers import decode_direct_transfers
-from .pump_trade_events import persist_trade_events, trade_events_enabled
+from .pump_trade_events import (
+    persist_trade_events, queue_bounded_trade_events_enabled,
+    trade_events_enabled,
+)
+from .curve_market_observations import curve_market_observation_loop
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
     ACTIVITY_BUYS_M5_SQL, COVERAGE_COMPLETE_EXISTS_SQL,
@@ -50,6 +54,7 @@ from .candidate_discovery import (
     MATURITY_CANDLES_1M, MATURITY_NEAR_CANDLES_1M,
     QUOTABLE_EXISTS_SQL, demand_flow_lateral_sql, discovery_loop,
     emit_candidate_wakeup, emit_trade_event_wakeup, maturity_reachable_sql,
+    near_gate_sql,
 )
 from .database_url_guard import validated_database_url
 from .launch_checkpoints import run_with_pool as launch_checkpoint_loop
@@ -1169,6 +1174,7 @@ class FeedPersistenceHub:
         queue_dispatch_ms = None
         raw_persist_batch_us = 0
         raw_ids: list[int] = []
+        saw_create_admission = False
         prefilter_by_program = item.get("prefilter_by_program") or {}
         for program_id in item["matched_programs"]:
             if program_id in prefilter_by_program:
@@ -1179,6 +1185,8 @@ class FeedPersistenceHub:
             admission = (item.get("admission_by_program") or {}).get(
                 program_id) or admission_class(
                     item["notification"], program_id)
+            if admission == "create":
+                saw_create_admission = True
             raw_store_started_ns = time.monotonic_ns()
             if item["transaction"] is not None:
                 raw_id = await store_raw_yellowstone_notification(
@@ -1230,6 +1238,26 @@ class FeedPersistenceHub:
                     item.get("slot_offset"), item.get("stream_received_monotonic_ns"),
                     item.get("host_boot_id"), item.get("time_namespace_id"),
                 )
+        if item["transaction"] is not None and saw_create_admission:
+            # Batch 52: register the launch from the stream's own
+            # decoded create event now; the hydration decode of the
+            # same event remains the reconciliation that completes
+            # it. A failure here never loses evidence: the raw row
+            # above is already durable and still flows to decode.
+            try:
+                registered = await persist_stream_launch_records(
+                    self.pool, provider.provider_id, item["slot"],
+                    item["transaction"], registry)
+                if registered:
+                    LOG.info(
+                        "stream_launch_registered provider=%s signature=%s launches=%s",
+                        provider.provider_id, item["signature"][:10],
+                        registered)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning(
+                    "stream_launch_register_failed provider=%s signature=%s reason=%s",
+                    provider.provider_id, item["signature"][:10],
+                    type(exc).__name__)
         metrics = YELLOWSTONE_STREAM_METRICS
         metrics.record(
             protobuf_bytes=item["protobuf_bytes"],
@@ -1753,6 +1781,17 @@ async def fetch_transaction(
                      provider.provider_id, exc.status, retry_delay, attempt + 1)
             await asyncio.sleep(retry_delay)
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            # Batch 33: a slot-deadline expiry is queue admission
+            # shedding, not an RPC failure. Retrying it immediately
+            # re-queues the same waiter, lengthens the decode queue
+            # and expires the next waiters (production 2026-12-25:
+            # avg slot wait ~11 s, 15 waiters, both providers
+            # "TimeoutError" on the same signature). The row stays
+            # pending for durable retry; no grant was consumed.
+            if isinstance(exc, TimeoutError) and \
+                    str(exc) == "rpc_slot_deadline_expired":
+                last_reason = "rpc_slot_deadline_expired"
+                break
             last_reason = type(exc).__name__
             if attempt + 1 >= GET_TRANSACTION_MAX_ATTEMPTS:
                 break
@@ -1793,6 +1832,10 @@ async def persist_token_launch_record(
     # A PumpSwap create_pool creates a pool, not the original token. Preserve
     # coin-creator provenance but never promote pool creation time/slot to launch time.
     created_slot = slot if is_create and not is_pool_create else None
+    slot_valid = (
+        isinstance(slot, int) and not isinstance(slot, bool) and slot > 0)
+    observed_valid = (
+        isinstance(observed_at, datetime) and observed_at.tzinfo is not None)
     # Complete is quorum evidence (batch 9): a lone provider view
     # stays partial (creator/slot retained, repairable) until the
     # dual pair agrees; it never promotes itself.
@@ -1801,10 +1844,21 @@ async def persist_token_launch_record(
         and is_create and not is_pool_create
         and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
         and isinstance(creator, str) and creator.strip()
-        and isinstance(slot, int) and not isinstance(slot, bool) and slot > 0
-        and isinstance(observed_at, datetime) and observed_at.tzinfo is not None
+        and slot_valid
+        and observed_valid
     )
-    created_at = observed_at if metadata_complete else None
+    # Batch 52: a partial row may carry the creation timestamp the
+    # create event itself supplies (the blockTime of its own
+    # transaction). Carrying it is not a promotion: completeness
+    # still requires the dual quorum above, and a later complete
+    # record replaces the whole provenance atomically. A pool
+    # creation never supplies a launch timestamp.
+    event_created_at = observed_at if (
+        is_create and not is_pool_create
+        and event.get("program_id") == "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
+        and slot_valid and observed_valid
+    ) else None
+    created_at = observed_at if metadata_complete else event_created_at
     completeness = "complete" if metadata_complete else "partial"
     await conn.execute(
         """INSERT INTO token_launches
@@ -1830,7 +1884,15 @@ async def persist_token_launch_record(
                                ELSE COALESCE(token_launches.created_slot,
                                              EXCLUDED.created_slot) END,
              created_at=CASE WHEN EXCLUDED.completeness='complete'
-                             THEN EXCLUDED.created_at ELSE token_launches.created_at END,
+                             THEN EXCLUDED.created_at
+                             WHEN token_launches.completeness='complete'
+                             THEN token_launches.created_at
+                             -- Batch 52: a partial only fills a
+                             -- still-missing timestamp with the one
+                             -- its own create event supplied; it
+                             -- never overwrites an existing one.
+                             ELSE COALESCE(token_launches.created_at,
+                                           EXCLUDED.created_at) END,
              program_id=CASE WHEN EXCLUDED.completeness='complete'
                              THEN EXCLUDED.program_id
                              WHEN $9::boolean THEN token_launches.program_id
@@ -1847,6 +1909,45 @@ async def persist_token_launch_record(
         event["program_id"], event["decoder_version"], completeness, provider_id,
         is_pool_create,
     )
+
+
+async def persist_stream_launch_records(
+    pool, provider_id: str, slot: int, transaction: dict, registry: dict,
+) -> int:
+    """Batch 52: materialize token_launches from the stream's own payload.
+
+    The Yellowstone feed delivers the full confirmed transaction
+    inline, so the launch can be registered at stream time instead
+    of waiting for the hydration/retry decode of the same create
+    event (measured 2026-12-27: stage-1 median 46.6 s, 12.6 % of
+    tokens >30 min, while the stream saw the mint ~3 s after
+    creation; preselection and snapshots hang off the launch row).
+    This is single-source evidence only: persist_token_launch_record
+    keeps the row partial until the dual decode completes it, and
+    that decode path stays the reconciliation that fills or
+    corrects every field it supplies. A failed or undecodable
+    payload registers nothing; the durable raw row still flows
+    through hydration exactly as before.
+    """
+    if (transaction.get("meta") or {}).get("err") is not None:
+        return 0
+    try:
+        events = decode_transaction(transaction, registry)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning(
+            "stream_launch_decode_failed provider=%s reason=%s",
+            provider_id, type(exc).__name__)
+        return 0
+    created_events = [
+        event for event in events if event.get("relation") == "created"]
+    if not created_events:
+        return 0
+    observed_at = transaction_observed_at(transaction)
+    async with pool.acquire() as conn:
+        for event in created_events:
+            await persist_token_launch_record(
+                conn, provider_id, slot, observed_at, event)
+    return len(created_events)
 
 
 # Batch 13: canonical balance delta materializes ONLY on exact
@@ -2287,8 +2388,80 @@ _SIGNATURE_HYDRATION_TASKS: dict[tuple, asyncio.Task] = {}
 # Partial results are never cached: missing provider evidence must be retried.
 _SIGNATURE_HYDRATION_CACHE: dict[tuple, tuple[float, list[tuple[Provider, dict]]]] = {}
 _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS = 300.0
-_SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 10_000
+# Batch 38 (collector cgroup OOM, 2026-12-25 23:47 UTC and 2026-12-26
+# 05:53 UTC): the entry caps below used to be 10_000 / 20_000 while
+# expiry was lazy -- an expired entry was only dropped when its own
+# key was re-read or an insert happened at the cap. At production
+# hydration rates (~40 signatures/min x 2 providers) the dicts grew
+# toward the caps instead of the 300 s TTL window, retaining full
+# getTransaction payloads (~14 KB of JSON, ~60-85 KB as Python
+# objects) for hours: ~14k provider entries x ~70 KB ~= 1 GB, and
+# the kernel OOM-killed the worker at the 1.5 GiB cgroup limit after
+# ~3 h of uptime. The legitimate 300 s working set is only a few
+# hundred entries; the caps are now sized to that window with
+# headroom, and expired entries are swept proactively on insert and
+# from the diagnostics loop (see _sweep_expired_transaction_caches).
+_SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES = 1_024
 _SIGNATURE_HYDRATION_LOCK = asyncio.Lock()
+# Batch 33: per-provider partial hydration cache. A signature is
+# immutable, so a provider view already fetched stays valid for the
+# same short window; when the other provider times out, the durable
+# retry must spend its grant only on the missing provider instead
+# of re-fetching both sides of the quorum pair. Provenance is kept
+# per provider; a cached view never substitutes the other provider.
+_PROVIDER_TRANSACTION_CACHE: dict[tuple[str, str], tuple[float, dict]] = {}
+_PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES = 2_048
+
+
+def _sweep_expired_transaction_caches(now: float) -> dict[str, int]:
+    """Drop every expired hydration-cache entry; return removal counts.
+
+    Synchronous on purpose: callers hold no await between the sweep
+    and the insert that follows it, so single-threaded asyncio keeps
+    the caches bounded by the TTL window instead of by their caps.
+    """
+    removed_provider = 0
+    for key, (expiry, _tx) in list(_PROVIDER_TRANSACTION_CACHE.items()):
+        if expiry <= now:
+            _PROVIDER_TRANSACTION_CACHE.pop(key, None)
+            removed_provider += 1
+    removed_hydration = 0
+    for key, (expiry, _txs) in list(_SIGNATURE_HYDRATION_CACHE.items()):
+        if expiry <= now:
+            _SIGNATURE_HYDRATION_CACHE.pop(key, None)
+            removed_hydration += 1
+    return {
+        "provider_entries_removed": removed_provider,
+        "hydration_entries_removed": removed_hydration,
+    }
+
+
+def _process_rss_bytes() -> int | None:
+    """Current process RSS from /proc/self/status (Linux), else None."""
+    try:
+        with open("/proc/self/status", encoding="ascii") as handle:
+            for line in handle:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _transaction_cache_metrics_snapshot() -> dict[str, int | None]:
+    return {
+        "rss_bytes": _process_rss_bytes(),
+        "provider_transaction_cache_entries": len(_PROVIDER_TRANSACTION_CACHE),
+        "provider_transaction_cache_max_entries":
+            _PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES,
+        "hydration_cache_entries": len(_SIGNATURE_HYDRATION_CACHE),
+        "hydration_cache_max_entries": _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES,
+        "hydration_tasks": len(_SIGNATURE_HYDRATION_TASKS),
+        "decode_queue_active_ids": len(_DECODE_QUEUE_ACTIVE_IDS),
+        "decode_queue_active_signatures":
+            len(_DECODE_QUEUE_ACTIVE_SIGNATURES),
+        "active_decode_signatures": len(_ACTIVE_DECODE_SIGNATURES),
+    }
 
 
 async def load_prehydrated_provider_transactions(
@@ -2391,20 +2564,46 @@ async def fetch_transactions_from_providers(
                     if only_provider_ids is not None \
                             and item.provider_id not in only_provider_ids:
                         return item, None
-                    return item, await fetch_transaction(
+                    provider_key = (signature, item.provider_id)
+                    cached_view = _PROVIDER_TRANSACTION_CACHE.get(provider_key)
+                    if cached_view is not None:
+                        expires_at, cached_transaction = cached_view
+                        if expires_at > loop.time():
+                            return item, cached_transaction
+                        _PROVIDER_TRANSACTION_CACHE.pop(provider_key, None)
+                    transaction = await fetch_transaction(
                         session, item, signature, slot=slot, caller=caller,
                         deadline_seconds=deadline_seconds,
                     )
+                    if transaction is not None:
+                        cache_now = loop.time()
+                        # Batch 38: sweep expired entries on every
+                        # insert, not only at the cap -- with lazy
+                        # expiry this dict grew to the cap (20_000
+                        # full transactions) and OOM-killed the
+                        # worker. FIFO eviction at the cap remains as
+                        # the backstop for bursts inside the TTL.
+                        _sweep_expired_transaction_caches(cache_now)
+                        while len(_PROVIDER_TRANSACTION_CACHE) >= \
+                                _PROVIDER_TRANSACTION_CACHE_MAX_ENTRIES:
+                            _PROVIDER_TRANSACTION_CACHE.pop(
+                                next(iter(_PROVIDER_TRANSACTION_CACHE)))
+                        _PROVIDER_TRANSACTION_CACHE[provider_key] = (
+                            cache_now + _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS,
+                            transaction,
+                        )
+                    return item, transaction
 
                 results = await asyncio.gather(*(fetch(item) for item in ordered))
                 hydrated = [(item, transaction) for item, transaction in results
                             if transaction is not None]
                 if only_provider_ids is None and len(ordered) >= 2 and len(hydrated) == len(ordered):
                     cache_now = loop.time()
-                    for key, (expiry, _) in list(_SIGNATURE_HYDRATION_CACHE.items()):
-                        if expiry <= cache_now:
-                            _SIGNATURE_HYDRATION_CACHE.pop(key, None)
-                    if len(_SIGNATURE_HYDRATION_CACHE) >= _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES:
+                    # Batch 38: same proactive sweep as the provider
+                    # cache (this loop already swept this dict; the
+                    # shared helper now sweeps both atomically).
+                    _sweep_expired_transaction_caches(cache_now)
+                    while len(_SIGNATURE_HYDRATION_CACHE) >= _SIGNATURE_HYDRATION_CACHE_MAX_ENTRIES:
                         _SIGNATURE_HYDRATION_CACHE.pop(next(iter(_SIGNATURE_HYDRATION_CACHE)))
                     _SIGNATURE_HYDRATION_CACHE[cache_key] = (
                         cache_now + _SIGNATURE_HYDRATION_CACHE_TTL_SECONDS, hydrated,
@@ -2725,6 +2924,36 @@ async def decode_and_persist(
         await release_signature_decode_lease(pool, signature, owner)
 
 
+# Batch 55: candidate-queue mint set for bounded TradeEvent
+# persistence. Refreshed at most once a minute; the decode path is
+# hot, so a stale-by-seconds set is acceptable (a mint entering the
+# queue starts being persisted within one refresh, and a mint
+# leaving it stops within one refresh). The set only bounds what is
+# stored as observation evidence; it never gates decoding itself.
+_QUEUE_MINT_FILTER_TTL_SECONDS = 60.0
+_queue_mint_filter_cache: dict[str, Any] = {
+    "mints": frozenset(), "loaded_monotonic": 0.0,
+}
+
+
+async def queue_bounded_mint_filter(pool: asyncpg.Pool) -> frozenset:
+    now = time.monotonic()
+    if (now - _queue_mint_filter_cache["loaded_monotonic"]
+            < _QUEUE_MINT_FILTER_TTL_SECONDS
+            and _queue_mint_filter_cache["loaded_monotonic"] > 0.0):
+        return _queue_mint_filter_cache["mints"]
+    async with pool.acquire() as conn:
+        rows = await conn.fetch(
+            """SELECT mint FROM paper_candidate_queue
+               WHERE candidate_state IN
+                     ('awaiting_engine_input','awaiting_evidence')""",
+        )
+    mints = frozenset(row["mint"] for row in rows)
+    _queue_mint_filter_cache["mints"] = mints
+    _queue_mint_filter_cache["loaded_monotonic"] = now
+    return mints
+
+
 async def _decode_and_persist_attempt(
     pool: asyncpg.Pool, session: aiohttp.ClientSession, provider: Provider,
     raw_id: int, signature: str, slot: int, received_at: datetime,
@@ -2900,7 +3129,18 @@ async def _decode_and_persist_attempt(
                 # never changes decode status, PAPER fills or entry authorization.
                 try:
                     trade_events_inserted = 0
-                    if trade_events_enabled():
+                    # Full persistence is opt-in (every mint). The
+                    # batch 55 bounded mode persists only
+                    # candidate-queue mints and is on by default;
+                    # the curve-derived market observations consume
+                    # exactly that bounded set.
+                    full_trade_events = trade_events_enabled()
+                    bounded_mint_filter = None
+                    if (not full_trade_events
+                            and queue_bounded_trade_events_enabled()):
+                        bounded_mint_filter = (
+                            await queue_bounded_mint_filter(pool))
+                    if full_trade_events or bounded_mint_filter is not None:
                         for source, transaction, observed_at, _ in decoded_views:
                             trade_events_inserted += await persist_trade_events(
                                 pool, source.provider_id, signature, slot,
@@ -2911,6 +3151,7 @@ async def _decode_and_persist_attempt(
                                        and transaction_index is not None
                                     else None
                                 ),
+                                mint_filter=bounded_mint_filter,
                             )
                     if trade_events_inserted and emit_trade_event_wakeup(trade_events_inserted):
                         LOG.debug(
@@ -3174,51 +3415,112 @@ HOT_SIBLING_CLAIM_BATCH = 4
 # inside one lease. The LATERAL picks each raw row's best matching
 # pair (a transaction can touch several awaiting mints) exactly
 # once; sibling-terminal still ranks first inside a mint/slot.
-COVERAGE_PAIR_CLAIM_SQL = f"""SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-   FROM (
-     SELECT DISTINCT ON (raw.id) raw.id AS raw_id,
-            pair.mint AS pair_mint, pair.slot AS pair_slot,
-            CASE WHEN q.candidate_state='awaiting_engine_input'
-                 THEN 0 ELSE 1 END AS hot_tier,
-            CASE WHEN COALESCE(q.unique_buyers_5m,0)>=20
-                      AND q.unique_buyers_as_of IS NOT NULL
-                      AND q.unique_buyers_as_of >= now()-interval '60 seconds'
+COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
+     -- Batch 31: the pair-driven claim scanned every incomplete
+     -- coverage row (4.1k) x pairs (46.9k) with irrecoverable
+     -- subqueries per row and timed out at the 10 s pool limit
+     -- every cycle in production (2026-12-25), so coverage pairs
+     -- were never claimed and launch fields never completed.
+     -- Drive from a bounded candidate pool instead: hot, then
+     -- near-gate demand, then score; only mints with incomplete
+     -- coverage. Same batch, caps and gates -- claim order only.
+     SELECT q.mint, q.candidate_state, q.unique_buyers_5m,
+            q.unique_buyers_as_of, q.preselection_score,
+            -- Batch 39 finish-first: raw pair rows still short of
+            -- terminal-dual for this mint's incomplete launch
+            -- slots. The bounded claim batch finishes the mint
+            -- closest to complete coverage first (the batch-3
+            -- lesson slot_coverage already applies to getBlock
+            -- selection); without it the batch spread across the
+            -- pool and no mint's coverage completed inside its
+            -- hot life, so launch/token-control fields stayed
+            -- None and decision-quote named
+            -- coverage_cannot_unblock for whole windows.
+            (SELECT count(*)
+               FROM collector_mint_slot_pairs pr
+               JOIN collector_mint_slot_coverage cv
+                 ON cv.mint=pr.mint AND cv.slot=pr.slot
+                AND cv.complete=FALSE
+               JOIN collector_raw_notifications rn
+                 ON rn.signature=pr.signature
+                AND rn.program_id=pr.program_id
+               WHERE pr.mint=q.mint
+                 AND rn.decode_status IN
+                       ('pending','transaction_unavailable')
+                 AND rn.retry_exhausted=FALSE
+                 AND rn.decode_attempts<20) AS pair_rows_remaining
+     FROM paper_candidate_queue q
+     LEFT JOIN token_launches l ON l.mint=q.mint
+     WHERE q.candidate_state IN
+             ('awaiting_engine_input','awaiting_evidence')
+       AND EXISTS (SELECT 1 FROM collector_mint_slot_coverage cov
+                   WHERE cov.mint=q.mint AND cov.complete=FALSE)
+     ORDER BY (q.candidate_state='awaiting_engine_input') DESC,
+              (COALESCE(q.unique_buyers_5m,0)>=20
+               AND q.unique_buyers_as_of >= now()-interval '60 seconds') DESC,
+              (CASE WHEN {maturity_reachable_sql('q', 'l')}
+                    THEN 0 ELSE 1 END) ASC,
+              COALESCE(q.unique_buyers_5m,0) DESC,
+              q.preselection_score DESC NULLS LAST, q.mint ASC
+     LIMIT 32
+   ), cand AS MATERIALIZED (
+     -- Proven-impossible exclusion (batch 30) judged only on the
+     -- bounded pool, never on the whole queue.
+     SELECT pool.mint, pool.candidate_state, pool.unique_buyers_5m,
+            pool.unique_buyers_as_of, pool.pair_rows_remaining
+     FROM cand_pool pool
+     JOIN paper_candidate_queue q ON q.mint=pool.mint
+     LEFT JOIN token_launches l ON l.mint=pool.mint
+     WHERE NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
+       AND NOT {KNOWN_IRRECOVERABLE_SQL}
+     ORDER BY (pool.candidate_state='awaiting_engine_input') DESC,
+              (COALESCE(pool.unique_buyers_5m,0)>=20
+               AND pool.unique_buyers_as_of >= now()-interval '60 seconds') DESC,
+              pool.pair_rows_remaining ASC,
+              COALESCE(pool.unique_buyers_5m,0) DESC,
+              pool.preselection_score DESC NULLS LAST, pool.mint ASC
+     LIMIT 8
+   ), pairs AS MATERIALIZED (
+     SELECT pair.mint, pair.slot, pair.signature, pair.program_id,
+            cand.candidate_state, cand.pair_rows_remaining,
+            CASE WHEN COALESCE(cand.unique_buyers_5m,0)>=20
+                      AND cand.unique_buyers_as_of IS NOT NULL
+                      AND cand.unique_buyers_as_of >= now()-interval '60 seconds'
                  THEN 0 ELSE 1 END AS near_gate_tier,
-            CASE WHEN {maturity_reachable_sql('q', 'l')}
-                 THEN 0 ELSE 1 END AS maturity_tier,
-            raw.last_decode_attempt_at AS last_decode_attempt_at
-     FROM collector_mint_slot_pairs pair
+            CASE WHEN cand.candidate_state='awaiting_engine_input'
+                 THEN 0 ELSE 1 END AS hot_tier
+     FROM cand
+     JOIN collector_mint_slot_pairs pair ON pair.mint=cand.mint
      JOIN collector_mint_slot_coverage cov
        ON cov.mint=pair.mint AND cov.slot=pair.slot
       AND cov.complete=FALSE
-     JOIN paper_candidate_queue q
-       ON q.mint=pair.mint
-      AND q.candidate_state IN
-            ('awaiting_engine_input','awaiting_evidence')
-     LEFT JOIN token_launches l ON l.mint=pair.mint
-     JOIN collector_raw_notifications raw
-       ON raw.signature=pair.signature
-      AND raw.program_id=pair.program_id
-      AND raw.slot=pair.slot
-     WHERE raw.provider_id=ANY($2::text[])
-       AND raw.decode_status IN ('pending','transaction_unavailable')
-       AND raw.retry_exhausted=FALSE AND raw.decode_attempts < 20
-       AND NOT (raw.id = ANY($3::bigint[]))
-       AND NOT (raw.signature = ANY($4::text[]))
-       AND (
-         raw.last_decode_attempt_at IS NULL
-         OR raw.last_decode_attempt_at < now() - make_interval(
-              secs => LEAST(300.0, 30.0 * power(2.0, LEAST(raw.decode_attempts, 4)))
-            )
-       )
-     ORDER BY raw.id, hot_tier ASC, near_gate_tier ASC,
-              maturity_tier ASC, pair.mint ASC, pair.slot ASC
-   ) best
-   JOIN collector_raw_notifications r ON r.id=best.raw_id
-   ORDER BY best.hot_tier ASC, best.near_gate_tier ASC,
-            best.maturity_tier ASC,
-            best.last_decode_attempt_at ASC NULLS FIRST,
-            best.pair_mint ASC, best.pair_slot ASC,
+   )
+   SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
+   FROM pairs
+   -- Exact provider join: (provider_id, signature, program_id)
+   -- is the unique index; provider_id=ANY(...) forced bitmap
+   -- signature+slot scans per pair (7.4 s measured) instead of
+   -- index probes (0.11 s measured, 2026-12-25).
+   CROSS JOIN unnest($2::text[]) AS prov(provider_id)
+   JOIN collector_raw_notifications r
+     ON r.provider_id=prov.provider_id
+    AND r.signature=pairs.signature
+    AND r.program_id=pairs.program_id
+    AND r.slot=pairs.slot
+   WHERE r.decode_status IN ('pending','transaction_unavailable')
+     AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+     AND NOT (r.id = ANY($3::bigint[]))
+     AND NOT (r.signature = ANY($4::text[]))
+     AND (
+       r.last_decode_attempt_at IS NULL
+       OR r.last_decode_attempt_at < now() - make_interval(
+            secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+          )
+     )
+   ORDER BY pairs.near_gate_tier ASC, pairs.hot_tier ASC,
+            pairs.pair_rows_remaining ASC,
+            r.last_decode_attempt_at ASC NULLS FIRST,
+            pairs.mint ASC, pairs.slot ASC,
             CASE WHEN EXISTS (
                       SELECT 1 FROM collector_raw_notifications s
                       WHERE s.signature=r.signature
@@ -4718,41 +5020,65 @@ async def _known_mint_supply(pool, mint: str, provider_ids: list[str]):
     return first["owner_program"], str(first["supply_raw"])
 
 
+async def _holder_spend_allowed(pool, mint: str, *,
+                                near_gate: bool = False) -> bool:
+    """Holder/census spend gate: hot set, or batch-39 near-gate pre-arm.
+
+    Near-gate eligibility is re-proven at spend time against the
+    shared near_gate_sql on the live queue row, so a mint whose
+    demand went stale between selection and spend does not consume
+    external holder budget. Fail-closed: no queue row, no spend.
+    """
+    async with pool.acquire() as conn:
+        if near_gate:
+            allowed = await conn.fetchval(
+                f"""SELECT c.candidate_state='awaiting_engine_input'
+                          OR ({near_gate_sql('c')})
+                     FROM paper_candidate_queue c WHERE c.mint=$1""",
+                mint,
+            )
+            return allowed is True
+        state = await conn.fetchval(
+            "SELECT candidate_state FROM paper_candidate_queue "
+            "WHERE mint=$1", mint,
+        )
+    return state == "awaiting_engine_input"
+
+
 async def observe_token_risk_for_mint(
     pool, session, providers: list[Provider], mint: str, *,
     include_holders: bool = True, hot: bool = False,
+    near_gate: bool = False,
 ) -> dict:
     """Refresh dual-RPC mint controls and the explicitly partial top-20 holder sample.
 
     Hot mints read authority in the bounded evidence class so both
     providers sample inside the 32-slot quorum window; background
-    mints keep the background class and its budget.
+    mints keep the background class and its budget. Batch 39:
+    near-gate mints (shared near_gate_sql) share the evidence class
+    and may pre-arm holder/census evidence before promotion.
     """
     # Overlap authority with holders when the supply denominator is
     # already dual-known (2026-12-19): the two reads use disjoint
     # provider pools (A/B authority vs Alchemy/OrbitFlare holders),
-    # so serializing them only aged both evidences. Holder spend
-    # stays hot-only; Alchemy pacing is untouched inside the holder
-    # producer. Without known supply the serial order is kept.
+    # so serializing them only aged both evidences. Alchemy pacing
+    # is untouched inside the holder producer. Without known supply
+    # the serial order is kept.
     holders_task = None
-    if include_holders and hot:
+    if include_holders and (hot or near_gate):
         known = await _known_mint_supply(
             pool, mint,
             [getattr(provider, "provider_id", None)
              for provider in providers])
         if known is not None:
-            async with pool.acquire() as conn:
-                candidate_state = await conn.fetchval(
-                    "SELECT candidate_state FROM paper_candidate_queue "
-                    "WHERE mint=$1", mint)
-            if candidate_state == "awaiting_engine_input":
+            if await _holder_spend_allowed(pool, mint, near_gate=near_gate):
                 holders_task = asyncio.create_task(
                     observe_holder_sample_external(
                         pool, session, mint, known[0], known[1]))
     try:
         authority = await observe_mint_with_quorum(
             pool, session, providers, mint,
-            priority="evidence" if hot else "background")
+            priority="evidence" if (hot or near_gate) else "background")
     except BaseException:
         if holders_task is not None:
             holders_task.cancel()
@@ -4790,11 +5116,11 @@ async def observe_token_risk_for_mint(
     # only awaiting_engine_input mints may consume them, at the token-risk
     # cadence (<=90 s period, 2-mint batch). A non-hot mint keeps the
     # named reservation instead of burning quota it cannot use yet.
-    async with pool.acquire() as conn:
-        candidate_state = await conn.fetchval(
-            "SELECT candidate_state FROM paper_candidate_queue WHERE mint=$1", mint,
-        )
-    if candidate_state != "awaiting_engine_input":
+    # Batch 39: near-gate pre-arm mints (near_gate=True from the
+    # token-risk loop's tier 1) may also consume them, re-proven
+    # against near_gate_sql at spend time; every other non-hot mint
+    # keeps the reservation.
+    if not await _holder_spend_allowed(pool, mint, near_gate=near_gate):
         return {"mint": mint, "authority_status": authority.get("status"),
                 "holder_status": "reserved_for_hot_set",
                 "holder_failure_reasons": []}
@@ -4851,12 +5177,20 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
            -- is promoted, or the 30 s organic window decays while
            -- token-risk catches up. Sub-tier behind real hot,
            -- ahead of other awaiting mints, inside the same batch
-           -- and caps; holder spend stays hot-only (priority 0).
+           -- and caps.
+           -- Batch 39: tier 1 is the shared near_gate_sql (the
+           -- quote pollers' definition, incl. the snapshot
+           -- buys>=120 arm the queue-only copy lacked), and
+           -- holder/census spend extends to tier 1: the traces of
+           -- 2026-12-26 showed promoted mints whose holder sample
+           -- and census only started at promotion, so token-control
+           -- stayed incomplete for the whole coincidence window.
+           -- The near-gate population is measured at 0-2 mints, the
+           -- due-age/batch/caps are unchanged, and holder spend for
+           -- tier 1 is re-proven against near_gate_sql at spend
+           -- time inside observe_token_risk_for_mint.
            CASE WHEN q.candidate_state='awaiting_engine_input' THEN 0
-                WHEN q.candles_1m_count>=29
-                     AND COALESCE(q.unique_buyers_5m,0)>=20
-                     AND q.unique_buyers_as_of
-                         >= now()-interval '60 seconds'
+                WHEN {near_gate_sql('q')}
                 THEN 1 ELSE 2 END AS priority,
            q.last_seen_at AS last_seen, q.preselection_score AS score,
            -- Maturity-reachable before young within each priority
@@ -4906,7 +5240,7 @@ TOKEN_RISK_CANDIDATE_SQL = f"""WITH authority AS (
                     AND top20.top20_raw * 4 <= hs.supply_raw * 3)
                AS census_top20_le_75
     FROM collector_holder_sample_observations hs
-    JOIN recent r ON r.mint=hs.mint AND r.priority=0
+    JOIN recent r ON r.mint=hs.mint AND r.priority<=1
     CROSS JOIN LATERAL (
         SELECT COALESCE(SUM((acct->>'amount_raw')::numeric),0) AS top20_raw
         FROM jsonb_array_elements(
@@ -4925,9 +5259,11 @@ LEFT JOIN census c ON c.mint=r.mint
 WHERE (
     COALESCE(a.provider_count,0)<2
     OR a.authority_oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
-    -- Holder evidence is only spent on the hot set (priority 0); a
-    -- non-hot mint must not stay due forever on holders it may not buy.
-    OR (r.priority=0 AND (
+    -- Holder evidence is spent on the hot set (priority 0) and,
+    -- since batch 39, on near-gate tier 1 (pre-arm); any other
+    -- awaiting mint must not stay due forever on holders it may
+    -- not buy.
+    OR (r.priority<=1 AND (
         COALESCE(h.provider_count,0)<2
         OR h.oldest_at < now()-interval '{TOKEN_RISK_DUE_AGE_SECONDS} seconds'
     ))
@@ -4937,7 +5273,7 @@ WHERE (
     -- this re-selection buys is the vehicle that enqueues the
     -- census; without it a failed census waited out the holder
     -- due age while the related bound stayed arithmetic.
-    OR (r.priority=0
+    OR (r.priority<=1
         AND COALESCE(c.provider_count,0)>=2
         AND c.census_top20_le_75
         AND (c.census_invalid_count>0
@@ -5001,7 +5337,8 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     list(configured_holder_provider_ids()),
                 )
             async def refresh(mint: str, hot: bool,
-                              delay_seconds: float = 0.0) -> None:
+                              delay_seconds: float = 0.0,
+                              near_gate: bool = False) -> None:
                 # Batch 20 stagger: both hot mints launched token
                 # risk at t0, but the second mint's holder scan
                 # waits the 20 s largest-accounts interval and its
@@ -5016,7 +5353,8 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
                     try:
                         result = await asyncio.wait_for(
                             observe_token_risk_for_mint(
-                                pool, session, providers, mint, hot=hot),
+                                pool, session, providers, mint, hot=hot,
+                                near_gate=near_gate),
                             timeout=TOKEN_RISK_MINT_TIMEOUT_SECONDS)
                         LOG.info("token risk refresh mint=%s authority=%s holders=%s authority_failures=%s holder_failures=%s",
                                  mint[:10], result["authority_status"], result["holder_status"],
@@ -5037,9 +5375,11 @@ async def token_risk_observer_loop(pool, session, providers: list[Provider]) -> 
             refresh_jobs = []
             for row in rows:
                 hot = int(row["priority"]) == 0
+                near_gate = int(row["priority"]) == 1
                 delay = 20.0 if hot and hot_seen >= 1 else 0.0
                 hot_seen += 1 if hot else 0
-                refresh_jobs.append(refresh(row["mint"], hot, delay))
+                refresh_jobs.append(
+                    refresh(row["mint"], hot, delay, near_gate=near_gate))
             await asyncio.gather(*refresh_jobs)
         except asyncio.CancelledError:
             raise
@@ -6093,6 +6433,73 @@ def hot_gate_proximity(organic_buyers_30s, unique_buyers_5m) -> float:
 HOT_NEAR_MISS_PROXIMITY = 0.625
 
 
+# Batch 44 (anticipation): preparation must START while demand is
+# rising, not at the crossing -- the standing direction is to be
+# complete at the first valid crossing and enter among the first,
+# not to begin preparing once the gate is already met. A mint
+# whose demand accelerated between the hot loop's last two samples
+# and is already at least HOT_RISING_PROXIMITY of the way to the
+# gate earns the same up-to-max graph-finalization reservation as
+# a near-miss, so coverage repair runs at full batch while the
+# mint climbs and the graph leg is already complete at the
+# crossing. Allocation only; the gate itself is unchanged, and no
+# early-entry lane is authorized by a rising signal.
+HOT_RISING_PROXIMITY = 0.375
+HOT_RISING_SAMPLE_MIN_SECONDS = 5.0
+HOT_RISING_SAMPLE_MAX_SECONDS = 90.0
+HOT_RISING_ORGANIC_MIN_DELTA = 2
+HOT_RISING_UNIQUE_MIN_DELTA = 5
+
+
+def hot_demand_rising(previous, current, elapsed_seconds) -> bool:
+    """Demand acceleration between two hot-loop samples.
+
+    previous/current are (organic_buyers_30s, unique_buyers_5m)
+    pairs (None-safe; unknown counts as zero proven, never as
+    demand). Rising means organic gained at least
+    HOT_RISING_ORGANIC_MIN_DELTA or unique at least
+    HOT_RISING_UNIQUE_MIN_DELTA over a sample gap inside
+    [HOT_RISING_SAMPLE_MIN_SECONDS, HOT_RISING_SAMPLE_MAX_SECONDS]:
+    tighter gaps are poll noise, wider gaps are a different
+    market moment, and in both cases no anticipation is claimed.
+    """
+    if previous is None or current is None:
+        return False
+    try:
+        elapsed = float(elapsed_seconds)
+    except (TypeError, ValueError):
+        return False
+    if not (HOT_RISING_SAMPLE_MIN_SECONDS <= elapsed
+            <= HOT_RISING_SAMPLE_MAX_SECONDS):
+        return False
+
+    def _count(value):
+        return value if isinstance(value, int) and not isinstance(
+            value, bool) else 0
+
+    try:
+        prev_organic, prev_unique = previous
+        cur_organic, cur_unique = current
+    except (TypeError, ValueError):
+        return False
+    return (
+        _count(cur_organic) - _count(prev_organic)
+        >= HOT_RISING_ORGANIC_MIN_DELTA
+        or _count(cur_unique) - _count(prev_unique)
+        >= HOT_RISING_UNIQUE_MIN_DELTA)
+
+
+def hot_rising_reserve_trigger(proximities, rising_flags) -> bool:
+    """True when a rising mint is close enough to prepare for.
+
+    Rising alone is noise on a dead mint; the mint must also be at
+    least HOT_RISING_PROXIMITY of the way to the (unchanged) gate.
+    """
+    return any(
+        rising and proximity >= HOT_RISING_PROXIMITY
+        for proximity, rising in zip(proximities, rising_flags))
+
+
 def hot_focus_index(proximities, current_index: int) -> int:
     """Which hot row keeps decode focus this cycle.
 
@@ -6302,6 +6709,87 @@ def hot_activity_allocation(total: int, primary_meets: bool,
     return (total, 0) if focus_primary else (0, total)
 
 
+# Batch 36: graph coverage is judged over every decoded event of
+# the mint in the last 5 minutes, so one single-source event keeps
+# provider_agreement_coverage_pct below 100 and the decision quote
+# is never spent (coverage_cannot_unblock). Finalizing one event
+# per cycle could not close a gap of dozens on an active mint.
+# Near the demand gate the cycle now reserves up to this many of
+# the SAME per-cycle slots for graph finalization; the total, the
+# 30/min hot cap and the 40/min/provider ceiling are unchanged.
+HOT_GRAPH_FINALIZATION_MAX_SLOTS = 3
+
+# Batch 44: finalization is coverage repair, not freshness work.
+# Its transactions are already minutes old and their value is the
+# 30-minute graph coverage window, yet the fetch inherited the
+# 10 s hot-activity grant-wait deadline -- a freshness budget sized
+# for the 30 s organic window. Production 2026-12-26, post-batch
+# 43: every getTransaction failure in the window (710/710) was
+# rpc_slot_deadline_expired, single-provider graph evidence groups
+# aged 7-29 minutes never completed (their missing-provider fetch
+# was shed grant-free by the limiter on every attempt), and the
+# dominant hot mint's graph coverage sat at 98.71% against the
+# exact-100 builder bar while reserved finalization slots
+# reported "completed" for attempts that never landed. The repair
+# deadline is 30 s: inside the limiter's rank-0 EDF it sorts
+# behind every fresh hot buy (deadlines <=26 s) and ahead of the
+# background ranks, so it waits out a lull instead of being shed
+# at 10 s, and it bounds the hot cycle's gather stall to the
+# order of one decode burst. Grant count is unchanged: a served
+# finalization spends exactly the one grant its reserved slot
+# already accounted for; thresholds, quorum and caps unchanged.
+HOT_GRAPH_FINALIZATION_DEADLINE_SECONDS = 30.0
+
+
+def hot_graph_distinct_candidates(rows, limit: int) -> list:
+    """Best-ranked candidate per signature, capped at ``limit``.
+
+    Finalizing a signature decodes its whole transaction, which
+    persists every event of that signature, so a second event of
+    the same signature in the same batch would spend a second
+    grant for coverage the first decode already bought.
+    """
+    chosen = []
+    seen = set()
+    for row in rows or ():
+        signature = row["signature"]
+        if signature in seen:
+            continue
+        seen.add(signature)
+        chosen.append(row)
+        if len(chosen) >= max(0, int(limit)):
+            break
+    return chosen
+
+
+def hot_graph_reserved_slots(num_candidates: int, *,
+                             any_meets: bool,
+                             max_proximity: float,
+                             primary_fresh: bool,
+                             any_rising: bool = False) -> int:
+    """Graph-finalization slots reserved inside the cycle total.
+
+    A fresh candidate keeps the historical single reserved slot.
+    When a hot mint meets the demand gate or is a near-miss
+    (proximity >= HOT_NEAR_MISS_PROXIMITY), coverage is the only
+    thing standing between the coincidence and a decision quote,
+    so up to HOT_GRAPH_FINALIZATION_MAX_SLOTS slots are reserved.
+    Batch 44: a mint whose demand is RISING toward the gate
+    (any_rising, see hot_demand_rising) reserves the same full
+    batch, so preparation completes during the climb instead of
+    starting at the crossing. Stale candidates with no demand
+    reserve nothing; the caller still finalizes them from truly
+    unused budget. Allocation only: thresholds, quorum and caps
+    unchanged.
+    """
+    if num_candidates <= 0:
+        return 0
+    if (any_meets or any_rising
+            or max_proximity >= HOT_NEAR_MISS_PROXIMITY):
+        return min(num_candidates, HOT_GRAPH_FINALIZATION_MAX_SLOTS)
+    return 1 if primary_fresh else 0
+
+
 def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int, float]]:
     """Merge A/B getSignaturesForAddress pages, fail-closed.
 
@@ -6350,19 +6838,30 @@ def merge_signature_pages(pages, *, cutoff: float) -> list[tuple[str, int, float
             if sig not in excluded]
 
 
-async def _hot_graph_finalization_candidate(pool, mints, provider_ids):
-    """One recent hot-mint event missing exactly one A/B source.
+async def _hot_graph_finalization_candidate(pool, mints, provider_ids,
+                                            limit: int = 1):
+    """Recent hot-mint events missing exactly one A/B source.
 
-    Only candidates whose present view is durably prehydrated
-    (raw_transaction) qualify, so finalization spends RPC solely
-    on the missing provider. Terminal missing-provider rows are
-    excluded (they can never start a decode).
+    Batch 45: the anchor is the present provider's persisted
+    decoded source row itself, not a raw payload. Groups whose
+    present side was decoded from a stream (no raw row at all)
+    or whose retained payload was already pruned to NULL blocked
+    coverage exactly like raw-anchored groups, yet were invisible
+    here, so finalization found zero candidates while coverage
+    sat below 100. The decoded source row is the evidence the
+    builder counts, and finalization still spends RPC solely on
+    the missing provider (its own raw stub + decode via the
+    normal limiter path). Terminal missing-provider rows are
+    excluded (they can never start a decode). Batch 36: returns
+    up to ``limit`` candidates with distinct signatures (best
+    ranked first); the historical default stays one.
     """
     if not mints or len(provider_ids) != 2:
-        return None
+        return []
     async with pool.acquire() as conn:
-        return await conn.fetchrow(
+        rows = await conn.fetch(
             """SELECT de.signature,de.slot,de.program_id,de.mint,
+                      de.event_index,
                       de.relation,
                       COALESCE(de.observed_at,de.received_at)
                         AS event_observed_at,
@@ -6388,11 +6887,6 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids):
                               AND s.slot=de.slot AND s.mint=de.mint
                               AND s.actor_wallet=de.actor_wallet
                               AND s.relation=de.relation)
-               JOIN collector_raw_notifications raw_present
-                 ON raw_present.provider_id=present.provider_id
-                AND raw_present.signature=de.signature
-                AND raw_present.slot=de.slot
-                AND raw_present.raw_transaction IS NOT NULL
                LEFT JOIN collector_raw_notifications raw_missing
                  ON raw_missing.provider_id=missing.provider_id
                 AND raw_missing.signature=de.signature
@@ -6432,8 +6926,10 @@ async def _hot_graph_finalization_candidate(pool, mints, provider_ids):
                       WHEN de.relation='bought' THEN 3
                       ELSE 4 END,
                  COALESCE(de.observed_at,de.received_at) DESC
-               LIMIT 1""",
-            list(mints), list(provider_ids))
+               LIMIT $3""",
+            list(mints), list(provider_ids),
+            max(1, int(limit)) * 2)
+    return hot_graph_distinct_candidates(rows, limit)
 
 
 async def _hot_graph_finalize_one(pool, session, provider_map, registry,
@@ -6471,11 +6967,34 @@ async def _hot_graph_finalize_registered(pool, session, provider_map,
         pool, session, missing, int(raw_id), candidate["signature"],
         int(candidate["slot"]), datetime.now(timezone.utc), registry,
         provider_map, caller="hot_activity_decode",
-        only_provider_ids={missing_id})
+        only_provider_ids={missing_id},
+        deadline_seconds=HOT_GRAPH_FINALIZATION_DEADLINE_SECONDS)
     if result == "lease_held":
         # Another producer is decoding this signature; that decode
         # is the finalization, this attempt spent nothing.
         LOG.info("hot_graph_finalization_lease_held mint=%s "
+                 "missing_provider=%s",
+                 candidate["mint"][:8], missing_id)
+        return False
+    # Batch 44: "attempted" is not "finalized". When the missing
+    # provider's fetch was shed by the limiter (deadline expiry) or
+    # returned nothing, no source row exists for the candidate
+    # event and coverage did not move; reporting True spent the
+    # reserved slot's budget on a grant-free expiry and hid the
+    # failure behind the batch's completed count. Verify the
+    # exact event source landed and report False otherwise, so
+    # the caller returns the slot's unused budget to the other
+    # mint in the same cycle.
+    async with pool.acquire() as conn:
+        completed = await conn.fetchval(
+            """SELECT EXISTS (SELECT 1
+               FROM collector_decoded_event_sources
+               WHERE signature=$1 AND event_index=$2
+                 AND program_id=$3 AND provider_id=$4)""",
+            candidate["signature"], int(candidate["event_index"]),
+            candidate["program_id"], missing_id)
+    if not completed:
+        LOG.info("hot_graph_finalization_incomplete mint=%s "
                  "missing_provider=%s",
                  candidate["mint"][:8], missing_id)
         return False
@@ -6569,6 +7088,10 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
     # hot mints; a focus mint leaving the set resets to the top row.
     focus_mint = None
     focus_cycles = 0
+    # Batch 44 anticipation: last demand sample per hot mint,
+    # mint -> (monotonic_ts, (organic, unique)); the slope between
+    # consecutive samples drives the rising reservation below.
+    demand_samples = {}
     while True:
         cycle_started = time.monotonic()
         cycle_attempts = 0
@@ -6610,8 +7133,14 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     provider_ids[0], provider_ids[1])
             if rows:
                 mints = [row["mint"] for row in rows]
-                graph_candidate = await _hot_graph_finalization_candidate(
-                    pool, mints, list(provider_map))
+                # Batch 36: fetch a batch of finalization
+                # candidates; how many slots they reserve is
+                # decided below once demand is known.
+                graph_candidates = await _hot_graph_finalization_candidate(
+                    pool, mints, list(provider_map),
+                    limit=HOT_GRAPH_FINALIZATION_MAX_SLOTS)
+                graph_candidate = (graph_candidates[0]
+                                   if graph_candidates else None)
                 meets = [hot_activity_meets_gate(
                     int(row["organic_buyers_30s"] or 0),
                     int(row["unique_buyers_5m"] or 0)) for row in rows]
@@ -6630,12 +7159,55 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                         graph_age_seconds = (
                             datetime.now(timezone.utc)
                             - observed).total_seconds()
-                graph_reserved = graph_candidate is not None and (
-                    graph_age_seconds is None
-                    or graph_age_seconds <= 300 or any(meets))
-                # Graph slot inside the same total budget.
-                activity_total = HOT_ACTIVITY_SIGNATURES_PER_CYCLE - (
-                    1 if graph_reserved else 0)
+                # Batch 44 anticipation: demand slope between
+                # this cycle's sample and the previous one, per
+                # mint. A rising mint near the gate is prepared
+                # during the climb (full finalization batch), so
+                # at the first valid crossing the graph leg is
+                # already complete instead of starting then.
+                sample_now = time.monotonic()
+                rising_flags = []
+                for row in rows:
+                    current_sample = (
+                        int(row["organic_buyers_30s"] or 0),
+                        int(row["unique_buyers_5m"] or 0))
+                    previous_sample = demand_samples.get(row["mint"])
+                    rising_flags.append(hot_demand_rising(
+                        previous_sample[1] if previous_sample else None,
+                        current_sample,
+                        (sample_now - previous_sample[0])
+                        if previous_sample else 0.0))
+                    demand_samples[row["mint"]] = (
+                        sample_now, current_sample)
+                demand_samples = {
+                    mint: sample for mint, sample
+                    in demand_samples.items()
+                    if sample_now - sample[0] <= 300}
+                # Batch 36: near the gate, coverage completion
+                # reserves up to HOT_GRAPH_FINALIZATION_MAX_SLOTS
+                # of the same cycle total instead of one, because
+                # a single single-source event keeps coverage
+                # below 100 and the decision quote unspent while
+                # the 30 s organic window decays.
+                graph_reserved_count = hot_graph_reserved_slots(
+                    len(graph_candidates),
+                    any_meets=any(meets),
+                    max_proximity=max(hot_gate_proximity(
+                        int(row["organic_buyers_30s"] or 0),
+                        int(row["unique_buyers_5m"] or 0))
+                        for row in rows),
+                    primary_fresh=(graph_age_seconds is None
+                                   or graph_age_seconds <= 300),
+                    any_rising=hot_rising_reserve_trigger(
+                        [hot_gate_proximity(
+                            int(row["organic_buyers_30s"] or 0),
+                            int(row["unique_buyers_5m"] or 0))
+                         for row in rows], rising_flags))
+                graph_reserved = graph_reserved_count > 0
+                graph_batch = graph_candidates[:graph_reserved_count]
+                # Graph slots inside the same total budget.
+                activity_total = (HOT_ACTIVITY_SIGNATURES_PER_CYCLE
+                                  - graph_reserved_count)
                 if focus_mint not in mints:
                     focus_mint = mints[0]
                     focus_cycles = 0
@@ -6686,9 +7258,10 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     unique_buyers_5m=int(
                         focus_row["unique_buyers_5m"] or 0))]
                 if graph_reserved:
-                    jobs.append(_hot_graph_finalize_one(
-                        pool, session, provider_map, registry,
-                        graph_candidate))
+                    for candidate in graph_batch:
+                        jobs.append(_hot_graph_finalize_one(
+                            pool, session, provider_map, registry,
+                            candidate))
                 results = await asyncio.gather(
                     *jobs, return_exceptions=True)
                 for result in results:
@@ -6704,11 +7277,21 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                     if isinstance(focus_result, dict) else 0)
                 total_attempts = focus_attempts
                 unused = activity_total - focus_attempts
-                # A reserved graph slot that finalized nothing
-                # (lease_held) returns to the other mint.
-                if graph_reserved and len(results) > 1 \
-                        and results[1] is False:
-                    unused += 1
+                # Reserved graph slots that finalized nothing
+                # (lease_held) return to the other mint.
+                graph_completed = 0
+                if graph_reserved and len(results) > 1:
+                    graph_completed = sum(
+                        1 for result in results[1:]
+                        if result is True)
+                    unused += graph_reserved_count - graph_completed
+                    total_attempts += graph_completed
+                    if graph_batch:
+                        LOG.info(
+                            "hot_graph_finalization_batch candidates=%d "
+                            "reserved=%d completed=%d",
+                            len(graph_candidates),
+                            graph_reserved_count, graph_completed)
                 if len(rows) > 1 and unused > 0:
                     other_index = 1 - focus_index
                     other_row = rows[other_index]
@@ -6749,14 +7332,21 @@ async def hot_activity_loop(pool, session, providers, registry) -> None:
                             focus_row["mint"][:8],
                             other_row["mint"][:8],
                             activity_total, other_attempts)
-                # Surplus graph repair (batch 21): an unreserved
-                # >5 m candidate runs only on truly unused budget.
-                if (graph_candidate is not None and not graph_reserved
+                # Surplus graph repair (batch 21): unreserved
+                # candidates run only on truly unused budget.
+                # Batch 36: up to the unused count, not just one.
+                if (graph_candidates and not graph_reserved
                         and unused > 0):
                     try:
-                        await _hot_graph_finalize_one(
-                            pool, session, provider_map, registry,
-                            graph_candidate)
+                        surplus = await asyncio.gather(*[
+                            _hot_graph_finalize_one(
+                                pool, session, provider_map, registry,
+                                candidate)
+                            for candidate
+                            in graph_candidates[:unused]],
+                            return_exceptions=True)
+                        unused -= sum(
+                            1 for result in surplus if result is True)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
@@ -7511,6 +8101,39 @@ async def rpc_capacity_diagnostics_loop() -> None:
         LOG.warning("invalid COLLECTOR_RPC_DIAGNOSTICS_INTERVAL_SECONDS; using 60")
     while True:
         await asyncio.sleep(interval)
+        # Batch 38: memory observability + proactive cache expiry.
+        # The 2026-12-25/26 cgroup OOM kills were invisible beforehand
+        # (Docker reported OOMKilled=false and RSS was never logged);
+        # this line makes any future unbounded growth visible in the
+        # collector logs tens of minutes before the kernel acts, and
+        # the sweep keeps the hydration caches at their TTL window
+        # even in periods with no new inserts.
+        _sweep_expired_transaction_caches(asyncio.get_running_loop().time())
+        memory = _transaction_cache_metrics_snapshot()
+        rss_mb = (memory["rss_bytes"] or 0) / (1024 * 1024)
+        LOG.info(
+            "collector_memory rss_mb=%.1f provider_tx_cache=%s/%s "
+            "hydration_cache=%s/%s hydration_tasks=%s "
+            "decode_active_ids=%s decode_active_signatures=%s "
+            "active_decode_signatures=%s",
+            rss_mb,
+            memory["provider_transaction_cache_entries"],
+            memory["provider_transaction_cache_max_entries"],
+            memory["hydration_cache_entries"],
+            memory["hydration_cache_max_entries"],
+            memory["hydration_tasks"],
+            memory["decode_queue_active_ids"],
+            memory["decode_queue_active_signatures"],
+            memory["active_decode_signatures"],
+        )
+        if memory["rss_bytes"] is not None and memory["rss_bytes"] >= 1_073_741_824:
+            LOG.warning(
+                "collector_memory_high rss_mb=%.1f limit_mb=1536 "
+                "provider_tx_cache=%s hydration_cache=%s",
+                rss_mb,
+                memory["provider_transaction_cache_entries"],
+                memory["hydration_cache_entries"],
+            )
         for item in _provider_rate_metrics_snapshot(reset=True):
             if (item["slot_grants"] == 0 and item["cooldown_remaining_seconds"] == 0
                     and item["decode_waiters"] == 0
@@ -7673,6 +8296,10 @@ async def main() -> None:
         )
     trade_event_persistence_enabled = trade_events_enabled()
     LOG.info("pump_trade_event_persistence_enabled=%s", trade_event_persistence_enabled)
+    queue_bounded_persistence_enabled = queue_bounded_trade_events_enabled()
+    LOG.info(
+        "pump_trade_event_queue_bounded_persistence_enabled=%s",
+        queue_bounded_persistence_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -7698,12 +8325,18 @@ async def main() -> None:
     _configure_global_rpc_pacing_pool(pool)
     async with pool.acquire() as conn:
         await assert_required_schema(conn)
-        if trade_event_persistence_enabled:
+        if trade_event_persistence_enabled or queue_bounded_persistence_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('collector_pump_trade_events') IS NOT NULL"
             )
             if not table_exists:
                 raise RuntimeError("collector_pump_trade_events_schema_missing_apply_migration_076")
+        if queue_bounded_persistence_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('collector_curve_market_observations') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("collector_curve_market_observations_schema_missing_apply_migration_156")
         if jito_tip_floor_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('collector_jito_tip_floor_observations') IS NOT NULL"
@@ -7802,6 +8435,11 @@ async def main() -> None:
             ("hot-activity-loop",
              lambda: hot_activity_loop(pool, session, providers, registry)),
             ("market-observer-loop", lambda: market_observer_loop(pool)),
+            *(
+                [("curve-market-observation-loop",
+                  lambda: curve_market_observation_loop(pool))]
+                if queue_bounded_persistence_enabled else []
+            ),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
             ("deferred-token-risk-loop", lambda: deferred_token_risk_loop(pool, session, providers)),
