@@ -11,6 +11,8 @@ situation explicit, bounded and measurable instead of implicit.
 phase P4 and requires a separate operator decision with the P2 shadow
 data in front of them. Nothing in this document authorizes a trade;
 `execution_ready=false` everywhere, as everywhere else in PAPER.
+Implemented in PR #770 (migration 158, `engine/src/bootstrap.rs`,
+`collector/tests/test_bootstrap_cohort_integration.py`).
 
 ## Eligibility (exact)
 
