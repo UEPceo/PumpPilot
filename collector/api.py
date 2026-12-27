@@ -104,6 +104,7 @@ WRAPPED_SOL_MINT = "So11111111111111111111111111111111111111112"
 LAB_AUTH_RECHECK_SECONDS = 30
 POOL_KEY = web.AppKey("pool", object)
 PAPER_LOCALNET_SPL_TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+PAPER_LOCALNET_TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 JWT_SECRET_KEY = web.AppKey("jwt_secret", str)
 INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 # Audit §6 F3: one HMAC secret per execution surface. The PAPER secret must
@@ -2792,8 +2793,10 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                 quote = route.get("quote") if isinstance(route, dict) else None
                 provenance = route.get("fee_provenance") if isinstance(route, dict) else None
                 if (not isinstance(provenance, dict)
-                        or provenance.get("base_mint_owner") != PAPER_LOCALNET_SPL_TOKEN_PROGRAM):
-                    raise web.HTTPConflict(text="localnet_intent_requires_classic_spl_mint")
+                        or provenance.get("base_mint_owner") not in (
+                            PAPER_LOCALNET_SPL_TOKEN_PROGRAM,
+                            PAPER_LOCALNET_TOKEN_2022_PROGRAM)):
+                    raise web.HTTPConflict(text="localnet_intent_mint_token_program_unsupported")
                 slots = (provenance.get("provider_a_slot"), provenance.get("provider_b_slot"))
                 if any(isinstance(v, bool) or not isinstance(v, int) or v <= 0 for v in slots) or any(abs(v-route_slot)>2 for v in slots) or abs(slots[0]-slots[1])>2:
                     raise web.HTTPConflict(text="localnet_intent_dual_rpc_slot_quorum_invalid")
@@ -2803,13 +2806,25 @@ async def internal_paper_localnet_candidate_intent(request: web.Request) -> web.
                         int(route.get("quote_input_raw")), int(quote.get("buy_base_gross_raw")),
                         int(quote.get("base_received_raw")), int(quote.get("sell_quote_net_raw")),
                         int(quote.get("buy_transfer_fee_raw")), int(quote.get("sell_transfer_fee_raw")),
+                        int(quote.get("base_delivered_to_pool_raw")),
                     )
                 except (TypeError, ValueError, AttributeError):
                     values = ()
+                # Batch 51: Token-2022 mints (with or without a transfer
+                # fee) are admissible when the quote's fee arithmetic is
+                # internally consistent: gross - buy fee = received and
+                # received - sell fee = delivered to pool, with the gross
+                # and received amounts bound to the intent's buy/minimum
+                # amounts exactly as before. Extension-level policy is
+                # enforced by the runner on the cloned mint bytes.
                 if (not isinstance(route, dict) or not isinstance(quote, dict)
                         or route.get("source") != "pumpfun_pumpswap_dual_rpc"
                         or route.get("pool_address") != route_address
-                        or values != (route_slot, route_observed_at_ms, quote_input_raw, buy_amount, minimum_buy, minimum_sell, 0, 0)
+                        or len(values) != 9
+                        or values[:6] != (route_slot, route_observed_at_ms, quote_input_raw, buy_amount, minimum_buy, minimum_sell)
+                        or values[6] < 0 or values[7] < 0
+                        or values[3] - values[6] != values[4]
+                        or values[4] - values[7] != values[8]
                         or quote.get("costs_complete") is not True):
                     raise web.HTTPConflict(text="pumpswap_route_does_not_match_strategy_observation")
             else:

@@ -90,8 +90,12 @@ def _load_manifest(path: Path) -> tuple[str, dict[str, str], list[str]]:
         raise ValueError("p0_localnet_requires_wrapped_sol_quote")
     base_token_program = accounts.get("base_token_program", TOKEN_PROGRAM_ID)
     quote_token_program = accounts.get("quote_token_program", TOKEN_PROGRAM_ID)
-    if base_token_program != TOKEN_PROGRAM_ID or quote_token_program != TOKEN_PROGRAM_ID:
-        raise ValueError("p0_localnet_legacy_spl_token_only_token2022_fee_evidence_not_wired")
+    # Batch 51: the base mint may be Token-2022 (policy + fee accounting
+    # are enforced by the runner/backend on the cloned bytes). The quote
+    # mint is WSOL and must stay classic SPL.
+    if base_token_program not in (TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID) \
+            or quote_token_program != TOKEN_PROGRAM_ID:
+        raise ValueError("p0_localnet_base_token_program_or_wsol_quote_unsupported")
     accounts["base_token_program"] = base_token_program
     accounts["quote_token_program"] = quote_token_program
 

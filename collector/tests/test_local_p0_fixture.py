@@ -243,9 +243,19 @@ class LocalP0FixtureTests(unittest.TestCase):
             address = params[0]
             if address == pool:
                 owner = str(PUMPSWAP_PROGRAM_ID)
-            else:
-                owner = str(TOKEN_PROGRAM_ID)
-            return {"context": {"slot": 100}, "value": {"owner": owner, "data": ["AQID", "base64"]}}
+                return {"context": {"slot": 100}, "value": {"owner": owner, "data": ["AQID", "base64"]}}
+            owner = str(TOKEN_PROGRAM_ID)
+            # Batch 51: the auto manifest now parses the mint's real
+            # bytes against the localnet token policy, so the stub must
+            # return a valid 82-byte classic mint (decimals 6, init).
+            import base64 as _b64
+            mint_bytes = bytearray(82)
+            mint_bytes[44] = 6
+            mint_bytes[45] = 1
+            return {"context": {"slot": 100}, "value": {
+                "owner": owner,
+                "data": [_b64.b64encode(bytes(mint_bytes)).decode("ascii"), "base64"],
+            }}
         with patch.dict("os.environ", {"PUMP_LOCALNET_SOURCE_RPC": "https://rpc.example"}), \
              patch("collector.local_p0_roundtrip._rpc", side_effect=rpc):
             fake_pool = _FakePool([row])
@@ -490,6 +500,7 @@ class LocalP0FixtureTests(unittest.TestCase):
                     "buy_transfer_fee_raw": 0,
                     "base_received_raw": 200000000,
                     "sell_transfer_fee_raw": 0,
+                    "base_delivered_to_pool_raw": 200000000,
                     "sell_quote_net_raw": 80000000,
                 },
                 "fee_provenance": {
@@ -587,6 +598,77 @@ class LocalP0FixtureTests(unittest.TestCase):
             asyncio.run(_require_fresh_localnet_intent(
                 _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
                 row["mint"], "pump", row["bonding_curve_address"],
+                row["route_fingerprint_sha256"],
+            ))
+
+    def test_pumpswap_manifest_accepts_token2022_base_and_derives_2022_vaults(self):
+        # Batch 51: Token-2022 base mint is admissible; base vaults and
+        # the user-side derivations bind to the Token-2022 program while
+        # the WSOL quote side stays classic.
+        pool, mint = Pubkey.new_unique(), Pubkey.new_unique()
+        venue, accounts, clone_accounts = _load_manifest(self._manifest("pumpswap", {
+            "pool": str(pool),
+            "base_mint": str(mint),
+            "quote_mint": str(WSOL_MINT),
+            "base_token_program": str(TOKEN_2022_PROGRAM_ID),
+            "quote_token_program": str(TOKEN_PROGRAM_ID),
+        }))
+        self.assertEqual(venue, "pumpswap")
+        self.assertEqual(accounts["base_token_program"], str(TOKEN_2022_PROGRAM_ID))
+        self.assertEqual(
+            accounts["pool_base_token_account"], ata(pool, mint, TOKEN_2022_PROGRAM_ID))
+        self.assertEqual(
+            accounts["pool_quote_token_account"], ata(pool, WSOL_MINT, TOKEN_PROGRAM_ID))
+        self.assertIn(accounts["pool_base_token_account"], clone_accounts)
+
+    def test_pumpswap_manifest_rejects_token2022_quote_program(self):
+        pool, mint = Pubkey.new_unique(), Pubkey.new_unique()
+        with self.assertRaisesRegex(ValueError, "wsol_quote_unsupported"):
+            _load_manifest(self._manifest("pumpswap", {
+                "pool": str(pool),
+                "base_mint": str(mint),
+                "quote_mint": str(WSOL_MINT),
+                "base_token_program": str(TOKEN_2022_PROGRAM_ID),
+                "quote_token_program": str(TOKEN_2022_PROGRAM_ID),
+            }))
+
+    def test_localnet_intent_accepts_token2022_with_consistent_transfer_fees(self):
+        # Batch 51: a Token-2022 intent whose quote fee arithmetic is
+        # internally consistent passes the runner's revalidation.
+        import hashlib
+        row, latest = self._fresh_intent_rows()
+        quote = row["evidence"]["pumpfun_pumpswap_quote"]["quote"]
+        quote["buy_transfer_fee_raw"] = 2_000_000
+        quote["base_received_raw"] = 198_000_000
+        quote["sell_transfer_fee_raw"] = 1_980_000
+        quote["base_delivered_to_pool_raw"] = 196_020_000
+        row["evidence"]["pumpfun_pumpswap_quote"]["fee_provenance"]["base_mint_owner"] = (
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        row["minimum_buy_token_raw"] = 198_000_000
+        row["route_fingerprint_sha256"] = hashlib.sha256(
+            f"{row['mint']}|pumpswap|{row['pool_address']}|123|"
+            f"{row['route_observed_at_ms']}|100000000|200000000|198000000|80000000".encode()
+        ).hexdigest()
+        result = asyncio.run(_require_fresh_localnet_intent(
+            _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
+            row["mint"], "pumpswap", row["pool_address"],
+            row["route_fingerprint_sha256"],
+        ))
+        self.assertEqual(result["intent_id"], row["intent_id"])
+
+    def test_localnet_intent_rejects_token2022_with_broken_fee_arithmetic(self):
+        # The fee is nonzero but base_received was not reduced by it:
+        # the quote's identity gross - buy fee = received is broken.
+        row, latest = self._fresh_intent_rows()
+        quote = row["evidence"]["pumpfun_pumpswap_quote"]["quote"]
+        quote["buy_transfer_fee_raw"] = 2_000_000
+        quote["base_delivered_to_pool_raw"] = 200_000_000
+        row["evidence"]["pumpfun_pumpswap_quote"]["fee_provenance"]["base_mint_owner"] = (
+            "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        with self.assertRaisesRegex(RuntimeError, "localnet_intent_observation_route_mismatch"):
+            asyncio.run(_require_fresh_localnet_intent(
+                _SequencedPool([row, latest]), row["intent_id"], row["account_id"],
+                row["mint"], "pumpswap", row["pool_address"],
                 row["route_fingerprint_sha256"],
             ))
 

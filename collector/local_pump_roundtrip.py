@@ -28,8 +28,10 @@ from .pump_instruction_builder import (
     ASSOCIATED_TOKEN_PROGRAM_ID, BUYBACK_FEE_RECIPIENT_WALLETS,
     PUMP_PROGRAM_ID, PUMPSWAP_PROGRAM_ID,
     SYSTEM_PROGRAM_ID as BUILDER_SYSTEM_PROGRAM_ID, TOKEN_PROGRAM_ID,
+    TOKEN_2022_PROGRAM_ID,
     build_unsigned_swap_transaction,
 )
+from .token2022_localnet_policy import evaluate_mint_localnet_policy
 from .devnet_pump_signer_guard import validate_pump_devnet_transaction
 
 WSOL_MINT = "So11111111111111111111111111111111111111112"
@@ -303,11 +305,31 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
                         AccountMeta(program, False, False),
                     ],
                 ))
-        rent_per_account = await _rpc(session, url, "getMinimumBalanceForRentExemption", [165])
-        rent_lamports = int(rent_per_account) * len(setup)
+        rent_lamports = 0
         setup_network_fees = 0
         if setup:
             setup_network_fees += await _send_setup(session, url, backend, setup)
+            # Batch 51: Token-2022 ATAs are larger than the classic 165
+            # bytes (account-type byte + ImmutableOwner/TransferFeeAmount
+            # TLV), so the 165-based estimate understates their rent.
+            # Re-measure the lamports the validator actually funded into
+            # the accounts this setup created; pre-existing accounts
+            # contribute the classic estimate only if they were created
+            # here, which they were not.
+            created = [str(address) for address, info, *_rest in account_specs if info is None]
+            if created:
+                funded = await _rpc(session, url, "getMultipleAccounts", [
+                    created, {"encoding": "base64", "commitment": "confirmed"},
+                ])
+                funded_values = funded.get("value") if isinstance(funded, dict) else None
+                if not isinstance(funded_values, list) or len(funded_values) != len(created):
+                    raise LocalValidatorError("local_fixture_created_account_lookup_failed")
+                measured = 0
+                for info in funded_values:
+                    if not isinstance(info, dict) or not isinstance(info.get("lamports"), int):
+                        raise LocalValidatorError("local_fixture_created_account_missing")
+                    measured += int(info["lamports"])
+                rent_lamports = measured
         # Pump v3 SOL-paired trades debit payer lamports directly. PumpSwap
         # trades debit the wrapped-SOL ATA, so only that venue wraps local SOL.
         if venue == "pumpswap":
@@ -319,6 +341,45 @@ async def _ensure_user_accounts(backend: LocalValidatorExecutionBackend, mint: s
             sync_native = Instruction(quote_program, bytes((17,)), [AccountMeta(quote_ata, False, True)])
             setup_network_fees += await _send_setup(session, url, backend, [transfer, sync_native])
     return str(base_ata), str(quote_ata), rent_lamports, setup_network_fees
+
+
+async def _localnet_mint_policy(backend: LocalValidatorExecutionBackend, mint: str,
+                                token_program: str):
+    """Judge the cloned mint's real bytes against the localnet policy.
+
+    Returns (policy, fee_for_local_epoch). The fee schedule must be the
+    one the *local validator's* clock selects: a cloned fork starts at
+    a low epoch, so it can differ from the mainnet quote's schedule;
+    executed amounts are then reconciled against intent minimums by
+    the importer, fail-closed.
+    """
+    async with aiohttp.ClientSession(timeout=backend.timeout) as session:
+        result = await _rpc(session, backend.rpc_url, "getAccountInfo", [
+            mint, {"encoding": "base64", "commitment": "confirmed"},
+        ])
+        value = result.get("value") if isinstance(result, dict) else None
+        if not isinstance(value, dict):
+            raise LocalValidatorError("local_fixture_mint_account_missing")
+        if value.get("owner") != token_program:
+            raise LocalValidatorError("local_fixture_mint_owner_mismatch")
+        data = value.get("data")
+        encoded = data[0] if isinstance(data, list) and data else ""
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except Exception:
+            raise LocalValidatorError("local_fixture_mint_data_invalid") from None
+        policy = evaluate_mint_localnet_policy(token_program, raw)
+        if not policy.supported:
+            raise LocalValidatorError(f"local_fixture_mint_policy_unsupported:{policy.reason}")
+        epoch_info = await _rpc(session, backend.rpc_url, "getEpochInfo", [])
+        epoch = epoch_info.get("epoch") if isinstance(epoch_info, dict) else None
+        if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+            raise LocalValidatorError("local_fixture_epoch_invalid")
+        try:
+            fee = policy.fee_for_epoch(epoch)
+        except Exception:
+            raise LocalValidatorError("local_fixture_transfer_fee_epoch_invalid") from None
+    return policy, fee
 
 
 # Account sizes include the Anchor 8-byte discriminator and are derived from
@@ -428,10 +489,9 @@ async def execute_local_pump_round_trip(
         raise LocalValidatorError("local_fixture_account_mint_binding_mismatch")
     if accounts.get("quote_token_program") != str(TOKEN_PROGRAM_ID):
         raise LocalValidatorError("local_fixture_wsol_token_program_mismatch")
-    if token_program != str(TOKEN_PROGRAM_ID) or accounts.get("base_token_program") != token_program:
-        # Token-2022 transfer-fee extensions must be decoded and bound before
-        # exact raw-quantity ledger import is enabled for this fixture.
-        raise LocalValidatorError("local_fixture_token2022_fee_evidence_not_wired")
+    if token_program not in (str(TOKEN_PROGRAM_ID), str(TOKEN_2022_PROGRAM_ID)) \
+            or accounts.get("base_token_program") != token_program:
+        raise LocalValidatorError("local_fixture_base_token_program_unsupported")
     if quote_budget_lamports <= 0 or buy_token_amount_raw <= 0 or minimum_buy_token_raw <= 0 or minimum_sell_quote_raw <= 0:
         raise LocalValidatorError("local_fixture_amounts_invalid")
     if minimum_buy_token_raw > buy_token_amount_raw:
@@ -469,6 +529,19 @@ async def execute_local_pump_round_trip(
             Pubkey.from_string(PUMPSWAP_PROGRAM_ID),
         )[0])
         program_id = str(PUMPSWAP_PROGRAM_ID)
+
+    # Batch 51: judge the cloned mint's actual bytes (extension allowlist)
+    # and bind the transfer-fee schedule for the local validator's epoch
+    # before any transaction is built. Unsupported extensions abort this
+    # round trip with a named reason; the worker records it as this
+    # intent's failure, nothing else is affected.
+    _mint_policy, expected_transfer_fee = await _localnet_mint_policy(
+        backend, mint, token_program,
+    )
+    transfer_fee_counterparty = (
+        bound["pool_base_token_account"] if venue == "pumpswap"
+        else bound["associated_base_bonding_curve"]
+    )
 
     execution_rent_lamports = await _execution_rent_requirements(
         backend, venue=venue, user_volume_accumulator=bound["user_volume_accumulator"],
@@ -510,6 +583,8 @@ async def execute_local_pump_round_trip(
         additional_network_fees_lamports=setup_network_fees, quote_mode=quote_mode,
         rent_in_execution_lamports=execution_rent_lamports,
         route_state_accounts=route_state_accounts,
+        expected_transfer_fee=expected_transfer_fee,
+        transfer_fee_counterparty_account=transfer_fee_counterparty,
     )
     exact_bought_raw = int(buy["output_amount_raw"])
     if exact_bought_raw <= 0:
@@ -540,6 +615,8 @@ async def execute_local_pump_round_trip(
         idempotency_key=f"{round_trip_id}:sell", decision_digest=decision_digest,
         strategy_input_envelope=strategy_input_envelope, paper_account_id=paper_account_id,
         quote_mode=quote_mode, route_state_accounts=route_state_accounts,
+        expected_transfer_fee=expected_transfer_fee,
+        transfer_fee_counterparty_account=transfer_fee_counterparty,
     )
     if int(sell["input_amount_raw"]) != exact_bought_raw:
         raise LocalValidatorError("local_fixture_sell_not_exact_buy_quantity")

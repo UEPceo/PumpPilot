@@ -13,6 +13,9 @@ from solders.transaction import VersionedTransaction
 from solders.signature import Signature
 from solders.pubkey import Pubkey
 
+from .pump_account_decoders import TransferFee, calculate_transfer_fee
+from .token2022_localnet_policy import evaluate_account_extensions
+
 TOKEN_PROGRAM_IDS = frozenset({
     "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
     "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
@@ -54,7 +57,16 @@ def _account_state_digest(accounts: list[dict[str, Any]], addresses: list[str]) 
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _token_account(account: dict[str, Any], *, mint: str, owner: str) -> tuple[int, int]:
+def _token_account(account: dict[str, Any], *, mint: str, owner: str) -> tuple[int, int, int]:
+    """Return (amount, decimals, withheld) for a jsonParsed token account.
+
+    Batch 51: Token-2022 transfer fees are withheld inside the recipient
+    account. The parsed ``amount`` includes the withheld part, but only
+    ``amount - withheld`` is transferable, so delta accounting must use
+    the net figure and report the withheld delta as the transfer fee.
+    Account extensions are judged against the localnet allowlist; an
+    unlisted or active blocking extension fails closed here.
+    """
     if not isinstance(account, dict) or account.get("owner") not in TOKEN_PROGRAM_IDS:
         raise LocalValidatorError("token_account_program_unverified")
     data = account.get("data")
@@ -70,7 +82,35 @@ def _token_account(account: dict[str, Any], *, mint: str, owner: str) -> tuple[i
             or isinstance(decimals, bool) or not isinstance(decimals, int)
             or not 0 <= decimals <= 18):
         raise LocalValidatorError("token_account_amount_invalid")
-    return int(raw), decimals
+    supported, reason, withheld = evaluate_account_extensions(info.get("extensions"))
+    if not supported:
+        raise LocalValidatorError(f"token_account_{reason}")
+    if withheld > int(raw):
+        raise LocalValidatorError("token_account_withheld_exceeds_amount")
+    return int(raw), decimals, withheld
+
+
+def _counterparty_withheld(account: dict[str, Any], *, mint: str) -> tuple[str, int]:
+    """Withheld amount of a pool/curve vault token account (owner = vault authority).
+
+    The vault's owner is the pool/curve address itself, which the caller
+    does not know a priori; identity is bound by mint + token program and
+    by requiring the same parsed owner before and after the leg.
+    """
+    if not isinstance(account, dict) or account.get("owner") not in TOKEN_PROGRAM_IDS:
+        raise LocalValidatorError("counterparty_account_program_unverified")
+    data = account.get("data")
+    parsed = data.get("parsed") if isinstance(data, dict) else None
+    info = parsed.get("info") if isinstance(parsed, dict) else None
+    if not isinstance(info, dict) or info.get("mint") != mint:
+        raise LocalValidatorError("counterparty_account_identity_mismatch")
+    owner = info.get("owner")
+    if not isinstance(owner, str) or not owner:
+        raise LocalValidatorError("counterparty_account_identity_mismatch")
+    supported, reason, withheld = evaluate_account_extensions(info.get("extensions"))
+    if not supported:
+        raise LocalValidatorError(f"counterparty_account_{reason}")
+    return owner, withheld
 
 def _assert_associated_token_account(address: str, *, mint: str, owner: str, token_program: str) -> None:
     """Require the canonical ATA for the supplied owner/mint/token-program tuple."""
@@ -185,13 +225,23 @@ def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[s
             or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int)
             or max_slot_gap < 0 or post_slot < pre_slot or post_slot - pre_slot > max_slot_gap):
         raise LocalValidatorError("simulation_slot_stale")
-    pre_token, token_decimals = _token_account(_account_at(before, 0), mint=mint, owner=owner)
-    pre_quote, quote_decimals = _token_account(_account_at(before, 1), mint=quote_mint, owner=owner)
-    post_token, post_token_decimals = _token_account(_account_at(simulated, 0), mint=mint, owner=owner)
-    post_quote, post_quote_decimals = _token_account(_account_at(simulated, 1), mint=quote_mint, owner=owner)
+    pre_token, token_decimals, pre_token_withheld = _token_account(_account_at(before, 0), mint=mint, owner=owner)
+    pre_quote, quote_decimals, pre_quote_withheld = _token_account(_account_at(before, 1), mint=quote_mint, owner=owner)
+    post_token, post_token_decimals, post_token_withheld = _token_account(_account_at(simulated, 0), mint=mint, owner=owner)
+    post_quote, post_quote_decimals, post_quote_withheld = _token_account(_account_at(simulated, 1), mint=quote_mint, owner=owner)
     if token_decimals != post_token_decimals or quote_decimals != post_quote_decimals:
         raise LocalValidatorError("token_decimals_changed_during_simulation")
-    token_delta, quote_delta = post_token - pre_token, post_quote - pre_quote
+    token_withheld_delta = post_token_withheld - pre_token_withheld
+    quote_withheld_delta = post_quote_withheld - pre_quote_withheld
+    if token_withheld_delta < 0 or quote_withheld_delta < 0:
+        raise LocalValidatorError("token_withheld_decreased_during_leg")
+    # Batch 51: deltas are measured on transferable (net-of-withheld)
+    # balances. On a BUY the transfer fee is withheld inside the user's
+    # own token account, so its withheld delta IS the leg's fee. On a
+    # SELL the fee is withheld inside the pool/curve vault instead; the
+    # execution backend measures it on that counterparty account.
+    token_delta = (post_token - post_token_withheld) - (pre_token - pre_token_withheld)
+    quote_delta = (post_quote - post_quote_withheld) - (pre_quote - pre_quote_withheld)
     input_debit, output_credit = (-quote_delta, token_delta) if leg == "buy" else (-token_delta, quote_delta)
     # BUY's expected_input_raw is a hard quote-budget ceiling: Pump/PumpSwap
     # buy instructions encode max quote input, while the program determines the
@@ -206,6 +256,7 @@ def validate_simulated_token_deltas(*, before: dict[str, Any], simulated: dict[s
         raise LocalValidatorError("simulation_output_below_minimum")
     return {"input_amount_raw": input_debit, "output_amount_raw": output_credit,
         "token_decimals": token_decimals, "quote_decimals": quote_decimals,
+        "transfer_fee_raw": token_withheld_delta if leg == "buy" else 0,
         "pre_slot": pre_slot, "simulation_slot": post_slot}
 
 def validate_simulated_lamport_quote_deltas(*, before: dict[str, Any], simulated: dict[str, Any],
@@ -221,8 +272,8 @@ def validate_simulated_lamport_quote_deltas(*, before: dict[str, Any], simulated
             or isinstance(max_slot_gap, bool) or not isinstance(max_slot_gap, int)
             or max_slot_gap < 0 or post_slot < pre_slot or post_slot - pre_slot > max_slot_gap):
         raise LocalValidatorError("simulation_slot_stale")
-    pre_token, token_decimals = _token_account(_account_at(before, 0), mint=mint, owner=owner)
-    post_token, post_decimals = _token_account(_account_at(simulated, 0), mint=mint, owner=owner)
+    pre_token, token_decimals, pre_token_withheld = _token_account(_account_at(before, 0), mint=mint, owner=owner)
+    post_token, post_decimals, post_token_withheld = _token_account(_account_at(simulated, 0), mint=mint, owner=owner)
     payer_before = _account_at(before, 1)
     payer_after = _account_at(simulated, 1)
     if payer_before.get("owner") != SYSTEM_PROGRAM_ID or payer_after.get("owner") != SYSTEM_PROGRAM_ID:
@@ -233,7 +284,10 @@ def validate_simulated_lamport_quote_deltas(*, before: dict[str, Any], simulated
             raise LocalValidatorError("quote_payer_lamport_delta_invalid")
     if token_decimals != post_decimals:
         raise LocalValidatorError("token_decimals_changed_during_simulation")
-    token_delta = post_token - pre_token
+    token_withheld_delta = post_token_withheld - pre_token_withheld
+    if token_withheld_delta < 0:
+        raise LocalValidatorError("token_withheld_decreased_during_leg")
+    token_delta = (post_token - post_token_withheld) - (pre_token - pre_token_withheld)
     if leg == "buy":
         input_debit = pre_lamports - post_lamports - network_fee_lamports - rent_in_execution_lamports
         output_credit = token_delta
@@ -248,6 +302,7 @@ def validate_simulated_lamport_quote_deltas(*, before: dict[str, Any], simulated
         raise LocalValidatorError("simulation_output_below_minimum")
     return {"input_amount_raw": input_debit, "output_amount_raw": output_credit,
         "token_decimals": token_decimals, "quote_decimals": 9,
+        "transfer_fee_raw": token_withheld_delta if leg == "buy" else 0,
         "pre_slot": pre_slot, "simulation_slot": post_slot}
 
 
@@ -394,6 +449,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         additional_network_fees_lamports: int = 0, quote_mode: str = "token",
         rent_in_execution_lamports: int = 0, paper_account_id: str | None = None,
         route_state_accounts: list[str] | None = None,
+        expected_transfer_fee: TransferFee | None = None,
+        transfer_fee_counterparty_account: str | None = None,
         resolved_lookup_tables: dict[str, list[str]] | None = None) -> dict[str, Any]:
         import asyncio
         from uuid import NAMESPACE_URL, UUID, uuid5
@@ -483,17 +540,37 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             if not isinstance(before_values, list) or len(before_values) != len(addresses):
                 raise LocalValidatorError("local_validator_prestate_accounts_missing")
             _token_account(before_values[0], mint=mint, owner=self.payer_pubkey)
-            legacy_token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
-            if before_values[0].get("owner") != legacy_token_program:
-                raise LocalValidatorError("local_validator_token2022_fee_evidence_not_wired")
-            _assert_associated_token_account(token_account, mint=mint, owner=self.payer_pubkey, token_program=before_values[0].get("owner", ""))
+            base_token_program = before_values[0].get("owner", "")
+            if base_token_program not in TOKEN_PROGRAM_IDS:
+                raise LocalValidatorError("token_account_program_unverified")
+            _assert_associated_token_account(token_account, mint=mint, owner=self.payer_pubkey, token_program=base_token_program)
             if quote_mode == "token":
                 _token_account(before_values[1], mint=quote_mint, owner=self.payer_pubkey)
+                legacy_token_program = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
                 if before_values[1].get("owner") != legacy_token_program:
-                    raise LocalValidatorError("local_validator_token2022_fee_evidence_not_wired")
+                    # The quote leg stays classic SPL in this runner: WSOL
+                    # is a classic mint, and a Token-2022 quote mint would
+                    # need its own policy/fee wiring (batch 51 scope is
+                    # the base mint). Fail closed, never guess.
+                    raise LocalValidatorError("local_validator_quote_mint_token2022_not_supported")
                 _assert_associated_token_account(quote_account, mint=quote_mint, owner=self.payer_pubkey, token_program=before_values[1].get("owner", ""))
             elif quote_account != self.payer_pubkey or before_values[1].get("owner") != SYSTEM_PROGRAM_ID:
                 raise LocalValidatorError("local_validator_lamport_quote_payer_binding_invalid")
+            # Batch 51: a SELL's transfer fee is withheld inside the
+            # counterparty vault (pool base vault / curve ATA), so that
+            # account must be inside the snapshotted route accounts and
+            # parse as a token account of the base mint before signing.
+            counterparty_index: int | None = None
+            counterparty_owner: str | None = None
+            counterparty_withheld_before = 0
+            if transfer_fee_counterparty_account is not None:
+                if transfer_fee_counterparty_account not in addresses:
+                    raise LocalValidatorError("local_validator_transfer_fee_counterparty_not_snapshotted")
+                counterparty_index = addresses.index(transfer_fee_counterparty_account)
+                counterparty_owner, counterparty_withheld_before = _counterparty_withheld(
+                    before_values[counterparty_index], mint=mint)
+            elif leg == "sell" and expected_transfer_fee is not None:
+                raise LocalValidatorError("local_validator_transfer_fee_counterparty_required")
             # Sign only after the unsigned message and both account identities pass.
             unsigned = VersionedTransaction.from_bytes(raw)
             signed = VersionedTransaction(unsigned.message, [self._payer])
@@ -621,6 +698,38 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
         before_values = before.get("value", [])
         after_values = after.get("value", [])
         network_fee = meta.get("fee")
+        # Batch 51: reconcile the measured transfer fee against the mint's
+        # own schedule (selected by the caller for the local validator's
+        # epoch). BUY: the fee is the withheld delta inside the user's
+        # token account and the gross moved amount is net output + fee.
+        # SELL: the fee is the withheld delta inside the counterparty
+        # vault and the gross moved amount is the exact input debit.
+        # Any mismatch means the cloned mint state is not the state the
+        # policy was evaluated on: fail closed, seal nothing.
+        if leg == "buy":
+            measured_transfer_fee = int(deltas.get("transfer_fee_raw", 0))
+            gross_moved_raw = int(deltas["output_amount_raw"]) + measured_transfer_fee
+        elif counterparty_index is not None:
+            after_owner, counterparty_withheld_after = _counterparty_withheld(
+                after_values[counterparty_index], mint=mint)
+            if after_owner != counterparty_owner:
+                raise LocalValidatorError("local_validator_counterparty_owner_changed")
+            measured_transfer_fee = counterparty_withheld_after - counterparty_withheld_before
+            if measured_transfer_fee < 0:
+                raise LocalValidatorError("local_validator_counterparty_withheld_decreased")
+            gross_moved_raw = int(deltas["input_amount_raw"])
+        else:
+            measured_transfer_fee = 0
+            gross_moved_raw = int(deltas["input_amount_raw"])
+        try:
+            expected_fee_raw = (
+                calculate_transfer_fee(gross_moved_raw, expected_transfer_fee)
+                if expected_transfer_fee is not None else 0
+            )
+        except Exception:
+            raise LocalValidatorError("local_validator_transfer_fee_schedule_invalid") from None
+        if measured_transfer_fee != expected_fee_raw:
+            raise LocalValidatorError("local_validator_transfer_fee_reconciliation_mismatch")
         if isinstance(network_fee, bool) or not isinstance(network_fee, int) or network_fee < 0:
             raise LocalValidatorError("local_validator_network_fee_missing")
         # The age is measured from the successful preflight simulation, not
@@ -638,7 +747,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "priority_fees_lamports": 0, "rent_lamports": rent_lamports,
             "jito_tip_lamports": 0, "protocol_fees_lamports": 0,
             "creator_fees_lamports": 0, "lp_fees_lamports": 0, "block0_fees_lamports": 0,
-            "transfer_fee_raw": 0, "quote_age_ms": quote_age_ms, "max_quote_age_ms": 3_000,
+            "transfer_fee_raw": measured_transfer_fee, "quote_age_ms": quote_age_ms, "max_quote_age_ms": 3_000,
+            "base_token_program": base_token_program,
             "quote_mode": quote_mode, "rent_in_execution_lamports": rent_in_execution_lamports,
             "transaction_signature": signature,
             "transaction_digest": hashlib.sha256(signed_raw).hexdigest(),
@@ -667,6 +777,8 @@ class LocalValidatorExecutionBackend(LocalValidatorSimulationBackend):
             "state_account_count":final_evidence["state_account_count"],
             "state_account_addresses_sha256":final_evidence["state_account_addresses_sha256"],
             "network_fee_lamports":meta.get("fee"),
+            "transfer_fee_raw": measured_transfer_fee,
+            "base_token_program": base_token_program,
             "network_fees_lamports":final_evidence["network_fee_lamports"],
             "priority_fees_lamports":final_evidence["priority_fees_lamports"],
             "rent_lamports":final_evidence["rent_lamports"],
