@@ -85,6 +85,9 @@ class BootstrapCohortIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
         self.account_id = await create_paper_account(
             self.pool, "research", "integration bootstrap research")
+        # Idempotency keys are global in the ledger; suffixing them per
+        # run keeps the tests re-runnable against a shared database.
+        self.run_id = uuid.uuid4().hex[:8]
         await self.set_calibration_mode(enabled=True)
         await self.set_bootstrap_mode(enabled=False)
 
@@ -136,7 +139,12 @@ class BootstrapCohortIntegrationTests(unittest.IsolatedAsyncioTestCase):
             return await conn.fetchrow("SELECT * FROM paper_bootstrap_mode WHERE id=1")
 
     def entry_payload(self, key, *, filled="0.05"):
-        quantity = str(Decimal(filled) / Decimal("1.255"))
+        key = f"{key}-{self.run_id}"
+        # Truncate (never round up) to the NUMERIC(38,18) storage
+        # precision: the stored remaining quantity can then never be
+        # below the quantity a later full exit sells.
+        quantity = str((Decimal(filled) / Decimal("1.255")).quantize(
+            Decimal("0.000000000000000001"), rounding="ROUND_DOWN"))
         fee = str(Decimal(filled) * Decimal("0.001"))
         return {
             "decision": {
@@ -181,6 +189,8 @@ class BootstrapCohortIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
     async def close_position(self, key, pnl, *, exit_key):
         payload = self.entry_payload(key)
+        key = payload["position"]["position_id"]
+        exit_key = f"{exit_key}-{self.run_id}"
         quantity = payload["position"]["remaining_token_quantity"]
         return await record_exit(
             self.pool, account_id=self.account_id, position_id=key,
@@ -347,9 +357,13 @@ class BootstrapCohortIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 return await client.get(path, headers=headers)
 
             path = "/internal/v1/paper/bootstrap-shadow"
+            before = await signed("GET", "/internal/v1/runtime/calibration")
+            self.assertEqual(before.status, 200)
+            shadow_total_before = (await before.json())[
+                "calibration_mode"]["bootstrap"]["shadow"]["eligible_total"]
             body = {
                 "account_id": str(self.account_id),
-                "observation_id": "bootstrap-shadow-obs-001",
+                "observation_id": f"bootstrap-shadow-obs-001-{self.run_id}",
                 "mint": "TokenMint111111111111111111111111111111111",
                 "action": "EnterPaperResearch", "score": 86,
                 "stages_passed": 7, "stages_total": 7,
@@ -365,21 +379,26 @@ class BootstrapCohortIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue((await replay.json())["idempotent_replay"])
             conflicting = dict(body, veto_codes=["calibration_mode_edge_uncalibrated"])
             self.assertEqual((await signed("POST", path, conflicting)).status, 409)
-            bad_veto = dict(body, observation_id="bootstrap-shadow-obs-002",
+            bad_veto = dict(body, observation_id=f"bootstrap-shadow-obs-002-{self.run_id}",
                             veto_codes=["organic_demand_not_confirmed"])
             self.assertEqual((await signed("POST", path, bad_veto)).status, 400)
-            extra = dict(body, observation_id="bootstrap-shadow-obs-003", bogus=1)
+            extra = dict(body, observation_id=f"bootstrap-shadow-obs-003-{self.run_id}", bogus=1)
             self.assertEqual((await signed("POST", path, extra)).status, 400)
 
             # The runtime calibration payload exposes the lane state,
             # the three views and the shadow counters to the daemon.
+            # The shadow counters are global by design, so assert the
+            # delta this test caused rather than an absolute total.
             status = await signed("GET", "/internal/v1/runtime/calibration")
             self.assertEqual(status.status, 200)
             payload = await status.json()
             bootstrap = payload["calibration_mode"]["bootstrap"]
             self.assertFalse(bootstrap["enabled"])
             self.assertFalse(bootstrap["lane_open"])
-            self.assertEqual(bootstrap["shadow"]["eligible_total"], 1)
+            self.assertEqual(
+                bootstrap["shadow"]["eligible_total"], shadow_total_before + 1)
+            self.assertEqual(
+                bootstrap["shadow"]["last_eligible_at_ms"], 1796198400000)
             self.assertEqual(bootstrap["views"]["bootstrap"]["trades_opened"], 0)
             self.assertEqual(bootstrap["views"]["normal"]["trades_opened"], 0)
             self.assertEqual(bootstrap["views"]["combined"]["trades_opened"], 0)
