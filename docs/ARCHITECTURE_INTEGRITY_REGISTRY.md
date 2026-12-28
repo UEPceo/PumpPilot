@@ -1,0 +1,195 @@
+# Architecture Integrity Registry
+
+A living register of PumpPilot's historically introduced capabilities: where
+each one lives today, what consumes it in the real flow, whether it is still
+integrated, what proves it works, and what regression risk it carries.
+
+Purpose: when a module is modified, this registry makes it possible to detect
+that a guarantee introduced weeks earlier is being accidentally removed, and
+to avoid building a second solution for a problem that already has one.
+
+Created 2026-12-28 from the operator's historical PR audit (PRs up to #782).
+Initial population verified against `main` at `0a179c36` on 2026-12-28:
+module and consumer columns were checked in the code at that commit, and PR
+states were checked on GitHub the same day. Anything that could not be
+checked is marked **Unverified** rather than asserted. One row (#783, hourly
+intensity profile) was verified at `d0fb6bb6`, the `main` head this registry's
+own branch is based on.
+
+This registry is descriptive, never authorizing. A "Preserved" row is a claim
+about code integration, not evidence of a production effect; production
+verification remains with the monitor, the funnel report (M1) and the
+deployed-checkout checks.
+
+## Status legend
+
+| Status | Meaning |
+|---|---|
+| Preserved | Implemented and consumed by the current real flow. |
+| Degraded | Still exists, but with fewer guarantees than when introduced. |
+| Disconnected | Implemented, but no operational flow uses it (or it is switched off in production). |
+| Superseded | Correctly replaced by a later implementation; do not recover the original. |
+| In recovery | Known gap with an open PR or an agreed recovery action. |
+| Parked | Deliberately on hold by operator decision. |
+| Unverified | Not checked in the pass that last touched the row. |
+
+## How to use this registry
+
+**Before modifying a module**
+
+1. Find the row(s) for the functionality that module implements or consumes.
+2. Note its current consumer and its regression risk. If your change removes,
+   renames or bypasses a consumer, the row's status changes with your PR —
+   say so explicitly in the PR body.
+3. If you are about to build something and no row exists, search the registry
+   first: a disconnected or superseded row may mean the capability already
+   exists and only needs reconnecting or must not be duplicated.
+
+**When merging a PR**
+
+- Any merged PR that creates, removes, reconnects or supersedes a registered
+  functionality updates its row in the same PR (or in a follow-up docs PR in
+  the same batch): consumer, status, proof and pending action, plus the
+  "last verified" date of the row.
+- A PR that supersedes a registered functionality adds the successor PR to
+  the row instead of deleting the row. History is the point of the registry.
+
+**Periodic review**
+
+- Re-verify the "Consumer" column against `main` at each milestone (first
+  closed PAPER operation, each LIVE phase) and at least monthly: a module
+  that still compiles but lost its consumer is a silent regression.
+- The five transversal risks in the last section carry their own checks.
+
+---
+
+## 1. Preserved capabilities
+
+Verified against `main` @ `0a179c36` (2026-12-28) unless noted.
+
+| Functionality | Origin PR(s) | Module / file | Current consumer in the real flow | Status | Proof it works | Regression risk | Pending action |
+|---|---|---|---|---|---|---|---|
+| Wallet Graph (wallet intelligence) | #5 → #57 → #59, quant line #752 | `engine/src/wallet_graph.rs` | `engine/src/strategy.rs` and `engine/src/collector_strategy_input.rs` (StrategyInput build) | Preserved | Unit tests in the module (`#[cfg(test)]`); CI 7/7 on every merge | A StrategyInput refactor could silently drop graph features | None |
+| StrategyInput (typed evidence contract) | #58 → #60 → #62 → #65–#70 | `engine/src/collector_strategy_input.rs`, `engine/src/strategy_input_builder.rs`; evidence built by `collector/strategy_evidence.py`, routed by `collector/candidate_discovery.py::assess_candidate` | `engine/src/bin/paper_runtime_daemon.rs` (the PAPER runtime) | Preserved | Collector evidence test suites (`collector/tests/test_strategy_evidence_fields.py` et al.); engine tests | Field added on one side only → evidence reads as absent and candidates die silently | None |
+| Dual-RPC quorum / reconciliation | #8 → #18 and later | `collector/provider_pair.py`, `collector/reconcile_provider_quorum.py`, `collector/strategy_evidence.py::execution_provider_quorum` | The candidate evaluation pipeline (`assess_candidate` → `execution_quorum_and_costs`) | Preserved | Production behaviour measured daily (quorum disagreements are a tracked funnel cause) | Raising coverage by weakening the 2-of-2 quorum would degrade it invisibly | None — quorum is not to be relaxed |
+| NetEdgeLearner | #31 → #74; quant line #752 | `engine/src/edge_optimizer.rs` (`NetEdgeLearner`), `engine/src/strategy_runtime.rs::learner_edge_for` | `AdaptiveNetEdgeRuntime` in `engine/src/paper_execution.rs` and the PAPER daemon | Preserved (inert by design: returns `None` until a real cohort exists, issue #500) | Unit tests in `edge_optimizer.rs`; accelerated-recalibration invariant tests (#779) | Cohort contamination (see risk R5) would teach it a fictitious edge | Blocked on real outcomes, not on code |
+| Walk-forward validation | #40 → #82 | `collector/shadow_walk_forward.py`, `collector/closed_trade_walk_forward.py`, `collector/ohlcv_walk_forward.py`; walk-forward slice in `engine/src/learning_recalibration.rs` | API learning reports (`collector/api.py`, closed-ledger walk-forward) and the #779 recalibration ledger | Preserved | `collector/tests/test_shadow_walk_forward.py`, `test_closed_trade_walk_forward.py`, `test_ohlcv_walk_forward.py` | Using in-sample results as validation would void the guarantee | None |
+| Persistent PAPER ledger | #22–#29 and later | `collector/paper_ledger.py`, `engine/src/paper_ledger_client.rs`, `paper_*` schema | PAPER runtime daemon; calibration accounting | Preserved | Ledger idempotency/corruption tests; production ledger reconciles daily (0/30 calibration state is read from it) | Any write path that bypasses the ledger breaks auditability | None |
+| Position / account recovery | #24, #27, #39 | `collector/paper_recovery.py::recover_account_snapshot` | `collector/api.py` (account snapshot endpoint, api.py:4218) | Preserved | Module derivation shared with the API snapshot path | Recovery logic drifting from ledger logic → two truths about one account | None |
+| Execution cost model | #68, #81 and later | `collector/all_in_cost_model.py`, `engine/src/cost_model.rs`; consumed via `strategy_evidence.py::execution_quorum_and_costs` | Candidate assessment and sizing (cost side) | Preserved as a model; **real measured costs still pending** — `paper_attempt_costs` held 0 rows at the 2026-12-28 scope audit, so every cost in force is an estimate or a declared assumption (flat 2.06 % haircut in shadow analysis; q=0.10 declared, not measured, in `all_in_cost_model.py`) | Cost-model tests; localnet roundtrips with measured manifests (batches 50/51/54/56) | Treating the modelled haircut as a measured cost in any decision | Close real costs: authenticated producer + stateful BUY→SELL reconciliation (roadmap objective 3) |
+| Anti-wash detection | #713–#716 | `collector/strategy_evidence.py::_wash_trade`, `collector/funding_links_sql.py` | Inside `assess_candidate` evidence assembly | Preserved | `docs/HIGH_CONFIDENCE_WASH_DETECTION.md`; evidence test suites | Loosening the high-precision bar would convert suspicion into false vetoes | None |
+| Near-gate prioritization lanes | #717–#754 | `collector/funding_links_sql.py::near_gate_sql`, lanes in `collector/market_observer.py`, `collector/holder_samples.py`, `collector/candidate_discovery.py` | The collector evaluation pipeline (hot / near-gate lanes) | Preserved | Production funnel measurements (batches 36–61 records) | Priority lanes starving normal lanes (see risk R4) | Periodic starvation check (R4) |
+| Educational prior (shadow only) | #774, fix #777 | `engine/src/edge_prior.rs`, `collector/build_bucket_prior.py` | Shadow surface only (`edge_prior` in calibration payload); authorizes nothing by construction | Preserved (shadow) | `collector/tests/test_edge_prior.py`, `test_edge_prior_integration.py`; production check 2026-12-27: authorization bit-identical with/without prior | Any path letting the prior influence authorization would be circular self-authorization | F4 (real influence) is out of scope unless the operator decides otherwise |
+| Accelerated learning recalibration | #779 | `engine/src/learning_recalibration.rs`, migration 163 (`paper_learning_recalibrations`) | PAPER runtime: event trigger every 5 newly sealed real outcomes; result exposed in the calibration payload | Preserved (armed, waiting: 0 outcomes, 0 recalibrations at deploy) | Invariant tests: authorize/not-authorize identical with and without the mechanism (5 scenarios) | A trigger bug re-firing or skipping intervals after restarts (state is restored from the ledger by design) | Fires on its own when outcomes exist |
+| AdaptiveNetEdgeRuntime | #752 | `engine/src/strategy_runtime.rs` | `engine/src/paper_execution.rs`, PAPER runtime daemon | Preserved | Engine test suites; soak binaries (`adaptive_soak`) | See risk R2 (consumption check) | Periodic consumption check (R2) |
+| Capital Allocation (OOS allocator) | #752 | `engine/src/portfolio_allocator.rs::allocate_portfolio`, `collector/portfolio_allocation.py` | PAPER runtime daemon (daemon:1818 `allocate_portfolio`); runs in shadow while there is no validated edge (multiplier 1.0) | Preserved (shadow behaviour by design) | Unit tests in `portfolio_allocator.rs`; daemon integration points fixed by tests | Allocator output being read as authorization — it can only harden/reduce, never authorize | Periodic consumption check (R2) |
+| Execution assessment (unified state) | layer-5 audit line; quant line #752 per operator audit | `collector/execution_assessment.py` (one state enum, per-component origin; unknown mandatory component ⇒ `InsufficientEvidence`) | Execution-readiness / evidence path (`collector/execution_readiness.py`) | Preserved as an assessment layer; `execution_ready=false` until an authenticated producer exists | Module contract tests; readiness stays false in production (verified repeatedly) | Trusting `entry_allowed` without recomputing state from component origins (the module itself forbids this) | Authenticated producer is the roadmap blocker (objective 3) |
+| M3 graduated shadow line | #776, #778, #780, #781, #782 | `collector/graduated_shadow.py`, `collector/graduated_shadow_outcomes.py`, `collector/graduated_watchlist.py`, `collector/reception_attribution.py` (migrations 161, 162, 164, 165) | Shadow-only: M3 observation loop, M1 funnel report quality section; `shadow_authorizes=false` by CHECK constraint | Preserved (shadow) | `collector/tests/test_graduated_shadow*.py`, `test_graduated_watchlist*.py`, `test_graduated_shadow_outcomes*.py`; production: window open until 2027-01-03, entries counted toward the operator's 100-entry rule | Shadow results being read as PAPER evidence (see R5) | At 100 shadow entries the operator's rule moves graduated terrain to PAPER |
+| Token-2022 support (research routes) | #760 (curve), #765 (PumpSwap localnet) | `collector/token2022_extensions.py`, `collector/token2022_localnet_policy.py`, engine curve manifest path | Localnet/lab validation routes for curve and PumpSwap | Preserved as research support — **not** a mainnet execution authorization | Lab suites (12/12 real mints in batch 54 record) | Confusing lab support with proven mainnet costs/conditions per route | Per-route real cost proof belongs to objective 3 |
+| Hourly intensity profile (budget redistribution by CET hour) | #783 | `collector/hourly_profile.py` (one versioned multiplier table; daily mean 1.0 — redistribution, not an increase) | `collector/candidate_discovery.py`, `collector/market_observer.py`, `collector/graduated_shadow.py` cycle budgets (verified at `d0fb6bb6`) | Preserved | `collector/tests/test_hourly_profile.py`; PR #783 data base measured on production (7-day candidate/launch distribution by hour) | A future cycle added without wiring the profile silently returns to uniform spending | None |
+| Collector memory control | #742 | Hydration caches in the collector (module correspondence **Unverified** in this pass) | Collector worker | Preserved per operator audit; monitor watches container stability | OOM incident closed by #742; monitor exception alerts since | Cache growth regression would lose exactly the most interesting events | Verify module mapping at next registry review |
+
+## 2. Superseded — correctly replaced, do not recover the original
+
+All six pairs verified on GitHub on 2026-12-28: the original is closed and
+**not** merged; the successor is closed and merged.
+
+| Original PR | Successor PR | Capability | Note |
+|---|---|---|---|
+| #505 | #506 | Prioritize PAPER exit quotes for positions with persisted exit intent | Same title; successor carries the work with added guarantees |
+| #651 | #653 | Durable attempt-to-outcome traceability (original: dual-RPC confirmed-not-landed proof) | Successor closes the traceability loop |
+| #657 | #658 | Decision / localnet-intent / execution lifecycle diagnostics | Successor separates the three lifecycles |
+| #684 | #686 | Persist finalized ranges and verify mirror prefixes | Successor is the merged form |
+| #693 | #688 | CurveMirror research-epoch bootstrap | Successor (#688) is the merged form; epoch itself never executed (issue #696) |
+| #729 | #731 | Android operational dashboard → authenticated PAPER controls and live runtime heartbeat | Successor is the merged form |
+
+## 3. In recovery — useful capabilities not yet in `main`
+
+PR states verified on GitHub on 2026-12-28 (all still open).
+
+| PR | Capability | State today | Registry finding | Agreed action |
+|---|---|---|---|---|
+| #690 | Dynamic ATA rent reserve (owner program, Token-2022 extensions, real account size, dual-RPC agreement; recoverable rent ≠ economic loss) | Draft, open (`fix/pump-curve-rent-evidence`) | Not in `main`; cost/sizing path still lacks a dynamic rent reserve | Recovery #1: rebase onto current `main`, review economic semantics, integrate with cost model and sizing; PumpSwap keeps its own rent accounting |
+| #496 | Bound operational data and container log growth | Open (`feat/operational-data-retention`) | **Partially superseded**: the Docker log bounds (json-file 20m × 5) are already in `main` via #554 (commit `896127a3`, verified in `deployment/docker-compose.yml` `x-logging`). What remains of #496 (notification-retention documentation and any residual pieces) is **Unverified** against `main` | Audit the remainder of #496 against `main` and `docs/DATA_RETENTION.md` / #734 retention, then close or reduce the PR; never delete ledger, attempts, outcomes or cost/execution evidence to gain space |
+| #698 | Jito paired landing calibration with temporal integrity (randomized pairs, dual-RPC confirmation, sealed immutable results, multiple-comparison control) | Draft, open | Research only: no real paired sample yet, no execution consumer | Keep as independent research; do not change send policy until a real paired sample exists |
+| #501 | Replay diagnostics with explicit PASS / FAIL / UNKNOWN semantics (a replay full of confirmed events does not prove costs, executable depth, holders, absence of wash, exit quote or net edge) | Draft, open | Not in `main` | Integrate the tri-state semantics into diagnostics and research tools; never as an authorization path |
+| #414 + #490 | Strict simulated execution evidence gate (#414) + recomputable stateful execution evidence (#490) | Both drafts, open | Two generations of the same contract; no complete mainnet producer exists yet | Consolidate into a single `MainnetExecutionEvidence` implementation: #490's trust contract, #414's useful validators; `localnet_paper_validated` and `mainnet_execution_ready` stay strictly separate and neither elevates the other |
+| #756 | Muse Research Bridge (read-only: health, capabilities, metrics, opportunities, trades, data quality; HMAC, anti-replay, query limits) | Draft, open | Not active. Security note: the documented SSH identity for operations belongs to the Docker group and must **not** be reused as the bridge identity | Complete integration only with a new restricted identity, independent secrets and least privilege; activation is a separate operator decision |
+| #763 | PAPER/LIVE trade-close notifications via ntfy | Draft, open | Incomplete per operator audit: event table exists; publisher, dispatcher, transactional outbox, retry worker and integration tests still pending | Complete the full chain before calling notifications done |
+| #764 | Liquidity Hub, manual mode | Draft, open | Partial (analysis and source modules) | Complete as manual analysis/management only: no deposits, withdrawals or autonomous reinvestment |
+| #499 | Isolated Rust Yellowstone mainnet shadow observer (receive/decode latency, slot evolution, payload completeness, p50/p95/p99, stream health) | Draft, open | A second permanent consumer is not justified yet; a Yellowstone ingestion/diagnostics line already exists in the collector | Benchmark against the existing line on the same event set; merge only if it shows a measurable advantage that pays its CPU/memory/maintenance cost |
+
+## 4. Parked
+
+| PR | Capability | Decision |
+|---|---|---|
+| #767 | Perps module design specification (Hyperliquid-routed perps; `execution_ready=false`) | Parked by operator decision (2026-12-27): independent line, does not interfere with spot; revisit when the first spot PAPER operations exist (tracked reminder in the PumpPilot goal) |
+
+## 5. Known disconnected item
+
+| Functionality | Origin PR(s) | Module / file | State | Finding | Pending action |
+|---|---|---|---|---|---|
+| CurveMirror (mirror engine, journal/snapshot/checkpoint, epochs) | #674–#697; epoch bootstrap #688 | `engine/src/curve_mirror.rs`; daemon integration in `paper_runtime_daemon.rs` (`build_curve_mirror_observation_if_valid`) | **Disconnected in production** | The engine and its fail-closed measurement exist and are integrated in code, but the trade-event feed is off by default on both sides (`PAPER_TRADE_EVENT_FEED_ENABLED` defaults to false in the daemon and in `collector/candidate_discovery.py`), and the 2026-12-28 scope audit found its production tables holding only integration fixtures (13 cursors, all invalidated; 0 valid safe prefixes; journal with synthetic rows). What actually lives in production is the derived curve observation of batches 55/57 (`collector/curve_market_observations.py`) | Two distinct closures: (a) research closure — real epoch, advancing checkpoint, parity — and (b) only with an operator decision, a StrategyInput consumer. Neither is implied by the other |
+
+---
+
+## 6. Transversal regression risks (standing watch)
+
+From the operator's 2026-12-28 audit. Each risk names its check; the check
+runs at the periodic registry review and whenever a PR touches the area.
+
+### R1. Duplication of evidence mechanisms
+
+Several generations of quote, cost and execution validators coexist.
+Check: for each evidence concept (quote validity, cost, execution state)
+name the single source of truth in this registry; a PR that introduces a
+parallel validator for an existing concept must state why the current one
+cannot serve, or consolidate. Open case: #414 + #490 consolidation (section 3).
+
+### R2. Metrics disconnected from decisions
+
+A module can produce a score that nobody consumes, is consumed at the wrong
+moment, without provenance, after expiry, or that lets a research signal
+modify a decision it is not authorized to modify.
+Check: periodically verify that the five quant lines of #752 are still
+consumed in the effective PAPER decision flow — NetEdgeLearner
+(`edge_optimizer.rs` → `strategy_runtime.rs`), AdaptiveNetEdgeRuntime
+(`strategy_runtime.rs` → `paper_execution.rs` / daemon), Wallet Intelligence
+(`wallet_graph.rs` → StrategyInput build), Execution Intelligence /
+assessment (`execution_assessment.py` → readiness path), Capital Allocation
+(`portfolio_allocator.rs` → daemon, shadow while no validated edge).
+Last verified: 2026-12-28, all five consumed (see section 1 rows).
+
+### R3. Migration incompatibility
+
+The migration sequence is long and still growing.
+Check: order and dependencies, idempotency, concurrent indexes, recovery
+after interruption, runtime, and API/collector/Rust compatibility follow
+`docs/MIGRATION_NUMBERING.md`; long-running migrations must be registered
+for the deploy budget (lesson of migration 159). The M3 sequence 161–165
+must stay intact and ordered.
+
+### R4. Infrastructure overload and lane starvation
+
+Prioritization lanes are numerous.
+Check: priority lanes must demonstrably not starve normal lanes, and
+polling pressure must not become a new source of event loss. Measured in
+the funnel report (M1) and the monitor; any new lane ships with its
+starvation bound stated in its PR.
+
+### R5. Learning integrity — never mix the four kinds of outcome
+
+Hypothetical labels (shadow outcomes), simulated PAPER results, reconciled
+PAPER results and on-chain confirmed LIVE results are different populations.
+Mixing them would teach the system a profitability that does not exist.
+Check: every outcome store declares its population (`cohort_source`) and
+whether it can authorize (`shadow_authorizes=false` pins in migrations 161
+and 162 are the pattern); the educational prior never enters the
+authorizing learner; shadow populations never enter the real cohort.
+
+---
+
+*Registry created 2026-12-28. Rows carry their own verification basis;
+production-state findings cite the 2026-12-28 scope audit
+(`alcance-objetivos-2026-12-28`) where they were not re-measured in the
+creating pass.*
