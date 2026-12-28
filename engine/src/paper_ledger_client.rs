@@ -1083,6 +1083,42 @@ impl PaperLedgerClient {
         self.send("POST", "/internal/v1/paper/edge-prior-shadow", report_json.as_bytes())
     }
 
+    /// Fetch the latest recorded learning recalibration for the
+    /// account (accelerated learning, 2026-12-28). The response is a
+    /// `status: "none"` document when no recalibration has been
+    /// recorded yet; parsing lives in
+    /// `learning_recalibration::parse_latest_recalibration_count`,
+    /// fail-closed. Read-only: the record is a log of computations
+    /// and no authorization path consumes it.
+    pub fn learning_recalibration_latest(
+        &self,
+        account_id: &str,
+    ) -> Result<String, PaperLedgerClientError> {
+        if account_id.is_empty() || account_id.len() > 64 {
+            return Err(PaperLedgerClientError("invalid recalibration account id".into()));
+        }
+        let safe_id = escape_path_segment(account_id);
+        if safe_id != account_id {
+            return Err(PaperLedgerClientError("invalid recalibration account id".into()));
+        }
+        let path = format!("/internal/v1/paper/accounts/{}/learning-recalibration", safe_id);
+        self.send("GET", &path, b"")
+    }
+
+    /// Persist one event-driven learning recalibration report. The
+    /// report is a durable record that the full learning state was
+    /// recomputed at this outcome count; it authorizes nothing and
+    /// no decision path reads it back.
+    pub fn record_learning_recalibration(
+        &self,
+        report_json: &str,
+    ) -> Result<String, PaperLedgerClientError> {
+        if !is_json_object(report_json) {
+            return Err(PaperLedgerClientError("invalid learning recalibration payload".into()));
+        }
+        self.send("POST", "/internal/v1/paper/learning-recalibration", report_json.as_bytes())
+    }
+
     fn send(&self, method: &str, path: &str, body: &[u8]) -> Result<String, PaperLedgerClientError> {
         self.send_with_timeout(method, path, body, self.timeout)
     }
