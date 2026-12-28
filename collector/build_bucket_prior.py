@@ -44,6 +44,7 @@ import math
 import os
 import sys
 import time
+from decimal import Decimal
 from pathlib import Path
 
 SOURCE = "synthetic_prior"
@@ -75,6 +76,24 @@ def validate_kappa(kappa: int) -> int:
     return kappa
 
 
+def _finite_fraction(value) -> float | None:
+    """Return ``value`` as a finite float, or None when unusable.
+
+    The two data paths hand the constructor different numeric types:
+    the JSON export yields int/float, while asyncpg returns the
+    ``numeric`` column ``shadow_return_fraction`` as ``Decimal``.
+    Both are accepted with identical strictness — bools, non-numeric
+    values and non-finite values (including Decimal NaN/Infinity)
+    are never usable. The conversion is the plain ``float()`` of the
+    exact value, so a Decimal row and its float twin produce the
+    identical pool and dataset digest.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    result = float(value)
+    return result if math.isfinite(result) else None
+
+
 def net_pool(rows: list[dict], *, horizon_seconds: int,
              window_start_ms: int, window_end_ms: int) -> tuple[list[float], dict]:
     """Validate, window-filter and net the raw shadow rows.
@@ -100,12 +119,11 @@ def net_pool(rows: list[dict], *, horizon_seconds: int,
                 or not window_start_ms <= observed < window_end_ms):
             counts["rejected_window"] += 1
             continue
-        gross = row.get("shadow_return_fraction")
-        if (isinstance(gross, bool) or not isinstance(gross, (int, float))
-                or not math.isfinite(gross) or gross < -1.0 or gross > 100.0):
+        gross = _finite_fraction(row.get("shadow_return_fraction"))
+        if gross is None or gross < -1.0 or gross > 100.0:
             counts["rejected_invalid"] += 1
             continue
-        clipped = min(max(float(gross), WINSOR_MIN), WINSOR_MAX)
+        clipped = min(max(gross, WINSOR_MIN), WINSOR_MAX)
         if clipped != gross:
             counts["winsorized"] += 1
         pool.append(clipped - haircut)
@@ -139,16 +157,17 @@ def equispaced_quantiles(values: list[float], kappa: int) -> list[float]:
 def dataset_digest(rows: list[dict], *, horizon_seconds: int,
                    window_start_ms: int, window_end_ms: int) -> str:
     """SHA-256 over the canonical used-row fields, order-independent."""
-    used = [
-        row for row in rows
-        if row.get("horizon_seconds") == horizon_seconds
-        and isinstance(row.get("observed_at_ms"), int)
-        and window_start_ms <= row["observed_at_ms"] < window_end_ms
-        and isinstance(row.get("shadow_return_fraction"), (int, float))
-        and not isinstance(row.get("shadow_return_fraction"), bool)
-        and math.isfinite(row["shadow_return_fraction"])
-        and -1.0 <= row["shadow_return_fraction"] <= 100.0
-    ]
+    def _usable(row) -> bool:
+        if row.get("horizon_seconds") != horizon_seconds:
+            return False
+        observed = row.get("observed_at_ms")
+        if (not isinstance(observed, int)
+                or not window_start_ms <= observed < window_end_ms):
+            return False
+        fraction = _finite_fraction(row.get("shadow_return_fraction"))
+        return fraction is not None and -1.0 <= fraction <= 100.0
+
+    used = [row for row in rows if _usable(row)]
     ordered = sorted(
         used,
         key=lambda r: (str(r.get("account_id")), str(r.get("observation_id"))),
@@ -157,7 +176,7 @@ def dataset_digest(rows: list[dict], *, horizon_seconds: int,
         "|".join([
             str(row.get("account_id")), str(row.get("observation_id")),
             str(row.get("horizon_seconds")), str(row.get("observed_at_ms")),
-            repr(float(row["shadow_return_fraction"])),
+            repr(_finite_fraction(row["shadow_return_fraction"])),
         ])
         for row in ordered
     )
