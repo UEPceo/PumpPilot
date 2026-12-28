@@ -54,6 +54,9 @@ from .graduated_shadow_outcomes import (
     graduated_shadow_outcomes_enabled, graduated_shadow_outcomes_loop,
 )
 from .strategy_quality import monitor_loop
+from .graduated_watchlist import (
+    graduated_watchlist_enabled, graduated_watchlist_loop,
+)
 from .candidate_discovery import (
     ACTIVITY_BUYS_M5_SQL, COVERAGE_COMPLETE_EXISTS_SQL,
     KNOWN_IRRECOVERABLE_SQL, KNOWN_NONQUOTABLE_EXISTS_SQL,
@@ -8583,6 +8586,10 @@ async def main() -> None:
     LOG.info(
         "pump_trade_event_queue_bounded_persistence_enabled=%s",
         queue_bounded_persistence_enabled)
+    graduated_watchlist_collection_enabled = graduated_watchlist_enabled()
+    LOG.info(
+        "graduated_watchlist_collection_enabled=%s",
+        graduated_watchlist_collection_enabled)
     graduated_shadow_collection_enabled = graduated_shadow_enabled()
     LOG.info(
         "graduated_shadow_collection_enabled=%s",
@@ -8648,6 +8655,12 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("collector_jito_tip_floor_schema_missing_apply_migration_080")
+        if graduated_watchlist_collection_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('paper_graduated_watchlist') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("paper_graduated_watchlist_schema_missing_apply_migration_164")
     # Persistent CU usage (PR 4): tiebreak charges are recorded per
     # method/day and the in-memory budget floor re-hydrates from the table
     # after a restart. Recording is best-effort and never blocks decoding.
@@ -8757,6 +8770,11 @@ async def main() -> None:
                 and graduated_shadow_outcomes_collection_enabled else []
             ),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
+            *(
+                [("graduated-watchlist-loop",
+                  lambda: graduated_watchlist_loop(pool))]
+                if graduated_watchlist_collection_enabled else []
+            ),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
             ("deferred-token-risk-loop", lambda: deferred_token_risk_loop(pool, session, providers)),
             ("pump-curve-quotes", lambda: pump_curve_quote_loop(pool)),
