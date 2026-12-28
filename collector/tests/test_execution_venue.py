@@ -368,6 +368,82 @@ class PumpSwapBoostExecutionDataTests(unittest.TestCase):
         self.assertIsNone(pumpswap_sell_depth_ratio(None, QUOTE_LAMPORTS))
 
 
+class PumpSwapMeasuredRentVenueTests(unittest.TestCase):
+    """PumpSwap keeps its own rent accounting; the measured reserve
+    (recovered #690) must validate through its payload provenance."""
+
+    def _pumpswap_row(self, evidence="valid"):
+        import json as json_module
+        from dataclasses import asdict, replace as dc_replace
+        from types import SimpleNamespace
+
+        from collector.pumpswap_quotes import (
+            PumpSwapSnapshot, quote_pumpswap_round_trip,
+        )
+        snapshot = PumpSwapSnapshot(
+            mint="mint", pool_address="pool", slot=200,
+            provider_a_slot=200, provider_b_slot=201,
+            pool=SimpleNamespace(
+                index=0, virtual_quote_reserves=17_565_000_000,
+                protocol_fees=10_000_000, creator_fees=5_000_000,
+                is_mayhem_mode=False, is_cashback_coin=False),
+            base_vault=SimpleNamespace(amount_raw=206_900_000_000_000),
+            quote_vault=SimpleNamespace(amount_raw=67_410_000_000),
+            base_mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            base_mint_supply_raw=1_000_000_000_000_000,
+            base_mint_decimals=6, base_transfer_fee=None,
+            fee_rates=PumpFeeRates(95, 30, 20),
+            fee_config_digest="a" * 64, global_config_digest="b" * 64,
+            pool_digest="c" * 64, base_vault_digest="d" * 64,
+            quote_vault_digest="e" * 64, mint_digest="f" * 64,
+            fee_epoch=0, source_slots={},
+        )
+        provenance = copy.deepcopy(MEASURED_RENT_EVIDENCE)
+        quote = quote_pumpswap_round_trip(
+            snapshot, QUOTE_LAMPORTS,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+            buy_priority_fee_raw=2_000, sell_priority_fee_raw=2_000,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=2_039_280, sell_rent_raw=0,
+            ata_rent_evidence=provenance,
+        )
+        quote = dc_replace(
+            quote, priority_fee_cu_price_micro_lamports=100,
+            priority_fee_common_samples=10,
+            priority_fee_latest_common_slot=201)
+        payload = json_module.loads(json_module.dumps(
+            asdict(quote), default=str))
+        if evidence == "tampered":
+            payload["rent_reserve_provenance"][
+                "rent_reserve_lamports"] += 1
+        if evidence == "dropped":
+            payload["rent_reserve_provenance"] = None
+        return {
+            "mint": "mint", "pool_address": "pool", "slot": 200,
+            "quote_input_raw": QUOTE_LAMPORTS,
+            "quote_payload": payload, "fee_provenance": {},
+            "observed_at": NOW - timedelta(seconds=30),
+        }
+
+    def test_measured_rent_component_exposes_reserve_not_cost(self):
+        data = pumpswap_execution_data(
+            self._pumpswap_row(), now=NOW, quorum_fields=_quorum())
+        self.assertIsNotNone(data)
+        self.assertIsNone(data["rent_and_ata_cost_lamports"])
+        self.assertEqual(data["rent_and_ata_reserve_lamports"], 2_100_000)
+        self.assertEqual(
+            data["cash_required_total_lamports"],
+            QUOTE_LAMPORTS + 14_000 + 2_100_000)
+        self.assertTrue(data["rent_exact"])
+
+    def test_tampered_or_dropped_provenance_fails_closed(self):
+        for evidence in ("tampered", "dropped"):
+            with self.subTest(evidence=evidence):
+                self.assertIsNone(pumpswap_execution_data(
+                    self._pumpswap_row(evidence),
+                    now=NOW, quorum_fields=_quorum()))
+
+
 class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
     def test_endpoint_persists_via_producer_and_throttles(self):
         import asyncio
@@ -501,6 +577,92 @@ class DecisionBoundaryCurveQuoteEndpointTests(unittest.TestCase):
         self.assertIn("paper-curve-round-trip-quote", api_source)
         self.assertIn(
             "no_fresh_size_specific_buy_sell_quote_any_venue", api_source)
+
+
+MEASURED_RENT_EVIDENCE = {
+    "status": "verified_dual_rpc",
+    "rent_reserve_lamports": 2_100_000,
+    "account_data_len": 182,
+    "token_program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+    "account_extensions": [2, 7],
+    "ata_existence": "unknown_assume_missing",
+    "reserve_semantics": "maximum_required_if_ata_missing",
+    "actual_deposit_lamports": None,
+    "recoverable_rent_lamports": None,
+    "provider_values_match": True,
+    "provider_a_host": "rpc-a.example",
+    "provider_b_host": "rpc-b.example",
+    "rent_method": "getMinimumBalanceForRentExemption",
+    "commitment": "confirmed",
+    "cache_state": "refreshed",
+}
+
+
+class CurveMeasuredRentVenueTests(unittest.TestCase):
+    def _measured_net(self):
+        return _net_quote(
+            ata_rent_evidence=copy.deepcopy(MEASURED_RENT_EVIDENCE))
+
+    def test_measured_rent_component_exposes_reserve_not_cost(self):
+        data = curve_execution_data(
+            _row(net_quote_payload=self._measured_net()),
+            now=NOW, quorum_fields=_quorum())
+        self.assertIsNotNone(data)
+        # The reserve is capital: the legacy cost field is null and
+        # the reserve + total cash requirement are explicit.
+        self.assertIsNone(data["rent_and_ata_cost_lamports"])
+        self.assertEqual(data["rent_and_ata_reserve_lamports"], 2_100_000)
+        self.assertEqual(
+            data["cash_required_total_lamports"],
+            QUOTE_LAMPORTS + 14_000 + 2_100_000)
+        self.assertTrue(data["rent_exact"])
+        # The per-leg PAPER contract field stays populated (the
+        # reserve value), so fee completeness is unchanged.
+        self.assertEqual(
+            data["buy_network_fees"]["rent_fee_lamports"], 2_100_000)
+        self.assertEqual(
+            data["sell_network_fees"]["rent_fee_lamports"], 0)
+
+    def test_unmeasured_component_reserve_falls_back_to_deposit(self):
+        data = curve_execution_data(_row(), now=NOW, quorum_fields=_quorum())
+        self.assertIsNotNone(data)
+        self.assertIsNone(data["rent_and_ata_cost_lamports"])
+        self.assertEqual(data["rent_and_ata_reserve_lamports"], 2_039_280)
+        self.assertEqual(
+            data["cash_required_total_lamports"],
+            QUOTE_LAMPORTS + 14_000 + 2_039_280)
+
+    def test_tampered_measured_provenance_fails_closed(self):
+        def tamper_hosts(net):
+            net["chain_costs"]["rent_reserve_provenance"][
+                "provider_b_host"] = "rpc-a.example"
+
+        def tamper_extensions(net):
+            net["chain_costs"]["rent_reserve_provenance"][
+                "account_extensions"] = [2]
+
+        def tamper_reserve_value(net):
+            net["chain_costs"]["rent_reserve_provenance"][
+                "rent_reserve_lamports"] = 2_200_000
+
+        def tamper_cash_total(net):
+            net["chain_costs"]["cash_required_total_lamports"] += 1
+
+        def drop_provenance(net):
+            net["chain_costs"]["rent_reserve_provenance"] = None
+
+        for name, mutate in (
+            ("hosts", tamper_hosts), ("extensions", tamper_extensions),
+            ("reserve_value", tamper_reserve_value),
+            ("cash_total", tamper_cash_total),
+            ("dropped", drop_provenance),
+        ):
+            with self.subTest(name=name):
+                net = self._measured_net()
+                mutate(net)
+                self.assertIsNone(curve_execution_data(
+                    _row(net_quote_payload=net),
+                    now=NOW, quorum_fields=_quorum()))
 
 
 if __name__ == "__main__":

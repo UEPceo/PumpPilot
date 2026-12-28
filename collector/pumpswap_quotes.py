@@ -73,7 +73,11 @@ BASE_FEE_LAMPORTS_PER_SIGNATURE = 5_000
 # rent sysvar parameters ((165+128)*3480*2). The buy leg may need to create
 # the ATA; the sell leg reuses it, so sell rent is zero and the deposit is
 # recoverable on close. Reserving it makes cash requirements complete
-# instead of permanently unknown (2026-12-17 audit).
+# instead of permanently unknown (2026-12-17 audit). This constant is
+# now only the caller's fallback input: when the snapshot sized the
+# base mint's ATA and dual-RPC measured evidence is available
+# (collector/pump_ata_rent.py, recovered #690), the measured exact
+# reserve replaces it inside quote_pumpswap_round_trip.
 ATA_RENT_EXEMPT_LAMPORTS = 2_039_280
 PUMPSWAP_QUOTE_POLL_SECONDS = max(15, int(os.getenv("PUMPSWAP_QUOTE_POLL_SECONDS", "30")))
 PUMPSWAP_QUOTE_BATCH = max(1, min(4, int(os.getenv("PUMPSWAP_QUOTE_BATCH", "2"))))
@@ -173,6 +177,10 @@ class PumpSwapSnapshot:
     # observed_at was stamped at persist time, excluding sampling
     # latency from quote age). Conservative oldest bound.
     sampled_at: datetime | None = None
+    # Recovered #690: exact ATA data length for the base mint, sized
+    # from the mint bytes of the coherent batch (None when the layout
+    # is unsupported: the reserve then stays the labelled blanket).
+    base_mint_ata_data_len: int | None = None
 
 
 @dataclass(frozen=True)
@@ -238,6 +246,9 @@ class PumpSwapRoundTripQuote:
     rent_basis: str = "legacy_ata_fixed_size"
     economic_contract: dict = field(default_factory=dict)
     post_buy_sell_proof: dict = field(default_factory=dict)
+    # Recovered #690: dual-RPC measured rent provenance when the
+    # reserve is the exact size-derived value (else None).
+    rent_reserve_provenance: dict | None = None
 
 
 def _digest(owner: str, data: bytes) -> str:
@@ -574,6 +585,8 @@ async def fetch_pumpswap_snapshot(
             "quote_vault": {"provider_a": quote_a.slot, "provider_b": quote_b.slot},
         },
         sampled_at=sampled_at,
+        base_mint_ata_data_len=_ata_data_len_fail_soft(
+            mint_a.owner, mint_a.data),
     )
 
 
@@ -799,6 +812,18 @@ def _pda(seeds: list[bytes], program_id: str) -> str:
     return str(Pubkey.find_program_address(seeds, Pubkey.from_string(program_id))[0])
 
 
+def _ata_data_len_fail_soft(owner: str, data: bytes) -> int | None:
+    """Exact ATA data length for a base mint, or None when the layout
+    is unsupported (the rent reserve then stays the labelled blanket
+    figure instead of failing the whole quote)."""
+    try:
+        from .pump_ata_rent import token_account_data_len_for_mint
+        size, _extensions = token_account_data_len_for_mint(owner, data)
+        return size
+    except Exception:
+        return None
+
+
 def _fee(amount: int, bps: int) -> int:
     if isinstance(amount, bool) or not isinstance(amount, int) or amount < 0:
         raise PumpSwapQuoteError("pumpswap_amount_invalid")
@@ -813,6 +838,7 @@ def quote_pumpswap_round_trip(
     buy_priority_fee_raw: int | None = None, sell_priority_fee_raw: int | None = None,
     buy_rent_raw: int | None = None, sell_rent_raw: int | None = None,
     buy_jito_tip_raw: int | None = None, sell_jito_tip_raw: int | None = None,
+    ata_rent_evidence: dict | None = None,
 ) -> PumpSwapRoundTripQuote:
     """Exact-input constant-product estimate with separately itemized fees.
 
@@ -919,8 +945,22 @@ def quote_pumpswap_round_trip(
                        sell_priority_fee_raw, buy_jito_tip_raw, sell_jito_tip_raw)
     # Batch 26: a Token-2022 base mint cannot assert the legacy ATA
     # rent as exact; reserve conservatively and label it.
-    rent = rent_assessment(getattr(snapshot, "base_mint_owner", None))
-    if buy_rent_raw is not None \
+    # Recovered #690: with dual-RPC measured evidence the buy-leg
+    # reserve is the exact size-derived value for the base mint's
+    # ATA (PumpSwap's own accounting fields; only the measurement
+    # primitive is shared with the curve route).
+    rent = rent_assessment(
+        getattr(snapshot, "base_mint_owner", None),
+        measured_reserve_lamports=(
+            ata_rent_evidence["rent_reserve_lamports"]
+            if ata_rent_evidence is not None else None),
+        measured_account_data_len=(
+            ata_rent_evidence["account_data_len"]
+            if ata_rent_evidence is not None else None),
+    )
+    if ata_rent_evidence is not None:
+        buy_rent_raw = ata_rent_evidence["rent_reserve_lamports"]
+    elif buy_rent_raw is not None \
             and rent["rent_basis"].startswith("token_2022"):
         buy_rent_raw = max(
             buy_rent_raw, rent["ata_rent_deposit_lamports"])
@@ -978,7 +1018,14 @@ def quote_pumpswap_round_trip(
                 "sell_jito_tip_lamports": sell_jito_tip_raw,
             },
             token_program=getattr(snapshot, "base_mint_owner", None),
+            measured_reserve_lamports=(
+                ata_rent_evidence["rent_reserve_lamports"]
+                if ata_rent_evidence is not None else None),
+            measured_account_data_len=(
+                ata_rent_evidence["account_data_len"]
+                if ata_rent_evidence is not None else None),
         ),
+        rent_reserve_provenance=ata_rent_evidence,
         post_buy_sell_proof=post_buy_sell_proof(
             pre_buy_quote_reserve=quote_reserve,
             pre_buy_token_reserve=base_reserve,
@@ -1350,6 +1397,33 @@ async def pumpswap_quote_loop(pool) -> None:
                                     rounding=ROUND_CEILING
                                 )
                             )
+                            # Recovered #690: exact dual-RPC rent
+                            # for the base mint's ATA size when the
+                            # snapshot sized it; cached per size, so
+                            # this is normally a cache hit. Failure
+                            # keeps the labelled blanket reserve.
+                            ata_rent_evidence = None
+                            if snapshot.base_mint_ata_data_len is not None:
+                                try:
+                                    from .pump_ata_rent import (
+                                        fetch_dual_rpc_rent_reserve_for_size)
+                                    ata_rent_evidence = (
+                                        await fetch_dual_rpc_rent_reserve_for_size(
+                                            session,
+                                            token_program=snapshot.base_mint_owner,
+                                            data_len=snapshot.base_mint_ata_data_len,
+                                            rpc_a=rpc_a, rpc_b=rpc_b,
+                                            bearer_a=os.getenv("SOLANA_PROVIDER_A_BEARER_TOKEN", "").strip(),
+                                            bearer_b=os.getenv("SOLANA_PROVIDER_B_BEARER_TOKEN", "").strip(),
+                                            priority="evidence" if (is_hot or is_near_gate) else "background",
+                                        )
+                                    )
+                                except Exception as rent_exc:
+                                    LOG.warning(
+                                        "pumpswap_ata_rent_reserve_unavailable "
+                                        "mint=%s reason=%s",
+                                        mint[:10],
+                                        _safe_pumpswap_error(rent_exc))
                             quote = quote_pumpswap_round_trip(
                                 snapshot, quote_input_raw,
                                 buy_network_fee_raw=BASE_FEE_LAMPORTS_PER_SIGNATURE,
@@ -1358,6 +1432,7 @@ async def pumpswap_quote_loop(pool) -> None:
                                 sell_priority_fee_raw=priority["priority_fee_lamports"],
                                 buy_jito_tip_raw=0, sell_jito_tip_raw=0,
                                 buy_rent_raw=ATA_RENT_EXEMPT_LAMPORTS, sell_rent_raw=0,
+                                ata_rent_evidence=ata_rent_evidence,
                             )
                             quote = replace(
                                 quote,

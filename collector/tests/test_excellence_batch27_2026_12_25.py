@@ -88,8 +88,9 @@ class ObservedLabelsTests(unittest.TestCase):
             '"sell_depth": "estimated" if _exec.get('
             '"sell_depth_to_position_ratio")', src)
         self.assertIn(
-            '"rent": "estimated" if _exec.get('
-            '"rent_and_ata_cost_lamports")', src)
+            '"rent": "estimated" if (_exec.get('
+            '"rent_and_ata_cost_lamports") is not None or _exec.get('
+            '"rent_and_ata_reserve_lamports")', src)
         self.assertIn("included_in_round_trip_cost_not_credited_recoverable",
                       src)
         self.assertIn("recoverable_cash_deposit_excluded_from_cost", src)

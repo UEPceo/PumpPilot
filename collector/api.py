@@ -7271,7 +7271,7 @@ async def _internal_strategy_input_evidence_uncached(
             "slot_continuity": "observed" if (_quorum_ok and _exec.get("slot_gap_detected") is False) else "unknown",
             "jito_tip": ({"origin": "policy_zero", "policy_id": "not_routed_in_paper"}
                          if _jito_ok else "unknown"),
-            "rent": "estimated" if _exec.get("rent_and_ata_cost_lamports") is not None else "unknown",
+            "rent": "estimated" if (_exec.get("rent_and_ata_cost_lamports") is not None or _exec.get("rent_and_ata_reserve_lamports") is not None) else "unknown",
         })
         # Batch 27: label the venue rent divergence instead of
         # unifying it (unifying would move costs): Jupiter folds
