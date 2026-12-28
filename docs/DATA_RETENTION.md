@@ -267,6 +267,45 @@ then.
 | `COLLECTOR_EXPIRED_CANDIDATE_RETENTION_HOURS` | 168 | 72–720 |
 | `COLLECTOR_TRADE_JOURNAL_RETENTION_HOURS` | 168 | 72–720 |
 | `COLLECTOR_PUMP_TRADE_RETENTION_HOURS` | 336 | 168–720 |
+| `COLLECTOR_LAUNCH_REPAIR_RETENTION_HOURS` | 720 | 720 (floor) |
+| `COLLECTOR_DEMAND_SHADOW_RETENTION_HOURS` | 336 | 168–720 |
+| `COLLECTOR_GRADUATED_SHADOW_RETENTION_HOURS` | 720 | 336–720 |
+| `COLLECTOR_GRADUATED_SHADOW_OUTCOMES_RETENTION_HOURS` | 720 | 336–720 |
+| `COLLECTOR_DELTA_VIEW_RETENTION_HOURS` | 336 | 168–720 |
+| `COLLECTOR_DECODE_VIEW_RETENTION_HOURS` | 168 | 72–720 |
+| `COLLECTOR_RECEPTION_ATTRIBUTION_RETENTION_HOURS` | 48 | 12–168 |
 
 Batch sizes are per status per round. Raising windows raises steady-state
 disk linearly; check the table above before doing so.
+
+## PR #496 recovery audit (2026-12-28)
+
+PR #496 ("Bound operational data and container log growth", 2026-12-14)
+was never merged, and a historical audit flagged the risk that later
+retention work (#734 and the batches above) had not replaced it. The
+verification against main and production on 2026-12-28 found:
+
+- **Container log limits: already in main and effective.** The
+  `x-logging` anchor (`json-file`, 20 MiB × 5 files) entered main via
+  PR #554 (commit `896127a`, 2026-12-15) and is applied by every
+  service in both Compose files. `docker inspect` on 2026-12-28 showed
+  all running production containers with those exact limits, and total
+  container logs were ~81 MB on a 72%-full disk — logs are not the
+  disk driver; the PostgreSQL volume is, and it is governed by the
+  retention windows in this document.
+- **Raw-notification retention passthrough: already in main**, with a
+  stricter batch default (1000) than #496 proposed (2000), plus the
+  cycle-budget knob #496 did not have.
+- **The one real gap #496's spirit still exposed:** 19 derived-table
+  windows (and the reception-attribution window) existed only as code
+  defaults in `collector/derived_retention.py` / `collector/worker.py`.
+  They are now plumbed through `deployment/docker-compose.yml` and
+  documented in `deployment/.env.example` at exactly the code defaults
+  — no window changed, nothing extra is deleted — and a deployment
+  test derives the expected surface from `DERIVED_TABLES` so a future
+  table cannot silently ship unplumbed again.
+- **Protected evidence is unchanged:** PAPER/LIVE ledgers and
+  decisions, decoded events/sources, wallet-graph evidence, token
+  launches, execution/cost evidence and the `decode_error` quarantine
+  remain outside every automated purge, as listed in the sections
+  above. PR #496 is closed as superseded by #554 + this completion.
