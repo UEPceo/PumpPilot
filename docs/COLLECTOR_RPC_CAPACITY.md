@@ -441,6 +441,25 @@ dominance, fallback rate above roughly half of served signatures, response
 bytes approaching the provider data cap, Alchemy CU growth (false A/B
 disputes), or queue-age regression.
 
+**2026-12-28 hydration audit (pre-activation fix).** The T3–T5 latency
+census follow-up measured claim→hydration at p50 9.9 s / p90 22.3 s with
+the tail (p99 190 s) driven by `rpc_slot_deadline_expired` queue abandonments
+(~27/min across both providers, no grant consumed) cycling rows into the
+~100 s pending-retry cadence, while provider B spent one `getTransaction`
+slot per signature despite 1.30 claimed signatures per slot (798 multi-
+signature slots holding 2,295 of 6,516 signatures in 3 h: ≈8.3 B-side
+calls/min avoidable, ≈21 % of B's ceiling). Before activating, the block
+path's slot wait was wired to the caller's own decode deadline: it
+previously waited unbounded, so under today's saturated queue a worker
+could wait past its deadline in the block queue and then queue again for
+`getTransaction`. A deadline expiry now consumes no grant, is reported as
+fallback `slot_deadline_expired`, and never installs the negative cache
+(queue pressure is not a failing slot). Activation values reviewed for
+this scatter: `CACHE_TTL_SECONDS=120`, `CACHE_MAX_BLOCKS=8` (the 30 s /
+4-block defaults lose most sibling serves to queue scatter; the 48 MiB
+estimated-memory cap still bounds residency). Activation follows the
+staged protocol above with the same stop/rollback criteria.
+
 ## Yellowstone stream capacity telemetry
 
 The optional PublicNode Yellowstone consumer emits a `yellowstone_stream_capacity` line every 60 seconds while transaction updates are arriving. Its bounded in-memory window reports:
