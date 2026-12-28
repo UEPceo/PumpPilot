@@ -119,12 +119,12 @@ PR states verified on GitHub on 2026-12-28 (all still open).
 | #763 | PAPER/LIVE trade-close notifications via ntfy | Draft, open | Incomplete per operator audit: event table exists; publisher, dispatcher, transactional outbox, retry worker and integration tests still pending | Complete the full chain before calling notifications done |
 | #764 | Liquidity Hub, manual mode | Draft, open | Partial (analysis and source modules) | Complete as manual analysis/management only: no deposits, withdrawals or autonomous reinvestment |
 | #499 | Isolated Rust Yellowstone mainnet shadow observer (receive/decode latency, slot evolution, payload completeness, p50/p95/p99, stream health) | Draft, open | A second permanent consumer is not justified yet; a Yellowstone ingestion/diagnostics line already exists in the collector | Benchmark against the existing line on the same event set; merge only if it shows a measurable advantage that pays its CPU/memory/maintenance cost |
+| #767 | Perps module (Hyperliquid perps; `execution_ready=false`) | **P1 in implementation 2026-12-28** (operator decision 2026-12-28 un-parks the track for phase P1 only) | The spec lands in `main` with this PR, updated with the 2026-12-28 status addendum. Offline research record: momentum on majors has no demonstrable net OOS edge (0/288 buckets), so nothing advances to a PAPER operation; P1 is the read-only data foundation (`collector/perps_collector.py`, migration **168**: `perps_collection_mode` seeded disabled, `perps_asset_snapshots`, `perps_funding_history`, `perps_l2_snapshots`, `perps_collection_health`) behind `COLLECTOR_PERPS_ENABLED` (default off) plus the mode row. No keys, no orders, no ledger; nothing reads the perps tables on an authorization path | Collect ≥30 days of continuous, gap-audited data (the P1→P2 gate), then evaluate F5/F4 on collected data only. P4 (testnet) still requires its own operator decision (prior mainnet deposit); P5 untouched |
 
 ## 4. Parked
 
 | PR | Capability | Decision |
 |---|---|---|
-| #767 | Perps module design specification (Hyperliquid-routed perps; `execution_ready=false`) | Parked by operator decision (2026-12-27): independent line, does not interfere with spot; revisit when the first spot PAPER operations exist (tracked reminder in the PumpPilot goal) |
 
 ## 5. Known disconnected item
 

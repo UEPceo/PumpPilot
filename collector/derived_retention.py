@@ -522,6 +522,55 @@ DERIVED_TABLES = (
         key_columns=("shadow_outcome_id",),
     ),
     DerivedTable(
+        # Perps P1 asset context snapshots (migration 168): the OI /
+        # funding / mark-oracle series the F4/F6 evaluation replays.
+        # The framework caps every window at 30 days, which is also
+        # the P1 -> P2 gate's continuity window: the gate audits the
+        # trailing 30 days the table always holds.
+        name="perps_asset_snapshots",
+        env_var="COLLECTOR_PERPS_SNAPSHOT_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("snapshot_id",),
+    ),
+    DerivedTable(
+        # Perps P1 L2 aggregates (migration 168): execution-quality
+        # evidence on the same 30-day horizon as the context series.
+        name="perps_l2_snapshots",
+        env_var="COLLECTOR_PERPS_L2_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 7,
+        age_column="observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("l2_id",),
+    ),
+    DerivedTable(
+        # Perps funding history (migration 168) is the settlement
+        # record every future perps outcome reconciles against: it
+        # is kept at the maximum window (default = min = max), so
+        # env can never shorten it.
+        name="perps_funding_history",
+        env_var="COLLECTOR_PERPS_FUNDING_RETENTION_HOURS",
+        default_hours=MAX_WINDOW_HOURS,
+        min_hours=MAX_WINDOW_HOURS,
+        age_column="funding_time",
+        age_is_epoch_ms=False,
+        key_columns=("venue", "asset", "funding_time"),
+    ),
+    DerivedTable(
+        # Perps collection health (migration 168): the P1 data
+        # quality audit trail; a month covers the gate review.
+        name="perps_collection_health",
+        env_var="COLLECTOR_PERPS_HEALTH_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 7,
+        age_column="cycle_started_at",
+        age_is_epoch_ms=False,
+        key_columns=("health_id",),
+    ),
+    DerivedTable(
         name="collector_event_balance_delta_views",
         env_var="COLLECTOR_DELTA_VIEW_RETENTION_HOURS",
         default_hours=24 * 14,
