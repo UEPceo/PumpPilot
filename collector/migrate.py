@@ -280,6 +280,18 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_signature_decode_leases", "leased_until"),
     ("collector_event_balance_delta_views", "provider_id"),
     ("demand_shadow_snapshots", "shadow_authorizes"),
+    # Immutable research-only Jito assignment and finalized landing
+    # evidence (migration 167): the opt-in experiment scheduler must
+    # never start pre-167 and write into a schema that lacks the
+    # sealed, append-only experiment tables.
+    ("jito_landing_experiment_assignments", "assignment_sha256"),
+    ("jito_landing_experiment_assignments", "matched_pair_id"),
+    ("jito_landing_experiment_assignments", "mint"),
+    ("jito_landing_experiment_assignments", "market_context_sha256"),
+    ("jito_landing_experiment_assignments", "observed_at_ms"),
+    ("jito_landing_experiment_observations", "landing_evidence"),
+    ("jito_landing_experiment_observations", "manifest_digest"),
+    ("jito_landing_experiment_observations", "realized_net_pnl_lamports"),
 )
 
 ORDINARY_STATEMENT_TIMEOUT = "30s"
