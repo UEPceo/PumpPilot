@@ -81,7 +81,11 @@ class MarketReplayTests(unittest.TestCase):
         self.assertEqual(report["skipped_unresolved_exit_data"], 1)
         self.assertFalse(report["data_sufficient"])
         self.assertEqual(report["net_pnl_usd"], "0")
-        self.assertEqual(report["profitability_gate"], "fail")
+        # Nothing was demonstrated: unresolved exit data is UNKNOWN with
+        # the missing piece named, never a "fail" verdict.
+        self.assertEqual(report["profitability_gate"], "UNKNOWN")
+        self.assertIn("exit_data_unresolved_for_1_candidates",
+                      report["profitability_gate_reason"])
 
     def test_portfolio_simulator_allows_bounded_concurrency_and_blocks_overflow(self):
         candidates = [
@@ -206,6 +210,36 @@ class MarketReplayTests(unittest.TestCase):
         self.assertFalse(report["data_sufficient"])
         self.assertEqual(report["ending_balance_usd"], "10000")
         self.assertEqual(report["net_pnl_usd"], "0")
+        self.assertEqual(report["profitability_gate"], "UNKNOWN")
+        self.assertIn("round_trips_incomplete_0_of_10_requested",
+                      report["profitability_gate_reason"])
+
+    def test_completed_winning_replay_passes_and_losing_replay_fails(self):
+        def run(exit_price):
+            candidate = Candidate(
+                1, 2, "mint-verdict", "pair-verdict", self.start,
+                self.start + timedelta(minutes=5), D("1"), D(exit_price),
+                D("50000"), D("50000"), D("200"),
+            )
+            return simulate_tier(
+                [candidate], 1, starting_balance_usd=D("10000"),
+                position_fraction=D("0.01"), base_slippage_bps=D("0"),
+                fee_bps=D("0"), impact_multiplier=D("0"),
+            )
+
+        winning = run("1.10")
+        self.assertEqual(winning["completed_round_trips"], 1)
+        self.assertTrue(winning["data_sufficient"])
+        self.assertEqual(winning["profitability_gate"], "PASS")
+        self.assertEqual(winning["profitability_gate_reason"],
+                         "no_losing_round_trips_profit_factor_undefined")
+
+        losing = run("0.90")
+        self.assertEqual(losing["completed_round_trips"], 1)
+        self.assertTrue(losing["data_sufficient"])
+        self.assertEqual(losing["profitability_gate"], "FAIL")
+        self.assertEqual(losing["profitability_gate_reason"],
+                         "net_pnl_not_positive")
 
 
 if __name__ == "__main__":

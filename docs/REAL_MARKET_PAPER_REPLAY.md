@@ -70,6 +70,13 @@ Before a candidate can enter a paper tier, the runner joins the same mint's deco
 
 This on-chain gate is an explicit research filter in the Python replay. It is not yet a full invocation of the seven-stage Rust strategy evaluator. Holder concentration, token authorities, instruction-level quote flow, pool reserve reconstruction and size-specific executable sell quotes remain missing; the replay must not be described as a complete production strategy simulation.
 
+## Verdict semantics (three-state)
+
+Every verdict in the replay and research reports is three-state — `PASS`, `FAIL` or `UNKNOWN` — and carries an explicit reason. `collector/tristate_verdict.py` is the canonical implementation (the Rust mirror is `diagnose_entry_gates` in `engine/src/strategy.rs`). `UNKNOWN` means the evidence cannot demonstrate the proposition either way, and its reason names the missing piece; it is never folded into `FAIL`, because missing evidence is not an adverse observation.
+
+- The summary's `profitability_gate` is `UNKNOWN` when the run did not complete every requested round trip, skipped candidates over unresolved exit data, or completed nothing; `profitability_gate_reason` names which. Only a fully demonstrable run can be `PASS` or `FAIL`, and the gate stays scoped to the snapshot model (`profitability_gate_scope`), never to execution profitability.
+- Per-mint on-chain features expose `rust_gate_diagnostics` (state and reason per gate) alongside the `rust_gate_status` state map. Gates the decoded-event stream cannot demonstrate — first-block buyers, snipers, wash trading, holder distribution, size-specific sell quote, executable depth, all-in cost, net edge — stay `UNKNOWN` with the missing provenance named. Snapshot replay never sets `rust_entry_eligible` to true.
+
 ## Interpretation
 
 A positive result is only a hypothesis. The replay assumes fills at observed snapshot prices adjusted by modeled slippage; it does not simulate failed swaps, confirmation delays, MEV, sandwich attacks, or the path of prices between snapshots. Its close-to-close drawdown can understate intratrade risk. The next validation must use untouched out-of-sample periods, include delisted/dead tokens and stale-data gaps, compare against a no-trade baseline, stress fees/slippage and liquidity, and verify robustness across providers and market regimes. The current snapshot source does not provide complete historical candles or size-specific executable exit quotes.

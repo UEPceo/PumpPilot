@@ -959,6 +959,11 @@ Estado: diagnóstico y primera protección de evidencia histórica portados a `f
 
 No se rebajaron los umbrales de entrada, no se cambió la política LIVE y no se habilitó ejecución.
 
+### 15.4 Cierre de la recuperación de la PR #501 (28 dic 2026)
+- Auditoría de recuperación: el contenido sustantivo de la rama `fix/p0-entry-replay-sizing-diagnostics` ya estaba en main desde el commit directo `fdbd23e4` (14 dic 2026): `collector/replay_features.py`, `collector/market_replay.py` y sus dos ficheros de tests son byte-idénticos a la cabeza de la PR, y `diagnose_entry_gates` vive en `engine/src/strategy.rs` en una versión posterior más afinada (desacuerdo observado = FAIL aunque falte el segundo proveedor; grafo sin filas = UNKNOWN). La PR #501 se cierra como superseded, sin fusionar su rama.
+- Lo que faltaba y se integra con la PR de recuperación (enlazada en el expediente de integridad): motivos explícitos por gate en el diagnóstico Python (`rust_gate_diagnostics` junto al mapa `rust_gate_status`) y el fin del último veredicto binario de replay: el `profitability_gate` de `collector/market_replay.py` y de `collector/strategy_research.py` pasa a PASS/FAIL/UNKNOWN con `profitability_gate_reason`, vía el módulo canónico `collector/tristate_verdict.py`. Muestra incompleta, datos de salida no resolubles o estadística indefinida = UNKNOWN con la pieza ausente nombrada, nunca «fail».
+- Invariante intacto: todo vive en diagnóstico/investigación. Ninguna vía de autorización nueva, `assess_candidate` y la ruta PAPER sin cambios, y `rust_entry_eligible` sigue siempre false para el replay de snapshots.
+
 
 
 ## 14 dic 2026 — P0 diagnóstico de gates y replay histórico

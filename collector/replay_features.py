@@ -12,36 +12,77 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
 from collector.provider_pair import configured_provider_ids
+from collector.tristate_verdict import from_optional_bool, verdict
+
+# Gates the decoded-event stream cannot demonstrate. Each stays UNKNOWN
+# until a real producer exists, and its reason names the missing piece
+# (transaction-index / launch-slot provenance, account state or route
+# data not present in the decoded-event query).
+_UNDEMONSTRABLE_GATES = {
+    "first_block_external_buyers":
+        "requires_launch_slot_and_transaction_index_provenance_absent_from_decoded_event_stream",
+    "sniper_wallets_first_3_blocks":
+        "requires_launch_slot_block_index_provenance_absent_from_decoded_event_stream",
+    "wash_trade_detection":
+        "requires_versioned_wash_methodology_over_complete_swap_and_funding_history_absent_from_replay_features",
+    "holder_distribution":
+        "requires_holder_snapshot_from_account_state_absent_from_decoded_event_stream",
+    "size_specific_sell_quote":
+        "requires_size_specific_route_sell_quote_absent_from_decoded_event_stream",
+    "executable_pool_depth":
+        "requires_executable_depth_measurement_absent_from_decoded_event_stream",
+    "all_in_round_trip_cost":
+        "requires_onchain_cost_provenance_and_size_specific_quotes_absent_from_replay",
+    "expected_net_edge":
+        "requires_measured_edge_against_all_in_cost_absent_from_replay_events",
+}
 
 
-def _gate(value: bool | None) -> str:
-    if value is None:
-        return "UNKNOWN"
-    return "PASS" if value else "FAIL"
+def _rust_evidence_diagnostics(feature: dict) -> dict[str, dict[str, str]]:
+    """Three-state verdict per Rust entry gate, with explicit reasons.
 
-
-def _rust_evidence_status(feature: dict) -> dict[str, str]:
+    Diagnostic only: these verdicts describe what the replay evidence
+    can and cannot demonstrate. They never authorize an entry; the
+    companion ``rust_entry_eligible`` stays False for snapshot replay.
+    """
     coverage = feature["provider_agreement_coverage_pct"]
     creator_sold = feature["creator_sold_60s"]
-    return {
-        "provider_quorum": _gate(
-            None if coverage is None else coverage >= 100.0
+    buyers_30s = feature["unique_buyers_30s"] >= 8
+    buyers_5m = feature["unique_buyers_5m"] >= 20
+    diagnostics = {
+        "provider_quorum": from_optional_bool(
+            None if coverage is None else coverage >= 100.0,
+            pass_reason="provider_agreement_coverage_100pct_observed",
+            fail_reason="provider_agreement_coverage_below_100pct_observed",
+            unknown_reason="provider_agreement_coverage_not_observable_no_events_in_window",
         ),
-        "organic_buyers_30s": _gate(feature["unique_buyers_30s"] >= 8),
-        "unique_buyers_5m": _gate(feature["unique_buyers_5m"] >= 20),
-        "creator_not_selling": _gate(
-            None if creator_sold is None else not creator_sold
+        "organic_buyers_30s": verdict(
+            "PASS" if buyers_30s else "FAIL",
+            "unique_buyers_30s_at_or_above_8_observed" if buyers_30s
+            else "unique_buyers_30s_below_8_observed",
         ),
-        # These require transaction-index / launch-slot provenance or
-        # account-state/route data not present in the decoded-event query.
-        "first_block_external_buyers": "UNKNOWN",
-        "sniper_wallets_first_3_blocks": "UNKNOWN",
-        "wash_trade_detection": "UNKNOWN",
-        "holder_distribution": "UNKNOWN",
-        "size_specific_sell_quote": "UNKNOWN",
-        "executable_pool_depth": "UNKNOWN",
-        "all_in_round_trip_cost": "UNKNOWN",
-        "expected_net_edge": "UNKNOWN",
+        "unique_buyers_5m": verdict(
+            "PASS" if buyers_5m else "FAIL",
+            "unique_buyers_5m_at_or_above_20_observed" if buyers_5m
+            else "unique_buyers_5m_below_20_observed",
+        ),
+        "creator_not_selling": from_optional_bool(
+            None if creator_sold is None else not creator_sold,
+            pass_reason="no_creator_sale_observed_within_60s",
+            fail_reason="creator_sale_observed_within_60s",
+            unknown_reason="creator_identity_or_sales_not_observable_in_window",
+        ),
+    }
+    for gate, reason in _UNDEMONSTRABLE_GATES.items():
+        diagnostics[gate] = verdict("UNKNOWN", reason)
+    return diagnostics
+
+
+def _attach_rust_evidence(feature: dict) -> None:
+    diagnostics = _rust_evidence_diagnostics(feature)
+    feature["rust_gate_diagnostics"] = diagnostics
+    feature["rust_gate_status"] = {
+        gate: item["state"] for gate, item in diagnostics.items()
     }
 
 
@@ -125,7 +166,7 @@ def build_replay_features(events: Iterable[dict], as_of: datetime) -> dict[str, 
             "size_specific_sell_quote_available": False,
             "executable_pool_depth_available": False,
         }
-        feature["rust_gate_status"] = _rust_evidence_status(feature)
+        _attach_rust_evidence(feature)
         feature["rust_entry_eligible"] = False
         feature["rust_entry_eligibility_reason"] = (
             "snapshot_replay_lacks_first_block_wash_holder_execution_quote_and_net_edge_evidence"
@@ -183,7 +224,7 @@ async def fetch_replay_features(conn, mints: list[str], as_of: datetime) -> dict
             )
         else:
             feature["creator_sold_60s"] = None
-        feature["rust_gate_status"] = _rust_evidence_status(feature)
+        _attach_rust_evidence(feature)
     return features
 
 
