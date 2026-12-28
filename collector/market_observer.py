@@ -237,9 +237,23 @@ NEAR_GATE_SNAPSHOT_REFRESH_SECONDS = 15
 # (~54 % of gaps stale by construction). Same 30-mint batch,
 # same request rate, no new calls; allocation only.
 HOT_SNAPSHOT_LANE_LEASE_MINUTES = 10
+# Graduated watchlist lane (2026-12-28): the anticipation layer
+# for the M3 shadow queue. M3's evaluations read the mint's
+# latest snapshot against a 75 s freshness gate, but graduated
+# mints outside the curve funnel only reached the observer via
+# the rotation lane, where thousands of mints share the leftover
+# slots (measured on the live M3 table: snapshot age at shadow
+# evaluation median 72 s, p90 256 s -- a phase lottery). Mints
+# with an open watchlist episode (paper_graduated_watchlist,
+# migration 163: sustained activity, capped at 48) ride their
+# own bounded lane at the near-gate 15 s refresh, so their
+# evidence is already fresh when a shadow cycle judges them.
+# Same 30-mint DexScreener batch, same request rate, same due
+# discipline; allocation only, exactly like lanes 0/1.
+WATCHLIST_SNAPSHOT_LANE_MAX = 6
 CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                      SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score,
-                            FALSE AS near_gate
+                            FALSE AS near_gate, FALSE AS watchlist
                      FROM paper_strategy_observations o
                      WHERE o.observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '62 minutes')*1000)::BIGINT
                        AND EXISTS (
@@ -255,7 +269,7 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                      GROUP BY o.mint
                      UNION ALL
                      SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 3 AS priority, 0 AS score,
-                            FALSE AS near_gate
+                            FALSE AS near_gate, FALSE AS watchlist
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
                        AND COALESCE(e.observed_at,e.received_at) >= now()-interval '62 minutes'
@@ -303,22 +317,32 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                                          OR (q.hot_since_at IS NOT NULL
                                              AND q.hot_since_at
                                                  >= now()-interval '{HOT_SNAPSHOT_LANE_LEASE_MINUTES} minutes')))
-                              AS near_gate
+                              AS near_gate, FALSE AS watchlist
                      FROM paper_candidate_queue q
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
                        AND q.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                      GROUP BY q.mint, q.candidate_state
+                     UNION ALL
+                     -- Graduated watchlist (migration 163): an
+                     -- open episode is the anticipation signal --
+                     -- the mint earned continuous preparation, so
+                     -- it enters the claim as its own lane below.
+                     SELECT w.mint, w.joined_at AS last_seen, 3 AS priority, 0 AS score,
+                            FALSE AS near_gate, TRUE AS watchlist
+                     FROM paper_graduated_watchlist w
+                     WHERE w.left_at IS NULL
                    ),
                    candidates AS (
                      SELECT mint,min(priority) AS priority,max(last_seen) AS last_seen,max(score) AS score,
-                            bool_or(near_gate) AS near_gate
+                            bool_or(near_gate) AS near_gate, bool_or(watchlist) AS watchlist
                      FROM candidate_sources GROUP BY mint
                    ), due AS (
                      SELECT c.mint,c.priority,c.score,c.last_seen,
                             p.last_polled_at,
                             CASE WHEN c.priority=0 THEN 0
                                  WHEN c.near_gate THEN 1
-                                 ELSE 2 END AS lane
+                                 WHEN c.watchlist THEN 2
+                                 ELSE 3 END AS lane
                      FROM candidates c
                      LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
                      WHERE p.last_polled_at IS NULL
@@ -333,7 +357,7 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                       OR p.last_polled_at < now() - (
                            CASE WHEN c.priority=0
                                 THEN ($3::int * interval '1 millisecond')
-                                WHEN c.near_gate
+                                WHEN c.near_gate OR c.watchlist
                                 THEN ($4::int * interval '1 second')
                                 ELSE ($1::int * interval '1 second') END)
                    ), ranked AS (
@@ -352,18 +376,25 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                             SUM(CASE WHEN lane=1
                                       AND lane_rank<={NEAR_GATE_SNAPSHOT_LANE_MAX}
                                      THEN 1 ELSE 0 END)
-                              OVER () AS near_taken
+                              OVER () AS near_taken,
+                            SUM(CASE WHEN lane=2
+                                      AND lane_rank<={WATCHLIST_SNAPSHOT_LANE_MAX}
+                                     THEN 1 ELSE 0 END)
+                              OVER () AS watch_taken
                      FROM ranked
                    )
                    SELECT mint FROM capped
                    WHERE lane=0
                       OR (lane=1
                           AND lane_rank<={NEAR_GATE_SNAPSHOT_LANE_MAX})
-                      -- Rotation lane keeps every slot the hot and
-                      -- near-gate lanes did not use, oldest first.
                       OR (lane=2
+                          AND lane_rank<={WATCHLIST_SNAPSHOT_LANE_MAX})
+                      -- Rotation lane keeps every slot the hot,
+                      -- near-gate and watchlist lanes did not use,
+                      -- oldest first.
+                      OR (lane=3
                           AND lane_rank <= GREATEST(
-                                0,$2::int-hot_taken-near_taken))
+                                0,$2::int-hot_taken-near_taken-watch_taken))
                    ORDER BY lane ASC,priority ASC,
                             last_polled_at ASC NULLS FIRST,
                             score DESC,last_seen DESC,mint ASC
