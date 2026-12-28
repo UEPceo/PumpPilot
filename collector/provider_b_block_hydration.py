@@ -17,6 +17,12 @@ keeps the core and fixes those gaps:
   ``getTransaction`` path immediately, exactly like the decode path does.
 - A short negative cache per slot stops every candidate in a failing slot
   from burning its own heavy ``getBlock`` attempt before falling back.
+- The slot wait carries the caller's own decode deadline (hydration audit
+  2026-12-28): the first version waited unbounded, so under a saturated
+  pacing queue a worker could wait past its deadline here and then queue
+  again for ``getTransaction``. A deadline expiry consumes no grant, is
+  reported as ``slot_deadline_expired`` and never negative-caches the slot
+  (queue pressure is not a failing slot).
 - Counters make the feature measurable after deployment: block fetches,
   cache/single-flight serves, distinct slots covered, signatures served,
   estimated ``getTransaction`` calls saved, fallbacks by reason, 429/-32005
@@ -332,6 +338,7 @@ async def _fetch_block_once(
     session, provider, slot: int, *,
     wait_for_slot, record_rate_limit, timeout_seconds: float,
     max_response_bytes: int, commitment: str,
+    deadline_seconds: float | None = None,
 ) -> tuple[tuple[Any, dict] | None, int, str | None]:
     """One getBlock attempt. Returns ((block_time, index), wire_bytes, reason).
 
@@ -358,8 +365,13 @@ async def _fetch_block_once(
         # decode getTransaction calls for the slot, so queueing it as
         # background would stall the decode workers waiting on it behind the
         # 4:1 ratio. slot_coverage's audit getBlock stays background.
+        # Bounded by the caller's own slot-wait budget (hydration audit
+        # 2026-12-28): an unbounded wait here could hold a decode worker
+        # past its deadline and still fall back to a second queue wait in
+        # getTransaction, doubling the delay this path exists to remove.
         await wait_for_slot(
             provider.provider_id, priority="decode", caller="decode_get_block",
+            deadline_seconds=deadline_seconds,
         )
         METRICS.block_fetches += 1
         # Fetch latency excludes slot-queue wait, which rpc_capacity already
@@ -439,6 +451,22 @@ async def _fetch_block_once(
             return indexed, len(raw), None
     except asyncio.CancelledError:
         raise
+    except TimeoutError as exc:
+        if str(exc) == "rpc_slot_deadline_expired":
+            # Queue pressure, not a failing slot: no grant was consumed.
+            # The caller falls back to getTransaction with its remaining
+            # budget, and load() must not negative-cache the slot for it.
+            LOG.info(
+                "getBlock slot wait deadline expired provider=%s slot=%s "
+                "fallback=getTransaction",
+                provider.provider_id, slot,
+            )
+            return None, 0, "slot_deadline_expired"
+        LOG.info(
+            "getBlock transport unavailable provider=%s slot=%s reason=%s",
+            provider.provider_id, slot, type(exc).__name__,
+        )
+        return None, 0, f"transport_{type(exc).__name__}"
     except Exception as exc:  # noqa: BLE001 - fallback covers every transport fault
         # Do not leak endpoint URLs, bearer tokens, or exception messages.
         LOG.info(
@@ -461,6 +489,7 @@ async def fetch_block_transaction(
     config: BlockHydrationConfig,
     timeout_seconds: float = 8.0,
     commitment: str = "confirmed",
+    deadline_seconds: float | None = None,
 ) -> dict[str, Any] | None:
     """Serve one signature from provider B's block view, or return None.
 
@@ -520,6 +549,7 @@ async def fetch_block_transaction(
                     timeout_seconds=timeout_seconds,
                     max_response_bytes=config.max_response_bytes,
                     commitment=commitment,
+                    deadline_seconds=deadline_seconds,
                 )
                 estimated_memory = wire_size * CACHE_MEMORY_EXPANSION_FACTOR
                 async with _BLOCK_LOCK:
@@ -545,9 +575,12 @@ async def fetch_block_transaction(
                             now_inner + config.cache_ttl_seconds,
                             block_time, index, estimated_memory,
                         )
-                    elif indexed is None and config.negative_cache_seconds > 0:
+                    elif indexed is None and reason != "slot_deadline_expired" \
+                            and config.negative_cache_seconds > 0:
                         # One failing slot must not make every candidate in
                         # it burn a heavy getBlock attempt before fallback.
+                        # A slot-deadline expiry is queue pressure, not a
+                        # failing slot, so it never lands here.
                         _NEGATIVE_CACHE[cache_key] = (
                             now_inner + config.negative_cache_seconds
                         )

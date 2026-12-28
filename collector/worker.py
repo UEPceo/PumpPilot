@@ -1840,6 +1840,20 @@ async def fetch_transaction(
     slot: int | None = None, caller: str = "decode_get_transaction",
     deadline_seconds: float | None = None,
 ):
+    # The block attempt below waits with the SAME slot budget the
+    # getTransaction loop computes inline per attempt (explicit caller
+    # deadline wins, hot callers keep their organic-window budget, launch
+    # repair its longer one, generic decode the batch-9 default). The
+    # block path used to wait WITHOUT any budget, so enabling it could
+    # hold a decode worker in the block queue past the caller's deadline
+    # and then queue again for getTransaction (hydration audit
+    # 2026-12-28).
+    slot_deadline_seconds = (
+        deadline_seconds
+        if deadline_seconds is not None and deadline_seconds > 0
+        else 10.0 if caller == "hot_activity_decode"
+        else 45.0 if caller == "launch_repair_decode"
+        else 20.0)
     # Only the configured provider B may hydrate via getBlock, and only when
     # the operator enabled it. Provider A remains getTransaction/Yellowstone
     # evidence; provenance and the A/B comparison are unchanged. A None from
@@ -1855,6 +1869,7 @@ async def fetch_transaction(
                 config=_BLOCK_HYDRATION_CONFIG,
                 timeout_seconds=HTTP_TIMEOUT_SECONDS,
                 commitment=COMMITMENT,
+                deadline_seconds=slot_deadline_seconds,
             )
             if block_transaction is not None:
                 LOG.debug(

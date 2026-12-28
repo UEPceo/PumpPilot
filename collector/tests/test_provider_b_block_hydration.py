@@ -208,12 +208,14 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
         self.wait_for_slot = AsyncMock()
         self.record_rate_limit = lambda provider_id, retry_after=None: 60.0
 
-    async def fetch(self, session, signature="sig-1", slot=123, config=ENABLED):
+    async def fetch(self, session, signature="sig-1", slot=123, config=ENABLED,
+                    deadline_seconds=None):
         return await fetch_block_transaction(
             session, provider(), signature, slot,
             wait_for_slot=self.wait_for_slot,
             record_rate_limit=self.record_rate_limit,
             config=config,
+            deadline_seconds=deadline_seconds,
         )
 
     async def test_disabled_config_never_calls_rpc(self):
@@ -237,6 +239,7 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(session.requests), 1)
         self.wait_for_slot.assert_awaited_once_with(
             "beta", priority="decode", caller="decode_get_block",
+            deadline_seconds=None,
         )
         snapshot = METRICS.snapshot()
         self.assertEqual(snapshot["block_fetches"], 1)
@@ -321,6 +324,37 @@ class FetchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.fetch(session))
         self.assertEqual(METRICS.snapshot()["fallbacks"], {"block_null": 1})
 
+    async def test_caller_deadline_is_forwarded_to_slot_wait(self):
+        session = FakeSession([
+            FakeResponse(200, {"result": block_with("sig-1")}),
+        ])
+        result = await self.fetch(session, deadline_seconds=7.5)
+        self.assertIsNotNone(result)
+        self.wait_for_slot.assert_awaited_once_with(
+            "beta", priority="decode", caller="decode_get_block",
+            deadline_seconds=7.5,
+        )
+
+    async def test_slot_deadline_expiry_falls_back_without_negative_cache(self):
+        # Queue pressure is not a failing slot: the expiry must not install
+        # the negative cache, so the next candidate in the same slot makes
+        # its own block attempt instead of skipping straight to fallback.
+        self.wait_for_slot = AsyncMock(
+            side_effect=TimeoutError("rpc_slot_deadline_expired"))
+        session = FakeSession([
+            FakeResponse(200, {"result": block_with("sig-1", "sig-2")}),
+        ])
+        self.assertIsNone(await self.fetch(session, "sig-1"))
+        snapshot = METRICS.snapshot()
+        self.assertEqual(snapshot["fallbacks"], {"slot_deadline_expired": 1})
+        self.assertEqual(snapshot["block_fetches"], 0)
+        self.assertEqual(snapshot["negative_cache_hits"], 0)
+        self.assertEqual(session.requests, [])
+        # Once the queue drains, the same slot is served by a fresh attempt.
+        self.wait_for_slot = AsyncMock()
+        self.assertIsNotNone(await self.fetch(session, "sig-2"))
+        self.assertEqual(len(session.requests), 1)
+
 
 class WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -386,6 +420,62 @@ class WorkerIntegrationTests(unittest.IsolatedAsyncioTestCase):
             )
         self.assertIsNotNone(result_a)
         self.assertEqual(tx_session.requests[0][1]["method"], "getTransaction")
+
+    async def test_caller_slot_deadline_reaches_block_path(self):
+        import collector.worker as worker
+        from collector.worker import Provider, fetch_transaction
+
+        env = {
+            "SOLANA_PROVIDER_A_ID": "alpha",
+            "SOLANA_PROVIDER_B_ID": "beta",
+        }
+        for caller, expected in (
+            ("decode_get_transaction", 20.0),
+            ("hot_activity_decode", 10.0),
+            ("launch_repair_decode", 45.0),
+        ):
+            block_attempt = AsyncMock(return_value=None)
+            session = _WorkerSession(FakeSession([
+                FakeResponse(200, {"result": {"slot": 123, "meta": {"err": None}}}),
+            ]))
+            with patch.dict("os.environ", env), patch.object(
+                worker, "_BLOCK_HYDRATION_CONFIG", ENABLED,
+            ), patch.object(
+                worker, "_fetch_block_transaction", new=block_attempt,
+            ), patch.object(worker, "_wait_for_provider_slot", new=AsyncMock()):
+                result = await fetch_transaction(
+                    session,
+                    Provider("beta", "wss://beta.example/ws",
+                             "https://beta.example/rpc"),
+                    "sig-1",
+                    slot=123,
+                    caller=caller,
+                )
+            self.assertIsNotNone(result)
+            self.assertEqual(
+                block_attempt.await_args.kwargs["deadline_seconds"], expected,
+                f"caller={caller}",
+            )
+        # An explicit caller deadline wins over every per-caller default.
+        block_attempt = AsyncMock(return_value=None)
+        session = _WorkerSession(FakeSession([
+            FakeResponse(200, {"result": {"slot": 123, "meta": {"err": None}}}),
+        ]))
+        with patch.dict("os.environ", env), patch.object(
+            worker, "_BLOCK_HYDRATION_CONFIG", ENABLED,
+        ), patch.object(
+            worker, "_fetch_block_transaction", new=block_attempt,
+        ), patch.object(worker, "_wait_for_provider_slot", new=AsyncMock()):
+            await fetch_transaction(
+                session,
+                Provider("beta", "wss://beta.example/ws",
+                         "https://beta.example/rpc"),
+                "sig-1",
+                slot=123,
+                deadline_seconds=33.0,
+            )
+        self.assertEqual(
+            block_attempt.await_args.kwargs["deadline_seconds"], 33.0)
 
     async def test_block_failure_falls_back_to_get_transaction(self):
         import collector.worker as worker
