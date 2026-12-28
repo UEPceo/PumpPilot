@@ -22,6 +22,7 @@ import asyncpg
 from .shadow_outcomes import label_matured_observations, label_matured_ohlcv_observations
 from .gecko_ohlcv import start_ohlcv_task
 from .candidate_discovery import activity_buys_m5_sql
+from . import fast_lane
 from . import hourly_profile
 
 LOG = logging.getLogger("pumppilot.market_observer")
@@ -276,9 +277,39 @@ HOT_SNAPSHOT_LANE_LEASE_MINUTES = 10
 # Same 30-mint DexScreener batch, same request rate, same due
 # discipline; allocation only, exactly like lanes 0/1.
 WATCHLIST_SNAPSHOT_LANE_MAX = 6
+# Fast lane (2026-12-28, census proposal P-2 in operational form):
+# general-queue candidates approaching judgeable -- near-complete
+# evidence, rising activity, or dated pieces misaligned in time
+# (collector/fast_lane.py) -- ride their own bounded lane at the
+# near-gate 15 s refresh instead of the rotation lane, whose
+# measured snapshot age at evaluation was p50 164 s / p90 3,880 s
+# (hot/watchlist lanes: 7.1 s). Promotion is refresh-only: it never
+# changes evaluation or authorization. Same 30-mint batch, same
+# request rate; allocation only.
+FAST_LANE_SNAPSHOT_LANE_MAX = 6
+# Anti-starvation floor (integrity registry risk R4): the fast
+# lane's cap shrinks so the rotation lane always keeps at least
+# this many slots in a batch whenever that many rotation mints are
+# due. Priority lanes must not starve the general queue they were
+# carved from; when the fast lane has no candidates its slots flow
+# back to rotation in the same claim, as with every other lane.
+ROTATION_LANE_MIN_SLOTS = 6
+# Fast-lane allowance for one claim: its own cap, further bounded
+# so hot + near-gate + watchlist + the rotation floor fit the
+# batch first. Interpolated into CLAIM_TOKENS_SQL twice (the
+# fast_taken window sum and the final lane filter) so both uses
+# share one definition.
+_FAST_LANE_CAP_SQL = (
+    f"LEAST({FAST_LANE_SNAPSHOT_LANE_MAX},GREATEST(0,"
+    f"$2::int-hot_taken-near_taken-watch_taken"
+    f"-LEAST({ROTATION_LANE_MIN_SLOTS},rotation_due)))"
+)
+_FAST_LANE_TIER_SQL = fast_lane.fast_lane_sql(
+    "q", activity_buys_m5_sql("q"))
 CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                      SELECT o.mint, max(to_timestamp(o.observed_at_ms/1000.0)) AS last_seen, 2 AS priority, 0 AS score,
-                            FALSE AS near_gate, FALSE AS watchlist
+                            FALSE AS near_gate, FALSE AS watchlist,
+                            NULL::int AS fast_arm, NULL::int AS missing_n
                      FROM paper_strategy_observations o
                      WHERE o.observed_at_ms >= (EXTRACT(EPOCH FROM now()-interval '62 minutes')*1000)::BIGINT
                        AND EXISTS (
@@ -294,7 +325,8 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                      GROUP BY o.mint
                      UNION ALL
                      SELECT e.mint, max(COALESCE(e.observed_at,e.received_at)) AS last_seen, 3 AS priority, 0 AS score,
-                            FALSE AS near_gate, FALSE AS watchlist
+                            FALSE AS near_gate, FALSE AS watchlist,
+                            NULL::int AS fast_arm, NULL::int AS missing_n
                      FROM collector_decoded_events e
                      WHERE e.relation IN ('created','bought','sold')
                        AND COALESCE(e.observed_at,e.received_at) >= now()-interval '62 minutes'
@@ -342,7 +374,15 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                                          OR (q.hot_since_at IS NOT NULL
                                              AND q.hot_since_at
                                                  >= now()-interval '{HOT_SNAPSHOT_LANE_LEASE_MINUTES} minutes')))
-                              AS near_gate, FALSE AS watchlist
+                              AS near_gate, FALSE AS watchlist,
+                            -- Fast lane (collector/fast_lane.py):
+                            -- promotion tier of the closest
+                            -- general-queue candidates, NULL when
+                            -- not promoted. Refresh allocation
+                            -- only; assess_candidate never reads it.
+                            min({_FAST_LANE_TIER_SQL}) AS fast_arm,
+                            min(jsonb_array_length(q.missing_evidence))
+                              AS missing_n
                      FROM paper_candidate_queue q
                      WHERE q.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
                        AND q.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
@@ -353,13 +393,16 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                      -- the mint earned continuous preparation, so
                      -- it enters the claim as its own lane below.
                      SELECT w.mint, w.joined_at AS last_seen, 3 AS priority, 0 AS score,
-                            FALSE AS near_gate, TRUE AS watchlist
+                            FALSE AS near_gate, TRUE AS watchlist,
+                            NULL::int AS fast_arm, NULL::int AS missing_n
                      FROM paper_graduated_watchlist w
                      WHERE w.left_at IS NULL
                    ),
                    candidates AS (
                      SELECT mint,min(priority) AS priority,max(last_seen) AS last_seen,max(score) AS score,
-                            bool_or(near_gate) AS near_gate, bool_or(watchlist) AS watchlist
+                            bool_or(near_gate) AS near_gate, bool_or(watchlist) AS watchlist,
+                            min(fast_arm) AS fast_arm,
+                            min(missing_n) AS missing_n
                      FROM candidate_sources GROUP BY mint
                    ), due AS (
                      SELECT c.mint,c.priority,c.score,c.last_seen,
@@ -367,7 +410,17 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                             CASE WHEN c.priority=0 THEN 0
                                  WHEN c.near_gate THEN 1
                                  WHEN c.watchlist THEN 2
-                                 ELSE 3 END AS lane
+                                 WHEN c.fast_arm IS NOT NULL THEN 3
+                                 ELSE 4 END AS lane,
+                            -- In-lane service tier: only the
+                            -- fast lane differentiates (proximity
+                            -- first, then activity, then
+                            -- dispersion); 0 elsewhere so the
+                            -- pre-existing lanes keep their exact
+                            -- ordering.
+                            CASE WHEN c.fast_arm IS NOT NULL
+                                 THEN c.fast_arm ELSE 0 END AS lane_tier,
+                            c.missing_n
                      FROM candidates c
                      LEFT JOIN collector_market_poll_state p ON p.token_mint=c.mint
                      WHERE p.last_polled_at IS NULL
@@ -383,13 +436,14 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                            CASE WHEN c.priority=0
                                 THEN ($3::int * interval '1 millisecond')
                                 WHEN c.near_gate OR c.watchlist
+                                     OR c.fast_arm IS NOT NULL
                                 THEN ($4::int * interval '1 second')
                                 ELSE ($1::int * interval '1 second') END)
                    ), ranked AS (
                      SELECT due.*,
                             ROW_NUMBER() OVER (
                               PARTITION BY lane
-                              ORDER BY priority ASC,
+                              ORDER BY priority ASC, lane_tier ASC,
                                        last_polled_at ASC NULLS FIRST,
                                        score DESC,last_seen DESC,mint ASC
                             ) AS lane_rank
@@ -405,21 +459,36 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                             SUM(CASE WHEN lane=2
                                       AND lane_rank<={WATCHLIST_SNAPSHOT_LANE_MAX}
                                      THEN 1 ELSE 0 END)
-                              OVER () AS watch_taken
+                              OVER () AS watch_taken,
+                            SUM(CASE WHEN lane=4 THEN 1 ELSE 0 END)
+                              OVER () AS rotation_due
                      FROM ranked
+                   ), capped2 AS (
+                     SELECT capped.*,
+                            SUM(CASE WHEN lane=3
+                                      AND lane_rank<={_FAST_LANE_CAP_SQL}
+                                     THEN 1 ELSE 0 END)
+                              OVER () AS fast_taken
+                     FROM capped
                    )
-                   SELECT mint FROM capped
+                   SELECT mint, lane FROM capped2
                    WHERE lane=0
                       OR (lane=1
                           AND lane_rank<={NEAR_GATE_SNAPSHOT_LANE_MAX})
                       OR (lane=2
                           AND lane_rank<={WATCHLIST_SNAPSHOT_LANE_MAX})
-                      -- Rotation lane keeps every slot the hot,
-                      -- near-gate and watchlist lanes did not use,
-                      -- oldest first.
+                      -- Fast lane: bounded cap that also yields
+                      -- to the rotation floor (see
+                      -- ROTATION_LANE_MIN_SLOTS).
                       OR (lane=3
+                          AND lane_rank<={_FAST_LANE_CAP_SQL})
+                      -- Rotation lane keeps every slot the hot,
+                      -- near-gate, watchlist and fast lanes did
+                      -- not use, oldest first.
+                      OR (lane=4
                           AND lane_rank <= GREATEST(
-                                0,$2::int-hot_taken-near_taken-watch_taken))
+                                0,$2::int-hot_taken-near_taken
+                                  -watch_taken-fast_taken))
                    ORDER BY lane ASC,priority ASC,
                             last_polled_at ASC NULLS FIRST,
                             score DESC,last_seen DESC,mint ASC
@@ -446,6 +515,17 @@ async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
                 NEAR_GATE_SNAPSHOT_REFRESH_SECONDS,
             )
             mints = [row["mint"] for row in rows]
+            if mints:
+                lane_counts = {lane: 0 for lane in range(5)}
+                for row in rows:
+                    lane = row.get("lane")
+                    if lane in lane_counts:
+                        lane_counts[lane] += 1
+                LOG.info(
+                    "market claim lanes hot=%d near_gate=%d "
+                    "watchlist=%d fast=%d rotation=%d",
+                    lane_counts[0], lane_counts[1], lane_counts[2],
+                    lane_counts[3], lane_counts[4])
             for mint in mints:
                 await conn.execute(
                     """INSERT INTO collector_market_poll_state(token_mint,last_polled_at,last_status)
