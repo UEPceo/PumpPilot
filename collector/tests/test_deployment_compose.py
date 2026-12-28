@@ -377,6 +377,34 @@ class Batch3GeckoAndDeployTests(unittest.TestCase):
             with self.subTest(setting=setting):
                 self.assertIn(setting, env)
 
+    def test_full_retention_surface_plumbed_with_code_defaults(self):
+        # PR #496 recovery (2026-12-28): every derived-retention window
+        # the code reads must be plumbed through the VPS Compose and
+        # documented in .env.example at exactly the code default, or
+        # only the code default ever applies and the window is invisible
+        # to the operator. The expected surface is derived from
+        # DERIVED_TABLES so a future table fails this test until it is
+        # plumbed too. Defaults only: plumbing must not change any
+        # window (several are code floors the env cannot shorten).
+        from collector.derived_retention import DERIVED_TABLES
+
+        compose = COMPOSE.read_text(encoding="utf-8")
+        start = compose.index("  collector:\n")
+        block = compose[start:compose.index("\n  paper-runtime:\n", start)]
+        root = Path(__file__).resolve().parents[2]
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        expected: dict[str, int] = {}
+        for table in DERIVED_TABLES:
+            previous = expected.setdefault(table.env_var, table.default_hours)
+            self.assertEqual(previous, table.default_hours, table.env_var)
+        # Reception-attribution index (batch 61): default/range live in
+        # collector/worker.py (RECEPTION_ATTRIBUTION_RETENTION_HOURS).
+        expected["COLLECTOR_RECEPTION_ATTRIBUTION_RETENTION_HOURS"] = 48
+        for name, default in sorted(expected.items()):
+            with self.subTest(knob=name):
+                self.assertIn(f"{name}: ${{{name}:-{default}}}", block)
+                self.assertIn(f"\n{name}={default}\n", f"\n{env}\n")
+
     def test_wakeup_stays_default_false_everywhere(self):
         # Enabling wakeup is an operator stage decision; no compose
         # file or env example may turn it on as a side effect.
