@@ -1,9 +1,11 @@
 # PumpPilot — Perpetuals (perps) module design specification
 
 **Status:** P0 specification approved; **P1 (read-only data foundation) in
-implementation** under the operator decision of 2026-12-28 (see the status
-addendum below). Still not an execution authorization for any phase beyond P1.
-**Reference date:** 2026-12-27; status addendum 2026-12-28
+production and collecting** and the **shadow strategy runtime (phase 2)
+implemented** under the operator decisions of 2026-12-28 (see the status
+addenda below). Still not an execution authorization for any phase beyond
+shadow simulation.
+**Reference date:** 2026-12-27; status addenda 2026-12-28
 **Repository baseline:** `main` at `4d4ccac` (merge of PR #766, batch 55);
 P1 implementation based on `main` at `5542c45` (merge of PR #796)
 **Decision source:** operator decision of 2026-12-27 to open a perps *design* track in
@@ -43,6 +45,74 @@ parallel, explicitly without touching the spot line.
   off) plus the mode row (seeded disabled), and derived-retention
   entries for the new tables. The mode row is enabled only by the
   deployment step, as a separate verified action.
+
+## Status addendum (2026-12-28, phase 2) — shadow strategy runtime
+
+- Operator scope expansion of 2026-12-28 22:16 CET ("implanta la
+  estrategia para perps, sus vías de actuación y todo lo necesario
+  para que el bot trabaje en ser rentable en perps"), and his
+  2026-12-28 23:25 CET authorization to merge P1 and activate the
+  collection. P1 is in production: migration 168 applied, the
+  collector live on real Hyperliquid data (BTC/ETH/SOL/HYPE).
+- Phase 2 is the §5/§7 actuation path run **in shadow over the
+  P1-collected data only** (migration 169): `perps_strategy.py`
+  (point-in-time features + pre-registered rules), `perps_position.py`
+  (isolated-margin risk mirror ported from the offline simulator),
+  `perps_shadow.py` (runtime) and `perps_learner.py` (cohort +
+  promotion gates). No orders, no keys, no venue calls: fills are
+  simulated against collected snapshots with venue costs — taker
+  0.045%/leg with the fee state pinned per position, the hourly
+  funding actually collected, book-derived slippage (half-spread +
+  depth-walk impact, 5 bps floor) — and every closed position seals
+  a net outcome in the §5.4 shape. `shadow_authorizes` is pinned
+  FALSE by CHECK; nothing reads these tables on an authorization
+  path; `execution_ready` stays false.
+- Strategies, all falsifiable, all evaluated per family, never for
+  "perps" as a whole: **F5 premium_reversion** (premium z ≥ ±2 over
+  the trailing 7 d → fade the crowded side; exit at |z| ≤ 0.5, 3%
+  price stop, 24 h time stop), **F3 funding_contrarian** (funding
+  percentile ≥ 97.5 or ≤ 2.5 over the trailing 90 d → fade; exit
+  when the percentile returns to [25, 75] or at 48 h; declared weak
+  prior, cheap to falsify), **F1 momentum_control** (the exact
+  offline-refuted TSMOM rule, kept only as the harness baseline: if
+  the control "wins" in shadow, suspect the harness, never promote
+  on its verdict). **F4 (OI-confirmed momentum) stays design-only**
+  until the collection holds ≥ 30 days of OI history.
+- Risk doctrine (§5.3), enforced by the runtime and the mode row:
+  isolated margin only, one open position per (asset, strategy),
+  leverage default 1x with the research ceiling 3x enforced by
+  CHECK, entry gate on distance-to-liquidation ≥ 4× realized 24 h
+  volatility, the mirror's 1.5×-mmr buffer exit, liquidation as its
+  own sealed outcome class, a position carried through > 20 min of
+  unobserved data seals as `data_gap` at its entry price (net =
+  −entry fee − funding due; no invented exit). Domain caps in
+  `perps_shadow_mode` (seeded disabled): paper equity $10,000,
+  margin $250/position, max 4 open positions, max aggregate
+  notional $3,000, and the domain kill switch — realized shadow
+  loss reaching $250 makes the loop disable its own mode row.
+- **Promotion framework (pre-registered).** Buckets are
+  `strategy | asset | vol_regime | leverage`. A bucket graduates
+  from shadow to operational PAPER only with: n ≥ 30 sealed
+  outcomes spanning ≥ 2 distinct 30-day windows with ≥ 10 outcomes
+  each; Newey-West (HAC) one-sided 95% lower confidence bound of
+  the mean net R > 0 (net of fees, funding and slippage by
+  construction of the sealed outcome); profit factor on net R
+  ≥ 1.35; max drawdown of the cumulative net-R curve ≤ 15 R; and
+  **zero liquidations** — any liquidation bars promotion until a
+  human-reviewed post-mortem is attached (§5.4). A bucket that
+  fails stays in shadow and keeps collecting; a family whose
+  buckets keep failing across two full window pairs is a falsified
+  hypothesis and is retired by a pre-registered note, never by
+  quietly widening the gates. LIVE additionally requires phase P4
+  (testnet) validated and the operator's explicit yes for that
+  phase; the P4 deposit follows the 22:15 CET procedure above.
+- Implementation note: the phase-2 PostgreSQL integration tests
+  caught three real defects before merge — JSONB values read
+  without normalization (the worker pool registers no JSON codec),
+  a foreign key from sealed outcomes to the transient position row
+  that made sealing impossible, and a kill-switch UPDATE whose
+  placeholders did not match its arguments. All three are fixed in
+  the phase-2 PR; the tests that caught them ship with it.
 
 This document is the single engineering reference for a possible perpetual-futures
 module. It deliberately distinguishes facts verified against official venue sources

@@ -117,6 +117,7 @@ from .jito_region_probe import load_jito_region_probe_config, probe_jito_regions
 from .perps_collector import (
     load_perps_collector_config, perps_collector_loop,
 )
+from .perps_shadow import load_perps_shadow_config, perps_shadow_loop
 from .jito_experiment_collector import (
     jito_experiment_scheduler_loop,
     load_jito_experiment_scheduler_config,
@@ -8775,6 +8776,9 @@ async def main() -> None:
         load_perps_collector_config())
     LOG.info(
         "perps_collection_enabled=%s", perps_collection_enabled)
+    perps_shadow_enabled, perps_shadow_cycle_seconds = (
+        load_perps_shadow_config())
+    LOG.info("perps_shadow_enabled=%s", perps_shadow_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -8843,6 +8847,12 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("perps_asset_snapshots_schema_missing_apply_migration_168")
+        if perps_shadow_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('perps_shadow_positions') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("perps_shadow_positions_schema_missing_apply_migration_169")
     # Persistent CU usage (PR 4): tiebreak charges are recorded per
     # method/day and the in-memory budget floor re-hydrates from the table
     # after a restart. Recording is best-effort and never blocks decoding.
@@ -8970,6 +8980,12 @@ async def main() -> None:
                 "perps-collector-loop",
                 lambda: perps_collector_loop(
                     pool, session, cycle_seconds=perps_cycle_seconds),
+            ))
+        if perps_shadow_enabled:
+            entries.append((
+                "perps-shadow-loop",
+                lambda: perps_shadow_loop(
+                    pool, cycle_seconds=perps_shadow_cycle_seconds),
             ))
         jito_experiment_enabled, jito_experiment_interval, jito_experiment_region = load_jito_experiment_scheduler_config()
         if jito_experiment_enabled:
