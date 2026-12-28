@@ -231,8 +231,11 @@ class WorkerWiringTests(unittest.TestCase):
         m3_at = source.find("M3_CLAIM_SQL")
         general_at = source.find("PENDING_RETRY_CLAIM_SQL")
         self.assertTrue(0 < fresh_at < m3_at < general_at)
-        # Unpaused cycles only, and the general claim spends what
-        # the M3 phase left of the shared budget.
+        # The phase itself is yield-exempt (production's live
+        # queue is permanently saturated); in unpaused cycles the
+        # general claim spends what the M3 phase left of the
+        # shared budget.
+        self.assertIn("if m3_claim_enabled():", source)
         self.assertIn("retry_batch_limit >= PENDING_RETRY_BATCH_SIZE",
                       source)
         self.assertIn("general_claim_limit = max(", source)

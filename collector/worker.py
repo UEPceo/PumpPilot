@@ -192,9 +192,9 @@ FRESH_CREATE_CLAIM_WINDOW_SECONDS = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_
 FRESH_CREATE_CLAIM_PREFILTER = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_PREFILTER", "1200"))
 # Batch 61: reception attribution index + M3-guided claim phase
 # sizing. The claim batch is carved out of the general claim's
-# budget (never added on top) and the phase runs only in unpaused
-# cycles; validated with the rest of the pending-retry
-# configuration.
+# budget in unpaused cycles and yield-exempt (bounded, like the
+# coverage/fresh-create phases) under backpressure; validated
+# with the rest of the pending-retry configuration.
 M3_CLAIM_BATCH = int(os.getenv("COLLECTOR_M3_CLAIM_BATCH", "6"))
 M3_CLAIM_WINDOW_SECONDS = int(os.getenv("COLLECTOR_M3_CLAIM_WINDOW_SECONDS", "900"))
 M3_CLAIM_PREFILTER = int(os.getenv("COLLECTOR_M3_CLAIM_PREFILTER", "1200"))
@@ -4127,14 +4127,17 @@ async def reprocess_pending(
     yield/fair-share policy. All phases run through the same
     semaphore and dual-provider decode gates.
 
-    Batch 61 adds an M3-guided selection inside phase (3): in
-    unpaused cycles only, up to M3_CLAIM_BATCH of the general
-    claim's own budget is spent first on pending rows whose
-    reception attribution resolves to the graduated shadow's
-    universe (see collector/reception_attribution.py). It is a
-    reordering of the existing budget, never an addition: under
-    backpressure the phase does not run and the funnel keeps the
-    whole batch.
+    Batch 61 adds an M3-guided selection inside phase (3): up to
+    M3_CLAIM_BATCH pending rows whose reception attribution
+    resolves to the graduated shadow's universe (see
+    collector/reception_attribution.py). In unpaused cycles the
+    phase's claims are carved out of the general claim's own
+    budget (a reordering, never an addition); under backpressure
+    it is yield-exempt like phases (1) and (2) -- production
+    measurement at deployment showed the live queue permanently
+    saturated (depth 1000/1000, the general claim reduced to its
+    fair-share row), so an unpaused-only phase would never run,
+    the same starvation batches 53/58 removed for their phases.
     """
     validate_pending_retry_config()
     retry_paused = False
@@ -4211,20 +4214,19 @@ async def reprocess_pending(
                     )
                     await _claim_pending_rows(conn, fresh_rows, claimed)
                     fresh_create_claimed = len(claimed) - coverage_claimed
-                    # Batch 61: M3-guided claim, carved out of the
-                    # general claim's budget below. Only in
-                    # unpaused cycles (retry_batch_limit at full
-                    # size): while the live queue exerts
-                    # backpressure the funnel keeps every slot,
-                    # and the fair-share single row stays the
-                    # general claim's. The phase reorders existing
-                    # decode budget toward the graduated
-                    # universe's fresh trades; the attribution
-                    # index only selects, the decode itself is the
-                    # unchanged dual-provider path.
+                    # Batch 61: M3-guided claim. Yield-exempt
+                    # like the coverage and fresh-create phases
+                    # (the live queue is permanently saturated in
+                    # production, so a phase gated on unpaused
+                    # cycles starves); in unpaused cycles its
+                    # claims are carved out of the general
+                    # claim's budget below, so there it is a pure
+                    # reordering of existing decode budget toward
+                    # the graduated universe's fresh trades. The
+                    # attribution index only selects; the decode
+                    # itself is the unchanged dual-provider path.
                     general_claim_limit = retry_batch_limit
-                    if retry_batch_limit >= PENDING_RETRY_BATCH_SIZE \
-                            and m3_claim_enabled():
+                    if m3_claim_enabled():
                         # Failure-isolated on purpose: this phase
                         # only reorders budget, so any error in it
                         # degrades to the pre-batch-61 cycle (the
@@ -4251,8 +4253,9 @@ async def reprocess_pending(
                             m3_claimed = (
                                 len(claimed) - coverage_claimed
                                 - fresh_create_claimed)
-                            general_claim_limit = max(
-                                0, retry_batch_limit - m3_claimed)
+                            if retry_batch_limit >= PENDING_RETRY_BATCH_SIZE:
+                                general_claim_limit = max(
+                                    0, retry_batch_limit - m3_claimed)
                             await prune_attributions(
                                 conn,
                                 RECEPTION_ATTRIBUTION_RETENTION_HOURS)

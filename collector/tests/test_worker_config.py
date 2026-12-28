@@ -964,6 +964,10 @@ class CoveragePairClaimSaturationTests(unittest.IsolatedAsyncioTestCase):
         queue.put_nowait(object())
         pool = FakePool()
         processed = AsyncMock(return_value=1)
+        # Batch 61: reset the watchlist presence-probe cache so the
+        # probe fetch is observed deterministically.
+        import collector.reception_attribution as reception_attribution
+        reception_attribution._watchlist_present_cache = None
         with patch("collector.worker.process_pending_retry_batch", new=processed), \
              patch("collector.worker.asyncio.sleep",
                    new=AsyncMock(side_effect=asyncio.CancelledError)):
@@ -971,18 +975,21 @@ class CoveragePairClaimSaturationTests(unittest.IsolatedAsyncioTestCase):
                 await reprocess_pending(
                     pool, providers, object(), {}, asyncio.Semaphore(1),
                     decode_queue=queue)
-        # Coverage + claim seal + fresh-create + hot-sibling phases
-        # fetched (yield-exempt phases, batches 11/58; seal batch 18);
-        # general yielded.
-        self.assertEqual(len(pool.connection.queries), 4)
+        # Coverage + claim seal + fresh-create + watchlist probe +
+        # M3 claim + hot-sibling phases fetched (yield-exempt
+        # phases, batches 11/58/61; seal batch 18); general yielded.
+        self.assertEqual(len(pool.connection.queries), 6)
         self.assertIn("collector_mint_slot_pairs",
                       pool.connection.queries[0][0])
         self.assertIn("RETURNING r.id",
                       pool.connection.queries[1][0])
         self.assertEqual(pool.connection.queries[1][1][0], [7])
         self.assertIn("create_sigs", pool.connection.queries[2][0])
+        self.assertIn("to_regclass", pool.connection.queries[3][0])
+        self.assertIn("collector_reception_attributions",
+                      pool.connection.queries[4][0])
         self.assertIn("collector_decoded_event_sources",
-                      pool.connection.queries[3][0])
+                      pool.connection.queries[5][0])
         claimed = processed.await_args.args[-1]
         self.assertEqual([row["id"] for row in claimed], [7])
 

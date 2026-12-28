@@ -47,11 +47,16 @@ The claim phase (wired in ``worker.reprocess_pending``) resolves
 recent attributions to the M3 graduated universe -- the same
 latest-snapshot, volume-floored mint set the graduated shadow
 judges, plus open watchlist episodes when that table exists --
-and claims those signatures' pending rows newest-first, carved
-out of the general claim's existing batch budget: under live-queue
-backpressure (the general claim yielded or on fair-share) the
-phase does not run at all, so the funnel keeps absolute priority
-for the shared decode semaphore and the providers' pacing.
+and claims those signatures' pending rows newest-first. In
+unpaused cycles its claims are carved out of the general claim's
+existing batch budget; under live-queue backpressure it is
+yield-exempt and bounded like the coverage/fresh-create phases
+(production measurement at deployment: the live queue sits
+permanently at 1000/1000 and the general claim is reduced to its
+fair-share row, so an unpaused-only phase would starve exactly
+like the phases batches 53/58 had to exempt). All claims still
+pass through the shared decode semaphore and the dual-provider
+gates, so provider pacing is unchanged.
 """
 from __future__ import annotations
 
