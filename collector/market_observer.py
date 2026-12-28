@@ -22,6 +22,7 @@ import asyncpg
 from .shadow_outcomes import label_matured_observations, label_matured_ohlcv_observations
 from .gecko_ohlcv import start_ohlcv_task
 from .candidate_discovery import activity_buys_m5_sql
+from . import hourly_profile
 
 LOG = logging.getLogger("pumppilot.market_observer")
 BASE_URL = "https://api.dexscreener.com"
@@ -30,6 +31,30 @@ POLL_INTERVAL_SECONDS = max(2, int(os.getenv("MARKET_POLL_INTERVAL_SECONDS", "2"
 # Short pause after a failed claim so a sick pool is not hammered in a hot loop.
 CLAIM_RETRY_DELAY_SECONDS = 5
 TOKEN_REFRESH_SECONDS = max(15, int(os.getenv("MARKET_TOKEN_REFRESH_SECONDS", "30")))
+# Hourly intensity profile bounds for the rotation (lane 3) due
+# age: peak CET hours refresh generic tokens sooner, trough hours
+# later, inside [20, 60] s. The hot lane (HOT_DUE_SECONDS), the
+# near-gate lane and the watchlist lane (both ride the 15 s lane
+# refresh) are evidence critical and never scaled.
+ROTATION_REFRESH_PROFILE_MIN_SECONDS = 20
+ROTATION_REFRESH_PROFILE_MAX_SECONDS = 60
+_LAST_ROTATION_REFRESH_SECONDS: int | None = None
+
+
+def rotation_refresh_seconds(*, now=None) -> int:
+    """Rotation-lane snapshot due age under the hourly profile.
+
+    Only the generic rotation lane's due age moves (claim SQL $1);
+    one DexScreener batch request per poll period either way, so
+    the provider rate is unchanged -- what changes is how fresh a
+    rotation mint must be before it is re-polled, i.e. where the
+    existing budget lands by hour.
+    """
+    return int(round(hourly_profile.scaled_due_seconds(
+        TOKEN_REFRESH_SECONDS,
+        minimum=ROTATION_REFRESH_PROFILE_MIN_SECONDS,
+        maximum=ROTATION_REFRESH_PROFILE_MAX_SECONDS,
+        now=now)))
 SHADOW_LABEL_INTERVAL_SECONDS = max(15, int(os.getenv("SHADOW_LABEL_INTERVAL_SECONDS", "30")))
 # Hot-tier due window: the strategy rejects source_lag_ms > 2000, so
 # the hot lane is period-bound at POLL_INTERVAL_SECONDS (2 s): the
@@ -402,12 +427,21 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
 
 
 async def claim_tokens(pool: asyncpg.Pool) -> list[str]:
+    global _LAST_ROTATION_REFRESH_SECONDS
+    refresh_seconds = rotation_refresh_seconds()
+    if refresh_seconds != _LAST_ROTATION_REFRESH_SECONDS:
+        LOG.info(
+            "hourly_profile consumer=market_observer version=%s "
+            "multiplier=%.2f rotation_refresh_seconds=%s",
+            hourly_profile.PROFILE_VERSION,
+            hourly_profile.current_multiplier(), refresh_seconds)
+        _LAST_ROTATION_REFRESH_SECONDS = refresh_seconds
     async with pool.acquire() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock($1)", 731984209)
             rows = await conn.fetch(
                 CLAIM_TOKENS_SQL,
-                TOKEN_REFRESH_SECONDS, BATCH_SIZE,
+                refresh_seconds, BATCH_SIZE,
                 HOT_DUE_SECONDS * 1000 - HOT_DUE_JITTER_MS,
                 NEAR_GATE_SNAPSHOT_REFRESH_SECONDS,
             )
