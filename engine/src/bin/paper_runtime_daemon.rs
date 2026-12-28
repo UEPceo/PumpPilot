@@ -512,6 +512,110 @@ fn update_edge_prior_shadow(
     }
 }
 
+/// State for the event-driven learning recalibration (2026-12-28):
+/// the trigger tracker, restored from the durable record on first
+/// use. Nothing here is read by any decision path; the recalibration
+/// only computes and records the full learning state every
+/// `RECALIBRATION_OUTCOME_INTERVAL` newly sealed outcomes, so the
+/// time between "the outcomes exist" and "a full recalibration is
+/// on record" stops depending on a candidate reaching the quant
+/// stage.
+#[derive(Default)]
+struct LearningRecalibrationState {
+    tracker: pumppilot_engine::learning_recalibration::RecalibrationTracker,
+    restored: bool,
+}
+
+/// Best-effort accelerated-learning recalibration step. When the
+/// sealed-outcome count crosses a new interval multiple since the
+/// last recorded recalibration, recompute the full learning state
+/// (per-bucket and pooled-regime assessments with the exact live
+/// math, plus the walk-forward report the allocator itself would
+/// fetch) and persist it as a durable record. Every failure is a
+/// degraded log line: this step can never fail a cycle, freeze an
+/// account, or influence an entry — no authorization path reads the
+/// recalibration record back.
+fn update_learning_recalibration(
+    client: &PaperLedgerClient,
+    account_id: &str,
+    runtime: &AdaptiveNetEdgeRuntime,
+    state: &mut LearningRecalibrationState,
+) {
+    use pumppilot_engine::learning_recalibration::{
+        parse_latest_recalibration_count, RecalibrationReport, WalkForwardRecalibration,
+    };
+    if !state.restored {
+        // Only a successful fetch + parse restores the tracker: on
+        // failure the step retries next cycle instead of assuming
+        // "nothing recorded", which could re-fire an interval the
+        // ledger already has (the record itself is idempotent, but
+        // the trigger should not depend on that to stay correct).
+        match client.learning_recalibration_latest(account_id) {
+            Ok(body) => match parse_latest_recalibration_count(&body) {
+                Ok(latest) => {
+                    state.tracker.restore(latest);
+                    state.restored = true;
+                }
+                Err(error) => eprintln!(
+                    "paper_runtime_learning_recalibration_restore_degraded={}",
+                    safe_heartbeat_error(&error)
+                ),
+            },
+            Err(error) => eprintln!(
+                "paper_runtime_learning_recalibration_restore_degraded={}",
+                safe_heartbeat_error(&error.to_string())
+            ),
+        }
+        if !state.restored {
+            return;
+        }
+    }
+    let current = runtime.learner.recorded_count() as u64;
+    if !state.tracker.due(current) {
+        return;
+    }
+    // The walk-forward slice is the gate's own on-demand report,
+    // fetched through the same client call the allocator uses. If it
+    // is unavailable the recalibration is deferred whole: a partial
+    // record would misstate the learning state, and the trigger
+    // simply fires again next cycle.
+    let evidence = match client.quant_research_evidence(account_id) {
+        Ok(evidence) => evidence,
+        Err(error) => {
+            eprintln!(
+                "paper_runtime_learning_recalibration_walk_forward_degraded={}",
+                safe_heartbeat_error(&error.to_string())
+            );
+            return;
+        }
+    };
+    let previous = state.tracker.last_recorded_outcome_count().unwrap_or(0);
+    let report = RecalibrationReport::build(
+        &runtime.learner,
+        WalkForwardRecalibration::from_evidence(&evidence),
+        now_ms(),
+    );
+    let body = report.to_json(account_id, previous);
+    match client.record_learning_recalibration(&body) {
+        Ok(_) => {
+            state.tracker.mark_recorded(report.outcome_count);
+            println!(
+                "paper_runtime_learning_recalibration_recorded outcome_count={} previous_outcome_count={} buckets={} validated_buckets={} walk_forward_status={} walk_forward_graduated={}",
+                report.outcome_count,
+                previous,
+                report.buckets.len(),
+                report.validated_bucket_count(),
+                report.walk_forward.status,
+                report.walk_forward.graduation_passed,
+            );
+        }
+        Err(error) => eprintln!(
+            "paper_runtime_learning_recalibration_persist_degraded={}",
+            safe_heartbeat_error(&error.to_string())
+        ),
+    }
+}
+
 /// Handle a failed in-cycle learner refresh with hysteresis: count the
 /// failure, freeze (checked, never silent) only once the threshold is
 /// reached, and never kill the daemon for the refresh error itself.
@@ -7814,6 +7918,7 @@ fn run() -> Result<(), String> {
     let mut transient_cycle_failures = 0u32;
     // Educational-prior shadow state (F2). Measurement only.
     let mut edge_prior_state = EdgePriorShadowState::default();
+    let mut recalibration_state = LearningRecalibrationState::default();
     let wakeup_socket = load_candidate_wakeup_socket()?;
     if wakeup_socket.is_some() {
         println!("candidate_wakeup_listener_ready bind=0.0.0.0:8091 throttle_ms={} authority=durable_queue_only", wakeup_throttle.as_millis());
@@ -8037,6 +8142,12 @@ fn run() -> Result<(), String> {
         // surface. Best-effort measurement; no decision reads it and
         // it cannot fail the cycle.
         update_edge_prior_shadow(&client, &account_id, &runtime, &mut edge_prior_state);
+
+        // Accelerated learning (2026-12-28): event-driven
+        // recalibration of the full learning state, recorded every
+        // interval of newly sealed outcomes. Best-effort record
+        // only; no decision reads it and it cannot fail the cycle.
+        update_learning_recalibration(&client, &account_id, &runtime, &mut recalibration_state);
 
         let (candidate_observations, candidate_error) =
             match process_candidate_preselection(
