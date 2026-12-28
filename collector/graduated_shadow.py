@@ -54,6 +54,7 @@ from collector.candidate_discovery import (
     EXCLUDED_QUOTE_MINTS, assess_candidate)
 from collector.gecko_ohlcv import (
     contiguous_candle_suffix_sql, sticky_best_pair_sql)
+from collector import hourly_profile
 from collector.provider_pair import configured_provider_ids
 
 LOG = logging.getLogger("pumppilot.graduated_shadow")
@@ -139,6 +140,34 @@ def reevaluation_minutes(environ: dict | None = None) -> int:
         env.get("COLLECTOR_GRADUATED_SHADOW_REEVALUATION_MINUTES"),
         REEVALUATION_MINUTES, 5, 24 * 60,
         "collector_graduated_shadow_reevaluation_minutes_invalid")
+
+
+def effective_cycle_limit(environ: dict | None = None, *, now=None) -> int:
+    """Cycle limit under the hourly intensity profile.
+
+    The env-configured base is scaled WITH the CET multiplier and
+    kept inside the same [1, 200] range the base validates against,
+    so peak hours judge more graduated mints per 300 s cycle and
+    trough hours fewer -- same daily total, better placed.
+    """
+    env = environ or os.environ
+    return hourly_profile.scaled_work(
+        cycle_limit(env), minimum=1, maximum=200,
+        now=now, environ=env)
+
+
+def effective_reevaluation_minutes(environ: dict | None = None,
+                                   *, now=None) -> int:
+    """Re-evaluation spacing under the hourly intensity profile.
+
+    Scales AGAINST the multiplier inside the base's own [5, 1440]
+    range: peak hours re-judge a mint sooner (momentum episodes are
+    followed while they are live), trough hours later.
+    """
+    env = environ or os.environ
+    return int(round(hourly_profile.scaled_due_seconds(
+        reevaluation_minutes(env), minimum=5, maximum=24 * 60,
+        now=now, environ=env)))
 
 
 def min_volume_h1_usd(environ: dict | None = None) -> Decimal:
@@ -460,12 +489,14 @@ async def run_graduated_shadow_cycle(pool, *, environ: dict | None = None) -> in
                 await conn.execute(DISABLE_ELAPSED_SQL)
                 LOG.info("graduated_shadow_window_elapsed lane_disabled=true")
             return 0
+        eff_limit = effective_cycle_limit(env)
+        eff_reeval = effective_reevaluation_minutes(env)
         rows = await conn.fetch(
             EVIDENCE_SQL,
             min_volume_h1_usd(env),
             list(EXCLUDED_QUOTE_MINTS),
-            reevaluation_minutes(env),
-            cycle_limit(env),
+            eff_reeval,
+            eff_limit,
             list(provider_ids),
             UNIVERSE_SNAPSHOT_MAX_AGE_MINUTES,
             timeout=FETCH_TIMEOUT_SECONDS,
@@ -478,8 +509,12 @@ async def run_graduated_shadow_cycle(pool, *, environ: dict | None = None) -> in
     handoffs = sum(1 for arg in args if arg[3])
     blocked = sum(1 for arg in args if arg[2] == "blocked")
     LOG.info(
-        "graduated_shadow_cycle evaluated=%s engine_handoff=%s blocked=%s",
-        len(args), handoffs, blocked)
+        "graduated_shadow_cycle evaluated=%s engine_handoff=%s blocked=%s "
+        "hourly_profile_version=%s multiplier=%.2f limit=%s "
+        "reevaluation_minutes=%s",
+        len(args), handoffs, blocked, hourly_profile.PROFILE_VERSION,
+        hourly_profile.current_multiplier(environ=env),
+        eff_limit, eff_reeval)
     return len(args)
 
 

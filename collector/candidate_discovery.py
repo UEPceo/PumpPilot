@@ -20,12 +20,20 @@ from collector.funding_links_sql import (
 from collector.gecko_ohlcv import (
     contiguous_candle_suffix_sql, sticky_best_pair_sql,
 )
+from collector import hourly_profile
 from collector.provider_pair import configured_provider_ids
 
 ACTIVITY_BUYS_M5_SQL = activity_buys_m5_sql()
 
 LOG = logging.getLogger("pumppilot.candidate_discovery")
 DISCOVERY_INTERVAL_SECONDS = 10
+# Per-cycle work quantum before the hourly intensity profile
+# (collector/hourly_profile.py) scales it: peak CET hours judge up
+# to 150 rows per cycle, trough hours 50, and the daily total is
+# unchanged because the profile mean is 1.0.
+DISCOVERY_BASE_LIMIT = 100
+DISCOVERY_PROFILE_LIMIT_MIN = 50
+DISCOVERY_PROFILE_LIMIT_MAX = 150
 # Batch 9: pending retry may decode up to 900 s after receipt;
 # a 10 min received_at lookback made a create decoded at 12 min
 # invisible to discovery forever. 20 min covers retry horizon.
@@ -1239,7 +1247,7 @@ def assess_candidate(row: dict) -> dict:
     }
 
 
-async def discover_candidates(pool, *, limit: int = 100,
+async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                               degraded: bool = False) -> int:
     """One discovery cycle: refresh awaiting/hot first, then scan new.
 
@@ -1823,6 +1831,22 @@ async def hot_router_maintenance(pool, *,
                 conn, maintenance=True, now=checked_at)
 
 
+def discovery_cycle_limit(*, now=None) -> int:
+    """Per-cycle discovery limit under the hourly intensity profile.
+
+    The cycle interval never changes -- only the work quantum does --
+    so a trough hour still runs a cycle every interval (the floor
+    multiplier keeps it at half the base limit, never zero) and a
+    peak hour judges up to 1.5x the base. With the profile off this
+    is exactly DISCOVERY_BASE_LIMIT, the pre-profile behaviour.
+    """
+    return hourly_profile.scaled_work(
+        DISCOVERY_BASE_LIMIT,
+        minimum=DISCOVERY_PROFILE_LIMIT_MIN,
+        maximum=DISCOVERY_PROFILE_LIMIT_MAX,
+        now=now)
+
+
 async def discovery_loop(pool) -> None:
     async def maintenance_loop() -> None:
         while True:
@@ -1836,16 +1860,26 @@ async def discovery_loop(pool) -> None:
 
     maintenance = asyncio.create_task(maintenance_loop(), name="hot-router-maintenance")
     failures = 0
+    last_profile_limit: int | None = None
     try:
         while True:
             cycle_started = asyncio.get_running_loop().time()
             try:
+                cycle_limit = discovery_cycle_limit()
+                if cycle_limit != last_profile_limit:
+                    LOG.info(
+                        "hourly_profile consumer=discovery version=%s "
+                        "multiplier=%.2f limit=%s",
+                        hourly_profile.PROFILE_VERSION,
+                        hourly_profile.current_multiplier(), cycle_limit)
+                    last_profile_limit = cycle_limit
                 # Degraded scope after consecutive failures (batch
                 # 6): refresh-only reduced limit keeps the hot set
                 # routed fail-closed while the heavy scan recovers;
                 # a degraded success resets the failure count.
                 count = await discover_candidates(
-                    pool, degraded=discovery_degraded(failures))
+                    pool, limit=cycle_limit,
+                    degraded=discovery_degraded(failures))
                 failures = 0
                 if count:
                     LOG.info("candidate_discovery_refresh_count=%s", count)

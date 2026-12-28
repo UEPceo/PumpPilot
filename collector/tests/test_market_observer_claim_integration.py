@@ -36,6 +36,13 @@ def _mint(label: str) -> str:
 @unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
 class MarketObserverClaimIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # Lane semantics are pinned at the base cadence: the
+        # hourly intensity profile scales the rotation due age
+        # by CET hour, so it is switched off for this class and
+        # the 30 s rotation assertions hold at any wall hour.
+        self._profile_mode = os.environ.get(
+            "COLLECTOR_HOURLY_PROFILE_MODE")
+        os.environ["COLLECTOR_HOURLY_PROFILE_MODE"] = "off"
         os.environ["DATABASE_URL"] = DATABASE_URL
         await migrate.main()
         self.pool = await asyncpg.create_pool(
@@ -43,6 +50,11 @@ class MarketObserverClaimIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.mints: list[str] = []
 
     async def asyncTearDown(self):
+        if self._profile_mode is None:
+            os.environ.pop("COLLECTOR_HOURLY_PROFILE_MODE", None)
+        else:
+            os.environ["COLLECTOR_HOURLY_PROFILE_MODE"] = (
+                self._profile_mode)
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "DELETE FROM paper_candidate_queue WHERE mint=ANY($1)",
