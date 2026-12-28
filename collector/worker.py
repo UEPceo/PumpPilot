@@ -50,6 +50,9 @@ from .curve_market_observations import curve_market_observation_loop
 from .graduated_shadow import (
     graduated_shadow_enabled, graduated_shadow_loop,
 )
+from .graduated_shadow_outcomes import (
+    graduated_shadow_outcomes_enabled, graduated_shadow_outcomes_loop,
+)
 from .graduated_watchlist import (
     graduated_watchlist_enabled, graduated_watchlist_loop,
 )
@@ -8587,6 +8590,11 @@ async def main() -> None:
     LOG.info(
         "graduated_shadow_collection_enabled=%s",
         graduated_shadow_collection_enabled)
+    graduated_shadow_outcomes_collection_enabled = (
+        graduated_shadow_outcomes_enabled())
+    LOG.info(
+        "graduated_shadow_outcomes_collection_enabled=%s",
+        graduated_shadow_outcomes_collection_enabled)
     graduated_watchlist_collection_enabled = graduated_watchlist_enabled()
     LOG.info(
         "graduated_watchlist_collection_enabled=%s",
@@ -8634,6 +8642,13 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("paper_graduated_shadow_observations_schema_missing_apply_migration_161")
+        if (graduated_shadow_collection_enabled
+                and graduated_shadow_outcomes_collection_enabled):
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('paper_graduated_shadow_outcomes') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("paper_graduated_shadow_outcomes_schema_missing_apply_migration_162")
         if graduated_watchlist_collection_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('paper_graduated_watchlist') IS NOT NULL"
@@ -8747,6 +8762,12 @@ async def main() -> None:
                 [("graduated-shadow-loop",
                   lambda: graduated_shadow_loop(pool))]
                 if graduated_shadow_collection_enabled else []
+            ),
+            *(
+                [("graduated-shadow-outcomes-loop",
+                  lambda: graduated_shadow_outcomes_loop(pool))]
+                if graduated_shadow_collection_enabled
+                and graduated_shadow_outcomes_collection_enabled else []
             ),
             *(
                 [("graduated-watchlist-loop",

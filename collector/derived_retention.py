@@ -509,6 +509,19 @@ DERIVED_TABLES = (
         key_columns=("shadow_id",),
     ),
     DerivedTable(
+        # M3 shadow outcomes (migration 162): the price-path labels
+        # that give the 100-entry milestone its quality exam; aged
+        # by the entry's own time so a label expires with the same
+        # month-long horizon as the observation it follows.
+        name="paper_graduated_shadow_outcomes",
+        env_var="COLLECTOR_GRADUATED_SHADOW_OUTCOMES_RETENTION_HOURS",
+        default_hours=24 * 30,
+        min_hours=24 * 14,
+        age_column="entry_observed_at",
+        age_is_epoch_ms=False,
+        key_columns=("shadow_outcome_id",),
+    ),
+    DerivedTable(
         name="collector_event_balance_delta_views",
         env_var="COLLECTOR_DELTA_VIEW_RETENTION_HOURS",
         default_hours=24 * 14,
