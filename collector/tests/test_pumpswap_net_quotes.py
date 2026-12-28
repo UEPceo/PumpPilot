@@ -211,6 +211,62 @@ class PumpSwapNetQuoteTests(unittest.TestCase):
             quote.trading_net_pnl_raw - 14_000 - 2_000_000,
         )
 
+    def test_measured_dual_rpc_rent_replaces_blanket_reserve_for_token2022(self):
+        evidence = {
+            "status": "verified_dual_rpc",
+            "rent_reserve_lamports": 2_100_000,
+            "account_data_len": 182,
+            "token_program": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+            "account_extensions": [2, 7],
+            "ata_existence": "unknown_assume_missing",
+            "reserve_semantics": "maximum_required_if_ata_missing",
+            "actual_deposit_lamports": None,
+            "recoverable_rent_lamports": None,
+            "provider_values_match": True,
+            "provider_a_host": "rpc-a.example",
+            "provider_b_host": "rpc-b.example",
+            "rent_method": "getMinimumBalanceForRentExemption",
+            "commitment": "confirmed",
+            "cache_state": "refreshed",
+        }
+        snapshot = replace(
+            self._snapshot(),
+            base_mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        quote = quote_pumpswap_round_trip(
+            snapshot, 1_000_000,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+            buy_priority_fee_raw=2_000, sell_priority_fee_raw=2_000,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=2_039_280, sell_rent_raw=0,
+            ata_rent_evidence=evidence,
+        )
+        # Exact measured reserve, not the 4,000,000 blanket figure.
+        self.assertEqual(quote.buy_rent_deposit_raw, 2_100_000)
+        self.assertEqual(quote.rent_deposit_raw, 2_100_000)
+        self.assertTrue(quote.rent_exact)
+        self.assertEqual(
+            quote.rent_basis, "dual_rpc_measured_exact_account_size")
+        self.assertEqual(quote.rent_reserve_provenance, evidence)
+        # Rent stays reserved cash, never PnL.
+        self.assertEqual(quote.all_in_net_pnl_raw,
+                         quote.trading_net_pnl_raw - 14_000)
+        self.assertEqual(quote.cash_required_extra_raw, 14_000 + 2_100_000)
+
+    def test_token2022_without_measured_evidence_keeps_blanket_reserve(self):
+        snapshot = replace(
+            self._snapshot(),
+            base_mint_owner="TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb")
+        quote = quote_pumpswap_round_trip(
+            snapshot, 1_000_000,
+            buy_network_fee_raw=5_000, sell_network_fee_raw=5_000,
+            buy_priority_fee_raw=2_000, sell_priority_fee_raw=2_000,
+            buy_jito_tip_raw=0, sell_jito_tip_raw=0,
+            buy_rent_raw=2_039_280, sell_rent_raw=0,
+        )
+        self.assertEqual(quote.buy_rent_deposit_raw, 4_000_000)
+        self.assertFalse(quote.rent_exact)
+        self.assertIsNone(quote.rent_reserve_provenance)
+
     def test_priority_fee_uses_common_dual_rpc_slots_and_conservative_p90(self):
         a = [{"slot": i, "prioritizationFee": fee}
              for i, fee in enumerate([0, 100, 200, 300, 400, 500, 600, 700, 800, 900], 100)]

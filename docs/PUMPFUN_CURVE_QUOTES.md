@@ -18,6 +18,22 @@ The collector polls recent Pump launches, derives the bonding-curve PDA, and sto
 
 The quote is a constant-product reserve estimate with integer rounding. It is not a signed transaction, transaction simulation or executable fill. Fee-tier decoding is intentionally not approximated: dynamic protocol/creator fees, Token-2022 transfer fees, account initialization/rent, priority fees and tips are not included. Thus the schema hard-codes `fee_schedule_complete=false` and `execution_ready=false`.
 
+## ATA rent reserve evidence
+
+The fee-aware net quote carries a dynamic ATA rent reserve instead of a fixed 165-byte rent constant (recovered PR #690, integrated into the batch-26 economic contract in `collector/economic_contract.py`).
+
+- The mint owner and bytes come from the same dual-RPC, byte-identical mint account batch used by the quote; no extra mint read.
+- Legacy SPL mints use the fixed 165-byte token-account layout (exact by protocol construction).
+- Token-2022 mints are sized from their TLV extensions (`collector/pump_ata_rent.py`): the ATA program's automatic ImmutableOwner extension plus the account extensions the mint requires (TransferFeeConfig → TransferFeeAmount, NonTransferable → NonTransferableAccount, TransferHook → TransferHookAccount). Unsupported or malformed extensions fail closed to the labelled conservative reserve (4,000,000 lamports, `rent_exact=false`), never to a guessed size.
+- Both independent RPC providers must return the same positive value for `getMinimumBalanceForRentExemption(account_data_len)`. Because that value is a pure function of the account size and the network rent sysvar, dual-RPC answers are cached per data length (`PUMP_ATA_RENT_CACHE_TTL_SECONDS`, default 3600 s); every refresh re-queries both providers and re-checks agreement, and a failed refresh never serves a stale value.
+- The quote producer has no trader wallet, so it cannot prove whether that wallet's ATA already exists. The value is therefore an upper-bound reserve assuming a missing ATA (`ata_existence="unknown_assume_missing"`), not an observed deposit. Actual deposit and recoverable rent remain null until a wallet-scoped transaction/ledger observation proves them.
+- The same ATA is reused by the sell leg, so the incremental sell-leg reserve is zero.
+- Semantics: rent is recoverable reserved capital. It is included in `cash_required_total_lamports` (quote + execution fees + reserve) so sizing can require the cash, and it is **never** deducted from `all_in_net_pnl_lamports` or the round-trip cost fraction. Venue components expose it as `rent_and_ata_reserve_lamports` and leave the legacy `rent_and_ata_cost_lamports` field null for the curve and PumpSwap venues. Compatibility note: the per-leg `rent_fee_lamports` field of the PAPER quote contract still carries the reserve value, where it acts as a conservative stressed-screening drag — a screening penalty, not an assertion that rent is spent or lost.
+- PumpSwap keeps its own rent accounting fields and payload; it shares only the measurement primitive (its snapshot sizes the base mint's ATA from the coherent batch and fetches the same cached dual-RPC evidence). Neither route reuses the other's rent calculation.
+- A payload claiming the measured basis (`dual_rpc_measured_exact_account_size`) must carry provenance that re-derives in `collector/execution_venue.py` (dual-RPC markers, distinct hosts, account length ↔ extension set, reserve and cash totals recompute); tampered or dropped provenance fails closed.
+
+Provider disagreement, RPC failure, or an unsupported Token-2022 extension leaves the reserve on the labelled conservative path. None of this changes `execution_ready=false`, PAPER fill behaviour, or LIVE authorization.
+
 ## Connection to the brain and executor
 
 The authenticated internal market-context endpoint exposes the latest curve quote. The candidate queue includes the same quote evidence. The Rust paper supervisor consumes the queue and persists the nested quote with its WATCH observation, preserving it for later StrategyInput construction and audit.
