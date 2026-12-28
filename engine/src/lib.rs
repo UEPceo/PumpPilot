@@ -62,6 +62,7 @@ pub mod adaptive;
 pub mod bootstrap;
 pub mod edge_optimizer;
 pub mod edge_prior;
+pub mod learning_recalibration;
 pub mod strategy;
 pub mod strategy_input_builder;
 pub mod strategy_runtime;

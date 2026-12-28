@@ -5310,6 +5310,7 @@ async def runtime_first_open(request: web.Request) -> web.Response:
     async with request.app[POOL_KEY].acquire() as conn:
         status = await _runtime_calibration_status(conn, start_if_missing=True)
         status["edge_prior"] = await _edge_prior_status(conn)
+        status["learning_recalibration"] = await _learning_recalibration_status(conn)
     return web.json_response(status)
 
 
@@ -5320,6 +5321,7 @@ async def internal_runtime_calibration_status(request: web.Request) -> web.Respo
         status = await _runtime_calibration_status(conn, pool=request.app[POOL_KEY])
         status["calibration_mode"] = await _calibration_mode_status(conn)
         status["edge_prior"] = await _edge_prior_status(conn)
+        status["learning_recalibration"] = await _learning_recalibration_status(conn)
     return web.json_response(status)
 
 
@@ -5578,6 +5580,49 @@ async def _edge_prior_status(conn) -> dict:
         "shadow": shadow,
         "shadow_updated_at_ms": (
             max((entry["observed_at_ms"] for entry in shadow), default=None)),
+    }
+
+
+async def _learning_recalibration_status(conn) -> dict:
+    """Accelerated-learning recalibration state for the read surface.
+
+    The latest event-driven recalibration recorded by the runtime
+    (migration 163): at which sealed-outcome count the full learning
+    state was last recomputed, and what it said. Fail-closed like
+    the calibration status: a missing table reports no
+    recalibration, which is exactly the pre-feature system. Nothing
+    in this payload is read by any authorization path; it is
+    information for the operator only.
+    """
+    base = {"status": "none", "recalibrations_recorded": 0, "latest": None}
+    try:
+        total = await conn.fetchval(
+            "SELECT COUNT(*) FROM paper_learning_recalibrations"
+        )
+        row = await conn.fetchrow(
+            """SELECT account_id,outcome_count,trigger_interval,
+                      previous_outcome_count,inputs_digest,report,created_at
+               FROM paper_learning_recalibrations
+               ORDER BY created_at DESC, recalibration_id DESC LIMIT 1"""
+        )
+    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+        return {**base, "reason": "learning_recalibration_schema_missing"}
+    if row is None:
+        return base
+    report = _json_value(row["report"])
+    return {
+        "status": "recorded",
+        "recalibrations_recorded": int(total),
+        "latest": {
+            "account_id": str(row["account_id"]),
+            "outcome_count": int(row["outcome_count"]),
+            "trigger_interval": int(row["trigger_interval"]),
+            "previous_outcome_count": int(row["previous_outcome_count"]),
+            "inputs_digest": row["inputs_digest"],
+            "report": report if isinstance(report, dict) else {},
+            "recorded_at": row["created_at"].isoformat()
+                if row["created_at"] else None,
+        },
     }
 
 # Account risk is identical for every candidate of an account in a daemon
@@ -8850,6 +8895,239 @@ async def internal_paper_edge_prior_shadow(request: web.Request) -> web.Response
     }, status=201)
 
 
+_RECALIBRATION_ACTIONS = {"AllowValidated", "ReduceResearchOnly", "Block"}
+
+
+def _validate_recalibration_number(value, *, allow_none, minimum=None, maximum=None):
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("invalid_recalibration_number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("invalid_recalibration_number")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("invalid_recalibration_number")
+    if minimum is not None and number < minimum:
+        raise ValueError("invalid_recalibration_number")
+    if maximum is not None and number > maximum:
+        raise ValueError("invalid_recalibration_number")
+    return number
+
+
+def _validate_recalibration_integer(value, *, minimum, maximum=None):
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("invalid_recalibration_integer")
+    if value < minimum or (maximum is not None and value > maximum):
+        raise ValueError("invalid_recalibration_integer")
+    return value
+
+
+def _validate_recalibration_assessment_fields(item, *, bucket):
+    expected = {"action", "sample_count", "mean_net_return",
+                "lower_confidence_bound", "risk_multiplier", "reason"}
+    if bucket:
+        expected |= {"regime", "setup", "learner_edge"}
+    else:
+        expected |= {"regime"}
+    if not isinstance(item, dict) or set(item) != expected:
+        raise ValueError("invalid_recalibration_assessment_fields")
+    _validate_recalibration_integer(item["regime"], minimum=0, maximum=255)
+    if bucket:
+        _validate_recalibration_integer(item["setup"], minimum=0, maximum=65535)
+        _validate_recalibration_number(
+            item["learner_edge"], allow_none=True, minimum=0.0, maximum=1.0)
+        if item["learner_edge"] is not None and item["learner_edge"] <= 0.0:
+            raise ValueError("invalid_recalibration_learner_edge")
+    if item["action"] not in _RECALIBRATION_ACTIONS:
+        raise ValueError("invalid_recalibration_action")
+    _validate_recalibration_integer(item["sample_count"], minimum=0)
+    _validate_recalibration_number(item["mean_net_return"], allow_none=True)
+    _validate_recalibration_number(item["lower_confidence_bound"], allow_none=True)
+    _validate_recalibration_number(
+        item["risk_multiplier"], allow_none=False, minimum=0.0, maximum=1.0)
+    reason = item["reason"]
+    if not isinstance(reason, str) or not 1 <= len(reason) <= 128:
+        raise ValueError("invalid_recalibration_reason")
+    return item
+
+
+def _validate_learning_recalibration_body(body) -> dict:
+    """Strict shape check for one recalibration record.
+
+    The document is the daemon's `RecalibrationReport::to_json`
+    output; the schema is versioned inside `report` and documented
+    in docs/ACCELERATED_LEARNING_RECALIBRATION.md. Anything else is
+    rejected whole: a partial or hand-edited record must never land
+    in the log the operator reads.
+    """
+    if set(body) != {
+        "account_id", "outcome_count", "trigger_interval",
+        "previous_outcome_count", "inputs_digest", "computed_at_ms", "report",
+    }:
+        raise ValueError("invalid_learning_recalibration_fields")
+    outcome_count = _validate_recalibration_integer(body["outcome_count"], minimum=1)
+    _validate_recalibration_integer(body["trigger_interval"], minimum=1)
+    previous = _validate_recalibration_integer(
+        body["previous_outcome_count"], minimum=0)
+    if previous >= outcome_count:
+        raise ValueError("invalid_learning_recalibration_previous_count")
+    digest = body["inputs_digest"]
+    if (not isinstance(digest, str) or len(digest) != 64
+            or any(c not in "0123456789abcdef" for c in digest)):
+        raise ValueError("invalid_learning_recalibration_digest")
+    computed_at_ms = _validate_recalibration_integer(body["computed_at_ms"], minimum=1)
+    report = body["report"]
+    if not isinstance(report, dict) or set(report) != {
+        "version", "outcome_count", "bootstrap_outcome_count",
+        "last_closed_at_ms", "computed_at_ms", "buckets", "regimes",
+        "walk_forward",
+    }:
+        raise ValueError("invalid_learning_recalibration_report_fields")
+    if report["version"] != 1 or isinstance(report["version"], bool):
+        raise ValueError("invalid_learning_recalibration_report_version")
+    if report["outcome_count"] != outcome_count:
+        raise ValueError("invalid_learning_recalibration_report_count")
+    if report["computed_at_ms"] != computed_at_ms:
+        raise ValueError("invalid_learning_recalibration_report_timestamp")
+    _validate_recalibration_integer(
+        report["bootstrap_outcome_count"], minimum=0, maximum=outcome_count)
+    _validate_recalibration_integer(report["last_closed_at_ms"], minimum=0)
+    buckets = report["buckets"]
+    regimes = report["regimes"]
+    if not isinstance(buckets, list) or len(buckets) > 128:
+        raise ValueError("invalid_learning_recalibration_buckets")
+    if not isinstance(regimes, list) or len(regimes) > 128:
+        raise ValueError("invalid_learning_recalibration_regimes")
+    for item in buckets:
+        _validate_recalibration_assessment_fields(item, bucket=True)
+    for item in regimes:
+        _validate_recalibration_assessment_fields(item, bucket=False)
+    walk_forward = report["walk_forward"]
+    if not isinstance(walk_forward, dict) or set(walk_forward) != {
+        "status", "graduation_passed", "graduation_failures",
+        "eligible_closed_trades", "oos_selected_closed_trades",
+        "oos_start_at_ms",
+    }:
+        raise ValueError("invalid_learning_recalibration_walk_forward_fields")
+    status = walk_forward["status"]
+    if not isinstance(status, str) or not 1 <= len(status) <= 64:
+        raise ValueError("invalid_learning_recalibration_walk_forward_status")
+    if not isinstance(walk_forward["graduation_passed"], bool):
+        raise ValueError("invalid_learning_recalibration_graduation_passed")
+    failures = walk_forward["graduation_failures"]
+    if (not isinstance(failures, list) or len(failures) > 32
+            or any(not isinstance(f, str) or not 1 <= len(f) <= 128
+                   for f in failures)):
+        raise ValueError("invalid_learning_recalibration_graduation_failures")
+    for key in ("eligible_closed_trades", "oos_selected_closed_trades"):
+        if walk_forward[key] is not None:
+            _validate_recalibration_integer(walk_forward[key], minimum=0)
+    if walk_forward["oos_start_at_ms"] is not None:
+        _validate_recalibration_integer(walk_forward["oos_start_at_ms"], minimum=1)
+    return body
+
+
+async def internal_paper_learning_recalibration(request: web.Request) -> web.Response:
+    """Persist one event-driven learning recalibration (migration 163).
+
+    The daemon posts the full learning state it recomputed when the
+    sealed-outcome count crossed a new interval multiple. This is a
+    log of computations, never an input: it authorizes nothing,
+    moves no counter and is never read by a decision path. Inserts
+    are idempotent per (account, outcome_count) — a retried record
+    for the same count with the same inputs digest returns the
+    existing row; the same count with a different digest is an
+    integrity conflict and fails loud.
+    """
+    body = await _internal_json_body(request)
+    try:
+        body = _validate_learning_recalibration_body(body)
+        account_id = uuid.UUID(body["account_id"])
+    except (ValueError, TypeError, KeyError):
+        raise web.HTTPBadRequest(text="invalid_learning_recalibration") from None
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            account = await conn.fetchval(
+                "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+            )
+            if account is None:
+                raise web.HTTPNotFound(text="paper_account_not_found")
+            inserted = await conn.fetchval(
+                """INSERT INTO paper_learning_recalibrations
+                   (account_id,outcome_count,trigger_interval,
+                    previous_outcome_count,inputs_digest,report)
+                   VALUES($1,$2,$3,$4,$5,$6::jsonb)
+                   ON CONFLICT (account_id, outcome_count) DO NOTHING
+                   RETURNING recalibration_id""",
+                account_id, body["outcome_count"], body["trigger_interval"],
+                body["previous_outcome_count"], body["inputs_digest"],
+                json.dumps(body["report"]),
+            )
+            if inserted is None:
+                existing = await conn.fetchval(
+                    """SELECT inputs_digest FROM paper_learning_recalibrations
+                       WHERE account_id=$1 AND outcome_count=$2""",
+                    account_id, body["outcome_count"],
+                )
+                if existing != body["inputs_digest"]:
+                    raise web.HTTPConflict(
+                        text="learning_recalibration_inputs_conflict")
+                return web.json_response({
+                    "persisted": False, "duplicate": True,
+                    "outcome_count": body["outcome_count"],
+                })
+    return web.json_response({
+        "persisted": True, "outcome_count": body["outcome_count"],
+    }, status=201)
+
+
+async def internal_paper_account_learning_recalibration(request: web.Request) -> web.Response:
+    """Serve the latest recorded recalibration for one account.
+
+    The daemon restores its trigger state from this on startup: a
+    `status: "none"` document means no recalibration has been
+    recorded yet (also the pre-migration answer). Read-only.
+    """
+    raw = await request.read()
+    await authenticate_internal_paper(request, raw)
+    try:
+        account_id = uuid.UUID(request.match_info["account_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_recalibration_account")
+    pool = request.app[POOL_KEY]
+    async with pool.acquire() as conn:
+        account = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts WHERE account_id=$1", account_id
+        )
+        if account is None:
+            raise web.HTTPNotFound(text="paper_account_not_found")
+        try:
+            row = await conn.fetchrow(
+                """SELECT outcome_count,trigger_interval,previous_outcome_count,
+                          inputs_digest,report,created_at
+                   FROM paper_learning_recalibrations
+                   WHERE account_id=$1
+                   ORDER BY outcome_count DESC LIMIT 1""",
+                account_id,
+            )
+        except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+            row = None
+    if row is None:
+        return web.json_response({"status": "none", "outcome_count": 0})
+    report = _json_value(row["report"])
+    return web.json_response({
+        "status": "recorded",
+        "outcome_count": int(row["outcome_count"]),
+        "trigger_interval": int(row["trigger_interval"]),
+        "previous_outcome_count": int(row["previous_outcome_count"]),
+        "inputs_digest": row["inputs_digest"],
+        "report": report if isinstance(report, dict) else {},
+        "recorded_at": row["created_at"].isoformat() if row["created_at"] else None,
+    })
+
+
 async def internal_local_execution_evidence(request: web.Request) -> web.Response:
     """Return only complete, reconciled localnet BUY/SELL pairs for one PAPER account."""
     raw = await request.read()
@@ -9476,6 +9754,8 @@ def create_app(
     app.router.add_post("/internal/v1/paper/bootstrap-lane-event", internal_paper_bootstrap_lane_event)
     app.router.add_get("/internal/v1/paper/edge-prior", internal_paper_edge_prior)
     app.router.add_post("/internal/v1/paper/edge-prior-shadow", internal_paper_edge_prior_shadow)
+    app.router.add_post("/internal/v1/paper/learning-recalibration", internal_paper_learning_recalibration)
+    app.router.add_get("/internal/v1/paper/accounts/{account_id}/learning-recalibration", internal_paper_account_learning_recalibration)
     app.router.add_post("/internal/v1/paper/localnet-candidate-intent", internal_paper_localnet_candidate_intent)
     app.router.add_get("/internal/v1/paper/candidate-diagnostics", internal_paper_candidate_diagnostics)
     app.router.add_get("/internal/v1/paper/latency-diagnostics", internal_paper_latency_diagnostics)

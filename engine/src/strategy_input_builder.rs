@@ -765,6 +765,43 @@ mod tests {
     }
 
     #[test]
+    fn sizing_consumes_current_learner_estimate_as_soon_as_bucket_validates() {
+        // Accelerated learning verification (2026-12-28): the
+        // sizing chain has no manual step and no configuration flag.
+        // Sealed outcomes recorded into the learner — exactly what
+        // the runtime's per-cycle history refresh does — flip
+        // `learner_edge_for` from None to the validated LCB on the
+        // same learner state, and the next build for that bucket
+        // carries the estimate as its gross edge for sizing.
+        use crate::edge_optimizer::{ClosedTradeOutcome, NetEdgeLearner, SetupKey};
+        use crate::strategy_runtime::learner_edge_for;
+        let key = SetupKey { regime: 2, setup: 17 };
+        let mut learner = NetEdgeLearner::default();
+        let mut record = |learner: &mut NetEdgeLearner, i: usize| {
+            learner.record_closed(ClosedTradeOutcome {
+                key,
+                position_id: format!("sizing-chain-{i}"),
+                net_return_fraction: if i % 2 == 0 { 0.019 } else { 0.021 },
+                closed_at_ms: i as u64 + 1,
+                manifest_digest: "a".repeat(64),
+                cohort_source: crate::bootstrap::CohortSource::Normal,
+            }).unwrap();
+        };
+        for i in 0..29 { record(&mut learner, i); }
+        // Below the per-bucket minimum the sizing path sees no edge.
+        assert_eq!(learner_edge_for(&learner, key), None);
+        for i in 29..40 { record(&mut learner, i); }
+        let edge = learner_edge_for(&learner, key)
+            .expect("validated bucket must produce an edge on the same state");
+        let mut built = build_strategy_input(
+            parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
+        assert!(built.apply_learner_edge(Some(edge)));
+        // Gross-equivalent = validated net LCB + measured cost (2%).
+        assert!((built.input.execution.expected_gross_edge_fraction.unwrap()
+            - (edge + 0.02)).abs() < 1e-12);
+    }
+
+    #[test]
     fn learner_edge_below_cost_plus_buffer_leaves_entry_in_place() {
         let mut built = build_strategy_input(parts_with_uncalibrated_edge_and_fresh_quote(), 10_000).unwrap();
         // Net edge 0.5% does not clear the 1% buffer: recorded as
