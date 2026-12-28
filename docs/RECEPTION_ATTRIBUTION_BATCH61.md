@@ -69,11 +69,17 @@ rows from production (2026-12-28):
   Decision evidence remains the decoded, quorum-checked event set;
   nothing in the PAPER curve route reads this table.
 - **No new budget.** The phase claims at most
-  `COLLECTOR_M3_CLAIM_BATCH` (default 6) rows per cycle, carved
-  out of the general claim's batch (the general claim's limit is
-  reduced by what the phase claimed). It runs only in unpaused
-  cycles; under live-queue backpressure or fair-share the funnel
-  keeps the whole budget.
+  `COLLECTOR_M3_CLAIM_BATCH` (default 6) rows per cycle. In
+  unpaused cycles the claims are carved out of the general
+  claim's batch (its limit is reduced by what the phase claimed).
+  Under live-queue backpressure the phase is yield-exempt and
+  bounded, like the coverage (12) and fresh-create (6) phases:
+  deployment measurement showed the live queue permanently
+  saturated (depth 1000/1000; the general claim reduced to its
+  fair-share row), so an unpaused-only phase would never run —
+  the starvation batches 53/58 already removed for their phases.
+  Every claim still passes the shared decode semaphore and the
+  dual-provider gates; provider pacing is unchanged.
 - **Same gates.** The claim SQL repeats the other phases' decode
   gates verbatim (status set, retry budget, exponential backoff,
   active-row exclusions, `FOR UPDATE SKIP LOCKED`).

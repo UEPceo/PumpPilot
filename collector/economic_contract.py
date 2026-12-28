@@ -9,12 +9,14 @@ extensions. This module is the single place that states:
 - every cost here is a quote estimate, never an observed landed
   cost (``observed_complete`` is always False until a built,
   simulated and reconciled transaction exists);
-- legacy SPL ATA rent is exact; Token-2022 rent is *not exact*
-  until dynamic dual-RPC rent evidence lands (draft PR #690,
-  deliberately not copied here), so cash planning reserves a
-  conservative 4,000,000 lamports (covers an ATA up to ~447 bytes
-  at the current rent rate) and labels it a reserve, never a
-  measured deposit;
+- legacy SPL ATA rent is exact; Token-2022 rent is exact only when
+  dynamic dual-RPC rent evidence is attached (``collector/
+  pump_ata_rent.py``, recovered PR #690: exact account size from the
+  mint's TLV extensions + ``getMinimumBalanceForRentExemption``
+  agreed by both providers). Without that evidence cash planning
+  reserves a conservative 4,000,000 lamports (covers an ATA up to
+  ~447 bytes at the current rent rate) and labels it a reserve,
+  never a measured deposit;
 - cash requirements are complete only when execution costs are
   complete *and* rent is exact or conservatively reserved;
 - the sell leg is simulated on post-buy state, with the state
@@ -49,7 +51,11 @@ def _is_token_2022(token_program: Any) -> bool | None:
     return None
 
 
-def rent_assessment(token_program: Any) -> dict[str, Any]:
+def rent_assessment(
+    token_program: Any, *,
+    measured_reserve_lamports: Any = None,
+    measured_account_data_len: Any = None,
+) -> dict[str, Any]:
     """Rent deposit knowledge for one ATA under ``token_program``.
 
     Legacy: exact. Token-2022 or unknown program: exact deposit
@@ -57,7 +63,38 @@ def rent_assessment(token_program: Any) -> dict[str, Any]:
     every existing cash consumer reserves enough, while
     ``rent_exact``/``rent_complete`` stay False and recoverable rent
     is not asserted.
+
+    When dual-RPC measured evidence is attached (exact account size
+    sized from the mint itself + both providers agreeing on the
+    rent-exempt minimum for that size), the reserve is that measured
+    value and the assessment is exact for either program: the amount
+    is the rent that creating the ATA would lock and closing it
+    would return. It remains a *reserve* (capital requirement), not
+    an observed deposit: the quote is wallet-agnostic and cannot
+    prove a specific payer's ATA is missing.
     """
+    if measured_reserve_lamports is not None:
+        if (isinstance(measured_reserve_lamports, bool)
+                or not isinstance(measured_reserve_lamports, int)
+                or measured_reserve_lamports <= 0
+                or isinstance(measured_account_data_len, bool)
+                or not isinstance(measured_account_data_len, int)
+                or measured_account_data_len <= 0):
+            raise ValueError("rent_measured_evidence_invalid")
+        token_2022 = _is_token_2022(token_program)
+        return {
+            "token_program": (
+                "token_2022" if token_2022 else "spl_token"),
+            "ata_rent_deposit_lamports": measured_reserve_lamports,
+            "ata_rent_lower_bound_lamports": measured_reserve_lamports,
+            "rent_recoverable_if_closed_lamports": measured_reserve_lamports,
+            "rent_recovered_actual_lamports": None,
+            "rent_exact": True,
+            "rent_complete": True,
+            "cash_reserve_complete": True,
+            "rent_basis": "dual_rpc_measured_exact_account_size",
+            "rent_account_data_len": measured_account_data_len,
+        }
     token_2022 = _is_token_2022(token_program)
     if token_2022 is False:
         return {
@@ -88,9 +125,15 @@ def rent_assessment(token_program: Any) -> dict[str, Any]:
 
 def economic_contract(
     chain_costs: dict[str, Any], *, token_program: Any,
+    measured_reserve_lamports: Any = None,
+    measured_account_data_len: Any = None,
 ) -> dict[str, Any]:
     """State what a quote's chain costs do and do not prove."""
-    rent = rent_assessment(token_program)
+    rent = rent_assessment(
+        token_program,
+        measured_reserve_lamports=measured_reserve_lamports,
+        measured_account_data_len=measured_account_data_len,
+    )
     missing = [
         name for name in _CHAIN_COMPONENTS
         if chain_costs.get(name) is None

@@ -148,6 +148,54 @@ def _contract_proof_ok(payload: dict) -> bool:
     return True
 
 
+def _rent_provenance_core_ok(provenance) -> int | None:
+    """Validate dual-RPC measured ATA rent provenance (recovered #690).
+
+    Returns the proven reserve lamports, or None when the provenance
+    does not re-derive: dual-RPC agreement markers, distinct provider
+    hosts, and an account data length whose implied extension set
+    (inverted from the sizing rules) matches the claimed one exactly.
+    """
+    if not isinstance(provenance, dict):
+        return None
+    if (provenance.get("status") != "verified_dual_rpc"
+            or provenance.get("provider_values_match") is not True
+            or provenance.get("ata_existence") != "unknown_assume_missing"
+            or provenance.get("reserve_semantics")
+            != "maximum_required_if_ata_missing"
+            or provenance.get("rent_method")
+            != "getMinimumBalanceForRentExemption"
+            or provenance.get("commitment") != "confirmed"):
+        return None
+    host_a = provenance.get("provider_a_host")
+    host_b = provenance.get("provider_b_host")
+    if not isinstance(host_a, str) or not host_a \
+            or not isinstance(host_b, str) or not host_b or host_a == host_b:
+        return None
+    data_len = provenance.get("account_data_len")
+    if isinstance(data_len, bool) or not isinstance(data_len, int) \
+            or data_len <= 0:
+        return None
+    extensions = provenance.get("account_extensions")
+    if (not isinstance(extensions, list)
+            or any(isinstance(v, bool) or not isinstance(v, int) or v < 0
+                   for v in extensions)
+            or extensions != sorted(set(extensions))):
+        return None
+    try:
+        from .pump_ata_rent import account_extensions_for_data_len
+        expected = account_extensions_for_data_len(
+            provenance.get("token_program"), data_len)
+    except Exception:
+        return None
+    if list(expected) != extensions:
+        return None
+    reserve = _whole(provenance.get("rent_reserve_lamports"))
+    if reserve is None or reserve <= 0:
+        return None
+    return reserve
+
+
 def _validated_net_quote(record: dict) -> dict | None:
     """The persisted net round trip, only if every fee leg is proven.
 
@@ -221,6 +269,38 @@ def _validated_net_quote(record: dict) -> dict | None:
     ):
         value = _whole(chain.get(key))
         if value is None or value < 0:
+            return None
+    # Measured rent (recovered #690): a payload claiming the measured
+    # basis must carry provenance that re-derives, and its reserve /
+    # cash totals must recompute. Payloads without provenance keep
+    # the batch-26 labelled paths (legacy exact, or Token-2022
+    # conservative reserve with rent_exact False).
+    provenance = chain.get("rent_reserve_provenance")
+    if provenance is None:
+        if chain.get("rent_basis") == "dual_rpc_measured_exact_account_size":
+            return None
+    else:
+        if chain.get("rent_basis") != "dual_rpc_measured_exact_account_size" \
+                or chain.get("rent_exact") is not True \
+                or chain.get("rent_actual_deposit_known") is not False:
+            return None
+        reserve = _rent_provenance_core_ok(provenance)
+        buy_deposit = _whole(chain.get("buy_ata_rent_deposit_lamports"))
+        sell_deposit = _whole(chain.get("sell_ata_rent_deposit_lamports"))
+        if reserve is None or buy_deposit != reserve or sell_deposit != 0:
+            return None
+        if _whole(chain.get("rent_reserve_total_lamports")) \
+                != buy_deposit + sell_deposit:
+            return None
+        execution_total = sum(_whole(chain.get(key)) for key in (
+            "buy_network_fee_lamports", "sell_network_fee_lamports",
+            "buy_priority_fee_lamports", "sell_priority_fee_lamports",
+            "buy_jito_tip_lamports", "sell_jito_tip_lamports",
+        ))
+        quote_input = _whole(net.get("quote_input_lamports"))
+        if quote_input is None or _whole(
+                chain.get("cash_required_total_lamports")) != (
+                quote_input + execution_total + buy_deposit + sell_deposit):
             return None
     return net
 
@@ -313,6 +393,26 @@ def curve_execution_data(row, *, now: datetime, quorum_fields: dict) -> dict | N
     chain = net["chain_costs"]
     quote_input = _whole(net["quote_input_lamports"])
     sell_net = _whole(net["sell_quote_net_lamports"])
+    # Rent is reserved capital, not a cost (recovered #690): expose
+    # the reserve and the total cash a fill must have available, and
+    # leave the legacy cost field null for this venue. Rows persisted
+    # before the reserve fields existed fall back to the deposit sum.
+    rent_reserve_total = _whole(chain.get("rent_reserve_total_lamports"))
+    if rent_reserve_total is None:
+        rent_reserve_total = (
+            _whole(chain["buy_ata_rent_deposit_lamports"])
+            + _whole(chain["sell_ata_rent_deposit_lamports"]))
+    cash_required_total = _whole(chain.get("cash_required_total_lamports"))
+    if cash_required_total is None:
+        cash_required_total = (
+            quote_input
+            + sum(
+                _whole(chain[f"{side}_{kind}_fee_lamports"])
+                for side in ("buy", "sell")
+                for kind in ("network", "priority"))
+            + _whole(chain["buy_jito_tip_lamports"])
+            + _whole(chain["sell_jito_tip_lamports"])
+            + rent_reserve_total)
     data = dict(quorum_fields)
     data["round_trip_cost_fraction"] = cost
     data.update({
@@ -342,9 +442,11 @@ def curve_execution_data(row, *, now: datetime, quorum_fields: dict) -> dict | N
         "priority_fee_estimate_lamports": (
             _whole(chain["buy_priority_fee_lamports"])
             + _whole(chain["sell_priority_fee_lamports"])),
-        "rent_and_ata_cost_lamports": (
-            _whole(chain["buy_ata_rent_deposit_lamports"])
-            + _whole(chain["sell_ata_rent_deposit_lamports"])),
+        "rent_and_ata_cost_lamports": None,
+        "rent_and_ata_reserve_lamports": rent_reserve_total,
+        "cash_required_total_lamports": cash_required_total,
+        "rent_exact": chain.get("rent_exact"),
+        "rent_reserve_provenance": chain.get("rent_reserve_provenance"),
         "network_fee_total_lamports": sum(
             _whole(chain[f"{side}_{kind}_fee_lamports"])
             for side in ("buy", "sell")
@@ -600,6 +702,32 @@ def _validated_pumpswap_quote(record: dict) -> dict | None:
     if _whole(payload.get("buy_jito_tip_raw")) != 0 \
             or _whole(payload.get("sell_jito_tip_raw")) != 0:
         return None
+    # Measured rent (recovered #690): same rule as the curve venue.
+    # PumpSwap keeps its own rent accounting fields; only the
+    # measurement provenance is shared.
+    provenance = payload.get("rent_reserve_provenance")
+    if provenance is None:
+        if payload.get("rent_basis") == "dual_rpc_measured_exact_account_size":
+            return None
+    else:
+        if payload.get("rent_basis") != "dual_rpc_measured_exact_account_size" \
+                or payload.get("rent_exact") is not True:
+            return None
+        reserve = _rent_provenance_core_ok(provenance)
+        buy_rent = _whole(payload.get("buy_rent_deposit_raw"))
+        sell_rent = _whole(payload.get("sell_rent_deposit_raw"))
+        if reserve is None or buy_rent != reserve or sell_rent != 0:
+            return None
+        if _whole(payload.get("rent_deposit_raw")) != buy_rent + sell_rent:
+            return None
+        execution_total = sum(_whole(payload.get(key)) for key in (
+            "buy_network_fee_raw", "sell_network_fee_raw",
+            "buy_priority_fee_raw", "sell_priority_fee_raw",
+            "buy_jito_tip_raw", "sell_jito_tip_raw",
+        ))
+        if _whole(payload.get("cash_required_extra_raw")) != (
+                execution_total + buy_rent + sell_rent):
+            return None
     stub = _pumpswap_snapshot_stub(payload)
     if stub is None:
         return None
@@ -700,6 +828,14 @@ def pumpswap_execution_data(row, *, now: datetime, quorum_fields: dict) -> dict 
         return None
     quote_input = _whole(payload["quote_input_raw"])
     sell_net = _whole(payload["sell_quote_net_raw"])
+    # Rent is reserved capital, not a cost (recovered #690): same
+    # explicit-reserve surfacing as the curve venue, over PumpSwap's
+    # own accounting fields.
+    rent_reserve_total = (
+        _whole(payload["buy_rent_deposit_raw"])
+        + _whole(payload["sell_rent_deposit_raw"]))
+    cash_required_total = (
+        quote_input + _whole(payload["cash_required_extra_raw"]))
     data = dict(quorum_fields)
     data["round_trip_cost_fraction"] = cost
     data.update({
@@ -740,9 +876,11 @@ def pumpswap_execution_data(row, *, now: datetime, quorum_fields: dict) -> dict 
         "priority_fee_estimate_lamports": (
             _whole(payload["buy_priority_fee_raw"])
             + _whole(payload["sell_priority_fee_raw"])),
-        "rent_and_ata_cost_lamports": (
-            _whole(payload["buy_rent_deposit_raw"])
-            + _whole(payload["sell_rent_deposit_raw"])),
+        "rent_and_ata_cost_lamports": None,
+        "rent_and_ata_reserve_lamports": rent_reserve_total,
+        "cash_required_total_lamports": cash_required_total,
+        "rent_exact": payload.get("rent_exact"),
+        "rent_reserve_provenance": payload.get("rent_reserve_provenance"),
         "network_fee_total_lamports": sum(
             _whole(payload[f"{side}_{kind}_fee_raw"])
             for side in ("buy", "sell")
