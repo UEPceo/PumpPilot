@@ -1496,8 +1496,6 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                       COALESCE(f.sellers,0) AS unique_sellers_5m,
                       CASE WHEN f.latest_received_at IS NULL THEN NULL
                            ELSE (EXTRACT(EPOCH FROM (now()-f.latest_received_at))*1000)::BIGINT END AS flow_latest_event_age_ms,
-                      CASE WHEN k.captured_at IS NULL THEN NULL
-                           ELSE (EXTRACT(EPOCH FROM (now()-k.captured_at))*1000)::BIGINT END AS checkpoint_age_ms,
                       COALESCE(c.candle_count,0) AS candles_1m_count,
                       COALESCE(g.edge_count,0) AS graph_edge_count,
                       COALESCE(g.connected_wallets,0) AS graph_connected_wallets,
@@ -1527,8 +1525,7 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                  SELECT completeness,sell_quote_available,sell_quote_age_ms,
                         sell_depth_to_position_ratio,sell_price_impact_pct,
                         creator_sold_supply_pct,related_wallet_sold_supply_pct,
-                        top1_holder_pct,top5_holder_pct,top10_holder_pct,
-                        captured_at
+                        top1_holder_pct,top5_holder_pct,top10_holder_pct
                  FROM launch_checkpoints k0
                  WHERE k0.mint=r.mint
                  ORDER BY k0.captured_at DESC,k0.checkpoint_name DESC LIMIT 1
@@ -1609,6 +1606,13 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                     # cannot express how far apart in time the
                     # pieces that DO exist are. Observability only;
                     # assess_candidate never reads it.
+                    # Only refreshing pieces belong in the spread:
+                    # the launch checkpoint is a one-shot milestone
+                    # record whose captured_at age grows forever and
+                    # carries no simultaneity information (first
+                    # production sample: spread 15.7 h driven entirely
+                    # by checkpoint age). Its age stays available in
+                    # the checkpoint fields above, outside the spread.
                     "evidence_dispersion": compute_evidence_dispersion({
                         "market_snapshot": row["market_data_age_ms"],
                         "dual_flow_latest_event": row.get(
@@ -1616,7 +1620,6 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                         "wallet_graph_latest_event":
                             row["graph_latest_event_age_ms"],
                         "exit_quote": row["sell_quote_age_ms"],
-                        "launch_checkpoint": row.get("checkpoint_age_ms"),
                     }),
                     "sell_depth_to_position_ratio": row["sell_depth_to_position_ratio"],
                     "sell_price_impact_pct": row["sell_price_impact_pct"],
