@@ -27,6 +27,13 @@ parallel, explicitly without touching the spot line.
   (F4 OI-confirmed momentum, F5 premium/basis reversion on collected
   data, F6 post-liquidation reversion) can be evaluated on our own
   evidence instead of invented history.
+- Operator clarification of 2026-12-28 22:15 CET: the P4 testnet
+  deposit is **not** blocked as a path — "si hace falta hacer
+  depósito lo haremos en el momento que sea necesario". Procedure
+  when a phase genuinely reaches that point: stop there and bring
+  the operator the amount, the destination and the purpose; the
+  deposit itself (funds) executes only with his yes at that moment.
+  Nothing about P1 changes: no phase before P4 needs it.
 - P1 implementation shape (this addendum's PR): migration 168
   (`perps_collection_mode`, `perps_asset_snapshots`,
   `perps_funding_history`, `perps_l2_snapshots`,
