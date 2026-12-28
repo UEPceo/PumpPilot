@@ -41,13 +41,17 @@ SPAN_REGISTRY = {
            "persisted": "event_receive_to_decision",
            "status": "duration_only"},
     "T2": {"meaning": "raw_durable_and_queued",
-           "persisted": None, "status": "missing_instant"},
+           "persisted": "collector_raw_notifications.received_at",
+           "status": "instant_persisted"},
     "T3": {"meaning": "decode_worker_started",
-           "persisted": None, "status": "missing_instant"},
+           "persisted": "collector_raw_notifications.decode_first_claimed_at",
+           "status": "instant_persisted"},
     "T4": {"meaning": "dual_rpc_hydration_ready",
-           "persisted": None, "status": "missing_instant"},
+           "persisted": "collector_raw_notifications.hydration_ready_at",
+           "status": "instant_persisted"},
     "T5": {"meaning": "decoded_evidence_committed_quorum",
-           "persisted": None, "status": "missing_canonical_commit"},
+           "persisted": "collector_raw_notifications.decoded_committed_at",
+           "status": "canonical_commit_persisted"},
     "T6": {"meaning": "strategy_input_request_received",
            "persisted": "collector_server_duration_ms",
            "status": "duration_only"},
@@ -316,6 +320,12 @@ def aggregate_latency_traces(
                 "status": (
                     spec["status"] if spec["persisted"] is None
                     or anchor == "T10"
+                    # Anchors persisted as table columns (T2-T5,
+                    # migration 166) live outside latency traces:
+                    # their status is the registry's own, and the
+                    # present count below only ever speaks for
+                    # trace-carried fields.
+                    or "." in str(spec["persisted"])
                     else "present" if anchor_present[anchor]
                     else "missing"),
             }
@@ -524,4 +534,154 @@ def aggregate_curve_mirror_shadow(
             "shadow_only_indicative; mirror excludes block0, "
             "token_2022 transfer fees and network costs"),
         "execution_ready": False,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Ingestion-stage census (latency census, 2026-12-28). Rows are
+# collector_raw_notifications records already read by the caller; the
+# stage boundaries are the persisted T2-T5 anchors (migration 166).
+# All durations are wall-clock seconds between persisted instants of
+# the same row: no cross-domain inference, missing anchors exclude
+# with a counted reason, never as zero.
+
+INGESTION_STAGES = {
+    "queue_wait_to_first_claim": ("received_at", "decode_first_claimed_at"),
+    "claim_to_hydration_ready": ("decode_first_claimed_at", "hydration_ready_at"),
+    "hydration_ready_to_decoded_commit": ("hydration_ready_at", "decoded_committed_at"),
+    "received_to_decoded_commit": ("received_at", "decoded_committed_at"),
+    "claim_to_last_attempt": ("decode_first_claimed_at", "last_decode_attempt_at"),
+}
+
+
+def _quantiles_with_p90(values: Iterable[float]) -> dict[str, Any]:
+    report = nearest_rank(values)
+    ordered = sorted(float(value) for value in values)
+    if ordered:
+        index = max(0, math.ceil(0.90 * len(ordered)) - 1)
+        report["p90"] = ordered[index]
+    else:
+        report["p90"] = None
+    return report
+
+
+def _instant_seconds(value: Any) -> float | None:
+    """Epoch seconds for a datetime or numeric epoch value, else None."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        result = float(value)
+        return result if math.isfinite(result) else None
+    timestamp = getattr(value, "timestamp", None)
+    if callable(timestamp):
+        try:
+            result = float(timestamp())
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+        return result if math.isfinite(result) else None
+    return None
+
+
+def aggregate_ingestion_stages(
+    rows: Iterable[dict[str, Any]],
+    *,
+    max_rows: int = MAX_TRACE_ROWS,
+) -> dict[str, Any]:
+    """Per-stage quantiles for the ingestion pipeline from persisted anchors.
+
+    A row contributes to a stage only when both boundary instants are
+    present and ordered; every other row is counted under an exclusion
+    reason so a census can state its own coverage honestly.
+    """
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) \
+            or not 1 <= max_rows <= MAX_TRACE_ROWS:
+        raise ValueError("max_rows_out_of_range")
+    samples: dict[str, list[float]] = {name: [] for name in INGESTION_STAGES}
+    exclusions: Counter = Counter()
+    status_counts: Counter = Counter()
+    row_count = 0
+    truncated = False
+    for row in rows:
+        if row_count >= max_rows:
+            truncated = True
+            break
+        row_count += 1
+        if not isinstance(row, dict):
+            exclusions["row_malformed"] += 1
+            continue
+        status = row.get("decode_status")
+        if isinstance(status, str):
+            status_counts[status] += 1
+        instants = {}
+        for field in {
+            field for pair in INGESTION_STAGES.values() for field in pair
+        }:
+            instants[field] = _instant_seconds(row.get(field))
+        for stage, (start_field, end_field) in INGESTION_STAGES.items():
+            start = instants[start_field]
+            end = instants[end_field]
+            if start is None or end is None:
+                exclusions[f"{stage}_anchor_missing"] += 1
+                continue
+            duration = end - start
+            if duration < 0:
+                exclusions[f"{stage}_negative_duration"] += 1
+                continue
+            if len(samples[stage]) < MAX_SAMPLES_PER_STAGE:
+                samples[stage].append(duration)
+            else:
+                exclusions[f"{stage}_sample_cap_reached"] += 1
+    return {
+        "row_count": row_count,
+        "truncated": truncated,
+        "status_counts": dict(sorted(status_counts.items())),
+        "stages_seconds": {
+            stage: _quantiles_with_p90(samples[stage])
+            for stage in INGESTION_STAGES
+        },
+        "exclusions": dict(sorted(exclusions.items())),
+        "anchors": {
+            "T2": "collector_raw_notifications.received_at",
+            "T3": "collector_raw_notifications.decode_first_claimed_at",
+            "T4": "collector_raw_notifications.hydration_ready_at",
+            "T5": "collector_raw_notifications.decoded_committed_at",
+        },
+    }
+
+
+def compute_evidence_dispersion(
+    piece_ages_ms: dict[str, Any],
+) -> dict[str, Any]:
+    """Temporal dispersion of evidence pieces at evaluation time.
+
+    ``piece_ages_ms`` maps a piece name to its age in milliseconds at
+    the instant of evaluation (None/absent when the piece has no
+    timestamped backing data). The spread is max-min over the pieces
+    that DO carry an age: it measures how far apart in time the
+    freshest and stalest dated pieces are, which the missing-piece
+    count alone cannot express. With fewer than two dated pieces the
+    spread is None, never zero.
+    """
+    ages: dict[str, float] = {}
+    for piece, raw in piece_ages_ms.items():
+        if not isinstance(piece, str) or not piece:
+            continue
+        value = _number(raw)
+        if value is not None:
+            ages[piece] = value
+    if not ages:
+        return {
+            "pieces_dated": 0,
+            "piece_ages_ms": {},
+            "min_age_ms": None,
+            "max_age_ms": None,
+            "spread_ms": None,
+        }
+    ordered = sorted(ages.values())
+    return {
+        "pieces_dated": len(ages),
+        "piece_ages_ms": dict(sorted(ages.items())),
+        "min_age_ms": ordered[0],
+        "max_age_ms": ordered[-1],
+        "spread_ms": (ordered[-1] - ordered[0]) if len(ordered) >= 2 else None,
     }

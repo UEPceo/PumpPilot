@@ -21,6 +21,7 @@ from collector.gecko_ohlcv import (
     contiguous_candle_suffix_sql, sticky_best_pair_sql,
 )
 from collector import hourly_profile
+from collector.latency_aggregation import compute_evidence_dispersion
 from collector.provider_pair import configured_provider_ids
 
 ACTIVITY_BUYS_M5_SQL = activity_buys_m5_sql()
@@ -1381,7 +1382,7 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                ),
                recent_flow_events AS MATERIALIZED (
                  SELECT e.mint,e.signature,e.event_index,e.program_id,
-                        e.actor_wallet,e.relation,e.slot
+                        e.actor_wallet,e.relation,e.slot,e.received_at
                  FROM selected r
                  JOIN collector_decoded_events e ON e.mint=r.mint
                  WHERE e.relation IN ('bought','sold')
@@ -1402,7 +1403,8 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                  SELECT e.mint AS token_mint,
                         count(DISTINCT (e.signature,e.event_index,e.program_id)) AS event_count,
                         count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='bought') AS buyers,
-                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='sold') AS sellers
+                        count(DISTINCT e.actor_wallet) FILTER (WHERE e.relation='sold') AS sellers,
+                        MAX(e.received_at) AS latest_received_at
                  FROM recent_flow_events e
                  JOIN collector_event_balance_deltas d
                    ON d.signature=e.signature AND d.event_index=e.event_index
@@ -1492,6 +1494,10 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                       COALESCE(f.event_count,0) AS dual_provider_flow_events,
                       COALESCE(f.buyers,0) AS unique_buyers_5m,
                       COALESCE(f.sellers,0) AS unique_sellers_5m,
+                      CASE WHEN f.latest_received_at IS NULL THEN NULL
+                           ELSE (EXTRACT(EPOCH FROM (now()-f.latest_received_at))*1000)::BIGINT END AS flow_latest_event_age_ms,
+                      CASE WHEN k.captured_at IS NULL THEN NULL
+                           ELSE (EXTRACT(EPOCH FROM (now()-k.captured_at))*1000)::BIGINT END AS checkpoint_age_ms,
                       COALESCE(c.candle_count,0) AS candles_1m_count,
                       COALESCE(g.edge_count,0) AS graph_edge_count,
                       COALESCE(g.connected_wallets,0) AS graph_connected_wallets,
@@ -1521,7 +1527,8 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                  SELECT completeness,sell_quote_available,sell_quote_age_ms,
                         sell_depth_to_position_ratio,sell_price_impact_pct,
                         creator_sold_supply_pct,related_wallet_sold_supply_pct,
-                        top1_holder_pct,top5_holder_pct,top10_holder_pct
+                        top1_holder_pct,top5_holder_pct,top10_holder_pct,
+                        captured_at
                  FROM launch_checkpoints k0
                  WHERE k0.mint=r.mint
                  ORDER BY k0.captured_at DESC,k0.checkpoint_name DESC LIMIT 1
@@ -1596,6 +1603,21 @@ async def discover_candidates(pool, *, limit: int = DISCOVERY_BASE_LIMIT,
                     },
                     "sell_quote_available": row["sell_quote_available"],
                     "sell_quote_age_ms": row["sell_quote_age_ms"],
+                    # Temporal dispersion of the dated evidence
+                    # pieces at this evaluation (latency census,
+                    # 2026-12-28): the missing-piece count alone
+                    # cannot express how far apart in time the
+                    # pieces that DO exist are. Observability only;
+                    # assess_candidate never reads it.
+                    "evidence_dispersion": compute_evidence_dispersion({
+                        "market_snapshot": row["market_data_age_ms"],
+                        "dual_flow_latest_event": row.get(
+                            "flow_latest_event_age_ms"),
+                        "wallet_graph_latest_event":
+                            row["graph_latest_event_age_ms"],
+                        "exit_quote": row["sell_quote_age_ms"],
+                        "launch_checkpoint": row.get("checkpoint_age_ms"),
+                    }),
                     "sell_depth_to_position_ratio": row["sell_depth_to_position_ratio"],
                     "sell_price_impact_pct": row["sell_price_impact_pct"],
                     "creator_sold_supply_pct": row["creator_sold_supply_pct"],
