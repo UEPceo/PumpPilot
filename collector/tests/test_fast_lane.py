@@ -47,7 +47,15 @@ class FastLaneArmTests(unittest.TestCase):
 
     def test_proximity_arm_at_distance_three(self):
         self.assertEqual(self._arm(missing_count=3), "proximity")
-        self.assertEqual(self._arm(missing_count=0), "proximity")
+        self.assertEqual(self._arm(missing_count=1), "proximity")
+
+    def test_complete_evidence_never_promotes(self):
+        # Distance 0 is the router's handoff case, not a refresh
+        # candidate -- in every arm, however strong the signals.
+        self.assertIsNone(self._arm(missing_count=0))
+        self.assertIsNone(self._arm(
+            missing_count=0, dispersion=_dispersion(),
+            recent_buys_m5=500))
 
     def test_proximity_beats_other_arms(self):
         self.assertEqual(
@@ -108,9 +116,9 @@ class FastLaneSqlMirrorTests(unittest.TestCase):
     def test_sql_uses_module_constants(self):
         sql = fast_lane.fast_lane_sql("q", "(SELECT 42)")
         self.assertIn(
-            f"<={fast_lane.PROXIMITY_MAX_MISSING}", sql)
+            f"BETWEEN 1 AND {fast_lane.PROXIMITY_MAX_MISSING}", sql)
         self.assertIn(
-            f"<={fast_lane.DISPERSION_MAX_MISSING}", sql)
+            f"BETWEEN 1 AND {fast_lane.DISPERSION_MAX_MISSING}", sql)
         self.assertIn(
             f">={fast_lane.DISPERSION_MIN_PIECES_DATED}", sql)
         self.assertIn(

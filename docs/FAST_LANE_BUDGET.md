@@ -52,11 +52,13 @@ Measured on production 2026-12-28 before fixing the thresholds
 
 A mint promotes when its queue row is `awaiting_evidence`, was
 evaluated within 15 minutes and seen within 2 hours, and any arm
-fires (service tiers in parentheses):
+fires (service tiers in parentheses). Distance 0 never promotes,
+in any arm: a complete-evidence row is the router's handoff case
+(`awaiting_engine_input`), not a refresh candidate.
 
 | Arm | Condition | Measured population |
 | --- | --- | --- |
-| proximity (tier 0) | ≤3 mandatory pieces missing | 62 mints |
+| proximity (tier 0) | 1–3 mandatory pieces missing | 62 mints |
 | activity (tier 1) | ≤4 missing and snapshot-proven `buys_m5 ≥ 60` (half the shared near-gate bar of 120) | 22 mints |
 | dispersion (tier 2) | ≤4 missing, ≥3 dated pieces, snapshot piece ≥120 s old, spread ≥120 s | ~420 mints |
 

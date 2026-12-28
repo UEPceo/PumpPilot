@@ -29,10 +29,14 @@ the TTL: a frozen row ejects itself within
 Promotion arms (a mint needs one; measured on production
 2026-12-28, see docs/FAST_LANE_BUDGET.md):
 
-- ``proximity`` (tier 0): at most ``PROXIMITY_MAX_MISSING``
+- ``proximity`` (tier 0): between 1 and ``PROXIMITY_MAX_MISSING``
   mandatory evidence pieces missing. The M1 funnel report puts the
-  modal distance at 4 pieces; distance <=3 was 67 mints, the
-  closest population to a handoff.
+  modal distance at 4 pieces; distance 1–3 was 67 mints, the
+  closest population to a handoff. Distance 0 never promotes, in
+  any arm: a row with complete evidence is the router's handoff
+  case (``awaiting_engine_input``), not a refresh candidate, and
+  an ``awaiting_evidence`` row claiming completeness is
+  inconsistent state, not a signal.
 - ``activity`` (tier 1): distance <=``ACTIVITY_MAX_MISSING`` and
   snapshot-proven activity ``buys_m5 >= ACTIVITY_MIN_BUYS_M5``
   (half the shared near-gate bar of 120): demand is rising now, so
@@ -108,7 +112,7 @@ def fast_lane_arm(
         return None
     if not evaluated_recently or not seen_recently:
         return None
-    if missing_count is None or missing_count < 0:
+    if missing_count is None or missing_count < 1:
         return None
     if missing_count <= PROXIMITY_MAX_MISSING:
         return ARM_PROXIMITY
@@ -154,20 +158,20 @@ def fast_lane_sql(alias: str, buys_m5_sql: str) -> str:
        AND {alias}.updated_at >= now()-interval '{EVALUATION_RECENCY_MINUTES} minutes'
        AND {alias}.last_seen_at >= now()-interval '{LAST_SEEN_HOURS} hours'
        AND jsonb_array_length({alias}.missing_evidence)
-           <={PROXIMITY_MAX_MISSING}
+           BETWEEN 1 AND {PROXIMITY_MAX_MISSING}
       THEN 0
       WHEN {alias}.candidate_state='awaiting_evidence'
        AND {alias}.updated_at >= now()-interval '{EVALUATION_RECENCY_MINUTES} minutes'
        AND {alias}.last_seen_at >= now()-interval '{LAST_SEEN_HOURS} hours'
        AND jsonb_array_length({alias}.missing_evidence)
-           <={ACTIVITY_MAX_MISSING}
+           BETWEEN 1 AND {ACTIVITY_MAX_MISSING}
        AND COALESCE({buys_m5_sql},0)>={ACTIVITY_MIN_BUYS_M5}
       THEN 1
       WHEN {alias}.candidate_state='awaiting_evidence'
        AND {alias}.updated_at >= now()-interval '{EVALUATION_RECENCY_MINUTES} minutes'
        AND {alias}.last_seen_at >= now()-interval '{LAST_SEEN_HOURS} hours'
        AND jsonb_array_length({alias}.missing_evidence)
-           <={DISPERSION_MAX_MISSING}
+           BETWEEN 1 AND {DISPERSION_MAX_MISSING}
        AND ({dispersion}->>'pieces_dated')::int
            >={DISPERSION_MIN_PIECES_DATED}
        AND ({dispersion}->'piece_ages_ms'->>'market_snapshot')::float
