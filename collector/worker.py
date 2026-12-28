@@ -8639,7 +8639,7 @@ async def main() -> None:
                 "SELECT to_regclass('paper_graduated_watchlist') IS NOT NULL"
             )
             if not table_exists:
-                raise RuntimeError("paper_graduated_watchlist_schema_missing_apply_migration_163")
+                raise RuntimeError("paper_graduated_watchlist_schema_missing_apply_migration_164")
         if jito_tip_floor_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('collector_jito_tip_floor_observations') IS NOT NULL"

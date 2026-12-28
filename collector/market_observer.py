@@ -245,7 +245,7 @@ HOT_SNAPSHOT_LANE_LEASE_MINUTES = 10
 # slots (measured on the live M3 table: snapshot age at shadow
 # evaluation median 72 s, p90 256 s -- a phase lottery). Mints
 # with an open watchlist episode (paper_graduated_watchlist,
-# migration 163: sustained activity, capped at 48) ride their
+# migration 164: sustained activity, capped at 48) ride their
 # own bounded lane at the near-gate 15 s refresh, so their
 # evidence is already fresh when a shadow cycle judges them.
 # Same 30-mint DexScreener batch, same request rate, same due
@@ -323,7 +323,7 @@ CLAIM_TOKENS_SQL = f"""WITH candidate_sources AS (
                        AND q.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
                      GROUP BY q.mint, q.candidate_state
                      UNION ALL
-                     -- Graduated watchlist (migration 163): an
+                     -- Graduated watchlist (migration 164): an
                      -- open episode is the anticipation signal --
                      -- the mint earned continuous preparation, so
                      -- it enters the claim as its own lane below.

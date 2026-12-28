@@ -31,7 +31,7 @@ M3 cycle judges a watched mint the pieces are already measured.
   snapshot -- hysteresis against the join bar, so membership
   does not flap on one quiet hour.
 * Membership is an EPISODE in ``paper_graduated_watchlist``
-  (migration 163: joined_at / left_at), which is what makes the
+  (migration 164: joined_at / left_at), which is what makes the
   measurement attributable: every M3 observation splits into
   watchlist vs rest by mint + interval.
 * Preparation is allocation, not rate: while watching, the
