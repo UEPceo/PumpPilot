@@ -10,6 +10,7 @@ repo's own cost haircut — is centred negative.
 """
 import math
 import unittest
+from decimal import Decimal
 
 from collector.build_bucket_prior import (
     MAX_KAPPA,
@@ -72,6 +73,72 @@ class NetPoolTests(unittest.TestCase):
         self.assertEqual(counts["rejected_window"], 1)
         self.assertEqual(counts["rejected_horizon"], 1)
         self.assertEqual(counts["rejected_invalid"], 3)
+
+
+class DecimalPoolRowsTests(unittest.TestCase):
+    """Regression (2026-12-27): asyncpg returns the ``numeric`` column
+    ``shadow_return_fraction`` as Decimal, and the constructor's
+    int/float-only validation rejected every row of the direct
+    DATABASE_URL path (pool_too_small: 0 net values), forcing the
+    first artifact build through the offline JSON export. Decimal
+    rows must now flow with exactly the float rows' strictness and
+    produce the identical pool, artifact and digest."""
+
+    def _decimal_rows(self):
+        rows = []
+        for i in range(60):
+            rows.append(_row(Decimal("-0.10") + (i % 9) * Decimal("0.02"),
+                             obs=f"obs-{i}", at_ms=WINDOW_START + i * 1000))
+        return rows
+
+    def test_decimal_rows_build_the_same_artifact_as_float_rows(self):
+        decimal_artifact, decimal_counts = build_artifact(
+            self._decimal_rows(), kappa=5, built_at_ms=NOW_MS)
+        float_rows = [
+            {**row, "shadow_return_fraction": float(row["shadow_return_fraction"])}
+            for row in self._decimal_rows()
+        ]
+        float_artifact, float_counts = build_artifact(
+            float_rows, kappa=5, built_at_ms=NOW_MS)
+        self.assertEqual(decimal_counts, float_counts)
+        self.assertEqual(decimal_counts["rows_used"], 60)
+        self.assertEqual(decimal_counts["rejected_invalid"], 0)
+        self.assertEqual(decimal_artifact["pseudo_values"],
+                         float_artifact["pseudo_values"])
+        self.assertEqual(decimal_artifact["prior_mean"],
+                         float_artifact["prior_mean"])
+        self.assertEqual(decimal_artifact["dataset"]["digest"],
+                         float_artifact["dataset"]["digest"])
+
+    def test_decimal_pool_values_and_winsorize(self):
+        rows = [
+            _row(Decimal("0.10"), obs="a"),
+            _row(Decimal("5.0"), obs="b"),     # winsorized to 2.0
+            _row(Decimal("-0.5"), obs="c"),
+            _row(Decimal("-0.018985"), obs="d"),  # production-shaped value
+        ]
+        pool, counts = net_pool(rows, horizon_seconds=900,
+                                window_start_ms=WINDOW_START, window_end_ms=NOW_MS)
+        self.assertEqual(counts["rows_used"], 4)
+        self.assertEqual(counts["winsorized"], 1)
+        self.assertAlmostEqual(pool[0], 0.10 - 0.0256)
+        self.assertAlmostEqual(pool[1], 2.0 - 0.0256)
+        self.assertAlmostEqual(pool[3], -0.018985 - 0.0256)
+
+    def test_decimal_strictness_is_unchanged(self):
+        rows = [
+            _row(Decimal("0.01"), obs="ok"),
+            _row(Decimal("NaN"), obs="nan"),
+            _row(Decimal("Infinity"), obs="inf"),
+            _row(Decimal("-1.5"), obs="corrupt"),
+            _row(Decimal("500"), obs="absurd"),
+            _row(True, obs="bool"),
+            _row("0.01", obs="string"),
+        ]
+        pool, counts = net_pool(rows, horizon_seconds=900,
+                                window_start_ms=WINDOW_START, window_end_ms=NOW_MS)
+        self.assertEqual(len(pool), 1)
+        self.assertEqual(counts["rejected_invalid"], 6)
 
 
 class QuantileTests(unittest.TestCase):
