@@ -571,6 +571,19 @@ DERIVED_TABLES = (
         key_columns=("health_id",),
     ),
     DerivedTable(
+        # Perps shadow outcomes (migration 169) are the domain's
+        # sealed cohort evidence -- the same status as spot sealed
+        # outcomes. They never age out: default = min = max at the
+        # framework ceiling, so env can never shorten them.
+        name="perps_shadow_outcomes",
+        env_var="COLLECTOR_PERPS_SHADOW_OUTCOME_RETENTION_HOURS",
+        default_hours=MAX_WINDOW_HOURS,
+        min_hours=MAX_WINDOW_HOURS,
+        age_column="entry_time",
+        age_is_epoch_ms=False,
+        key_columns=("outcome_id",),
+    ),
+    DerivedTable(
         name="collector_event_balance_delta_views",
         env_var="COLLECTOR_DELTA_VIEW_RETENTION_HOURS",
         default_hours=24 * 14,

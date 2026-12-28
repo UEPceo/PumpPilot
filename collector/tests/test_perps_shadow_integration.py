@@ -1,0 +1,216 @@
+"""Perps shadow runtime (migration 169) integration tests.
+
+Against PostgreSQL with synthetic collected data (no network, no
+venue): a premium shock opens a premium_reversion position with
+the entry gates applied; the position carries hourly funding from
+the collected history and seals a net outcome when the premium
+normalizes; a stale market seals an open position as data_gap
+instead of inventing an exit price; the kill switch disables the
+mode row when realized loss reaches the cap; and the loop exits
+while the mode row is disabled.
+"""
+import os
+import unittest
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+import asyncpg
+
+from collector import migrate
+from collector import perps_shadow as ps
+from collector.test_database_guard import integration_database_url
+
+DATABASE_URL = integration_database_url()
+
+T0 = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+
+
+async def _insert_snapshot(conn, asset, when, premium, mid,
+                           mark=None, oracle=None, max_leverage=40):
+    await conn.execute(
+        """INSERT INTO perps_asset_snapshots
+             (venue, asset, observed_at, funding_rate, open_interest,
+              open_interest_usd, mark_px, oracle_px, mid_px, premium,
+              prev_day_px, day_ntl_vlm, max_leverage, sz_decimals)
+           VALUES ('hyperliquid', $1, $2, 0.0001, 1000, 100000,
+                   $3, $4, $5, $6, 99, 1000000, $7, 5)
+           ON CONFLICT (venue, asset, observed_at) DO NOTHING""",
+        asset, when, mark if mark is not None else mid,
+        oracle if oracle is not None else mid, mid, premium,
+        max_leverage)
+
+
+async def _insert_funding(conn, asset, start, hours):
+    # Rates cycle through four values so the latest print's
+    # percentile lands mid-distribution (50 at `now`, 75 an hour
+    # later): the funding-contrarian rule must stay silent here.
+    pattern = [Decimal("0.00005"), Decimal("0.0001"),
+               Decimal("0.00015"), Decimal("0.0002")]
+    for i in range(hours):
+        await conn.execute(
+            """INSERT INTO perps_funding_history
+                 (venue, asset, funding_time, funding_rate, premium)
+               VALUES ('hyperliquid', $1, $2, $3, 0.0002)
+               ON CONFLICT (venue, asset, funding_time) DO NOTHING""",
+            asset, start + timedelta(hours=i), pattern[i % 4])
+
+
+async def _seed_terrain(conn, asset="BTC", now=T0):
+    """250 baseline premium prints + full funding + flat mids.
+
+    Funding spans now-398h .. now+1h so exactly one hourly print
+    falls due during a position opened at `now` and carried 2 h.
+    """
+    base = [Decimal("0.001"), Decimal("0.002")]
+    for i in range(250):
+        await _insert_snapshot(
+            conn, asset, now - timedelta(minutes=5 * (250 - i)),
+            base[i % 2], Decimal("100"))
+    await _insert_funding(
+        conn, asset, now - timedelta(hours=398), 400)
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(
+            DATABASE_URL, min_size=1, max_size=5)
+        async with self.pool.acquire() as conn:
+            for table in ("perps_shadow_outcomes",
+                          "perps_shadow_positions",
+                          "perps_asset_snapshots",
+                          "perps_l2_snapshots",
+                          "perps_funding_history",
+                          "perps_collection_health"):
+                await conn.execute(f"DELETE FROM {table}")
+            await conn.execute(
+                "UPDATE perps_collection_mode SET enabled=TRUE, "
+                "started_at=now(), disabled_at=NULL, "
+                "disabled_reason=NULL WHERE id=1")
+            await conn.execute(
+                "UPDATE perps_shadow_mode SET enabled=TRUE, "
+                "started_at=now(), disabled_at=NULL, "
+                "disabled_reason=NULL, paper_equity_usd=10000, "
+                "margin_per_position_usd=250, leverage=1, "
+                "max_open_positions=4, "
+                "max_aggregate_notional_usd=3000, "
+                "max_realized_loss_usd=250 WHERE id=1")
+
+    async def asyncTearDown(self):
+        await self.pool.close()
+
+    async def test_premium_shock_opens_and_normalization_seals(self):
+        now = T0
+        async with self.pool.acquire() as conn:
+            await _seed_terrain(conn, now=now)
+            await _insert_snapshot(
+                conn, "BTC", now, Decimal("0.01"), Decimal("100"))
+        summary = await ps.run_shadow_cycle(self.pool, now)
+        entered = [e for e in summary["entered"]
+                   if e["strategy"] == "premium_reversion"]
+        self.assertEqual(len(entered), 1)
+        self.assertEqual(entered[0]["side"], "short")
+        async with self.pool.acquire() as conn:
+            pos = await conn.fetchrow(
+                "SELECT * FROM perps_shadow_positions "
+                "WHERE strategy='premium_reversion'")
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["side"], "short")
+            self.assertFalse(pos["shadow_authorizes"])
+            self.assertEqual(pos["leverage"], 1)
+
+        # Two hours pass; the premium is back inside the band and
+        # the price moved in the short's favour.
+        later = now + timedelta(hours=2)
+        async with self.pool.acquire() as conn:
+            for i in range(24):
+                await _insert_snapshot(
+                    conn, "BTC",
+                    now + timedelta(minutes=5 * (i + 1)),
+                    Decimal("0.0015"), Decimal("99"))
+        summary = await ps.run_shadow_cycle(self.pool, later)
+        actions = [c["action"] for c in summary["carried"]
+                   if c["strategy"] == "premium_reversion"]
+        self.assertEqual(actions, ["sealed:signal_normalized"])
+        async with self.pool.acquire() as conn:
+            outcome = await conn.fetchrow(
+                "SELECT * FROM perps_shadow_outcomes "
+                "WHERE strategy='premium_reversion'")
+            self.assertIsNotNone(outcome)
+            self.assertEqual(outcome["exit_reason"], "signal_normalized")
+            self.assertEqual(outcome["outcome_class"], "closed")
+            self.assertFalse(outcome["shadow_authorizes"])
+            # One hourly funding print fell due while held; the
+            # short receives positive funding, so paid is negative.
+            self.assertLess(outcome["funding_paid_usd"], 0)
+            self.assertGreater(outcome["entry_fee_usd"], 0)
+            remaining = await conn.fetchval(
+                "SELECT count(*) FROM perps_shadow_positions "
+                "WHERE strategy='premium_reversion'")
+            self.assertEqual(remaining, 0)
+
+    async def test_stale_market_seals_data_gap(self):
+        now = T0
+        async with self.pool.acquire() as conn:
+            await _seed_terrain(conn, now=now)
+            await _insert_snapshot(
+                conn, "BTC", now, Decimal("0.01"), Decimal("100"))
+        await ps.run_shadow_cycle(self.pool, now)
+        stale = now + timedelta(hours=3)
+        summary = await ps.run_shadow_cycle(self.pool, stale)
+        actions = [c["action"] for c in summary["carried"]
+                   if c["strategy"] == "premium_reversion"]
+        self.assertEqual(actions, ["sealed:data_gap"])
+        async with self.pool.acquire() as conn:
+            outcome = await conn.fetchrow(
+                "SELECT * FROM perps_shadow_outcomes "
+                "WHERE strategy='premium_reversion'")
+            self.assertEqual(outcome["exit_reason"], "data_gap")
+            # Closed at entry: net is exactly the entry fee plus
+            # whatever funding was due -- no invented price move.
+            self.assertEqual(outcome["exit_price"],
+                             outcome["entry_price"])
+            self.assertEqual(
+                outcome["net_pnl_usd"],
+                -outcome["entry_fee_usd"] - outcome["funding_paid_usd"])
+
+    async def test_kill_switch_trips_on_realized_cap(self):
+        now = T0
+        async with self.pool.acquire() as conn:
+            await _seed_terrain(conn, now=now)
+            await _insert_snapshot(
+                conn, "BTC", now, Decimal("0.01"), Decimal("100"))
+            # Tighten the loss cap to a hair so one losing seal trips it.
+            await conn.execute(
+                "UPDATE perps_shadow_mode "
+                "SET max_realized_loss_usd = 0.05 WHERE id=1")
+        await ps.run_shadow_cycle(self.pool, now)
+        # Price runs 5% against the short: the 3% stop seals a loss.
+        later = now + timedelta(minutes=30)
+        async with self.pool.acquire() as conn:
+            for i in range(6):
+                await _insert_snapshot(
+                    conn, "BTC",
+                    now + timedelta(minutes=5 * (i + 1)),
+                    Decimal("0.01"), Decimal("105"))
+        summary = await ps.run_shadow_cycle(self.pool, later)
+        self.assertEqual(summary["status"], "kill_switch_tripped")
+        async with self.pool.acquire() as conn:
+            mode = await conn.fetchrow(
+                "SELECT enabled, disabled_reason FROM perps_shadow_mode "
+                "WHERE id=1")
+            self.assertFalse(mode["enabled"])
+            self.assertIn("realized_loss_cap_reached",
+                          mode["disabled_reason"])
+
+    async def test_loop_exits_while_mode_disabled(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE perps_shadow_mode SET enabled=FALSE WHERE id=1")
+        await ps.perps_shadow_loop(self.pool, cycle_seconds=120.0)
+        async with self.pool.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT count(*) FROM perps_shadow_positions")
+            self.assertEqual(count, 0)
