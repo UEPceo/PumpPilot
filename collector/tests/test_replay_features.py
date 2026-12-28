@@ -38,6 +38,10 @@ class ReplayFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(features["rust_gate_status"]["first_block_external_buyers"], "UNKNOWN")
         self.assertEqual(features["rust_gate_status"]["wash_trade_detection"], "UNKNOWN")
         self.assertFalse(features["rust_entry_eligible"])
+        diagnostics = features["rust_gate_diagnostics"]
+        self.assertEqual(diagnostics["provider_quorum"]["state"], "FAIL")
+        self.assertIn("below_100pct", diagnostics["provider_quorum"]["reason"])
+        self.assertIn("launch_slot", diagnostics["first_block_external_buyers"]["reason"])
 
     def test_unknown_provider_and_creator_evidence_stays_unknown(self):
         events = [self.event(30, "sold", "creator-a", "rpc-a", 1, creator=None)]
@@ -47,6 +51,10 @@ class ReplayFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(features["rust_gate_status"]["creator_not_selling"], "UNKNOWN")
         self.assertEqual(features["rust_gate_status"]["size_specific_sell_quote"], "UNKNOWN")
         self.assertEqual(features["rust_gate_status"]["all_in_round_trip_cost"], "UNKNOWN")
+        diagnostics = features["rust_gate_diagnostics"]
+        self.assertIn("not_observable", diagnostics["creator_not_selling"]["reason"])
+        self.assertIn("sell_quote", diagnostics["size_specific_sell_quote"]["reason"])
+        self.assertIn("cost_provenance", diagnostics["all_in_round_trip_cost"]["reason"])
 
     def test_fully_corroborated_event_does_not_invent_execution_evidence(self):
         events = [
@@ -62,6 +70,23 @@ class ReplayFeatureTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(features["rust_gate_status"]["unique_buyers_5m"], "PASS")
         self.assertEqual(features["rust_gate_status"]["first_block_external_buyers"], "UNKNOWN")
         self.assertFalse(features["rust_entry_eligible"])
+
+    def test_every_gate_diagnostic_carries_a_reason_and_matches_status(self):
+        events = [self.event(10, "bought", "wallet-a", "rpc-a", 1)]
+        features = build_replay_features(events, self.as_of)["mint-a"]
+        diagnostics = features["rust_gate_diagnostics"]
+        self.assertEqual(set(diagnostics), set(features["rust_gate_status"]))
+        for gate, item in diagnostics.items():
+            self.assertEqual(item["state"], features["rust_gate_status"][gate])
+            self.assertTrue(item["reason"], gate)
+            if item["state"] == "UNKNOWN":
+                # An UNKNOWN without the missing piece named would hide
+                # ignorance behind a label; every reason must say what
+                # evidence is absent.
+                self.assertTrue(
+                    "absent" in item["reason"] or "not_observable" in item["reason"],
+                    f"{gate}: {item['reason']}",
+                )
 
     def test_future_and_older_than_five_minute_events_are_excluded(self):
         events = [

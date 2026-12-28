@@ -81,6 +81,13 @@ class StrategyResearchTests(unittest.TestCase):
         report = run_walk_forward(series, [])
         self.assertEqual(report["status"], "insufficient_out_of_sample_evidence")
         self.assertEqual(report["out_of_sample"]["trades"], 0)
+        # Insufficient OOS evidence is UNKNOWN with the missing sample
+        # named, consistent with status — never a "fail" verdict.
+        self.assertEqual(report["out_of_sample"]["profitability_gate"], "UNKNOWN")
+        self.assertIn("insufficient_oos_folds_0_of_3",
+                      report["out_of_sample"]["profitability_gate_reason"])
+        self.assertIn("insufficient_oos_trades_0_of_500",
+                      report["out_of_sample"]["profitability_gate_reason"])
         self.assertEqual(report["no_trade_baseline"]["net_pnl_usd"], "0")
         self.assertTrue(all(fold["selected_strategy"] is None for fold in report["folds"]))
 

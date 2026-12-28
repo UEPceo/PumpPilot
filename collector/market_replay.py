@@ -20,6 +20,7 @@ from typing import Iterable
 
 import asyncpg
 from collector.replay_features import build_replay_features, fetch_replay_event_history
+from collector.tristate_verdict import profitability_verdict
 
 D = Decimal
 TIERS = (10_000, 50_000, 100_000)
@@ -416,12 +417,38 @@ def simulate_tier(
     count = len(records)
     profit_factor = (gross_profit / gross_loss) if gross_loss > 0 else None
     net_pnl = cash - starting_balance_usd
+    # Three-state verdict: a run that did not complete every requested
+    # round trip, skipped candidates over unresolved exit data, or
+    # completed nothing cannot demonstrate profitability either way, so
+    # it is UNKNOWN with the missing pieces named — never a binary
+    # "fail" that would hide ignorance as an adverse observation.
+    gate_unknown_reasons = []
+    if count != transactions:
+        gate_unknown_reasons.append(
+            f"round_trips_incomplete_{count}_of_{transactions}_requested")
+    if skipped_unresolved_exit_data:
+        gate_unknown_reasons.append(
+            f"exit_data_unresolved_for_{skipped_unresolved_exit_data}_candidates")
+    if count == 0:
+        gate_unknown_reasons.append("no_completed_round_trips_to_judge")
+    gate = profitability_verdict(
+        unknown_reasons=gate_unknown_reasons,
+        passed=net_pnl > 0 and (profit_factor is None or profit_factor > D("1.2")),
+        pass_reason=(
+            "no_losing_round_trips_profit_factor_undefined"
+            if profit_factor is None
+            else "net_pnl_positive_and_profit_factor_above_1.2"),
+        fail_reason=(
+            "net_pnl_not_positive" if net_pnl <= 0
+            else "profit_factor_at_or_below_1.2"),
+    )
     return {
         "requested_round_trips": transactions,
         "completed_round_trips": count,
         "data_sufficient": count == transactions and skipped_unresolved_exit_data == 0,
         "skipped_unresolved_exit_data": skipped_unresolved_exit_data,
-        "profitability_gate": "pass" if count == transactions and skipped_unresolved_exit_data == 0 and net_pnl > 0 and profit_factor is not None and profit_factor > D("1.2") else "fail",
+        "profitability_gate": gate["state"],
+        "profitability_gate_reason": gate["reason"],
         "starting_balance_usd": str(starting_balance_usd),
         "ending_balance_usd": str(cash),
         "net_pnl_usd": str(net_pnl),

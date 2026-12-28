@@ -21,6 +21,7 @@ from collector.market_replay import (
     filter_candidates_by_onchain_evidence,
     simulate_tier,
 )
+from collector.tristate_verdict import profitability_verdict
 
 @dataclass(frozen=True)
 class StrategySpec:
@@ -304,6 +305,30 @@ def run_walk_forward(series: dict, events: list[dict], *,
         "insufficient_out_of_sample_evidence" if sufficient_folds < 3 or total_trades < 500
         else "profitability_gate_failed"
     )
+    # Three-state gate, consistent with ``status``: insufficient OOS
+    # evidence is UNKNOWN with the missing sample named, not a "fail"
+    # that would hide ignorance as an adverse observation.
+    gate_unknown_reasons = []
+    if sufficient_folds < 3:
+        gate_unknown_reasons.append(
+            f"insufficient_oos_folds_{sufficient_folds}_of_3_with_at_least_150_trades")
+    if total_trades < 500:
+        gate_unknown_reasons.append(
+            f"insufficient_oos_trades_{total_trades}_of_500")
+    if total_pnl <= 0:
+        gate_fail_reason = "oos_net_pnl_not_positive"
+    elif pf is None or pf < D("1.35"):
+        gate_fail_reason = "oos_profit_factor_below_1.35_or_undefined"
+    elif oos_lcb is None or oos_lcb <= 0:
+        gate_fail_reason = "oos_expectancy_lcb95_not_positive"
+    else:
+        gate_fail_reason = "oos_max_drawdown_above_15pct_of_starting_equity"
+    gate = profitability_verdict(
+        unknown_reasons=gate_unknown_reasons,
+        passed=gate_pass,
+        pass_reason="all_oos_profitability_criteria_observed_passing",
+        fail_reason=gate_fail_reason,
+    )
     return {
         "status": status,
         "mode": "chronological_walk_forward_real_observations_only",
@@ -340,7 +365,8 @@ def run_walk_forward(series: dict, events: list[dict], *,
             "expectancy_lcb_95_hac": oos_lcb,
             "eligible_test_folds": sufficient_folds,
             "fold_count": len(folds),
-            "profitability_gate": "pass" if gate_pass else "fail",
+            "profitability_gate": gate["state"],
+            "profitability_gate_reason": gate["reason"],
             "max_drawdown_pct_starting_equity": str(oos_max_drawdown_pct),
             "minimum_profit_factor": "1.35",
             "maximum_drawdown_pct_starting_equity": "15",
