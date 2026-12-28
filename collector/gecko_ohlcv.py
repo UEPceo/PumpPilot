@@ -476,6 +476,45 @@ CLAIM_NEXT_PAIR_SQL = f"""WITH prioritized AS (
                      WHERE e.relation IN ('created','bought','sold')
                        AND COALESCE(e.observed_at,e.received_at)>=now()-interval '15 minutes'
                      GROUP BY e.mint,s.pair_address,e.relation
+                     UNION ALL
+                     -- Batch 60 (M3 graduated shadow): the sticky
+                     -- pairs of the graduated shadow universe join
+                     -- the cold class in their own sub-tier (3,1),
+                     -- so a graduated mint's candle history exists
+                     -- when the shadow judges it (measured
+                     -- 2026-12-28: 6/46 universe mints had any
+                     -- in-window candles on their pair; the claim
+                     -- never selected them because they sit in no
+                     -- queue, decision or position). The floor is
+                     -- graduated_shadow.MIN_VOLUME_H1_USD, kept as a
+                     -- literal here to avoid an import cycle. Same
+                     -- global rate limiter, same cold due cadence,
+                     -- own (priority,subpriority) partition under
+                     -- the same cold rotation cap: the provider
+                     -- call rate cannot rise, only cold-slot
+                     -- allocation changes. The branch exists only
+                     -- while the authorized M3 measurement window
+                     -- is open, so the class retires itself with
+                     -- the measurement.
+                     SELECT ls.token_mint,s.pair_address,
+                            3 AS priority, 1 AS subpriority,
+                            ls.observed_at AS relevance
+                     FROM (
+                       SELECT DISTINCT ON (token_mint)
+                              token_mint,observed_at
+                       FROM collector_market_snapshots
+                       WHERE dex_id='pumpswap' AND target_is_base=TRUE
+                         AND volume_h1_usd >= 10000
+                         AND observed_at>=now()-interval '30 minutes'
+                       ORDER BY token_mint,observed_at DESC,snapshot_id DESC
+                     ) ls
+                     JOIN LATERAL ({sticky_best_pair_sql("ls.token_mint")}) s ON TRUE
+                     WHERE EXISTS (
+                       SELECT 1 FROM paper_graduated_shadow_mode gm
+                       WHERE gm.id=1 AND gm.enabled=TRUE
+                         AND gm.window_started_at IS NOT NULL
+                         AND now() < gm.window_started_at
+                                   + (gm.window_days * interval '1 day'))
                    ), collapsed AS (
                      -- (priority,subpriority) encoded so the
                      -- winning branch keeps its sub-tier.

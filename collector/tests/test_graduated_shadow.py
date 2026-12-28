@@ -211,6 +211,15 @@ class EvidenceSqlTests(unittest.TestCase):
         ):
             self.assertIn(fragment, sql)
 
+    def test_selection_prefers_judgeable_mints(self):
+        # Batch 60: within the due set, complete launches and the
+        # freshest universe snapshot are judged first; the
+        # least-recently-evaluated rotation remains as tiebreak.
+        sql = gs.EVIDENCE_SQL
+        self.assertIn("(t.completeness='complete') DESC", sql)
+        self.assertIn("u.observed_at DESC", sql)
+        self.assertIn("last_eval_at ASC NULLS FIRST", sql)
+
     def test_insert_never_authorizes(self):
         self.assertIn("'graduated_shadow',FALSE", gs.INSERT_SQL)
         self.assertIn("'pumpswap'", gs.INSERT_SQL)

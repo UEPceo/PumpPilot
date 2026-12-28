@@ -195,6 +195,16 @@ def shadow_window_elapsed(mode: dict | None, *,
 # same dual-provider flow proof, same launch/checkpoint laterals);
 # only the `selected` universe differs: PumpSwap snapshot mints at
 # or above the flow floor, rotated by least-recent shadow verdict.
+# Batch 60: within the due set, selection prefers mints that can
+# actually be judged complete -- a complete launch record first,
+# then the freshest universe snapshot. The measured universe is
+# mostly unjudgeable on those two pieces alone (launch partial for
+# ~80% of graduated mints, whose creates predate dual decode
+# coverage; snapshot age a phase lottery against the 75 s gate), so
+# least-recent-first rotation spent most cycles re-measuring the
+# tracking gap instead of the terrain's conversion. The preference
+# only orders the same bounded picks; every due mint still rotates
+# in, and each persisted row remains a full honest evaluation.
 # $1 = min volume_h1_usd, $2 = excluded quote mints,
 # $3 = reevaluation minutes, $4 = cycle limit, $5 = provider ids.
 EVIDENCE_SQL = f"""
@@ -207,7 +217,7 @@ EVIDENCE_SQL = f"""
              ORDER BY token_mint,observed_at DESC,snapshot_id DESC
            ),
            universe AS MATERIALIZED (
-             SELECT token_mint,pair_address,volume_h1_usd
+             SELECT token_mint,pair_address,volume_h1_usd,observed_at
              FROM latest_snapshots
              WHERE volume_h1_usd >= $1
                AND token_mint <> ALL($2::text[])
@@ -219,11 +229,14 @@ EVIDENCE_SQL = f"""
                      FROM paper_graduated_shadow_observations o
                      WHERE o.mint=u.token_mint) AS last_eval_at
              FROM universe u
+             LEFT JOIN token_launches t ON t.mint=u.token_mint
              WHERE NOT EXISTS (
                SELECT 1 FROM paper_graduated_shadow_observations o
                WHERE o.mint=u.token_mint
                  AND o.observed_at >= now()-($3::int*interval '1 minute'))
-             ORDER BY last_eval_at ASC NULLS FIRST,
+             ORDER BY (t.completeness='complete') DESC,
+                      u.observed_at DESC,
+                      last_eval_at ASC NULLS FIRST,
                       u.volume_h1_usd DESC,u.token_mint ASC
              LIMIT $4
            ),

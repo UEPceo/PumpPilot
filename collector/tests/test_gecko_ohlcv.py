@@ -222,8 +222,9 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("interval '29 minutes'", sql)
         # Shared sticky-pair lateral in every branch: a pair with
-        # persisted candles wins over a liquidity flip.
-        self.assertEqual(sql.count("sticky.candle_count>0"), 4)
+        # persisted candles wins over a liquidity flip. Five
+        # branches since batch 60 added the graduated-shadow one.
+        self.assertEqual(sql.count("sticky.candle_count>0"), 5)
         self.assertIn("DISTINCT ON (pair_address)", sql)
         self.assertIn("ORDER BY pair_address,observed_at DESC", sql)
         # Bounded cold rotation: rank over the collapsed candidate
@@ -245,6 +246,17 @@ class GeckoOhlcvSchedulingTests(unittest.IsolatedAsyncioTestCase):
         # 180 s cold cycle / 13 s pacing ~= 13 slots: cap stays
         # completable inside the due window.
         self.assertLessEqual(module.COLD_ROTATION_MAX_PAIRS, 13)
+
+    def test_claim_sql_includes_graduated_shadow_cold_subtier(self):
+        import collector.gecko_ohlcv as module
+        sql = module.CLAIM_NEXT_PAIR_SQL
+        # Batch 60: graduated shadow pairs ride the cold class in
+        # their own (3,1) partition, only while the M3 window is
+        # open, under the same cold cap and due cadence.
+        self.assertIn("paper_graduated_shadow_mode", sql)
+        self.assertIn("3 AS priority, 1 AS subpriority", sql)
+        self.assertIn("volume_h1_usd >= 10000", sql)
+        self.assertIn("dex_id='pumpswap'", sql)
 
     def test_sticky_best_pair_sql_is_shared_and_sticky(self):
         from collector.gecko_ohlcv import sticky_best_pair_sql
