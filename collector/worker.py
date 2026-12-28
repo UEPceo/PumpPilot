@@ -114,6 +114,9 @@ from .provider_pair import (
 )
 from .yellowstone_stream_metrics import YELLOWSTONE_STREAM_METRICS, YellowstoneStreamWindow
 from .jito_region_probe import load_jito_region_probe_config, probe_jito_regions
+from .perps_collector import (
+    load_perps_collector_config, perps_collector_loop,
+)
 from .jito_experiment_collector import (
     jito_experiment_scheduler_loop,
     load_jito_experiment_scheduler_config,
@@ -8768,6 +8771,10 @@ async def main() -> None:
     LOG.info(
         "graduated_shadow_outcomes_collection_enabled=%s",
         graduated_shadow_outcomes_collection_enabled)
+    perps_collection_enabled, perps_cycle_seconds = (
+        load_perps_collector_config())
+    LOG.info(
+        "perps_collection_enabled=%s", perps_collection_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -8830,6 +8837,12 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("paper_graduated_watchlist_schema_missing_apply_migration_164")
+        if perps_collection_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('perps_asset_snapshots') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("perps_asset_snapshots_schema_missing_apply_migration_168")
     # Persistent CU usage (PR 4): tiebreak charges are recorded per
     # method/day and the in-memory budget floor re-hydrates from the table
     # after a restart. Recording is best-effort and never blocks decoding.
@@ -8952,6 +8965,12 @@ async def main() -> None:
             ("raw-retention", lambda: retention_loop(pool)),
             ("derived-retention", lambda: derived_retention_loop(pool)),
         ]
+        if perps_collection_enabled:
+            entries.append((
+                "perps-collector-loop",
+                lambda: perps_collector_loop(
+                    pool, session, cycle_seconds=perps_cycle_seconds),
+            ))
         jito_experiment_enabled, jito_experiment_interval, jito_experiment_region = load_jito_experiment_scheduler_config()
         if jito_experiment_enabled:
             async with pool.acquire() as conn:
