@@ -676,6 +676,9 @@ class DecodeAttemptAccountingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("decoder_version IS DISTINCT FROM $2", pool.connection.sql)
         self.assertIn("yellowstone_queue_wait_us", pool.connection.sql)
         self.assertIn("yellowstone_decode_started_at", pool.connection.sql)
+        self.assertIn(
+            "decode_first_claimed_at=COALESCE(\n                   decode_first_claimed_at, clock_timestamp())",
+            pool.connection.sql)
         self.assertIn("yellowstone_stream_received_monotonic_ns", pool.connection.sql)
         self.assertIn("yellowstone_time_namespace_id", pool.connection.sql)
         self.assertIn("yellowstone_raw_persist_batch_us IS NOT NULL", pool.connection.sql)

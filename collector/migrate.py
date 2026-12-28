@@ -216,6 +216,12 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("collector_raw_notifications", "yellowstone_decode_persist_us"),
     ("collector_raw_notifications", "yellowstone_decode_started_at"),
     ("collector_raw_notifications", "yellowstone_decode_completed_at"),
+    # Ingestion latency anchors (migration 166): the decode attempt
+    # path stamps first-claim / hydration-ready / decoded-commit
+    # instants; code writing them must never start pre-166.
+    ("collector_raw_notifications", "decode_first_claimed_at"),
+    ("collector_raw_notifications", "hydration_ready_at"),
+    ("collector_raw_notifications", "decoded_committed_at"),
     # Global finalized slot evidence persistence (migration 140).
     ("collector_global_finalized_slot_scans", "range_digest"),
     ("collector_global_finalized_slot_scans", "produced_slots"),

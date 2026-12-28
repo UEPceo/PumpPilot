@@ -2921,6 +2921,8 @@ async def mark_decode_attempt_started(
                    WHEN decode_attempts+1 >= 20 THEN 'max_decode_attempts'
                    ELSE NULL END,
                  last_decode_attempt_at=now(),
+                 decode_first_claimed_at=COALESCE(
+                   decode_first_claimed_at, clock_timestamp()),
                  yellowstone_queue_dispatch_us=CASE WHEN $6::boolean AND $3::bigint IS NOT NULL
                    THEN $3::bigint ELSE yellowstone_queue_dispatch_us END,
                  yellowstone_queue_wait_us=CASE WHEN $6::boolean AND $4::bigint IS NOT NULL
@@ -3261,9 +3263,13 @@ async def _decode_and_persist_attempt(
             async with pool.acquire() as conn:
                 await conn.execute(
                     """UPDATE collector_raw_notifications SET
-                       raw_transaction=$2::jsonb, transaction_fetched_at=now()
+                       raw_transaction=$2::jsonb, transaction_fetched_at=now(),
+                       hydration_ready_at=CASE WHEN $3::boolean
+                         THEN COALESCE(hydration_ready_at,
+                                       clock_timestamp())
+                         ELSE hydration_ready_at END
                        WHERE id=$1""",
-                    raw_id, json.dumps(preferred_transaction),
+                    raw_id, json.dumps(preferred_transaction), complete_ab,
                 )
 
         failure_states = [
@@ -3466,7 +3472,9 @@ async def _decode_and_persist_attempt(
                yellowstone_decode_persist_us=CASE WHEN $4::bigint IS NULL
                    THEN yellowstone_decode_persist_us ELSE $5::bigint END,
                yellowstone_decode_completed_at=CASE WHEN $4::bigint IS NULL
-                   THEN yellowstone_decode_completed_at ELSE clock_timestamp() END
+                   THEN yellowstone_decode_completed_at ELSE clock_timestamp() END,
+               decoded_committed_at=CASE WHEN $2='decoded'
+                   THEN clock_timestamp() ELSE decoded_committed_at END
                WHERE id=$1""",
             raw_id, status, DECODER_VERSION,
             hydration_us if yellowstone_trace else None,
@@ -3493,6 +3501,9 @@ async def _decode_and_persist_attempt(
                 """UPDATE collector_raw_notifications
                    SET decode_status=$2, decoder_version=$3,
                        last_decode_attempt_at=now(),
+                       decoded_committed_at=CASE WHEN $2='decoded'
+                           THEN clock_timestamp()
+                           ELSE decoded_committed_at END,
                        raw_payload=CASE
                      WHEN $2 IN ('decoded','no_matching_instruction',
                                  'failed_transaction')

@@ -171,8 +171,12 @@ class LatencyRegistryTests(unittest.TestCase):
         completeness = result["span_completeness"]
         self.assertEqual(completeness["T6"]["present"], 1)
         self.assertEqual(completeness["T6"]["denominator"], 1)
+        # T2-T5 anchors landed with migration 166 (latency census,
+        # 2026-12-28): instants persisted on collector_raw_notifications.
         self.assertEqual(
-            completeness["T5"]["status"], "missing_canonical_commit")
+            completeness["T5"]["status"], "canonical_commit_persisted")
+        self.assertEqual(
+            completeness["T3"]["status"], "instant_persisted")
         self.assertEqual(
             completeness["T0"]["status"], "unavailable_no_anchor")
 
