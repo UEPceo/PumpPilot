@@ -48,7 +48,14 @@ from .pump_trade_events import (
 )
 from .curve_market_observations import curve_market_observation_loop
 from .graduated_shadow import (
-    graduated_shadow_enabled, graduated_shadow_loop,
+    UNIVERSE_SNAPSHOT_MAX_AGE_MINUTES,
+    graduated_shadow_enabled, graduated_shadow_loop, min_volume_h1_usd,
+)
+from .reception_attribution import (
+    M3_CLAIM_SQL, M3_CLAIM_SQL_NO_WATCHLIST,
+    attribution_rows as reception_attribution_rows,
+    m3_claim_enabled, persist_attribution_rows, prune_attributions,
+    reception_attribution_enabled, watchlist_table_present,
 )
 from .graduated_shadow_outcomes import (
     graduated_shadow_outcomes_enabled, graduated_shadow_outcomes_loop,
@@ -56,6 +63,7 @@ from .graduated_shadow_outcomes import (
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
     ACTIVITY_BUYS_M5_SQL, COVERAGE_COMPLETE_EXISTS_SQL,
+    EXCLUDED_QUOTE_MINTS,
     KNOWN_IRRECOVERABLE_SQL, KNOWN_NONQUOTABLE_EXISTS_SQL,
     MATURITY_CANDLES_1M, MATURITY_NEAR_CANDLES_1M,
     QUOTABLE_EXISTS_SQL, demand_flow_lateral_sql, discovery_loop,
@@ -179,6 +187,15 @@ PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "90
 FRESH_CREATE_CLAIM_BATCH = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_BATCH", "6"))
 FRESH_CREATE_CLAIM_WINDOW_SECONDS = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_WINDOW_SECONDS", "300"))
 FRESH_CREATE_CLAIM_PREFILTER = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_PREFILTER", "1200"))
+# Batch 61: reception attribution index + M3-guided claim phase
+# sizing. The claim batch is carved out of the general claim's
+# budget (never added on top) and the phase runs only in unpaused
+# cycles; validated with the rest of the pending-retry
+# configuration.
+M3_CLAIM_BATCH = int(os.getenv("COLLECTOR_M3_CLAIM_BATCH", "6"))
+M3_CLAIM_WINDOW_SECONDS = int(os.getenv("COLLECTOR_M3_CLAIM_WINDOW_SECONDS", "900"))
+M3_CLAIM_PREFILTER = int(os.getenv("COLLECTOR_M3_CLAIM_PREFILTER", "1200"))
+RECEPTION_ATTRIBUTION_RETENTION_HOURS = int(os.getenv("COLLECTOR_RECEPTION_ATTRIBUTION_RETENTION_HOURS", "48"))
 GET_TRANSACTION_MAX_ATTEMPTS = max(1, min(3, int(os.getenv("COLLECTOR_GET_TRANSACTION_MAX_ATTEMPTS", "2"))))
 # Provider-B getBlock hydration (rebuild of draft #450): disabled by default,
 # fail-closed config. When enabled, provider B's decode view may come from one
@@ -1128,6 +1145,11 @@ class FeedPersistenceHub:
                     [row[1][2] for row in yellowstone_trace_rows],
                     [row[1][3] for row in yellowstone_trace_rows],
                 )
+        # Batch 61: reception attribution index for the batch's
+        # PumpSwap rows (see _persist_reception_attributions); the
+        # raw rows above are already durable, so an attribution
+        # failure loses nothing.
+        await self._persist_reception_attributions(rows)
         # Batch 57: register stream launches for create items in
         # the batch (see _register_stream_launches_batch); the raw
         # rows above are already durable, so a registration failure
@@ -1198,12 +1220,59 @@ class FeedPersistenceHub:
             scan_inconclusive=bool(scan_inconclusive))
         if raw_id is None or prefilter_status is not None:
             return
+        # Batch 61: reception attribution for the single-item
+        # path, same contract as the batch path (index only,
+        # failure loses nothing).
+        if reception_attribution_enabled():
+            try:
+                await persist_attribution_rows(
+                    self.pool, reception_attribution_rows(
+                        provider_id=provider.provider_id,
+                        signature=item["signature"], slot=item["slot"],
+                        program_id=item["program_id"],
+                        payload=item["message"],
+                        received_at=received_at))
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning(
+                    "reception_attribution_persist_failed error_type=%s",
+                    type(exc).__name__)
         enqueue_persisted_notification(
             decode_queue,
             (provider, raw_id, item["signature"], item["slot"],
              received_at),
             provider.provider_id,
             admission=admission)
+
+    async def _persist_reception_attributions(
+            self, rows: list[dict]) -> None:
+        """Batch 61: index PumpSwap mint attributions at reception.
+
+        Parses the AMM events already present in each row's
+        in-memory payload (pool from Buy/Sell events, mints from
+        CreatePool events) into the light selection index of
+        migration 165. Runs after the raw rows are durable and
+        never blocks or fails intake: the index only steers a
+        later claim phase, and a missing attribution degrades to
+        exactly the pre-batch-61 selection.
+        """
+        if not reception_attribution_enabled():
+            return
+        attribution_batch: list[tuple] = []
+        for row in rows:
+            attribution_batch.extend(reception_attribution_rows(
+                provider_id=row["provider"].provider_id,
+                signature=row["signature"], slot=row["slot"],
+                program_id=row["program_id"], payload=row["payload"],
+                received_at=row["item"]["received_at"]))
+        if not attribution_batch:
+            return
+        try:
+            await persist_attribution_rows(
+                self.pool, attribution_batch)
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning(
+                "reception_attribution_persist_failed error_type=%s rows=%s",
+                type(exc).__name__, len(attribution_batch))
 
     async def _register_stream_launch(self, item: dict) -> None:
         """Batch 52: register the launch from the stream's own
@@ -3537,6 +3606,14 @@ def validate_pending_retry_config() -> None:
         raise RuntimeError("collector fresh create claim window must be between 60 and 900 seconds")
     if not 100 <= FRESH_CREATE_CLAIM_PREFILTER <= 5000:
         raise RuntimeError("collector fresh create claim prefilter must be between 100 and 5000")
+    if not 1 <= M3_CLAIM_BATCH <= 50:
+        raise RuntimeError("collector M3 claim batch must be between 1 and 50")
+    if not 60 <= M3_CLAIM_WINDOW_SECONDS <= 3600:
+        raise RuntimeError("collector M3 claim window must be between 60 and 3600 seconds")
+    if not 100 <= M3_CLAIM_PREFILTER <= 5000:
+        raise RuntimeError("collector M3 claim prefilter must be between 100 and 5000")
+    if not 12 <= RECEPTION_ATTRIBUTION_RETENTION_HOURS <= 168:
+        raise RuntimeError("collector reception attribution retention must be between 12 and 168 hours")
 
 
 def validate_startup_config() -> None:
@@ -4046,6 +4123,15 @@ async def reprocess_pending(
     it; (3) the general pending claim under the existing
     yield/fair-share policy. All phases run through the same
     semaphore and dual-provider decode gates.
+
+    Batch 61 adds an M3-guided selection inside phase (3): in
+    unpaused cycles only, up to M3_CLAIM_BATCH of the general
+    claim's own budget is spent first on pending rows whose
+    reception attribution resolves to the graduated shadow's
+    universe (see collector/reception_attribution.py). It is a
+    reordering of the existing budget, never an addition: under
+    backpressure the phase does not run and the funnel keeps the
+    whole batch.
     """
     validate_pending_retry_config()
     retry_paused = False
@@ -4093,6 +4179,7 @@ async def reprocess_pending(
         claimed = []
         coverage_claimed = 0
         fresh_create_claimed = 0
+        m3_claimed = 0
         try:
             async with pool.acquire() as conn:
                 async with conn.transaction():
@@ -4121,6 +4208,55 @@ async def reprocess_pending(
                     )
                     await _claim_pending_rows(conn, fresh_rows, claimed)
                     fresh_create_claimed = len(claimed) - coverage_claimed
+                    # Batch 61: M3-guided claim, carved out of the
+                    # general claim's budget below. Only in
+                    # unpaused cycles (retry_batch_limit at full
+                    # size): while the live queue exerts
+                    # backpressure the funnel keeps every slot,
+                    # and the fair-share single row stays the
+                    # general claim's. The phase reorders existing
+                    # decode budget toward the graduated
+                    # universe's fresh trades; the attribution
+                    # index only selects, the decode itself is the
+                    # unchanged dual-provider path.
+                    general_claim_limit = retry_batch_limit
+                    if retry_batch_limit >= PENDING_RETRY_BATCH_SIZE \
+                            and m3_claim_enabled():
+                        # Failure-isolated on purpose: this phase
+                        # only reorders budget, so any error in it
+                        # degrades to the pre-batch-61 cycle (the
+                        # general claim below keeps the full budget)
+                        # instead of aborting the cycle.
+                        try:
+                            include_watchlist = (
+                                await watchlist_table_present(conn))
+                            m3_rows = await conn.fetch(
+                                M3_CLAIM_SQL if include_watchlist
+                                else M3_CLAIM_SQL_NO_WATCHLIST,
+                                M3_CLAIM_BATCH, PUMPSWAP_PROGRAM_ID,
+                                M3_CLAIM_WINDOW_SECONDS,
+                                M3_CLAIM_PREFILTER,
+                                min_volume_h1_usd(),
+                                UNIVERSE_SNAPSHOT_MAX_AGE_MINUTES,
+                                list(EXCLUDED_QUOTE_MINTS),
+                                list(_DECODE_QUEUE_ACTIVE_IDS),
+                                list(_DECODE_QUEUE_ACTIVE_SIGNATURES
+                                     | set(_ACTIVE_DECODE_SIGNATURES)),
+                            )
+                            await _claim_pending_rows(
+                                conn, m3_rows, claimed)
+                            m3_claimed = (
+                                len(claimed) - coverage_claimed
+                                - fresh_create_claimed)
+                            general_claim_limit = max(
+                                0, retry_batch_limit - m3_claimed)
+                            await prune_attributions(
+                                conn,
+                                RECEPTION_ATTRIBUTION_RETENTION_HOURS)
+                        except Exception as exc:  # noqa: BLE001
+                            LOG.warning(
+                                "m3_claim_failed error_type=%s",
+                                type(exc).__name__)
                     if retry_batch_limit == 0:
                         # Batch 11: hot-sibling rows exempt from the
                         # live-queue yield like coverage pairs
@@ -4137,10 +4273,10 @@ async def reprocess_pending(
                              | set(_ACTIVE_DECODE_SIGNATURES)),
                         )
                         await _claim_pending_rows(conn, hot_rows, claimed)
-                    if retry_batch_limit > 0:
+                    if general_claim_limit > 0:
                         rows = await conn.fetch(
                             PENDING_RETRY_CLAIM_SQL,
-                            retry_batch_limit, list(providers.keys()),
+                            general_claim_limit, list(providers.keys()),
                             DECODER_VERSION, PENDING_MAX_AGE_SECONDS,
                             list(_DECODE_QUEUE_ACTIVE_IDS),
                             list(_DECODE_QUEUE_ACTIVE_SIGNATURES
@@ -4153,9 +4289,9 @@ async def reprocess_pending(
                 )
                 LOG.info(
                     "pending retry batch claimed=%s coverage_claimed=%s "
-                    "fresh_create_claimed=%s completed=%s",
+                    "fresh_create_claimed=%s m3_claimed=%s completed=%s",
                     len(claimed), coverage_claimed, fresh_create_claimed,
-                    completed)
+                    m3_claimed, completed)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

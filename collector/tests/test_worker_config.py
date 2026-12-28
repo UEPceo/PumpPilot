@@ -831,6 +831,10 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         pool = FakePool()
         import collector.worker as worker
         worker._DECODE_QUEUE_ACTIVE_IDS.add(42)
+        # Batch 61: the watchlist presence probe is cached across
+        # cycles; reset it so this test always observes the probe.
+        import collector.reception_attribution as reception_attribution
+        reception_attribution._watchlist_present_cache = None
         with patch("collector.worker.asyncio.sleep", new=AsyncMock(side_effect=asyncio.CancelledError)):
             with self.assertRaises(asyncio.CancelledError):
                 await reprocess_pending(pool, providers, object(), {}, asyncio.Semaphore(1))
@@ -843,12 +847,23 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         # Hot-activity pair completion reads decoded sources by
         # signature (bounded, inside the decode share).
         self.assertIn("collector_decoded_event_sources", pool.connection.query)
-        # Three-phase claim: phase 1 is the pair-exact coverage claim
+        # Claim phases: phase 1 is the pair-exact coverage claim
         # (bounded 12, no 900 s max-age), phase 2 the fresh-create
-        # claim (batch 58, bounded, yield-exempt), phase 3 the general
-        # claim with no slot-only coverage EXISTS competing with
-        # strangers.
-        self.assertEqual(len(pool.connection.queries), 3)
+        # claim (batch 58, bounded, yield-exempt), phase 3 the
+        # general claim with no slot-only coverage EXISTS competing
+        # with strangers. Batch 61 inserts its M3-guided selection
+        # inside phase 3, ahead of the general claim: a watchlist
+        # presence probe (cached, so not one per cycle in
+        # production) plus the attribution-driven claim itself,
+        # carved out of the general claim's budget.
+        self.assertEqual(len(pool.connection.queries), 5)
+        probe_query, _probe_args = pool.connection.queries[2]
+        self.assertIn("to_regclass", probe_query)
+        m3_query, m3_args = pool.connection.queries[3]
+        self.assertEqual(m3_args[0], 6)
+        self.assertEqual(m3_args[2], 900)
+        self.assertEqual(m3_args[3], 1200)
+        self.assertIn("collector_reception_attributions", m3_query)
         fresh_query, fresh_args = pool.connection.queries[1]
         self.assertEqual(fresh_args[0], 6)
         self.assertEqual(fresh_args[2], 300)
