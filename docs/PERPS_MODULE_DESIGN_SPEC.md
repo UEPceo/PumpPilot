@@ -114,6 +114,20 @@ parallel, explicitly without touching the spot line.
   placeholders did not match its arguments. All three are fixed in
   the phase-2 PR; the tests that caught them ship with it.
 
+## Status addendum (2026-12-29) — competitive system design
+
+- P1 merged (PR #797, merge `109d300`), deployed and **activated**:
+  the collector is live on real Hyperliquid data. Phase 2 merged
+  (PR #798, merge `c81cbb2`), deployed and **activated in shadow**:
+  cycles running on collected data, `shadow_authorizes=false`.
+- The competitive design of the system — how it competes on
+  Hyperliquid, its cadence/latency budget, exact cost stack,
+  capacity, per-phase action paths and gates, what is missing for
+  P4/P5, and the structural-risk mitigations — is written in
+  `docs/PERPS_COMPETITIVE_SYSTEM_DESIGN.md`, which also ships
+  `collector/perps_cohort_report.py` (the promotion-gate report
+  over sealed outcomes).
+
 This document is the single engineering reference for a possible perpetual-futures
 module. It deliberately distinguishes facts verified against official venue sources
 (consulted 2026-12-27, listed in §10) from items that must be re-verified before any
