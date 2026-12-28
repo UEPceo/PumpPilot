@@ -50,6 +50,9 @@ from .curve_market_observations import curve_market_observation_loop
 from .graduated_shadow import (
     graduated_shadow_enabled, graduated_shadow_loop,
 )
+from .graduated_shadow_outcomes import (
+    graduated_shadow_outcomes_enabled, graduated_shadow_outcomes_loop,
+)
 from .strategy_quality import monitor_loop
 from .candidate_discovery import (
     ACTIVITY_BUYS_M5_SQL, COVERAGE_COMPLETE_EXISTS_SQL,
@@ -8584,6 +8587,11 @@ async def main() -> None:
     LOG.info(
         "graduated_shadow_collection_enabled=%s",
         graduated_shadow_collection_enabled)
+    graduated_shadow_outcomes_collection_enabled = (
+        graduated_shadow_outcomes_enabled())
+    LOG.info(
+        "graduated_shadow_outcomes_collection_enabled=%s",
+        graduated_shadow_outcomes_collection_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -8627,6 +8635,13 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("paper_graduated_shadow_observations_schema_missing_apply_migration_161")
+        if (graduated_shadow_collection_enabled
+                and graduated_shadow_outcomes_collection_enabled):
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('paper_graduated_shadow_outcomes') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("paper_graduated_shadow_outcomes_schema_missing_apply_migration_162")
         if jito_tip_floor_enabled:
             table_exists = await conn.fetchval(
                 "SELECT to_regclass('collector_jito_tip_floor_observations') IS NOT NULL"
@@ -8734,6 +8749,12 @@ async def main() -> None:
                 [("graduated-shadow-loop",
                   lambda: graduated_shadow_loop(pool))]
                 if graduated_shadow_collection_enabled else []
+            ),
+            *(
+                [("graduated-shadow-outcomes-loop",
+                  lambda: graduated_shadow_outcomes_loop(pool))]
+                if graduated_shadow_collection_enabled
+                and graduated_shadow_outcomes_collection_enabled else []
             ),
             ("pumpfun-readonly-loop", lambda: pumpfun_readonly_loop(pool)),
             ("token-risk-observer-loop", lambda: token_risk_observer_loop(pool, session, providers)),
