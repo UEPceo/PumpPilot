@@ -235,6 +235,78 @@ class CalibrationStatusTests(unittest.TestCase):
         self.assertTrue(coherent["checks"]["dual_feeds_healthy"])
         self.assertTrue(coherent["ready"])
 
+    def test_degraded_micro_satisfies_observation_readiness_only(self):
+        # Micro-regime degraded mode (2026-12-29): with the pair
+        # dispersed, a fresh degraded_active episode row makes the
+        # calibration status ready for observation, while the
+        # strict dual_feeds_healthy check keeps reporting false.
+        # A stale row (writer gone) fails closed.
+        import os
+        from datetime import datetime, timedelta, timezone
+        from unittest.mock import patch
+
+        from collector import api
+
+        now = datetime.now(timezone.utc)
+        config = {
+            "started_at": now - timedelta(days=2),
+            "min_duration_seconds": 86400,
+            "required_decoded_events": 5000,
+            "required_graph_edges": 500,
+            "required_curve_quotes": 500,
+            "required_market_snapshots": 100,
+            "completed_at": now - timedelta(days=1),
+        }
+
+        def degraded_row(updated_at):
+            return {"id": 7, "degraded_provider_id": "solana-public",
+                    "degraded_entered_at": now - timedelta(seconds=120),
+                    "updated_at": updated_at}
+
+        class Conn:
+            def __init__(self, feeds, degraded):
+                self.feeds = feeds
+                self.degraded = degraded
+
+            async def fetchrow(self, sql, *args):
+                if "provider_desync_episodes" in sql:
+                    return self.degraded
+                return config
+
+            async def fetch(self, sql, *args):
+                return self.feeds
+
+            async def execute(self, sql, *args):
+                return "UPDATE 1"
+
+        def feed(provider_id, slot):
+            return {"provider_id": provider_id, "connected": True,
+                    "integrity_blocked": False,
+                    "last_heartbeat_at": now - timedelta(seconds=2),
+                    "last_slot": slot}
+
+        dispersed = [feed("publicnode", 1000), feed("solana-public", 1050)]
+        env = {"SOLANA_PROVIDER_A_ID": "publicnode",
+               "SOLANA_PROVIDER_B_ID": "solana-public"}
+        with patch.dict(os.environ, env):
+            active = asyncio.run(api._runtime_calibration_status(
+                Conn(dispersed, degraded_row(now))))
+            stale = asyncio.run(api._runtime_calibration_status(
+                Conn(dispersed, degraded_row(
+                    now - timedelta(seconds=1000)))))
+            absent = asyncio.run(api._runtime_calibration_status(
+                Conn(dispersed, None)))
+        self.assertTrue(active["ready"])
+        self.assertFalse(active["checks"]["dual_feeds_healthy"])
+        self.assertTrue(active["degraded_micro"]["active"])
+        self.assertEqual(
+            active["degraded_micro"]["provider_id"], "solana-public")
+        self.assertNotIn("dual_feeds_healthy", active["blocking_reasons"])
+        self.assertFalse(stale["ready"])
+        self.assertFalse(stale["degraded_micro"]["active"])
+        self.assertFalse(absent["ready"])
+        self.assertFalse(absent["degraded_micro"]["active"])
+
     def test_api_service_receives_dual_rpc_pair_for_decision_quote(self):
         # The decision-boundary curve/PumpSwap quote endpoint runs in
         # the api service and reads venue state dual-RPC; without A/B

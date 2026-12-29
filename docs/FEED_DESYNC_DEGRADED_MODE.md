@@ -1,9 +1,17 @@
 # Feed desync: instrumentación de episodios y diseño del modo degradado
 
-Estado: **instrumentación desplegada; el modo degradado es solo un
-diseño en sombra, sin ningún cambio de comportamiento.** El quorum
-2-de-2, la cota de dispersión de 32 slots y todos los umbrales quedan
-exactamente como estaban. Nada de este documento autoriza nada.
+Estado: **instrumentación desplegada; la variante acotada del
+régimen micro está ACTIVADA desde el 2026-12-29 por decisión
+expresa del operador** («Activa el modo degradado micro con las
+puertas del documento», chat principal, 2026-12-29 13:51 CET),
+implementada tal como la define la propuesta acotada de este
+documento (migración 173, `COLLECTOR_FEED_DEGRADED_MICRO_ENABLED`).
+El modo degradado general (otros regímenes y causas) sigue siendo
+solo un diseño, sin activar. El quorum 2-de-2, la cota de
+dispersión de 32 slots y todos los umbrales quedan exactamente
+como estaban: lo único que el modo degrada es la *preparación de
+la readiness de observación PAPER*, y ninguna evidencia tomada en
+degradado alimenta una autorización.
 
 ## El incidente que lo motiva (2026-12-28)
 
@@ -64,7 +72,7 @@ candidatos: mide disponibilidad del feed, no operaciones. La capa de
 evaluación tiene su propio experimento (RELAXED_SHADOW); son capas
 distintas y ninguna promueve a la otra.
 
-## Diseño del modo degradado (propuesta, NO activada)
+## Diseño del modo degradado (propuesta general; activada solo la variante micro)
 
 Si algún día se decide activarlo, el diseño a juzgar con los datos
 de episodios delante es este:
@@ -88,7 +96,13 @@ de episodios delante es este:
   divergencia material invalida el episodio a efectos de promoción
   futura y se registra.
 
-## Puertas de promoción (inalcanzables hoy)
+## Puertas de promoción (del diseño general)
+
+Nota 2026-12-29: la puerta 4 (sí explícito del operador) se dio
+ese día para la variante acotada del régimen micro, que se activó
+con las puertas de entrada/salida de su propuesta. Las puertas de
+esta sección siguen gobernando cualquier extensión del degradado
+más allá de la envolvente micro.
 
 Siguiendo la disciplina de RELAXED_SHADOW — medir nunca autoriza —
 la activación exigiría, como mínimo y con los datos delante:
@@ -130,12 +144,10 @@ El régimen de colapso es otra cosa: miles de slots durante horas no
 son una fuente "lenta", son una fuente rota; ahí el cierre total es
 el comportamiento deseado y ningún modo degradado debería entrar.
 
-### Propuesta acotada para el régimen micro (NO activada)
+### Propuesta acotada para el régimen micro (ACTIVADA el 2026-12-29)
 
-Si los datos siguen acumulándose en esta forma, la variante a juzgar
-— solo con el sí del operador, y solo tras cumplir las puertas de
-promoción de arriba — es estrechar la entrada del diseño a este
-régimen:
+La variante que el operador activó expresamente el 2026-12-29 es
+estrechar la entrada del diseño a este régimen:
 
 - **Entrada**: episodio de causa `slot_dispersion` con dispersión
   máxima ≤ 64 slots (2× la cota) sostenida, feed sombra único según
@@ -150,9 +162,64 @@ régimen:
 - **Salida**: además de las salidas del diseño, salida inmediata si
   la dispersión supera 64 slots en cualquier ciclo.
 
-Esto no cambia el comportamiento hoy: es la propuesta que los
-próximos episodios deben confirmar o refutar con datos. La
-revisión queda asignada al trabajo diario: episodios por régimen,
-duración acumulada por régimen y fracción de sombra lista, hasta
-que las puertas de promoción sean alcanzables o la propuesta se
-descarte.
+La revisión sigue asignada al trabajo diario: episodios por
+régimen, duración acumulada por régimen y fracción de sombra
+lista, y ahora además entradas/salidas del modo y veredictos de
+reconciliación de los episodios vividos en degradado.
+
+## Activación del régimen micro (2026-12-29, migración 173)
+
+Decisión del operador (chat principal, 2026-12-29 13:51 CET):
+«Activa el modo degradado micro con las puertas del documento».
+En el momento de la activación la instrumentación acumulaba 39
+episodios (29 de causa `slot_dispersion`, todos en la envolvente
+micro medida: dispersión máxima 33–49, duraciones de 60–120 s).
+
+Implementación, exactamente la envolvente de la propuesta:
+
+- **Interruptor**: `COLLECTOR_FEED_DEGRADED_MICRO_ENABLED`
+  (default `false`), leído por el worker; exige
+  `COLLECTOR_FEED_DESYNC_ENABLED=true` (sin el bucle de episodios
+  el interruptor es un error de arranque, no un no-op silencioso)
+  y la migración 173 aplicada.
+- **Estado en el episodio** (`provider_desync_episodes`, columnas
+  `degraded_*`): la máquina vive en el mismo bucle de 60 s y
+  persiste cada ciclo junto al episodio. Entrada como máximo una
+  vez por episodio; toda salida es permanente para ese episodio
+  (`degraded_barred` con su motivo: el primero registrado manda).
+- **Entrada**: causa `slot_dispersion`, dispersión máxima del
+  episodio ≤ 64 sostenida, feed sombra único durante ≥ 5 ciclos
+  consecutivos, edad del episodio ≤ 10 min y ningún bloqueo de
+  integridad en ninguno de los dos feeds en todo el episodio.
+- **Salida inmediata**: recuperación de la pareja
+  (`pair_recovered`, cierra el episodio), dispersión > 64 en
+  cualquier ciclo, edad > 10 min, bloqueo de integridad del feed
+  sombra o de cualquiera de los dos feeds, pérdida o cambio del
+  feed sombra, slot del feed sombra sin avance durante ≥ 3
+  ciclos, o apagado del interruptor (`mode_disabled`).
+- **Efecto único**: con un episodio abierto en `degraded_active`
+  y su fila fresca (≤ 150 s), el estado de calibración de la API
+  satisface el componente de feeds de la readiness de observación
+  con ese feed. El payload expone el veredicto estricto sin tocar
+  (`checks.dual_feeds_healthy` sigue siendo el de la pareja) y un
+  bloque `degraded_micro` con el feed y el episodio activos;
+  `healthy_solana_providers` sigue contando la pareja estricta.
+  El quorum de evidencia (candidatos, confirmaciones, evidencia
+  de ejecución, holders) no lee este estado en ningún camino.
+- **Reconciliación**: al cerrarse un episodio vivido en degradado,
+  `degraded_reconciliation` contrasta el último slot del feed
+  sombra dentro del episodio con los slots de la pareja
+  recuperada: `confirmed` si el otro proveedor confirma esa
+  posición dentro de la cota de la pareja (32 slots) y el slot
+  del feed sombra no regresó materialmente; `diverged` en caso
+  contrario (invalida el episodio a efectos de promoción futura);
+  `unprovable` si falta algún slot.
+- **Observabilidad**: líneas `feed_degraded_micro_entered` /
+  `feed_degraded_micro_exited` (con motivo) en el log del
+  collector y el bloque `degraded_micro` en el estado de
+  calibración; `shadow_authorizes` sigue fijado a FALSE por CHECK
+  — la tabla no autoriza evidencia, solo registra el estado.
+
+El régimen de colapso queda fuera, como estaba diseñado: un
+episodio que sale de la envolvente micro se reclasifica
+(`degraded_barred`) y el degradado no entra ni reentra en él.
