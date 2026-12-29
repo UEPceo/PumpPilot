@@ -199,3 +199,29 @@ activation (initialize + arming) is a separate explicit user decision.
 ## Adaptive-learning boundary (verified 2026-12-03)
 
 The persistent adaptive learner is connected to the PAPER supervisor only. It restores and refreshes from closed, reconciled PAPER outcomes. The typed candidate observer may persist a decision using the restored learner, but it does not create a paper order, fill, or position. No LIVE execution outcome currently feeds a learner. See `docs/LIVE_E2E_ADAPTIVE_LEARNING_AUDIT.md` for the verified stage matrix and remaining acceptance sequence.
+
+## Consolidation of drafts #414 + #490 (2026-12-29)
+
+The two draft generations of the execution-evidence contract are
+consolidated into a single contract in main:
+`collector/mainnet_execution_evidence.py`, specified in
+`docs/MAINNET_EXECUTION_EVIDENCE.md`. The base validator from #414's
+generation (already in main via PR #420, manifest v1) is composed,
+not duplicated; #490's trust contract is added on top of it --
+transaction account reconstruction from the serialized bytes,
+dual RPC source-snapshot attestations, and a detached Ed25519
+simulator attestation rooted in the operator-configured trust
+anchor `PUMPPILOT_STATEFUL_SIMULATOR_TRUSTED_PUBKEY`.
+
+The domain separation above is now structural in the type:
+`localnet_paper_validated` (the localnet reconciled round trip,
+this document's `paper_simulation_ready`) and
+`mainnet_execution_ready` are independent verdicts on one frozen
+dataclass, each assessor hard-codes the other domain's flag to
+false, and there is no combine API. Drafts #414 and #490 are closed
+as superseded by the consolidation; neither was merged as-is.
+
+Nothing about readiness changes: no producer exists that can
+satisfy the contract, no production caller invokes it, and
+`execution_ready` remains false for every real input. The remaining
+gap is the authenticated producer, not the validator.

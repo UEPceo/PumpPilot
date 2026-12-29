@@ -2,25 +2,34 @@
 
 The audit's true deficiency: ``assess_execution_readiness`` has no
 production caller, and no authenticated producer builds the
-stateful BUY->SELL simulation manifest it validates. Building that
-producer for Mainnet (exact unsigned bytes, dual-RPC simulation,
-authenticated manifest) is a separate reviewed step tied to draft
-PRs #490/#414, deliberately not improvised here.
+stateful BUY->SELL simulation manifest it validates.
+
+The validator side of that gap is now consolidated: draft PRs #414
+and #490 became the single ``MainnetExecutionEvidence`` contract in
+``collector/mainnet_execution_evidence.py`` (the base validator from
+#414's generation, already in main, plus #490's recomputable trust
+layer: transaction account reconstruction, dual source-snapshot
+attestations and a detached Ed25519 simulator attestation rooted in
+an operator-configured trust anchor). What remains missing is the
+producer itself -- an authenticated builder/simulator that can
+supply the evidence that contract validates. Building it is a
+separate reviewed step, deliberately not improvised here.
 
 What this module does is the safe, testable part: it is the single
-dry entry point that runs the validator over whatever evidence is
-supplied (including none) and reports, fail-closed, that producer
-authenticity is missing and execution is not ready. It imports no
-signer, no sender and no RPC client, and it can never return
-``execution_ready=True`` -- even for internally coherent synthetic
-evidence, because reconstruction proves consistency, not origin.
+dry entry point that runs the consolidated contract over whatever
+evidence is supplied (including none) and reports, fail-closed, that
+producer authenticity is missing and execution is not ready. It
+imports no signer, no sender and no RPC client, and it can never
+return ``execution_ready=True`` -- even for internally coherent
+synthetic evidence, because reconstruction proves consistency, not
+origin, and dry mode holds no trust anchor.
 """
 from __future__ import annotations
 
 from datetime import datetime
 from typing import Any
 
-from .execution_readiness import assess_execution_readiness
+from .mainnet_execution_evidence import assess_mainnet_execution_evidence
 
 # What a real authenticated producer must supply before any of this
 # can authorize execution. Named explicitly so the gap is a
@@ -33,6 +42,9 @@ REQUIRED_PRODUCER_INPUTS = (
     "verifiable_manifest_with_producer_authentication",
     "ata_state_before_buy_and_after_buy",
     "fee_schedule_and_token_program_evidence",
+    "transaction_account_keys_reconstructed_from_serialized_bytes",
+    "dual_rpc_source_snapshot_attestations",
+    "detached_ed25519_simulator_attestation_from_trusted_signer",
 )
 
 
@@ -42,12 +54,19 @@ def dry_stateful_evidence_assessment(
 ) -> dict[str, Any]:
     """Validate supplied evidence in dry mode; never authorize.
 
-    Returns the validator's verdict plus the producer gap. With no
-    evidence (today's production reality) the verdict is the
-    validator's own ``execution_evidence_missing``.
+    Returns the consolidated contract's verdict plus the producer
+    gap. With no evidence (today's production reality) the verdict is
+    the base validator's own ``execution_evidence_missing``. The dry
+    shell passes no trust anchor, so even evidence the base
+    validator accepts stops at
+    ``stateful_simulator_trust_anchor_missing`` here.
     """
-    verdict = assess_execution_readiness(
-        evidence, now=now, max_age_ms=max_age_ms)
+    verdict = assess_mainnet_execution_evidence(
+        evidence, now=now, max_age_ms=max_age_ms,
+        # Empty string pins "no trust anchor": the dry shell must
+        # never pick up the operator's env-configured anchor, or a
+        # dry run could start reporting a live verdict.
+        trusted_simulator_pubkey="")
     reasons = list(verdict.reasons)
     if "authenticated_stateful_producer_missing" not in reasons:
         reasons.append("authenticated_stateful_producer_missing")
@@ -59,7 +78,9 @@ def dry_stateful_evidence_assessment(
         # Forced False: dry assessment never authorizes execution,
         # whatever the internal consistency of the evidence.
         "execution_ready": False,
-        "validator_execution_ready": verdict.execution_ready,
+        "validator_execution_ready": verdict.mainnet_execution_ready,
+        "localnet_paper_validated": verdict.localnet_paper_validated,
+        "mainnet_execution_ready": verdict.mainnet_execution_ready,
         "reasons": reasons,
         "buy_all_in_fees_lamports": verdict.buy_all_in_fees_lamports,
         "sell_all_in_fees_lamports": verdict.sell_all_in_fees_lamports,
