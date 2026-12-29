@@ -666,6 +666,13 @@ def _patch_u64(data: bytes, offset: int, value: int) -> bytes:
     return data[:offset] + int(value).to_bytes(8, "little") + data[offset + 8:]
 
 
+def _patch_i128(data: bytes, offset: int, value: int) -> bytes:
+    if offset < 0 or offset + 16 > len(data):
+        raise RealCostProducerError("producer_account_patch_out_of_range")
+    return (data[:offset] + int(value).to_bytes(16, "little", signed=True)
+            + data[offset + 16:])
+
+
 def _token_amount(data: bytes) -> int:
     if len(data) < 72:
         raise RealCostProducerError("producer_token_account_truncated")
@@ -734,6 +741,8 @@ class ReferenceForkSimulator:
     ) -> tuple[SessionLegResult, SessionLegResult]:
         if request.builder_venue == "pump":
             return self._run_curve(request)
+        if request.builder_venue == "pumpswap":
+            return self._run_pumpswap(request)
         raise RealCostProducerError("producer_session_venue_not_implemented")
 
     # -- shared state handling -------------------------------------------
@@ -977,6 +986,181 @@ class ReferenceForkSimulator:
             priority_fee_lamports=sell_priority,
             rent_lamports=0, jito_tip_lamports=sell_tip,
             token_transfer_fee_raw=sell_transfer)
+        return buy_result, sell_result
+
+    # -- PumpSwap AMM ------------------------------------------------------
+
+    def _run_pumpswap(
+        self, request: SessionRequest,
+    ) -> tuple[SessionLegResult, SessionLegResult]:
+        from .pump_account_decoders import (
+            calculate_transfer_fee, decode_pumpswap_pool, decode_pumpswap_vault,
+        )
+
+        schedule = request.fee_schedule
+        accounts = request.transactions
+        buy_leg, sell_leg = accounts.buy, accounts.sell
+        state, addresses = self._initial_state(request)
+        slot = request.snapshot.provider_slots[0]
+        pool_address = accounts.pool_id
+        base_ata = request.ata_address
+        pool_account = state[pool_address]
+        pool_state = decode_pumpswap_pool(
+            pool_account.data, actual_owner=pool_account.owner,
+            address=pool_address, expected_base_mint=request.mint)
+        if pool_state.is_mayhem_mode or pool_state.is_cashback_coin:
+            raise RealCostProducerError("producer_pumpswap_special_mode_unsupported")
+        base_vault_address, quote_vault_address = (
+            pool_state.base_vault, pool_state.quote_vault)
+        for vault_address in (base_vault_address, quote_vault_address):
+            if vault_address not in state:
+                raise RealCostProducerError(
+                    "producer_pumpswap_vault_account_missing")
+        base_vault_state = decode_pumpswap_vault(
+            state[base_vault_address].data,
+            actual_owner=state[base_vault_address].owner,
+            expected_mint=request.mint, expected_authority=pool_address)
+        quote_vault_state = decode_pumpswap_vault(
+            state[quote_vault_address].data,
+            actual_owner=state[quote_vault_address].owner,
+            expected_mint=pool_state.quote_mint,
+            expected_authority=pool_address)
+        transfer_config = self._transfer_fee_config(request)
+        ata_create = request.ata.state == "create"
+        if ata_create and schedule.token_program == "token_2022":
+            raise RealCostProducerError(
+                "producer_ata_create_token2022_unsupported")
+        pre_ata_amount = 0 if ata_create else _token_amount(state[base_ata].data)
+
+        amounts = _pumpswap_amounts(
+            pool_state, base_vault_state.amount_raw,
+            quote_vault_state.amount_raw, schedule, buy_leg.limit_raw,
+            transfer_config)
+        gross_tokens = amounts["gross_tokens"]
+        received = amounts["received"]
+
+        def patch_pool(data: bytes, *, virtual: int, protocol_fees: int,
+                       creator_fees: int) -> bytes:
+            data = _patch_i128(data, 245, virtual)
+            data = _patch_u64(data, 271, protocol_fees)
+            return _patch_u64(data, 279, creator_fees)
+
+        # ---- BUY ----
+        if buy_leg.amount_raw != gross_tokens:
+            raise RealCostProducerError(
+                "producer_session_buy_amount_mismatch")
+        buy_network = self._network_fee(buy_leg)
+        buy_priority = request.priority_buy.fee_for_consumed(
+            SIMULATED_COMPUTE_UNITS[("pumpswap", "buy")])
+        buy_rent = request.ata.rent_lamports if ata_create else 0
+        buy_tip = request.tip_buy.tip_lamports
+        owner_pre = state[request.owner]
+        buy_pre_accounts = self._leg_accounts(
+            state, addresses, exclude=base_ata if ata_create else None)
+        post_buy_quote = (
+            owner_pre.lamports - buy_leg.limit_raw - buy_network
+            - buy_priority - buy_rent - buy_tip)
+        if post_buy_quote < 0:
+            raise RealCostProducerError("producer_fork_owner_underfunded")
+        state[request.owner] = owner_pre.with_state(lamports=post_buy_quote)
+        state[pool_address] = state[pool_address].with_state(data=patch_pool(
+            pool_account.data,
+            virtual=(pool_state.virtual_quote_reserves
+                     - amounts["buy_protocol"] - amounts["buy_creator"]),
+            protocol_fees=pool_state.protocol_fees + amounts["buy_protocol"],
+            creator_fees=pool_state.creator_fees + amounts["buy_creator"]))
+        vault = state[base_vault_address]
+        state[base_vault_address] = vault.with_state(data=_patch_token_account(
+            vault.data, amount=base_vault_state.amount_raw - gross_tokens))
+        vault = state[quote_vault_address]
+        state[quote_vault_address] = vault.with_state(data=_patch_token_account(
+            vault.data,
+            amount=quote_vault_state.amount_raw + buy_leg.limit_raw))
+        if ata_create:
+            ata_data = (
+                bytes(Pubkey.from_string(request.mint))
+                + bytes(Pubkey.from_string(request.owner))
+                + received.to_bytes(8, "little") + bytes(165 - 72))
+            state[base_ata] = AccountState(
+                address=base_ata, owner=TOKEN_PROGRAM_IDS[schedule.token_program],
+                lamports=buy_rent, data=ata_data)
+        else:
+            ata_account = state[base_ata]
+            state[base_ata] = ata_account.with_state(data=_patch_token_account(
+                ata_account.data, amount=pre_ata_amount + received,
+                withheld_delta=amounts["buy_transfer"]))
+        buy_post_accounts = self._leg_accounts(state, addresses)
+        buy_result = SessionLegResult(
+            direction="buy", simulation_slot=slot,
+            pre_accounts=buy_pre_accounts, post_accounts=buy_post_accounts,
+            pre_token_raw=pre_ata_amount, post_token_raw=pre_ata_amount + received,
+            pre_quote_lamports=owner_pre.lamports,
+            post_quote_lamports=post_buy_quote,
+            fee_base_lamports=buy_leg.limit_raw,
+            protocol_fee_lamports=amounts["buy_protocol"],
+            creator_fee_lamports=amounts["buy_creator"],
+            lp_fee_lamports=amounts["buy_lp"], block0_fee_lamports=0,
+            network_fee_lamports=buy_network, priority_fee_lamports=buy_priority,
+            rent_lamports=buy_rent, jito_tip_lamports=buy_tip,
+            token_transfer_fee_raw=amounts["buy_transfer"])
+
+        # ---- SELL (exact quantity received by the BUY) ----
+        if sell_leg.amount_raw != received:
+            raise RealCostProducerError(
+                "producer_session_sell_amount_mismatch")
+        if sell_leg.limit_raw != amounts["net_sell"]:
+            raise RealCostProducerError(
+                "producer_session_sell_limit_mismatch")
+        sell_network = self._network_fee(sell_leg)
+        sell_priority = request.priority_sell.fee_for_consumed(
+            SIMULATED_COMPUTE_UNITS[("pumpswap", "sell")])
+        sell_tip = request.tip_sell.tip_lamports
+        sell_pre_accounts = buy_post_accounts
+        owner_mid = state[request.owner]
+        post_sell_quote = (
+            owner_mid.lamports + amounts["net_sell"] - sell_network
+            - sell_priority - sell_tip)
+        state[request.owner] = owner_mid.with_state(lamports=post_sell_quote)
+        pool_mid = state[pool_address]
+        state[pool_address] = pool_mid.with_state(data=patch_pool(
+            pool_mid.data,
+            virtual=(pool_state.virtual_quote_reserves
+                     - amounts["buy_protocol"] - amounts["buy_creator"]
+                     - amounts["sell_protocol"] - amounts["sell_creator"]),
+            protocol_fees=(pool_state.protocol_fees + amounts["buy_protocol"]
+                           + amounts["sell_protocol"]),
+            creator_fees=(pool_state.creator_fees + amounts["buy_creator"]
+                          + amounts["sell_creator"])))
+        vault = state[base_vault_address]
+        state[base_vault_address] = vault.with_state(data=_patch_token_account(
+            vault.data,
+            amount=(base_vault_state.amount_raw - gross_tokens
+                    + amounts["pool_token_in"])))
+        vault = state[quote_vault_address]
+        state[quote_vault_address] = vault.with_state(data=_patch_token_account(
+            vault.data,
+            amount=(quote_vault_state.amount_raw + buy_leg.limit_raw
+                    - amounts["net_sell"])))
+        ata_account = state[base_ata]
+        state[base_ata] = ata_account.with_state(data=_patch_token_account(
+            ata_account.data, amount=pre_ata_amount,
+            withheld_delta=amounts["sell_transfer"]))
+        sell_post_accounts = self._leg_accounts(state, addresses)
+        sell_result = SessionLegResult(
+            direction="sell", simulation_slot=slot,
+            pre_accounts=sell_pre_accounts, post_accounts=sell_post_accounts,
+            pre_token_raw=pre_ata_amount + received,
+            post_token_raw=pre_ata_amount,
+            pre_quote_lamports=owner_mid.lamports,
+            post_quote_lamports=post_sell_quote,
+            fee_base_lamports=amounts["gross_sell"],
+            protocol_fee_lamports=amounts["sell_protocol"],
+            creator_fee_lamports=amounts["sell_creator"],
+            lp_fee_lamports=amounts["sell_lp"], block0_fee_lamports=0,
+            network_fee_lamports=sell_network,
+            priority_fee_lamports=sell_priority,
+            rent_lamports=0, jito_tip_lamports=sell_tip,
+            token_transfer_fee_raw=amounts["sell_transfer"])
         return buy_result, sell_result
 
 
@@ -1505,6 +1689,79 @@ def _curve_amounts(curve_state, fee_schedule: FeeScheduleInput,
             "gross_sell": gross_sell, "net_sell": net_sell}
 
 
+def _pumpswap_amounts(pool_state, base_reserve: int, quote_vault_amount: int,
+                      fee_schedule: FeeScheduleInput, quote_in: int,
+                      transfer_config) -> dict[str, int]:
+    """Deterministic PumpSwap round-trip amounts (quote producers' math).
+
+    Mirrors ``quote_pumpswap_round_trip`` exactly: pricing reserves are
+    the quote vault plus the signed virtual offset; the protocol and
+    creator fees are excluded from the priced input (the LP fee stays
+    in the pool); fee buckets sit inside the vault, so the sell gross
+    must fit the real reserves after the buy.
+    """
+    from .pump_account_decoders import calculate_transfer_fee
+
+    def fees(base: int) -> tuple[int, int, int]:
+        return (
+            _fee_component(base, fee_schedule.protocol_fee_bps),
+            _fee_component(base, fee_schedule.creator_fee_bps),
+            _fee_component(base, fee_schedule.lp_fee_bps),
+        )
+
+    virtual = pool_state.virtual_quote_reserves
+    boost_sigma = virtual + pool_state.protocol_fees + pool_state.creator_fees
+    if boost_sigma < 0:
+        raise RealCostProducerError("producer_pumpswap_boost_sigma_negative")
+    real_quote = quote_vault_amount - pool_state.protocol_fees - pool_state.creator_fees
+    if real_quote < 0:
+        raise RealCostProducerError("producer_pumpswap_fee_buckets_exceed_vault")
+    effective_quote = quote_vault_amount + virtual
+    if base_reserve <= 0 or effective_quote <= 0:
+        raise RealCostProducerError("producer_pumpswap_reserves_invalid")
+    buy_protocol, buy_creator, buy_lp = fees(quote_in)
+    if buy_protocol + buy_creator + buy_lp >= quote_in:
+        raise RealCostProducerError("producer_pumpswap_buy_fees_exceed_input")
+    pool_quote_in = quote_in - buy_protocol - buy_creator
+    if pool_quote_in <= 0:
+        raise RealCostProducerError("producer_pumpswap_buy_fees_exceed_input")
+    gross = (base_reserve * pool_quote_in) // (effective_quote + pool_quote_in)
+    if gross <= 0 or gross >= base_reserve:
+        raise RealCostProducerError("producer_pumpswap_buy_output_invalid")
+    buy_transfer = (
+        calculate_transfer_fee(gross, transfer_config)
+        if transfer_config is not None else 0)
+    received = gross - buy_transfer
+    if received <= 0:
+        raise RealCostProducerError("producer_pumpswap_buy_output_invalid")
+    sell_transfer = (
+        calculate_transfer_fee(received, transfer_config)
+        if transfer_config is not None else 0)
+    pool_token_in = received - sell_transfer
+    if pool_token_in <= 0 or pool_token_in >= base_reserve:
+        raise RealCostProducerError("producer_pumpswap_sell_input_invalid")
+    post_base = base_reserve - gross
+    post_effective = effective_quote + pool_quote_in
+    gross_sell = (post_effective * pool_token_in) // (post_base + pool_token_in)
+    if gross_sell > real_quote + pool_quote_in:
+        raise RealCostProducerError(
+            "producer_pumpswap_sell_exceeds_real_reserves")
+    sell_protocol, sell_creator, sell_lp = fees(gross_sell)
+    net_sell = gross_sell - (sell_protocol + sell_creator + sell_lp)
+    if gross_sell <= 0 or sell_protocol + sell_creator + sell_lp >= gross_sell \
+            or net_sell <= 0:
+        raise RealCostProducerError("producer_pumpswap_sell_output_invalid")
+    return {
+        "gross_tokens": gross, "buy_transfer": buy_transfer,
+        "received": received, "sell_transfer": sell_transfer,
+        "pool_token_in": pool_token_in, "gross_sell": gross_sell,
+        "net_sell": net_sell, "pool_quote_in": pool_quote_in,
+        "buy_protocol": buy_protocol, "buy_creator": buy_creator,
+        "buy_lp": buy_lp, "sell_protocol": sell_protocol,
+        "sell_creator": sell_creator, "sell_lp": sell_lp,
+    }
+
+
 async def produce_curve_evidence(
     *, providers: tuple[ProviderDescriptor, ProviderDescriptor],
     accounts: Mapping[str, str], owner: str, owner_funding_lamports: int,
@@ -1695,6 +1952,225 @@ def curve_account_map(mint: str, owner: str) -> dict[str, str]:
     }
 
 
+async def produce_pumpswap_evidence(
+    *, providers: tuple[ProviderDescriptor, ProviderDescriptor],
+    accounts: Mapping[str, str], owner: str, owner_funding_lamports: int,
+    mint: str, quote_in_lamports: int, fee_schedule: FeeScheduleInput,
+    ata: AtaInput, priority_buy: PriorityFeeInput,
+    priority_sell: PriorityFeeInput, tip_buy: TipPolicyInput,
+    tip_sell: TipPolicyInput, backend: StatefulSessionBackend,
+) -> ProducedEvidence:
+    """Run the full P-C pipeline for one PumpSwap pool candidate."""
+    from .pump_account_decoders import decode_pumpswap_pool, decode_pumpswap_vault
+
+    if accounts.get("base_mint") != mint or accounts.get("user") != owner:
+        raise RealCostProducerError("producer_account_map_binding_mismatch")
+    if accounts.get("base_token_program") != TOKEN_PROGRAM_IDS[fee_schedule.token_program]:
+        raise RealCostProducerError("producer_token_program_binding_mismatch")
+    _integer(owner_funding_lamports, "owner_funding", minimum=1)
+    _integer(quote_in_lamports, "quote_in", minimum=1)
+    blockhash = await observe_blockhash(providers)
+    addresses = {owner, mint} | set(accounts.values())
+    if priority_buy.micro_lamports_per_cu or priority_sell.micro_lamports_per_cu:
+        addresses.add(COMPUTE_BUDGET_PROGRAM)
+    if ata.state == "create":
+        addresses.add(str(ASSOCIATED_TOKEN_PROGRAM_ID))
+    for tip in (tip_buy, tip_sell):
+        if tip.mode == "bundle":
+            addresses.add(tip.tip_account or "")
+    snapshot = await observe_source_snapshot(providers, sorted(addresses))
+    pool_account = snapshot.account(accounts["pool"])
+    if pool_account is None:
+        raise RealCostProducerError("producer_pool_account_missing")
+    pool_state = decode_pumpswap_pool(
+        pool_account.data, actual_owner=pool_account.owner,
+        address=accounts["pool"], expected_base_mint=mint)
+    base_vault_account = snapshot.account(accounts["pool_base_token_account"])
+    quote_vault_account = snapshot.account(accounts["pool_quote_token_account"])
+    if base_vault_account is None or quote_vault_account is None:
+        raise RealCostProducerError("producer_pool_vault_account_missing")
+    base_vault = decode_pumpswap_vault(
+        base_vault_account.data, actual_owner=base_vault_account.owner,
+        expected_mint=mint, expected_authority=accounts["pool"])
+    quote_vault = decode_pumpswap_vault(
+        quote_vault_account.data, actual_owner=quote_vault_account.owner,
+        expected_mint=pool_state.quote_mint,
+        expected_authority=accounts["pool"])
+    transfer_config = None
+    if fee_schedule.token_program == "token_2022":
+        from .pump_account_decoders import TransferFee
+
+        transfer_config = TransferFee(
+            fee_schedule.token_fee_epoch or 0,
+            fee_schedule.transfer_fee_max_raw,
+            fee_schedule.transfer_fee_basis_points)
+    amounts = _pumpswap_amounts(
+        pool_state, base_vault.amount_raw, quote_vault.amount_raw,
+        fee_schedule, quote_in_lamports, transfer_config)
+    transactions = build_venue_transactions(
+        builder_venue="pumpswap", accounts=accounts, owner=owner,
+        buy_amount_raw=amounts["gross_tokens"], buy_limit_raw=quote_in_lamports,
+        sell_amount_raw=amounts["received"], sell_limit_raw=amounts["net_sell"],
+        recent_blockhash=blockhash.blockhash, ata_create=ata.state == "create",
+        priority_buy=priority_buy, priority_sell=priority_sell,
+        tip_buy=tip_buy, tip_sell=tip_sell)
+    session_id = f"rcp-{uuid.uuid4().hex}"
+    request = SessionRequest(
+        session_id=session_id, venue_id=transactions.venue_id,
+        builder_venue="pumpswap", mint=mint, owner=owner,
+        token_program=fee_schedule.token_program, snapshot=snapshot,
+        transactions=transactions, fee_schedule=fee_schedule, ata=ata,
+        ata_address=accounts["user_base_token_account"],
+        priority_buy=priority_buy, priority_sell=priority_sell,
+        tip_buy=tip_buy, tip_sell=tip_sell,
+        owner_funding_lamports=owner_funding_lamports)
+    legs = backend.run_session(request)
+    return assemble_evidence(
+        mint=mint, owner=owner, blockhash=blockhash, snapshot=snapshot,
+        fee_schedule=fee_schedule, ata=ata,
+        ata_address=accounts["user_base_token_account"],
+        tip_buy=tip_buy, tip_sell=tip_sell,
+        priority_buy=priority_buy, priority_sell=priority_sell,
+        transactions=transactions, session_id=session_id, legs=legs,
+        backend=backend, observed_at=datetime.now(timezone.utc))
+
+
+def derive_pumpswap_fee_schedule(
+    snapshot: SourceSnapshot, accounts: Mapping[str, str], *,
+    mint_data: bytes, mint_owner: str, epoch: int, observed_at: datetime,
+) -> FeeScheduleInput:
+    """Derive the PumpSwap fee schedule from snapshot-decoded accounts.
+
+    Canonical pools (index 0) price from the fee-config dynamic tiers
+    selected by market cap; other pools use the flat global rates with
+    the pool's own creator fee -- the same selection the quote
+    producers make (``pump_swap_fee_rates``).
+    """
+    from dataclasses import replace
+
+    from .pump_account_decoders import (
+        decode_pump_fee_config, decode_pumpswap_global_config,
+        decode_pumpswap_pool, decode_pumpswap_vault,
+        decode_token2022_transfer_fee_config,
+    )
+    from .pumpfun_net_quote import FeeTier, PumpFeeRates, pump_swap_fee_rates
+
+    global_account = snapshot.account(accounts["global_config"])
+    config_account = snapshot.account(accounts["fee_config"])
+    pool_account = snapshot.account(accounts["pool"])
+    base_vault_account = snapshot.account(accounts["pool_base_token_account"])
+    quote_vault_account = snapshot.account(accounts["pool_quote_token_account"])
+    if None in (global_account, config_account, pool_account,
+                base_vault_account, quote_vault_account):
+        raise RealCostProducerError("producer_fee_evidence_accounts_missing")
+    global_fees = decode_pumpswap_global_config(
+        global_account.data, actual_owner=global_account.owner)
+    config = decode_pump_fee_config(
+        config_account.data, actual_owner=config_account.owner)
+    tiers = tuple(
+        FeeTier(tier.market_cap_lamports_threshold, tier.fees.protocol_fee_bps,
+                tier.fees.creator_fee_bps, tier.fees.lp_fee_bps)
+        for tier in config.fee_tiers)
+    pool_state = decode_pumpswap_pool(
+        pool_account.data, actual_owner=pool_account.owner,
+        address=accounts["pool"], expected_base_mint=accounts["base_mint"])
+    base_vault = decode_pumpswap_vault(
+        base_vault_account.data, actual_owner=base_vault_account.owner,
+        expected_mint=accounts["base_mint"],
+        expected_authority=accounts["pool"])
+    quote_vault = decode_pumpswap_vault(
+        quote_vault_account.data, actual_owner=quote_vault_account.owner,
+        expected_mint=pool_state.quote_mint,
+        expected_authority=accounts["pool"])
+    if len(mint_data) < 44:
+        raise RealCostProducerError("producer_mint_account_truncated")
+    supply = int.from_bytes(mint_data[36:44], "little")
+    effective_quote = quote_vault.amount_raw + pool_state.virtual_quote_reserves
+    if base_vault.amount_raw <= 0 or effective_quote <= 0:
+        raise RealCostProducerError("producer_pumpswap_reserves_invalid")
+    market_cap = (effective_quote * supply) // base_vault.amount_raw
+    flat = PumpFeeRates(
+        protocol_fee_bps=global_fees.protocol_fee_basis_points,
+        creator_fee_bps=pool_state.creator_fee_bps,
+        lp_fee_bps=global_fees.lp_fee_basis_points)
+    rates = pump_swap_fee_rates(
+        global_fees.protocol_fee_basis_points, pool_state.creator_fee_bps,
+        global_fees.lp_fee_basis_points, tiers if tiers else None, flat,
+        pool_state.index == 0, market_cap)
+    if pool_state.coin_creator == SYSTEM_PROGRAM:
+        rates = replace(rates, creator_fee_bps=0)
+    token_program = {str(TOKEN_PROGRAM_ID): "spl_token",
+                     str(TOKEN_2022_PROGRAM_ID): "token_2022"}.get(mint_owner, "")
+    if not token_program:
+        raise RealCostProducerError("producer_mint_token_program_unknown")
+    transfer_bps = transfer_max = 0
+    token_epoch = None
+    if token_program == "token_2022":
+        transfer_config = decode_token2022_transfer_fee_config(
+            mint_data, actual_owner=mint_owner)
+        chosen = transfer_config.for_epoch(epoch)
+        token_epoch = epoch
+        transfer_bps = chosen.basis_points
+        transfer_max = chosen.maximum_fee
+    slots = snapshot.provider_slots
+    return FeeScheduleInput(
+        token_program=token_program,
+        protocol_fee_bps=rates.protocol_fee_bps,
+        creator_fee_bps=rates.creator_fee_bps,
+        lp_fee_bps=rates.lp_fee_bps, block0_fee_bps=0,
+        source_slot=min(slots), observed_slot=max(slots), max_slot_age=2,
+        provider_ids=snapshot.provider_ids, provider_slots=slots,
+        observed_at=observed_at, token_fee_epoch=token_epoch,
+        transfer_fee_basis_points=transfer_bps,
+        transfer_fee_max_raw=transfer_max)
+
+
+def pumpswap_account_map(pool_address: str, pool_state, owner: str, *,
+                         base_token_program: str,
+                         quote_token_program: str) -> dict[str, str]:
+    """The pinned PumpSwap account map for one decoded pool and owner."""
+    def pda(seeds: list[bytes], program: Pubkey) -> str:
+        return str(Pubkey.find_program_address(seeds, program)[0])
+
+    def ata(owner_: str, mint_: str, program: str) -> str:
+        return str(Pubkey.find_program_address(
+            [bytes(Pubkey.from_string(owner_)),
+             bytes(Pubkey.from_string(program)),
+             bytes(Pubkey.from_string(mint_))],
+            ASSOCIATED_TOKEN_PROGRAM_ID)[0])
+
+    from .pump_instruction_builder import (
+        BUYBACK_FEE_RECIPIENT_WALLETS, PUMP_FEE_PROGRAM_ID,
+    )
+
+    return {
+        "pool": pool_address,
+        "user": owner,
+        "global_config": pda([b"global_config"], PUMPSWAP_PROGRAM_ID),
+        "base_mint": pool_state.base_mint,
+        "quote_mint": pool_state.quote_mint,
+        "user_base_token_account": ata(
+            owner, pool_state.base_mint, base_token_program),
+        "user_quote_token_account": ata(
+            owner, pool_state.quote_mint, quote_token_program),
+        "pool_base_token_account": pool_state.base_vault,
+        "pool_quote_token_account": pool_state.quote_vault,
+        "base_token_program": base_token_program,
+        "quote_token_program": quote_token_program,
+        "system_program": SYSTEM_PROGRAM,
+        "user_volume_accumulator": pda(
+            [b"user_volume_accumulator", bytes(Pubkey.from_string(owner))],
+            PUMPSWAP_PROGRAM_ID),
+        "fee_config": pda(
+            [b"fee_config", bytes(PUMPSWAP_PROGRAM_ID)], PUMP_FEE_PROGRAM_ID),
+        "buyback_fee_recipient": ata(
+            str(BUYBACK_FEE_RECIPIENT_WALLETS[0]), pool_state.quote_mint,
+            quote_token_program),
+        "event_authority": pda([b"__event_authority"], PUMPSWAP_PROGRAM_ID),
+        "program": str(PUMPSWAP_PROGRAM_ID),
+    }
+
+
 # ---------------------------------------------------------------------------
 # CLI: dry production run for validation (no signing, no broadcast)
 # ---------------------------------------------------------------------------
@@ -1769,6 +2245,82 @@ async def _run_curve_cli(args) -> dict[str, Any]:
     return assessment
 
 
+async def _run_pumpswap_cli(args) -> dict[str, Any]:
+    import aiohttp
+
+    from .pump_account_decoders import decode_pumpswap_pool
+
+    providers = _providers_from_env(os.environ)
+    backend = ReferenceForkSimulator(simulator_keypair_from_env())
+    secret = hmac_secret_from_env()
+    owner = str(Keypair().pubkey())  # ephemeral fork owner; never persisted
+    pool_snapshot = await observe_source_snapshot(providers, [args.pool])
+    pool_account = pool_snapshot.account(args.pool)
+    if pool_account is None:
+        raise RealCostProducerError("producer_pool_account_missing")
+    pool_state = decode_pumpswap_pool(
+        pool_account.data, actual_owner=pool_account.owner, address=args.pool)
+    mint_snapshot = await observe_source_snapshot(
+        providers, [pool_state.base_mint, pool_state.quote_mint])
+    base_mint_account = mint_snapshot.account(pool_state.base_mint)
+    quote_mint_account = mint_snapshot.account(pool_state.quote_mint)
+    if base_mint_account is None or quote_mint_account is None:
+        raise RealCostProducerError("producer_pool_mint_account_missing")
+    accounts = pumpswap_account_map(
+        args.pool, pool_state, owner,
+        base_token_program=base_mint_account.owner,
+        quote_token_program=quote_mint_account.owner)
+    preliminary_addresses = sorted({
+        accounts["global_config"], accounts["fee_config"], args.pool,
+        accounts["pool_base_token_account"],
+        accounts["pool_quote_token_account"], pool_state.base_mint,
+        accounts["user_base_token_account"]})
+    preliminary = await observe_source_snapshot(providers, preliminary_addresses)
+    async with aiohttp.ClientSession() as session:
+        epoch_info = await _rpc(session, providers[0], "getEpochInfo",
+                                [{"commitment": "finalized"}])
+    epoch = epoch_info.get("epoch") if isinstance(epoch_info, dict) else None
+    if not isinstance(epoch, int) or isinstance(epoch, bool):
+        raise RealCostProducerError("producer_epoch_unavailable")
+    now = datetime.now(timezone.utc)
+    schedule = derive_pumpswap_fee_schedule(
+        preliminary, accounts, mint_data=base_mint_account.data,
+        mint_owner=base_mint_account.owner, epoch=epoch, observed_at=now)
+    user_ata = preliminary.account(accounts["user_base_token_account"])
+    ata_exists = (
+        user_ata is not None
+        and user_ata.owner == accounts["base_token_program"])
+    if not ata_exists and schedule.token_program != "spl_token":
+        raise RealCostProducerError(
+            "producer_cli_token2022_ata_create_unsupported")
+    ata = (
+        AtaInput(state="existing", rent_lamports=0, observed_at=now)
+        if ata_exists else
+        AtaInput(state="create", rent_lamports=2_039_280, observed_at=now))
+    produced = await produce_pumpswap_evidence(
+        providers=providers, accounts=accounts, owner=owner,
+        owner_funding_lamports=args.funding_lamports, mint=pool_state.base_mint,
+        quote_in_lamports=args.quote_lamports, fee_schedule=schedule, ata=ata,
+        priority_buy=PriorityFeeInput(
+            compute_unit_limit=200_000,
+            micro_lamports_per_cu=args.priority_micro_lamports),
+        priority_sell=PriorityFeeInput(
+            compute_unit_limit=200_000,
+            micro_lamports_per_cu=args.priority_micro_lamports),
+        tip_buy=TipPolicyInput(mode="none"), tip_sell=TipPolicyInput(mode="none"),
+        backend=backend)
+    from .stateful_evidence_dry import producer_stateful_evidence_assessment
+
+    assessment = producer_stateful_evidence_assessment(
+        produced, max_age_ms=args.max_age_ms)
+    envelope = produced.seal_envelope(secret)
+    reopened = open_manifest_envelope(envelope, secret)
+    assessment["envelope_round_trip_verified"] = (
+        reopened == produced.evidence_payload())
+    assessment["simulator_pubkey"] = backend.signer_pubkey
+    return assessment
+
+
 def main(argv: list[str] | None = None) -> int:
     import argparse
     import asyncio
@@ -1781,9 +2333,17 @@ def main(argv: list[str] | None = None) -> int:
     curve.add_argument("--funding-lamports", type=int, default=60_000_000)
     curve.add_argument("--priority-micro-lamports", type=int, default=0)
     curve.add_argument("--max-age-ms", type=int, default=3_000)
+    swap = sub.add_parser("pumpswap")
+    swap.add_argument("--pool", required=True)
+    swap.add_argument("--quote-lamports", type=int, default=30_000_000)
+    swap.add_argument("--funding-lamports", type=int, default=60_000_000)
+    swap.add_argument("--priority-micro-lamports", type=int, default=0)
+    swap.add_argument("--max-age-ms", type=int, default=3_000)
     args = parser.parse_args(argv)
     try:
-        result = asyncio.run(_run_curve_cli(args))
+        result = asyncio.run(
+            _run_curve_cli(args) if args.command == "curve"
+            else _run_pumpswap_cli(args))
     except RealCostProducerError as exc:
         print(json.dumps({"producer_error": str(exc)}, sort_keys=True))
         return 1
