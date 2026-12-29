@@ -370,9 +370,14 @@ services:
       COLLECTOR_EXPIRED_RETENTION_HOURS: ${COLLECTOR_EXPIRED_RETENTION_HOURS:-6}
       COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS: ${COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS:-30}
       # Pending rows older than this are marked `expired` (migration 062);
-      # retry claims only rows younger than 15 minutes.
-      COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-24}
+      # retry claims only rows younger than 15 minutes. 2026-12-29:
+      # default 24 h -> 6 h (no claim phase reaches pending rows older
+      # than 3,600 s; coverage-pair rows are exempt while incomplete).
+      COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-6}
       COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-1000}
+      # Fresh-create claim phase size (census proposal P-1, taken
+      # 2026-12-29 on its measured gate: create claim wait p90 430 s).
+      COLLECTOR_FRESH_CREATE_CLAIM_BATCH: ${COLLECTOR_FRESH_CREATE_CLAIM_BATCH:-12}
       # Derived-table retention (2026-12-19 disk incident: observations,
       # snapshots, OHLCV, shadow outcomes and transfer observations had
       # no retention and ~4.5 GB/day combined inflow). Floors protect

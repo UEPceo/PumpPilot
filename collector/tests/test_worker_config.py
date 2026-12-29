@@ -868,7 +868,9 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(m3_args[3], 1200)
         self.assertIn("collector_reception_attributions", m3_query)
         fresh_query, fresh_args = pool.connection.queries[1]
-        self.assertEqual(fresh_args[0], 6)
+        # 2026-12-29 (census P-1): the fresh-create cap doubled 6 -> 12
+        # on its measured gate (create claim wait p90 430 s).
+        self.assertEqual(fresh_args[0], 12)
         self.assertEqual(fresh_args[2], 300)
         self.assertEqual(fresh_args[3], 1200)
         self.assertIn("create_sigs", fresh_query)

@@ -42,7 +42,13 @@ retention, not decode, is what bounds this table.
    younger than 15 minutes and strategy envelopes live 120 seconds. Pending
    now expires after 24 h by default (`COLLECTOR_PENDING_EXPIRY_HOURS`,
    floor 6 h) and expired rows are deleted after a 6 h audit window
-   (`COLLECTOR_EXPIRED_RETENTION_HOURS`).
+   (`COLLECTOR_EXPIRED_RETENTION_HOURS`). Since 2026-12-29 the pending
+   default is the 6 h floor: measured 1.22M pending rows (~11 GB table)
+   while no claim phase reaches a pending row older than 3,600 s (M3
+   window; general 900 s). The one age-exempt consumer, the coverage-pair
+   claim, keeps its rows: pending expiry exempts any row referenced by an
+   incomplete coverage pair (32,313 such rows older than 6 h at
+   measurement) until that slot's coverage completes.
 4. **Query shapes could not use indexes.** `ANY(...)`/`OR` predicates over
    statuses cannot use the partial pending index under generic plans, and
    terminal statuses had no status-leading index. Batches now run per status

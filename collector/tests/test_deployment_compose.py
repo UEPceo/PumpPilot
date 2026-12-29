@@ -47,8 +47,11 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
             "COLLECTOR_FAILED_RETENTION_HOURS: ${COLLECTOR_FAILED_RETENTION_HOURS:-48}",
             "COLLECTOR_EXPIRED_RETENTION_HOURS: ${COLLECTOR_EXPIRED_RETENTION_HOURS:-6}",
             "COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS: ${COLLECTOR_RAW_RETENTION_CYCLE_BUDGET_SECONDS:-30}",
-            "COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-24}",
+            "COLLECTOR_PENDING_EXPIRY_HOURS: ${COLLECTOR_PENDING_EXPIRY_HOURS:-6}",
             "COLLECTOR_PENDING_EXPIRY_BATCH: ${COLLECTOR_PENDING_EXPIRY_BATCH:-1000}",
+            # Census proposal P-1 (2026-12-29): fresh-create claim cap
+            # doubled on its measured gate (create claim wait p90 430 s).
+            "COLLECTOR_FRESH_CREATE_CLAIM_BATCH: ${COLLECTOR_FRESH_CREATE_CLAIM_BATCH:-12}",
             "COLLECTOR_SHUTDOWN_GRACE_SECONDS: ${COLLECTOR_SHUTDOWN_GRACE_SECONDS:-25}",
             # P2-10: must stay above the 180 s shutdown grace, or `docker
             # stop` SIGKILLs the worker before the decode queue drains.

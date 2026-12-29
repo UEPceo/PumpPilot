@@ -19,7 +19,11 @@ paper runtimes. Three separate leaks combined:
 3. Residence time was 48 h pending + 48 h expired. Retry claims only rows
    younger than 15 minutes and strategy envelopes live 120 seconds, so
    pending rows now expire after 24 h by default and expired rows are deleted
-   after a short audit window (6 h by default).
+   after a short audit window (6 h by default). Since 2026-12-29 the pending
+   default is 6 h (see DEFAULT_PENDING_EXPIRY_HOURS) and rows referenced by
+   an incomplete coverage pair are exempt from pending expiry: the pair
+   claim is age-exempt by design, so expiring its rows would make launch
+   coverage uncompletable.
 
 Queries run per status (``decode_status = $1``) so the
 ``(decode_status, received_at)`` index (migration 083) serves each batch
@@ -124,9 +128,17 @@ DEFAULT_BATCH_SIZE = 1000
 MAX_BATCH_SIZE = 5000
 # A pending row older than this has outlived every retry window by orders of
 # magnitude (retry claims only rows younger than 15 minutes).
+# 2026-12-29 (latency block, objective 4): the default drops 24 h -> 6 h,
+# the module floor. Measured that morning: 1.22M pending rows (11 GB table,
+# ~9 GB of indexes) while no claim phase reaches a pending row older than
+# 3,600 s (M3 window; general/hot-sibling 900 s, fresh-create <=900 s) --
+# the only age-exempt consumer is the coverage-pair claim, and its rows
+# are exempted from expiry below while their coverage is incomplete
+# (32,313 such rows older than 6 h at measurement). 6 h remains 24x the
+# general claim window and 6x the M3 window.
 MIN_PENDING_EXPIRY_HOURS = 6
 MAX_PENDING_EXPIRY_HOURS = 24 * 14
-DEFAULT_PENDING_EXPIRY_HOURS = 24
+DEFAULT_PENDING_EXPIRY_HOURS = 6
 DEFAULT_PENDING_EXPIRY_BATCH_SIZE = 1000
 # Failed-transaction evidence is bounded like everything else; the floor
 # stays at 48 h so a full two days of failed launches remain measurable.
@@ -318,10 +330,26 @@ async def _expire_status_batch(
     rows = await _fetch_batch(
         conn, f"expire:{status}",
         """WITH doomed AS (
-             SELECT id FROM collector_raw_notifications
-             WHERE decode_status = $1
-               AND received_at < now() - ($2::int * interval '1 second')
-             ORDER BY received_at
+             SELECT cand.id FROM collector_raw_notifications cand
+             WHERE cand.decode_status = $1
+               AND cand.received_at < now() - ($2::int * interval '1 second')
+               -- Coverage-pair exemption (2026-12-29): the pair claim
+               -- is the one age-exempt consumer of pending rows; a row
+               -- still referenced by an incomplete coverage slot must
+               -- never expire under it, or that slot's launch coverage
+               -- can never complete. The probe rides
+               -- idx_mint_slot_pairs_signature_program plus the
+               -- coverage primary key, once per candidate row.
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM collector_mint_slot_pairs pair
+                 JOIN collector_mint_slot_coverage cov
+                   ON cov.mint = pair.mint AND cov.slot = pair.slot
+                  AND cov.complete = FALSE
+                 WHERE pair.signature = cand.signature
+                   AND pair.program_id = cand.program_id
+               )
+             ORDER BY cand.received_at
              LIMIT $3
              FOR UPDATE SKIP LOCKED
            )
@@ -363,7 +391,10 @@ async def expire_stale_pending_notifications(
     original exhaustion reason (e.g. 'max_decode_attempts'); a fresh row is
     marked 'pending_expired'. The row is kept (status 'expired',
     retry_exhausted set) so the expiry is auditable; the terminal delete
-    removes it after the expired-retention window.
+    removes it after the expired-retention window. Rows referenced by an
+    incomplete coverage pair are exempt (see _expire_status_batch): the
+    coverage-pair claim is age-exempt, so its rows must outlive the age
+    cutoff until their slot's coverage completes.
     """
     if expiry_seconds < MIN_PENDING_EXPIRY_HOURS * 3600 or not 1 <= batch_size <= MAX_BATCH_SIZE:
         raise RuntimeError("pending_expiry_arguments_rejected")
