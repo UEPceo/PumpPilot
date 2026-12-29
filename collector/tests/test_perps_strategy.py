@@ -423,3 +423,20 @@ def test_shadow_config_fail_closed():
     with pytest.raises(RuntimeError):
         load_perps_shadow_config(
             {"COLLECTOR_PERPS_SHADOW_CYCLE_SECONDS": "10"})
+
+
+def test_resolve_shadow_assets_follows_collection_row():
+    # The collection mode row is the single source of truth for
+    # the universe (spec addendum 2026-12-29, competitive
+    # program): the shadow evaluates exactly what is collected.
+    from collector.perps_shadow import resolve_shadow_assets
+    assert resolve_shadow_assets(
+        {"assets": ["BTC", "ETH", "ZEC"]}) == ["BTC", "ETH", "ZEC"]
+    # Missing row / empty list fall back to the collector's own
+    # default majors, never to an empty universe.
+    assert resolve_shadow_assets(None) == ["BTC", "ETH", "SOL", "HYPE"]
+    assert resolve_shadow_assets({"assets": []}) == [
+        "BTC", "ETH", "SOL", "HYPE"]
+    assert resolve_shadow_assets({"assets": None}) == [
+        "BTC", "ETH", "SOL", "HYPE"]
+    assert resolve_shadow_assets({}) == ["BTC", "ETH", "SOL", "HYPE"]

@@ -33,6 +33,16 @@ after the strict baseline has had its evaluation in the cycle,
 and its outcomes seal under variant='aggressive' for the learner
 to compare against the baseline under identical gates. The
 momentum control never runs an aggressive arm.
+
+Universe (spec addendum 2026-12-29, competitive program): the
+shadow evaluates exactly the assets the collection mode row lists
+-- that row is the single source of truth for the universe, for
+both loops. Evaluating an asset the collector is not collecting
+would build features on stale rows and seal positions as
+data_gap; ignoring a collected asset would waste the extremes it
+was admitted to catch. (Before this addendum the runtime carried
+its own hardcoded four-asset list; the divergence was latent
+only because the two happened to agree.)
 """
 from __future__ import annotations
 
@@ -44,6 +54,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
+from .perps_collector import DEFAULT_ASSETS
 from .perps_position import (
     PerpPosition, apply_slippage, mmr_for, slippage_bps)
 from .perps_position import TAKER_FEE_RATE
@@ -84,7 +95,7 @@ ARMS = {
 }
 
 COLLECTION_MODE_SQL = """
-SELECT enabled FROM perps_collection_mode WHERE id = 1
+SELECT enabled, assets FROM perps_collection_mode WHERE id = 1
 """
 
 SNAPSHOTS_SQL = """
@@ -171,6 +182,30 @@ SET enabled = FALSE, disabled_at = $1, disabled_reason = $2,
     updated_at = now()
 WHERE id = 1 AND enabled
 """
+
+
+def resolve_shadow_assets(collection_row) -> list[str]:
+    """The universe the shadow evaluates: the collection row's.
+
+    The collection mode row is the single source of truth for the
+    asset universe (spec addendum 2026-12-29, competitive
+    program): the shadow evaluates exactly what the collector
+    collects -- no more (features would be built on stale rows),
+    no less (an admitted asset's extremes are the point of
+    admitting it). A missing row or an empty list falls back to
+    the collector's own default majors, the same fallback the
+    collector applies to a NULL assets array.
+    """
+    if collection_row is None:
+        return list(DEFAULT_ASSETS)
+    try:
+        raw = collection_row["assets"]
+    except (KeyError, IndexError, TypeError):
+        raw = None
+    if not raw:
+        return list(DEFAULT_ASSETS)
+    assets = [str(a) for a in raw if str(a)]
+    return assets or list(DEFAULT_ASSETS)
 
 
 def load_perps_shadow_config(environ: dict | None = None):
@@ -472,7 +507,7 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
         return {"status": "mode_disabled"}
     if collection is None or not collection["enabled"]:
         return {"status": "collection_disabled"}
-    assets = ["BTC", "ETH", "SOL", "HYPE"]
+    assets = resolve_shadow_assets(collection)
     summary: dict[str, Any] = {
         "status": "ok", "carried": [], "entered": [], "rejects": {}}
 
