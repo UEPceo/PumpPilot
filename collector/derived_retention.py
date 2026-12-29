@@ -602,6 +602,21 @@ DERIVED_TABLES = (
         age_is_epoch_ms=False,
         key_columns=("signature", "program_id", "provider_id"),
     ),
+    DerivedTable(
+        # Desync episodes are the evidence base for any future
+        # degraded-mode decision: pinned at the framework ceiling
+        # (default = min = max) so env cannot shorten the evidence
+        # window. Only closed episodes age out; an open episode is
+        # never a candidate.
+        name="provider_desync_episodes",
+        env_var="COLLECTOR_FEED_DESYNC_EPISODE_RETENTION_HOURS",
+        default_hours=MAX_WINDOW_HOURS,
+        min_hours=MAX_WINDOW_HOURS,
+        age_column="started_at",
+        age_is_epoch_ms=False,
+        key_columns=("id",),
+        extra_predicate="candidate.ended_at IS NOT NULL",
+    ),
 )
 
 

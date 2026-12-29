@@ -437,6 +437,12 @@ services:
       # perps_shadow_mode row (seeded disabled, own risk caps).
       COLLECTOR_PERPS_SHADOW_ENABLED: ${COLLECTOR_PERPS_SHADOW_ENABLED:-false}
       COLLECTOR_PERPS_SHADOW_CYCLE_SECONDS: ${COLLECTOR_PERPS_SHADOW_CYCLE_SECONDS:-300}
+      # Feed desync episodes (migration 170): instrumentation only,
+      # shadow counterfactual, never authorizes; retention pinned
+      # at the 720 h framework ceiling in code (decision evidence).
+      COLLECTOR_FEED_DESYNC_ENABLED: ${COLLECTOR_FEED_DESYNC_ENABLED:-false}
+      COLLECTOR_FEED_DESYNC_CYCLE_SECONDS: ${COLLECTOR_FEED_DESYNC_CYCLE_SECONDS:-60}
+      COLLECTOR_FEED_DESYNC_EPISODE_RETENTION_HOURS: ${COLLECTOR_FEED_DESYNC_EPISODE_RETENTION_HOURS:-720}
       COLLECTOR_DELTA_VIEW_RETENTION_HOURS: ${COLLECTOR_DELTA_VIEW_RETENTION_HOURS:-336}
       COLLECTOR_DECODE_VIEW_RETENTION_HOURS: ${COLLECTOR_DECODE_VIEW_RETENTION_HOURS:-168}
       # Reception-time mint attribution index (batch 61): a selection
