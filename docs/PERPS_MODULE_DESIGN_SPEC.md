@@ -224,6 +224,30 @@ parallel, explicitly without touching the spot line.
   untouched, and buckets stay per-asset: a new asset starts its
   own cohort from zero and earns its own verdict.
 
+## Status addendum (2026-12-29) — competitive program: slippage walk-2
+
+- In a market this hard, a shadow whose fills are priced by a
+  crude model teaches the learner the wrong costs. The impact
+  model is refined from walk-1 (consumed fraction of the ±25 bps
+  depth × 25, capped at 25 bps) to **walk-2**: the marginal
+  level's price walking both collected depth bands — the
+  ±10 bps band, then the 10–25 bps band — and, beyond the
+  collected ±25 bps depth, continuing at the second band's
+  marginal slope instead of capping. Walk-1 overstated small
+  orders (they never leave the first band) and understated any
+  order larger than the collected book. The side convention is
+  unchanged (a long prices against bid depth, a short against
+  ask depth — the depth that would absorb the exit), the 5 bps
+  floor in `slippage_bps` is unchanged, and a book row missing
+  the 10 bps band prices exactly as walk-1 did.
+- Every position opened under walk-2 pins
+  `slippage_model=walk2_marginal` in its fee state, so each
+  sealed outcome is auditable against the model that priced it.
+  Positions opened before this change (the four funding-
+  contrarian positions of 2026-12-29 03:18 UTC) keep their
+  walk-1 entry pricing; their exits price with the live model,
+  the one documented mixed case, identifiable by entry time.
+
 This document is the single engineering reference for a possible perpetual-futures
 module. It deliberately distinguishes facts verified against official venue sources
 (consulted 2026-12-27, listed in §10) from items that must be re-verified before any

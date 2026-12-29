@@ -114,7 +114,8 @@ ORDER BY funding_time ASC
 """
 
 LATEST_L2_SQL = """
-SELECT observed_at, spread_bps, bid_depth_25bps_usd,
+SELECT observed_at, spread_bps, bid_depth_10bps_usd,
+       ask_depth_10bps_usd, bid_depth_25bps_usd,
        ask_depth_25bps_usd
 FROM perps_l2_snapshots
 WHERE venue = $1 AND asset = $2
@@ -230,18 +231,44 @@ def impact_bps_for(book: dict | None, side: str,
                    notional: Decimal) -> Decimal:
     """Depth-walk impact estimate from a collected L2 aggregate.
 
-    The fraction of the +/-25 bps depth the order would consume,
-    times the 25 bps band: a linear walk approximation, documented
-    as such in every outcome's fee state.
+    Walk-2 model (spec addendum 2026-12-29, competitive
+    program): the adverse price of the marginal level the order
+    reaches, walking the two depth bands the collector stores --
+    the +/-10 bps band first, then the 10-25 bps band -- and,
+    beyond the collected +/-25 bps depth, continuing at the
+    second band's marginal slope instead of capping. Walk-1
+    priced the whole walk off the 25 bps band alone (consumed
+    fraction x 25): it overstated small orders, which never leave
+    the first band, and understated orders larger than the
+    collected book, which it capped at 25 bps. The side
+    convention is unchanged: a long is priced against bid depth
+    and a short against ask depth -- the depth that would absorb
+    the position's exit, which is also the conservative side for
+    its entry. A book row missing the 10 bps band (or with a
+    degenerate one) falls back to the walk-1 formula on the
+    25 bps band alone, so older rows price exactly as before.
     """
     if not book:
         return Decimal(0)
-    depth = (book.get("bid_depth_25bps_usd") if side == "long"
-             else book.get("ask_depth_25bps_usd"))
-    if depth is None or depth <= 0:
+    if side == "long":
+        depth_10 = book.get("bid_depth_10bps_usd")
+        depth_25 = book.get("bid_depth_25bps_usd")
+    else:
+        depth_10 = book.get("ask_depth_10bps_usd")
+        depth_25 = book.get("ask_depth_25bps_usd")
+    if depth_25 is None or depth_25 <= 0:
         return Decimal(25)
-    consumed = min(Decimal(1), notional / depth)
-    return consumed * Decimal(25)
+    if depth_10 is None or depth_10 < 0 or depth_10 >= depth_25:
+        consumed = min(Decimal(1), notional / depth_25)
+        return consumed * Decimal(25)
+    if notional <= depth_10:
+        return (notional / depth_10) * Decimal(10)
+    if notional <= depth_25:
+        return (Decimal(10)
+                + ((notional - depth_10) / (depth_25 - depth_10))
+                * Decimal(15))
+    slope = Decimal(15) / (depth_25 - depth_10)
+    return Decimal(25) + (notional - depth_25) * slope
 
 
 def _book_for(book_row, side: str, notional: Decimal) -> dict | None:
@@ -472,6 +499,7 @@ async def _maybe_enter(conn, mode, strategy: str, asset: str,
         "mmr": str(mmr_for(int(max_leverage))),
         "slippage_bps": str(slip),
         "slippage_source": "collected_l2" if book else "floor",
+        "slippage_model": "walk2_marginal",
         "venue": VENUE,
     }
     feature_pin = {
