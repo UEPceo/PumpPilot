@@ -248,6 +248,37 @@ parallel, explicitly without touching the spot line.
   walk-1 entry pricing; their exits price with the live model,
   the one documented mixed case, identifiable by entry time.
 
+## Status addendum (2026-12-29) — competitive program: WebSocket probe, decided NOT to build
+
+- The competitive design left a WebSocket collector (streaming
+  trades/book/funding instead of the 120 s REST poll) designed
+  but deliberately unbuilt, pending evidence it would matter.
+  A bounded probe was run 2026-12-29 (public `trades`, `l2Book`
+  and `activeAssetCtx` streams for the four majors; ~26 usable
+  minutes in two windows, 56 intervals of 120 s) under a
+  decision rule fixed before the run: build only if the p99
+  intra-interval mid excursion exceeded 25 bps, or premium
+  extremes inside intervals beat the boundary samples by
+  > 10 bps in > 5% of intervals.
+- **Measured:** mid excursion p50 6.2 / p95 9.7 / max 10.9 bps;
+  trade-price excursion p95 15.1 / max 17.1 bps; premium excess
+  over boundary samples p95 4.9 / max 5.7 bps, with **0 of 56
+  intervals** above the 10 bps miss line. Against the designed
+  300 bps price stop, the largest intra-interval excursion is
+  ~4–6% of the stop distance, and the slippage model's floor
+  already prices moves of this size.
+- **Decision: the WebSocket collector is NOT built.** Polling
+  at 120 s is sufficient for this harness's signals and fills
+  in the measured regime, and a stream loop's reconnect/backfill
+  surface is not bought with evidence. Caveats, recorded so the
+  decision is not over-read: the window was a calm Monday
+  morning tape with no liquidation cascades, so the probe must
+  be re-run in a volatile window before the domain approaches
+  any operational phase; and F6 (post-liquidation reversion)
+  would need the trade/liquidation stream to exist at all --
+  it stays design-only, neither enabled nor refuted by this
+  probe.
+
 This document is the single engineering reference for a possible perpetual-futures
 module. It deliberately distinguishes facts verified against official venue sources
 (consulted 2026-12-27, listed in §10) from items that must be re-verified before any
