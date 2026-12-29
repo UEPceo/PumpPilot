@@ -29,12 +29,23 @@ from collector.raw_retention import (
 )
 
 
+class FakeTransaction:
+    async def __aenter__(self):
+        return None
+
+    async def __aexit__(self, *args):
+        return False
+
+
 class FakeConnection:
     def __init__(self):
         self.calls = []
         self.timeouts = []
         self.rows = []
         self.scalar = 0
+
+    def transaction(self):
+        return FakeTransaction()
 
     async def fetch(self, sql, *args, timeout=None):
         self.calls.append((sql, args))
@@ -136,26 +147,34 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         expired = await expire_stale_pending_notifications(
             FakePool(conn), expiry_seconds=24 * 3600, batch_size=5000,
         )
-        # One batch per retryable status.
+        # Three bounded statements per retryable status: lock the
+        # candidate ids, filter coverage-pair rows out, apply by id.
         self.assertEqual(expired, 4)
-        self.assertEqual(len(conn.calls), 2)
-        statuses = [args[0] for _sql, args in conn.calls]
+        self.assertEqual(len(conn.calls), 6)
+        candidate_calls = [conn.calls[0], conn.calls[3]]
+        statuses = [args[0] for _sql, args in candidate_calls]
         self.assertEqual(statuses, ["pending", "transaction_unavailable"])
         sql, args = conn.calls[0]
         self.assertEqual(args[1], 24 * 3600)
-        self.assertEqual(args[2], 5000)
-        self.assertEqual(args[3], "expired")
-        self.assertEqual(args[4], "pending_expired")
+        # The candidate window is wider than the batch (filter headroom).
+        self.assertEqual(args[2], 5000 * 4)
+        self.assertIn("FOR UPDATE SKIP LOCKED", sql)
+        # The apply statement carries the terminal marking.
+        sql, args = conn.calls[2]
+        self.assertEqual(args[0], [1, 2])
+        self.assertEqual(args[1], "pending")
+        self.assertEqual(args[2], "expired")
+        self.assertEqual(args[3], "pending_expired")
         self.assertIn("retry_exhausted = TRUE", sql)
-        self.assertIn("decode_status = $4", sql)
+        self.assertIn("decode_status = $3", sql)
         # Expiry is terminal: payload/transaction prune to the audit stub.
         self.assertIn("'_pruned'", sql)
         self.assertIn("raw_transaction = NULL", sql)
-        self.assertIn("FOR UPDATE SKIP LOCKED", sql)
         # Decoded, terminal and decode-error rows are never a source here.
-        for forbidden in ("'decoded'", "'no_matching_instruction'",
-                          "'failed_transaction'", "'decode_error'"):
-            self.assertNotIn(forbidden, sql)
+        for call_sql, _args in conn.calls:
+            for forbidden in ("'decoded'", "'no_matching_instruction'",
+                              "'failed_transaction'", "'decode_error'"):
+                self.assertNotIn(forbidden, call_sql)
 
     async def test_expire_includes_attempts_exhausted_rows_and_keeps_their_reason(self):
         # Rows whose attempts are exhausted keep decode_status 'pending'
@@ -167,28 +186,32 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
             FakePool(conn), expiry_seconds=24 * 3600, batch_size=5000,
         )
         self.assertEqual(expired, 2)
-        sql, _args = conn.calls[0]
-        self.assertNotIn("retry_exhausted = FALSE", sql)
+        for sql, _args in conn.calls:
+            self.assertNotIn("retry_exhausted = FALSE", sql)
+        sql, _args = conn.calls[2]
         self.assertIn("WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason", sql)
-        self.assertIn("ELSE $5 END", sql)
+        self.assertIn("ELSE $4 END", sql)
 
     async def test_expire_exempts_incomplete_coverage_pair_rows(self):
         # The coverage-pair claim is age-exempt: expiring a row whose
         # (signature, program_id) is referenced by an incomplete coverage
         # slot would make that slot's launch coverage uncompletable.
+        # The exemption is the middle (filter) statement of the batch:
+        # it drops candidate ids before the apply step touches them.
         conn = FakeConnection()
         conn.rows = [{"id": 3}]
         await expire_stale_pending_notifications(
             FakePool(conn), expiry_seconds=6 * 3600, batch_size=100,
         )
-        self.assertEqual(len(conn.calls), 2)
-        for sql, _args in conn.calls:
+        self.assertEqual(len(conn.calls), 6)
+        for sql, _args in (conn.calls[1], conn.calls[4]):
             self.assertIn("collector_mint_slot_pairs", sql)
             self.assertIn("collector_mint_slot_coverage", sql)
             self.assertIn("cov.complete = FALSE", sql)
             self.assertIn("pair.signature = cand.signature", sql)
             self.assertIn("pair.program_id = cand.program_id", sql)
             self.assertIn("NOT EXISTS", sql)
+            self.assertIn("cand.id = ANY($1::bigint[])", sql)
 
     async def test_expire_rejects_too_short_age(self):
         conn = FakeConnection()
@@ -246,11 +269,17 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
         real_fetch = conn.fetch
 
         async def draining_fetch(sql, *args, timeout=None):
-            rounds["n"] += 1
-            # 6 statements per round (2 expire + 4 delete); full for 2 rounds.
-            if rounds["n"] <= 12:
-                return [{"id": 1}, {"id": 2}]
-            return []
+            # Terminal statements (expire apply + delete) define a
+            # round: 6 per round (2 expire + 4 delete), full for 2
+            # rounds. Candidate/filter statements mirror the round.
+            if "UPDATE collector_raw_notifications" in sql or (
+                "DELETE FROM collector_raw_notifications" in sql
+            ):
+                rounds["n"] += 1
+                if rounds["n"] <= 12:
+                    return [{"id": 1}, {"id": 2}]
+                return []
+            return [{"id": 1}, {"id": 2}] if rounds["n"] < 12 else []
 
         conn.fetch = draining_fetch
         result = await retention_cycle(FakePool(conn), policy)
@@ -424,7 +453,10 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
                 await retention_loop(FakePool(conn))
         # Both expire ops run before any delete op in the cycle.
         kinds = [
-            "expire" if "UPDATE collector_raw_notifications" in sql
+            "expire" if (
+                "UPDATE collector_raw_notifications" in sql
+                or sql.lstrip().startswith("SELECT id FROM")
+            )
             else "delete"
             for sql, _args in conn.calls
         ]
@@ -444,10 +476,18 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
         attempts: dict[str, int] = {}
 
         async def fetch(sql, *args, timeout=None):
-            kind = "expire" if "UPDATE collector_raw_notifications" in sql else "delete"
-            name = f"{kind}:{args[0]}"
-            attempts[name] = attempts.get(name, 0) + 1
             conn.calls.append((sql, args))
+            # Attempts are counted on each op's terminal statement
+            # (expire apply / delete); candidate and filter statements
+            # just hand the op its rows.
+            if "UPDATE collector_raw_notifications" in sql:
+                kind, status = "expire", args[1]
+            elif "DELETE FROM collector_raw_notifications" in sql:
+                kind, status = "delete", args[0]
+            else:
+                return [{"id": 1}, {"id": 2}]
+            name = f"{kind}:{status}"
+            attempts[name] = attempts.get(name, 0) + 1
             if name in ("expire:pending", "delete:expired"):
                 # Full batch twice, then drains.
                 return [{"id": 1}, {"id": 2}] if attempts[name] <= 2 else [{"id": 3}]
@@ -485,8 +525,13 @@ class RetentionCycleTests(unittest.IsolatedAsyncioTestCase):
         attempts: dict[str, int] = {}
 
         async def fetch(sql, *args, timeout=None):
-            kind = "expire" if "UPDATE collector_raw_notifications" in sql else "delete"
-            name = f"{kind}:{args[0]}"
+            if "UPDATE collector_raw_notifications" in sql:
+                kind, status = "expire", args[1]
+            elif "DELETE FROM collector_raw_notifications" in sql:
+                kind, status = "delete", args[0]
+            else:
+                return [{"id": 1}, {"id": 2}]
+            name = f"{kind}:{status}"
             attempts[name] = attempts.get(name, 0) + 1
             if name == "delete:failed_transaction":
                 raise TimeoutError()
@@ -663,7 +708,7 @@ class RetentionCliTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, {"expired": 2, "deleted": 4})
         self.assertTrue(pool.closed)
         statements = [sql for sql, _ in conn.calls]
-        self.assertTrue(any("decode_status = $4" in sql for sql in statements))
+        self.assertTrue(any("decode_status = $3" in sql for sql in statements))
         self.assertTrue(any("DELETE FROM collector_raw_notifications" in sql
                             for sql in statements))
 

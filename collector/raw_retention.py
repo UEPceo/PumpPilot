@@ -324,58 +324,97 @@ async def _fetch_batch(
         raise RetentionQueryError(operation) from exc
 
 
+# The candidate scan in _expire_status_batch locks a window wider
+# than the batch so the coverage-pair filter can drop exempt rows
+# without under-filling every batch.
+EXPIRE_CANDIDATE_WINDOW_FACTOR = 4
+
+
 async def _expire_status_batch(
     conn: asyncpg.Connection, *, status: str, expiry_seconds: int, batch_size: int,
 ) -> int:
-    rows = await _fetch_batch(
-        conn, f"expire:{status}",
-        """WITH doomed AS (
-             SELECT cand.id FROM collector_raw_notifications cand
-             WHERE cand.decode_status = $1
-               AND cand.received_at < now() - ($2::int * interval '1 second')
-               -- Coverage-pair exemption (2026-12-29): the pair claim
-               -- is the one age-exempt consumer of pending rows; a row
-               -- still referenced by an incomplete coverage slot must
-               -- never expire under it, or that slot's launch coverage
-               -- can never complete. The probe rides
-               -- idx_mint_slot_pairs_signature_program plus the
-               -- coverage primary key, once per candidate row.
-               AND NOT EXISTS (
-                 SELECT 1
-                 FROM collector_mint_slot_pairs pair
-                 JOIN collector_mint_slot_coverage cov
-                   ON cov.mint = pair.mint AND cov.slot = pair.slot
-                  AND cov.complete = FALSE
-                 WHERE pair.signature = cand.signature
-                   AND pair.program_id = cand.program_id
-               )
-             ORDER BY cand.received_at
-             LIMIT $3
-             FOR UPDATE SKIP LOCKED
-           )
-           UPDATE collector_raw_notifications AS raw
-           SET decode_status = $4,
-               retry_exhausted = TRUE,
-               retry_exhaustion_reason = CASE
-                 WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason
-                 ELSE $5 END,
-               last_decode_attempt_at = now(),
-               raw_payload = CASE
-                 WHEN raw.raw_payload ? '_pruned' THEN raw.raw_payload
-                 ELSE jsonb_build_object(
-                   '_pruned', TRUE,
-                   'prune_reason', 'terminal_expired',
-                   'original_bytes', pg_column_size(raw.raw_payload),
-                   'payload_md5', md5(raw.raw_payload::text))
-               END,
-               raw_transaction = NULL
-           FROM doomed
-           WHERE raw.id = doomed.id
-             AND raw.decode_status = $1
-           RETURNING raw.id""",
-        status, expiry_seconds, batch_size,
-        EXPIRED_DECODE_STATUS, PENDING_EXPIRY_REASON,
-    )
+    """Expire one batch of a retryable status in three bounded steps.
+
+    One transaction: (1) lock the oldest candidate ids with the
+    long-proven statement shape, (2) drop the ids referenced by an
+    incomplete coverage pair, (3) update the survivors by id.
+
+    Why not one statement: the single-statement shape (CTE + pair
+    anti-join + UPDATE, first shipped 2026-12-29 in #810) measured
+    42-59 s per 1,000-row batch in production and timed out at the
+    60 s retention timeout. Inside the UPDATE the planner
+    materializes the pairs-join-coverage set and rescans it per
+    candidate instead of probing idx_mint_slot_pairs_signature_program
+    (the standalone SELECT with the same anti-join plans fine at
+    ~0.8 s; the LockRows/UPDATE context flips the plan). Split this
+    way every step stays on an index: pkey/partial-index scan for
+    candidates, one signature-index probe per candidate id for the
+    filter, pkey update for the survivors.
+
+    The exemption itself (2026-12-29): the coverage-pair claim is
+    the one age-exempt consumer of pending rows; a row still
+    referenced by an incomplete coverage slot must never expire
+    under it, or that slot's launch coverage can never complete.
+    """
+    async with conn.transaction():
+        candidates = await _fetch_batch(
+            conn, f"expire:{status}",
+            """SELECT id FROM collector_raw_notifications
+               WHERE decode_status = $1
+                 AND received_at < now() - ($2::int * interval '1 second')
+               ORDER BY received_at
+               LIMIT $3
+               FOR UPDATE SKIP LOCKED""",
+            status, expiry_seconds,
+            batch_size * EXPIRE_CANDIDATE_WINDOW_FACTOR,
+        )
+        if not candidates:
+            return 0
+        candidate_ids = [row["id"] for row in candidates]
+        kept = await _fetch_batch(
+            conn, f"expire-filter:{status}",
+            """SELECT cand.id FROM collector_raw_notifications cand
+               WHERE cand.id = ANY($1::bigint[])
+                 AND NOT EXISTS (
+                   SELECT 1
+                   FROM collector_mint_slot_pairs pair
+                   JOIN collector_mint_slot_coverage cov
+                     ON cov.mint = pair.mint AND cov.slot = pair.slot
+                    AND cov.complete = FALSE
+                   WHERE pair.signature = cand.signature
+                     AND pair.program_id = cand.program_id
+                 )
+               ORDER BY cand.received_at
+               LIMIT $2""",
+            candidate_ids, batch_size,
+        )
+        if not kept:
+            return 0
+        kept_ids = [row["id"] for row in kept]
+        rows = await _fetch_batch(
+            conn, f"expire-apply:{status}",
+            """UPDATE collector_raw_notifications AS raw
+               SET decode_status = $3,
+                   retry_exhausted = TRUE,
+                   retry_exhaustion_reason = CASE
+                     WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason
+                     ELSE $4 END,
+                   last_decode_attempt_at = now(),
+                   raw_payload = CASE
+                     WHEN raw.raw_payload ? '_pruned' THEN raw.raw_payload
+                     ELSE jsonb_build_object(
+                       '_pruned', TRUE,
+                       'prune_reason', 'terminal_expired',
+                       'original_bytes', pg_column_size(raw.raw_payload),
+                       'payload_md5', md5(raw.raw_payload::text))
+                   END,
+                   raw_transaction = NULL
+               WHERE raw.id = ANY($1::bigint[])
+                 AND raw.decode_status = $2
+               RETURNING raw.id""",
+            kept_ids, status,
+            EXPIRED_DECODE_STATUS, PENDING_EXPIRY_REASON,
+        )
     return len(rows)
 
 
