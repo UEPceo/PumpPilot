@@ -326,6 +326,50 @@ DECLARED_FAILURE_PRIOR = {
     "source": "declared_prior",
 }
 
+# Measured prior (design docs/REAL_COST_PRODUCER_DESIGN.md section
+# 3.6): a separately named input, published only from >=30 sealed
+# manifests by collector/cost_manifest_publication.py. The declared
+# prior above stays as the historical declared value; the measured
+# one never overwrites it.
+MEASURED_FAILURE_PRIOR_ID = "measured_failure_prior_v1"
+MEASURED_FAILURE_PRIOR_SOURCE = "measured_sealed_manifests"
+MINIMUM_SEALED_MANIFESTS_FOR_MEASURED_PRIOR = 30
+
+
+def _validate_measured_failure_prior(prior: dict) -> float:
+    """Return q for a measured prior, or raise if its provenance is
+    incomplete or internally inconsistent. The counts must recompute
+    the rate and the Wilson interval must contain it: a hand-typed q
+    cannot pass as a measurement."""
+    import math
+
+    def _int_field(name: str) -> int:
+        value = prior.get(name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise AttemptCostError("ex_ante_failure_prior_measured_invalid")
+        return value
+
+    if prior.get("prior_id") != MEASURED_FAILURE_PRIOR_ID:
+        raise AttemptCostError("ex_ante_failure_prior_measured_invalid")
+    sealed_count = _int_field("sealed_manifest_count")
+    landed = _int_field("landed_attempts")
+    failures = _int_field("landed_failures")
+    if (sealed_count < MINIMUM_SEALED_MANIFESTS_FOR_MEASURED_PRIOR
+            or landed < 1 or not 0 <= failures <= landed):
+        raise AttemptCostError("ex_ante_failure_prior_measured_invalid")
+    q = prior.get("q")
+    low, high = prior.get("wilson_low"), prior.get("wilson_high")
+    for value in (q, low, high):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) \
+                or not math.isfinite(value):
+            raise AttemptCostError("ex_ante_failure_prior_measured_invalid")
+    if abs(q - failures / landed) > 1e-12 or not 0.0 <= q < 1.0 \
+            or not 0.0 <= low <= q <= high <= 1.0 \
+            or not isinstance(prior.get("publication_digest"), str) \
+            or not prior.get("publication_digest"):
+        raise AttemptCostError("ex_ante_failure_prior_measured_invalid")
+    return float(q)
+
 
 def ex_ante_failure_cost_lamports(
     *, signature_fee_lamports: int, priority_fee_lamports: int,
@@ -342,6 +386,11 @@ def ex_ante_failure_cost_lamports(
                         ("priority_fee", priority_fee_lamports)):
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise AttemptCostError(f"ex_ante_{name}_unknown_or_invalid")
+    if isinstance(prior, dict) \
+            and prior.get("source") == MEASURED_FAILURE_PRIOR_SOURCE:
+        q = _validate_measured_failure_prior(prior)
+        return math.ceil(q / (1.0 - q)
+                         * (signature_fee_lamports + priority_fee_lamports))
     if not isinstance(prior, dict) or prior.get("source") != "declared_prior" \
             or not prior.get("prior_id"):
         raise AttemptCostError("ex_ante_failure_prior_undeclared")
