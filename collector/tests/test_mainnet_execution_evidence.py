@@ -33,7 +33,7 @@ from solders.transaction import VersionedTransaction
 
 
 NOW = datetime(2026, 12, 11, 12, 0, 0, tzinfo=timezone.utc)
-GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 OWNER_KEYPAIR = Keypair.from_seed(bytes(range(32)))
 SIMULATOR_KEYPAIR = Keypair.from_seed(bytes(reversed(range(32))))
 OWNER = str(OWNER_KEYPAIR.pubkey())

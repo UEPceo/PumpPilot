@@ -26,7 +26,7 @@ use crate::execution_backend::{
 
 /// Mainnet-beta genesis hash. Any other genesis hash is a different cluster
 /// and can never satisfy a Mainnet permit.
-pub const MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2";
+pub const MAINNET_GENESIS_HASH: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
 
 /// How long a permit stays valid, in slots (~400ms each). A permit is built
 /// from a fresh gate read immediately before signing; it must not outlive the

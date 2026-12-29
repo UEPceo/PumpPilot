@@ -175,7 +175,7 @@ def validate_attempt_cost(raw: Any) -> AttemptCost:
                 or proof.get("status_b") is not None):
             raise AttemptCostError("not_landed_proof_invalid")
         _timestamp(proof.get("checked_at"))
-        if (proof.get("genesis_hash") != "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+        if (proof.get("genesis_hash") != "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
                 or proof.get("commitment") != "finalized"
                 or proof.get("search_transaction_history") is not True):
             raise AttemptCostError("not_landed_proof_mainnet_policy_invalid")

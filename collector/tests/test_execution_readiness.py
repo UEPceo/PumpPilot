@@ -285,10 +285,10 @@ def leg(direction):
 def evidence():
     return build_manifest({
         "cluster": "mainnet-beta",
-        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
         "providers": [
-            {"provider_id": "rpc-a.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "transport": "https"},
-            {"provider_id": "rpc-b.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2", "transport": "https"},
+            {"provider_id": "rpc-a.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d", "transport": "https"},
+            {"provider_id": "rpc-b.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d", "transport": "https"},
         ],
         "mint": MINT,
         "owner": OWNER,

@@ -132,7 +132,7 @@ def make_not_landed_evidence(bundle_id=None):
              "recent_blockhashes": ["11111111111111111111111111111111"], "finalized_block_height_a": 101,
              "finalized_block_height_b": 102, "provider_a": "rpc-a.example",
              "provider_b": "rpc-b.example",
-             "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+             "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
              "commitment": "finalized", "search_transaction_history": True,
              "status_a": [None], "status_b": [None], "checked_at_ms": 1_800_000_000_000}
     digest = hashlib.sha256(json.dumps(

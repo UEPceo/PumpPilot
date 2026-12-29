@@ -40,7 +40,7 @@ The executor re-reads the gate immediately before signing **and** immediately
 before broadcast, so a kill-switch engagement mid-flight aborts the run.
 The Rust contract (`engine/src/live_execution.rs`) mirrors the same rules:
 `MainnetSubmissionPermit` binds armed state, released kill switch, the
-mainnet-beta genesis hash (`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2`),
+mainnet-beta genesis hash (`5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d`),
 the per-trade cap and an expiry slot. `ExecutionIntent::validate` still
 rejects Mainnet on its own; only `validate_live_intent` with a permit
 accepts it.

@@ -28,7 +28,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 MAINNET_CLUSTER = "mainnet-beta"
-MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 LAMPORTS_PER_SOL = 1_000_000_000
 
 # Stable denial codes, in evaluation order. The first failing check wins so
