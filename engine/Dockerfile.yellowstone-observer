@@ -1,0 +1,15 @@
+FROM rust:1.85-slim AS build
+WORKDIR /workspace
+COPY collector/yellowstone_proto ./collector/yellowstone_proto
+COPY engine/yellowstone-observer ./engine/yellowstone-observer
+WORKDIR /workspace/engine/yellowstone-observer
+RUN cargo generate-lockfile
+RUN cargo build --locked --release --bin yellowstone_shadow_observer
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10002 --home /nonexistent pumppilot-shadow
+COPY --from=build /workspace/engine/yellowstone-observer/target/release/yellowstone_shadow_observer /usr/local/bin/yellowstone_shadow_observer
+USER 10002:10002
+ENTRYPOINT ["/usr/local/bin/yellowstone_shadow_observer"]

@@ -1,0 +1,23 @@
+services:
+  yellowstone-shadow-observer:
+    build:
+      context: ..
+      dockerfile: engine/Dockerfile.yellowstone-observer
+    image: pumppilot-yellowstone-shadow-observer:latest
+    profiles: ["shadow"]
+    restart: unless-stopped
+    environment:
+      COLLECTOR_PUBLICNODE_GRPC_ENDPOINT: ${COLLECTOR_PUBLICNODE_GRPC_ENDPOINT:-solana-yellowstone-grpc.publicnode.com:443}
+      COLLECTOR_PUBLICNODE_GRPC_TOKEN: ${COLLECTOR_PUBLICNODE_GRPC_TOKEN:-}
+      COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS: ${COLLECTOR_PUBLICNODE_GRPC_STALE_SECONDS:-45}
+      PUMPPILOT_YELLOWSTONE_EXTRA_PROGRAM_IDS: ${PUMPPILOT_YELLOWSTONE_EXTRA_PROGRAM_IDS:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,noexec,nosuid,nodev
