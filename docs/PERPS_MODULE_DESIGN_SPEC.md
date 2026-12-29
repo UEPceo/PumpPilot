@@ -183,6 +183,47 @@ parallel, explicitly without touching the spot line.
   it outperforms AND passes the gates, promotion is still an
   evidence-in-hand decision, never a flag flip.
 
+## Status addendum (2026-12-29) — competitive program: universe expansion
+
+- Operator order of 2026-12-29 09:58 CET: keep improving the
+  perps bot (it is progressing faster than spot — it has opened
+  its first shadow positions) and make it ultra-competitive in a
+  hard market. First lever by expected value: more liquid assets
+  means more funding/premium extremes per day competing for the
+  same four shadow slots, so the cohort accumulates faster
+  without touching any cap, gate or risk rule.
+- **Admission criteria (pre-registered, measured against the
+  venue 2026-12-29 ~08:05 UTC):** trailing day notional volume
+  ≥ $10M, venue max leverage ≥ 10, top-of-book spread ≤ 10 bps.
+  Measured admissions (day volume / maxLev / spread): ZEC
+  ($180.5M / 10 / 0.12 bps), PUMP ($54.5M / 10 / 2.90), DOGE
+  ($19.8M / 10 / 0.21), NEAR ($19.6M / 10 / 0.45), XRP ($18.7M /
+  20 / 0.13), ONDO ($12.4M / 10 / 2.02), UNI ($10.4M / 10 /
+  0.43). XMR ($11.3M) is excluded by the leverage criterion
+  (maxLev 5). Resulting universe: 11 assets — the four majors
+  plus these seven. Depth at ±25 bps was ≥ $12k on both sides
+  for every admitted asset, two orders of magnitude above the
+  shadow's $250–$500 notionals.
+- **One universe, one source.** The shadow runtime carried a
+  hardcoded four-asset list that merely happened to agree with
+  the collection mode row. The runtime now resolves its universe
+  from the collection mode row every cycle (the collector's own
+  source), so expanding or shrinking the universe is a single
+  audited data change — the activation step of this addendum —
+  and the two loops can never silently diverge again. New assets
+  backfill their hourly funding automatically (the collector's
+  gap filler pages from the 35-day cap), so F3's 14-day minimum
+  funding history is satisfied from the first cycle; F5 needs
+  ~200 collected snapshots (~7 h at 120 s) before its first
+  possible signal on a new asset, which the feature layer
+  reports as a named reject until then.
+- **What does not change.** Every domain cap stays shared across
+  the whole universe (max 4 open positions, aggregate notional
+  ≤ $3,000, the $250 realized-loss kill switch), the §5.3
+  liquidation-distance gate and the promotion gates are
+  untouched, and buckets stay per-asset: a new asset starts its
+  own cohort from zero and earns its own verdict.
+
 This document is the single engineering reference for a possible perpetual-futures
 module. It deliberately distinguishes facts verified against official venue sources
 (consulted 2026-12-27, listed in §10) from items that must be re-verified before any
