@@ -88,3 +88,64 @@ def dry_stateful_evidence_assessment(
         "signature_created": False,
         "network_broadcast": False,
     }
+
+
+def producer_stateful_evidence_assessment(
+    produced: Any, *, now: datetime | None = None,
+    max_age_ms: int = 3_000,
+) -> dict[str, Any]:
+    """Dry assessment over a real producer's output (design P-B).
+
+    The producer gap is closed: the evidence was built by
+    ``collector/real_cost_producer`` as typed in-process objects, the
+    simulator attestation verifies against the producer's own signer
+    (the operator's trust anchor), and the internal verdict is
+    reported verbatim. Dry mode still never authorizes:
+    ``execution_ready`` stays False until P-D connects sealed
+    manifests, exactly as the design sequences it.
+    """
+    from .real_cost_producer import ProducedEvidence
+
+    if not isinstance(produced, ProducedEvidence):
+        # A plain dict from the wire can never become producer
+        # evidence, however coherent it looks.
+        return {
+            "mode": "dry_stateful_evidence",
+            "producer_authenticity": "missing_authenticated_producer",
+            "required_producer_inputs": list(REQUIRED_PRODUCER_INPUTS),
+            "fee_schedule_complete": False,
+            "execution_ready": False,
+            "validator_execution_ready": False,
+            "localnet_paper_validated": False,
+            "mainnet_execution_ready": False,
+            "reasons": [
+                "authenticated_stateful_producer_missing",
+                "producer_evidence_not_typed_producer_object",
+            ],
+            "buy_all_in_fees_lamports": None,
+            "sell_all_in_fees_lamports": None,
+            "transaction_built": False,
+            "signature_created": False,
+            "network_broadcast": False,
+        }
+    verdict = produced.assess(now=now, max_age_ms=max_age_ms)
+    return {
+        "mode": "dry_stateful_evidence",
+        "producer_authenticity": "authenticated_producer",
+        "required_producer_inputs": [],
+        "producer_session_id": produced.session_id,
+        "producer_venue_id": produced.venue_id,
+        "fee_schedule_complete": verdict.fee_schedule_complete,
+        # Forced False in dry mode until P-D, whatever the internal
+        # verdict: the dry shell never authorizes execution.
+        "execution_ready": False,
+        "validator_execution_ready": verdict.mainnet_execution_ready,
+        "localnet_paper_validated": verdict.localnet_paper_validated,
+        "mainnet_execution_ready": verdict.mainnet_execution_ready,
+        "reasons": list(verdict.reasons),
+        "buy_all_in_fees_lamports": verdict.buy_all_in_fees_lamports,
+        "sell_all_in_fees_lamports": verdict.sell_all_in_fees_lamports,
+        "transaction_built": True,
+        "signature_created": False,
+        "network_broadcast": False,
+    }

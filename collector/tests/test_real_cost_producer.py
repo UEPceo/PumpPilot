@@ -1,0 +1,352 @@
+"""Authenticated real-cost producer tests (design P-B, curve venue).
+
+The full pipeline runs end to end on a synthetic-but-real-shaped
+mainnet snapshot: dual-RPC source accounts -> exact unsigned builders
+-> stateful fork session (BUY then SELL on the cloned state) ->
+authenticated assembly -> the consolidated contract. The internal
+verdict must be mainnet-ready under the producer's own trust anchor
+and fail closed under any other; the dry shell must still never
+authorize. Session amounts are cross-checked against the production
+quote producer's net round trip for the identical state and schedule.
+"""
+import base64
+import hashlib
+import json
+import unittest
+from datetime import datetime, timezone
+
+from solders.keypair import Keypair
+from solders.pubkey import Pubkey
+
+from collector.mainnet_execution_evidence import assess_mainnet_execution_evidence
+from collector.pumpfun_curve_quotes import (
+    BONDING_CURVE_DISCRIMINATOR, CurveState, quote_curve_net_round_trip,
+)
+from collector.pumpfun_net_quote import (
+    FeeScheduleEvidence, PumpFeeRates, TokenProgram,
+)
+from collector.real_cost_producer import (
+    AccountState, AtaInput, BlockhashObservation, FeeScheduleInput,
+    PriorityFeeInput, RealCostProducerError, ReferenceForkSimulator,
+    SessionRequest, SourceSnapshot, TipPolicyInput,
+    build_venue_transactions, curve_account_map, hmac_secret_from_env,
+    open_manifest_envelope, produce_curve_evidence, seal_manifest_envelope,
+    simulator_keypair_from_env, _curve_amounts,
+)
+from collector.stateful_evidence_dry import (
+    dry_stateful_evidence_assessment, producer_stateful_evidence_assessment,
+)
+
+NOW = datetime(2026, 12, 29, 12, 0, 0, tzinfo=timezone.utc)
+OWNER_KEYPAIR = Keypair.from_seed(bytes(range(32)))
+SIMULATOR_KEYPAIR = Keypair.from_seed(bytes(reversed(range(32))))
+OWNER = str(OWNER_KEYPAIR.pubkey())
+MINT_KEYPAIR = Keypair.from_seed(b"\x2a" * 32)
+MINT = str(MINT_KEYPAIR.pubkey())
+GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
+TOKEN_2022_PROGRAM = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+SYSTEM_PROGRAM = "11111111111111111111111111111111"
+COMPUTE_BUDGET = "ComputeBudget111111111111111111111111111111"
+ATA_PROGRAM = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL"
+TIP_ACCOUNT = "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5"
+PROVIDERS = ("publicnode", "solana-public")
+QUOTE_IN = 30_000_000
+FUNDING = 60_000_000
+RATES = (95, 30, 20, 0)  # protocol, creator, lp, block0 bps
+
+
+def curve_data(*, vt=1_073_000_000_000_000, vq=30_000_000_000,
+               rt=793_100_000_000_000, rq=0, supply=1_000_000_000_000_000,
+               creator=None):
+    creator = creator or OWNER
+    raw = bytearray(81)
+    raw[0:8] = BONDING_CURVE_DISCRIMINATOR
+    for offset, value in ((8, vt), (16, vq), (24, rt), (32, rq), (40, supply)):
+        raw[offset:offset + 8] = int(value).to_bytes(8, "little")
+    raw[48] = 0
+    raw[49:81] = bytes(Pubkey.from_string(creator))
+    return bytes(raw)
+
+
+def token_account_data(mint, owner, amount, *, token2022=False, withheld=0):
+    raw = bytearray(165)
+    raw[0:32] = bytes(Pubkey.from_string(mint))
+    raw[32:64] = bytes(Pubkey.from_string(owner))
+    raw[64:72] = int(amount).to_bytes(8, "little")
+    raw[108] = 1
+    if token2022:
+        raw += bytes((2,))  # account-type tag
+        raw += (2).to_bytes(2, "little") + (8).to_bytes(2, "little")
+        raw += int(withheld).to_bytes(8, "little")
+    return bytes(raw)
+
+
+def account(address, owner, lamports, data=b""):
+    return AccountState(address=address, owner=owner, lamports=lamports, data=data)
+
+
+def build_snapshot(accounts_map, *, token2022=False, ata_exists=False,
+                   user_base_amount=0):
+    curve = accounts_map["bonding_curve"]
+    wsol = accounts_map["quote_mint"]
+    base_program = TOKEN_2022_PROGRAM if token2022 else TOKEN_PROGRAM
+    entries = {}
+    for address in set(accounts_map.values()) | {OWNER, MINT}:
+        entries[address] = account(address, "BPFLoaderUpgradeab1e11111111111111111111111",
+                                   1_461_600, b"\x00" * 32)
+    entries[OWNER] = account(OWNER, SYSTEM_PROGRAM, 0)
+    entries[MINT] = account(
+        MINT, base_program, 1_462_000,
+        bytes(82) if not token2022 else bytes(250))
+    entries[curve] = account(
+        curve, "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+        5_000_000_000, curve_data())
+    entries[accounts_map["associated_base_bonding_curve"]] = account(
+        accounts_map["associated_base_bonding_curve"], base_program, 2_039_280,
+        token_account_data(MINT, curve, 793_100_000_000_000, token2022=token2022))
+    entries[accounts_map["associated_quote_bonding_curve"]] = account(
+        accounts_map["associated_quote_bonding_curve"], TOKEN_PROGRAM, 2_039_280,
+        token_account_data(wsol, curve, 0))
+    entries[accounts_map["associated_quote_user"]] = account(
+        accounts_map["associated_quote_user"], TOKEN_PROGRAM, 2_039_280,
+        token_account_data(wsol, OWNER, 0))
+    if ata_exists:
+        entries[accounts_map["associated_base_user"]] = account(
+            accounts_map["associated_base_user"], base_program, 2_039_280,
+            token_account_data(MINT, OWNER, user_base_amount, token2022=token2022))
+    else:
+        entries[accounts_map["associated_base_user"]] = account(
+            accounts_map["associated_base_user"], SYSTEM_PROGRAM, 0)
+    entries[COMPUTE_BUDGET] = account(COMPUTE_BUDGET, "NativeLoader1111111111111111111111111111111", 1)
+    entries[ATA_PROGRAM] = account(ATA_PROGRAM, "BPFLoaderUpgradeab1e11111111111111111111111", 1_461_600, b"\x00" * 32)
+    entries[TIP_ACCOUNT] = account(TIP_ACCOUNT, SYSTEM_PROGRAM, 1_000_000)
+    return SourceSnapshot(
+        accounts=entries, provider_ids=PROVIDERS, provider_slots=(500, 501))
+
+
+def fee_schedule(*, token2022=False):
+    return FeeScheduleInput(
+        token_program="token_2022" if token2022 else "spl_token",
+        protocol_fee_bps=RATES[0], creator_fee_bps=RATES[1],
+        lp_fee_bps=RATES[2], block0_fee_bps=RATES[3],
+        source_slot=500, observed_slot=501, max_slot_age=2,
+        provider_ids=PROVIDERS, provider_slots=(500, 501), observed_at=NOW,
+        token_fee_epoch=3 if token2022 else None,
+        transfer_fee_basis_points=100 if token2022 else 0,
+        transfer_fee_max_raw=1_000_000 if token2022 else 0)
+
+
+def blockhash():
+    return BlockhashObservation(
+        blockhash="11111111111111111111111111111111",
+        provider_ids=PROVIDERS, provider_block_heights=(1000, 1001),
+        last_valid_block_height=1150, minimum_remaining_blocks=5,
+        observed_at=NOW)
+
+
+def produce(*, token2022=False, ata_exists=False, tip=False):
+    accounts_map = curve_account_map(MINT, OWNER)
+    if token2022:
+        accounts_map = dict(accounts_map, base_token_program=TOKEN_2022_PROGRAM)
+        # The pinned builder derives ATAs from the map's token program;
+        # rebuild user/curve ATAs under Token-2022.
+        from collector.pump_instruction_builder import (
+            ASSOCIATED_TOKEN_PROGRAM_ID, TOKEN_2022_PROGRAM_ID)
+        def ata(owner_, mint_):
+            return str(Pubkey.find_program_address(
+                [bytes(Pubkey.from_string(owner_)), bytes(TOKEN_2022_PROGRAM_ID),
+                 bytes(Pubkey.from_string(mint_))], ASSOCIATED_TOKEN_PROGRAM_ID)[0])
+        accounts_map["associated_base_user"] = ata(OWNER, MINT)
+        accounts_map["associated_base_bonding_curve"] = ata(
+            accounts_map["bonding_curve"], MINT)
+    snapshot = build_snapshot(
+        accounts_map, token2022=token2022, ata_exists=ata_exists)
+    schedule = fee_schedule(token2022=token2022)
+    transfer_config = None
+    if token2022:
+        from collector.pump_account_decoders import TransferFee
+        transfer_config = TransferFee(3, 1_000_000, 100)
+    from collector.pumpfun_curve_quotes import decode_curve_raw
+    curve_account = snapshot.account(accounts_map["bonding_curve"])
+    state = decode_curve_raw(
+        MINT, accounts_map["bonding_curve"], 500,
+        curve_account.owner, curve_account.data)
+    amounts = _curve_amounts(state, schedule, QUOTE_IN, transfer_config)
+    ata = AtaInput(
+        state="existing" if ata_exists else "create",
+        rent_lamports=0 if ata_exists else 2_039_280, observed_at=NOW)
+    priority = PriorityFeeInput(
+        compute_unit_limit=200_000, micro_lamports_per_cu=10_000)
+    tip_buy = TipPolicyInput(
+        mode="bundle", tip_lamports=100_000, tip_account=TIP_ACCOUNT) if tip \
+        else TipPolicyInput(mode="none")
+    transactions = build_venue_transactions(
+        builder_venue="pump", accounts=accounts_map, owner=OWNER,
+        buy_amount_raw=amounts["gross_tokens"], buy_limit_raw=QUOTE_IN,
+        sell_amount_raw=amounts["received"], sell_limit_raw=amounts["net_sell"],
+        recent_blockhash=blockhash().blockhash, ata_create=not ata_exists,
+        priority_buy=priority, priority_sell=priority,
+        tip_buy=tip_buy, tip_sell=TipPolicyInput(mode="none"))
+    backend = ReferenceForkSimulator(SIMULATOR_KEYPAIR)
+    session_id = "rcp-test-session-0000000001"
+    request = SessionRequest(
+        session_id=session_id, venue_id=transactions.venue_id,
+        builder_venue="pump", mint=MINT, owner=OWNER,
+        token_program=schedule.token_program, snapshot=snapshot,
+        transactions=transactions, fee_schedule=schedule, ata=ata,
+        ata_address=accounts_map["associated_base_user"],
+        priority_buy=priority, priority_sell=priority,
+        tip_buy=tip_buy, tip_sell=TipPolicyInput(mode="none"),
+        owner_funding_lamports=FUNDING)
+    legs = backend.run_session(request)
+    from collector.real_cost_producer import assemble_evidence
+    produced = assemble_evidence(
+        mint=MINT, owner=OWNER, blockhash=blockhash(), snapshot=snapshot,
+        fee_schedule=schedule, ata=ata,
+        ata_address=accounts_map["associated_base_user"],
+        tip_buy=tip_buy, tip_sell=TipPolicyInput(mode="none"),
+        priority_buy=priority, priority_sell=priority,
+        transactions=transactions, session_id=session_id, legs=legs,
+        backend=backend, observed_at=NOW)
+    return produced, amounts, legs
+
+
+class CurveProducerPipelineTests(unittest.TestCase):
+    def test_pipeline_is_internally_ready_under_producer_anchor(self):
+        produced, _amounts, _legs = produce()
+        verdict = produced.assess(now=NOW)
+        self.assertTrue(verdict.mainnet_execution_ready)
+        self.assertEqual(verdict.reasons, ())
+        self.assertTrue(verdict.fee_schedule_complete)
+        self.assertGreater(verdict.buy_all_in_fees_lamports, 0)
+        self.assertGreater(verdict.sell_all_in_fees_lamports, 0)
+
+    def test_session_amounts_match_production_quote_math(self):
+        _produced, amounts, legs = produce()
+        state = CurveState(
+            mint=MINT, address="curve", slot=100,
+            virtual_token_reserves=1_073_000_000_000_000,
+            virtual_quote_reserves=30_000_000_000,
+            real_token_reserves=793_100_000_000_000,
+            real_quote_reserves=0, token_total_supply=1_000_000_000_000_000,
+            complete=False, creator=OWNER, quote_mint=None)
+        schedule = FeeScheduleEvidence(
+            protocol_fee_bps=RATES[0], creator_fee_bps=RATES[1],
+            lp_fee_bps=RATES[2], block0_fee_bps=RATES[3],
+            token_program=TokenProgram.LEGACY, token_transfer_fee_complete=True,
+            fee_epoch=None, source_slot=99, observed_slot=100, max_slot_age=2)
+        payload = quote_curve_net_round_trip(
+            state, QUOTE_IN, (schedule, PumpFeeRates(*RATES[:3]), {}))
+        self.assertEqual(payload["buy_tokens_gross_raw"], amounts["gross_tokens"])
+        self.assertEqual(payload["tokens_received_raw"], amounts["received"])
+        self.assertEqual(payload["sell_quote_net_lamports"], amounts["net_sell"])
+        buy, sell = legs
+        self.assertEqual(buy.protocol_fee_lamports, payload["buy_fees_lamports"]["protocol"])
+        self.assertEqual(buy.creator_fee_lamports, payload["buy_fees_lamports"]["creator"])
+        self.assertEqual(sell.protocol_fee_lamports, payload["sell_fees_lamports"]["protocol"])
+        self.assertEqual(buy.rent_lamports, 2_039_280)
+        self.assertEqual(buy.post_token_raw - buy.pre_token_raw, amounts["received"])
+
+    def test_dry_shell_reports_producer_but_never_authorizes(self):
+        produced, _a, _l = produce()
+        result = producer_stateful_evidence_assessment(produced, now=NOW)
+        self.assertEqual(result["producer_authenticity"], "authenticated_producer")
+        self.assertTrue(result["validator_execution_ready"])
+        self.assertFalse(result["execution_ready"])
+        self.assertFalse(result["mainnet_execution_ready"] is False
+                         and result["execution_ready"])
+        self.assertEqual(result["required_producer_inputs"], [])
+        self.assertFalse(result["network_broadcast"])
+        self.assertFalse(result["signature_created"])
+
+    def test_dry_shell_rejects_plain_dicts(self):
+        produced, _a, _l = produce()
+        result = producer_stateful_evidence_assessment(
+            produced.evidence_payload(), now=NOW)
+        self.assertEqual(
+            result["producer_authenticity"], "missing_authenticated_producer")
+        self.assertFalse(result["validator_execution_ready"])
+        legacy = dry_stateful_evidence_assessment(produced.evidence_payload(), now=NOW)
+        self.assertFalse(legacy["execution_ready"])
+
+    def test_wrong_trust_anchor_fails_closed(self):
+        produced, _a, _l = produce()
+        other = str(Keypair.from_seed(b"\x07" * 32).pubkey())
+        verdict = assess_mainnet_execution_evidence(
+            produced.evidence_payload(), now=NOW,
+            trusted_simulator_pubkey=other)
+        self.assertFalse(verdict.mainnet_execution_ready)
+        self.assertIn(
+            "stateful_simulator_attestation_signer_untrusted", verdict.reasons)
+
+    def test_tampered_evidence_fails_closed(self):
+        produced, _a, _l = produce()
+        payload = produced.evidence_payload()
+        payload["buy"]["simulation"]["post_quote_lamports"] -= 1
+        verdict = assess_mainnet_execution_evidence(
+            payload, now=NOW,
+            trusted_simulator_pubkey=produced.simulator_pubkey)
+        self.assertFalse(verdict.mainnet_execution_ready)
+
+    def test_bundle_tip_leg_is_bound(self):
+        produced, _a, legs = produce(tip=True)
+        self.assertEqual(legs[0].jito_tip_lamports, 100_000)
+        verdict = produced.assess(now=NOW)
+        self.assertTrue(verdict.mainnet_execution_ready)
+        payload = produced.evidence_payload()
+        self.assertEqual(
+            payload["buy"]["jito_tip_policy"]["mode"], "bundle")
+        self.assertIn("jito_bundle_bytes_base64", payload["manifest"]["legs"]["buy"])
+
+    def test_token2022_existing_ata_pipeline(self):
+        produced, amounts, legs = produce(token2022=True, ata_exists=True)
+        self.assertGreater(amounts["buy_transfer"], 0)
+        self.assertGreater(amounts["sell_transfer"], 0)
+        self.assertEqual(legs[0].token_transfer_fee_raw, amounts["buy_transfer"])
+        verdict = produced.assess(now=NOW)
+        self.assertTrue(verdict.mainnet_execution_ready, verdict.reasons)
+
+    def test_token2022_ata_create_fails_closed(self):
+        with self.assertRaises(RealCostProducerError):
+            produce(token2022=True, ata_exists=False)
+
+
+class EnvelopeAndSecretsTests(unittest.TestCase):
+    def test_envelope_round_trip_and_tamper(self):
+        secret = b"x" * 40
+        payload = {"a": 1, "b": {"c": [1, 2, 3]}}
+        envelope = seal_manifest_envelope(payload, secret)
+        self.assertEqual(open_manifest_envelope(envelope, secret), payload)
+        envelope["payload"]["a"] = 2
+        with self.assertRaises(RealCostProducerError):
+            open_manifest_envelope(envelope, secret)
+        envelope = seal_manifest_envelope(payload, secret)
+        with self.assertRaises(RealCostProducerError):
+            open_manifest_envelope(envelope, b"y" * 40)
+
+    def test_secret_loading_fails_closed(self):
+        with self.assertRaises(RealCostProducerError):
+            hmac_secret_from_env({})
+        with self.assertRaises(RealCostProducerError):
+            hmac_secret_from_env(
+                {"PUMPPILOT_COST_PRODUCER_HMAC_SECRET": "short"})
+        self.assertEqual(
+            len(hmac_secret_from_env(
+                {"PUMPPILOT_COST_PRODUCER_HMAC_SECRET": "z" * 32})), 32)
+        with self.assertRaises(RealCostProducerError):
+            simulator_keypair_from_env({})
+        with self.assertRaises(RealCostProducerError):
+            simulator_keypair_from_env(
+                {"PUMPPILOT_STATEFUL_SIMULATOR_SECRET_KEY_B58": "not-base58!"})
+
+    def test_tip_policy_rejects_noncanonical_account(self):
+        with self.assertRaises(RealCostProducerError):
+            TipPolicyInput(mode="bundle", tip_lamports=1000,
+                           tip_account=OWNER)
+        with self.assertRaises(RealCostProducerError):
+            TipPolicyInput(mode="none", tip_lamports=5)
+
+
+if __name__ == "__main__":
+    unittest.main()
