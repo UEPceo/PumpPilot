@@ -45,6 +45,7 @@ from .provider_pair import (
     configured_holder_provider_ids, configured_provider_ids,
     healthy_provider_ids, pair_slot_dispersion, provider_pair_healthy,
 )
+from .feed_desync import read_degraded_micro_state
 from .onchain_flows import (
     MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_BUY,
     MISSING_QUOTE_KIND_NATIVE_SOL_CURVE_SELL,
@@ -5156,6 +5157,23 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
     dual_feeds_healthy = provider_pair_healthy(
         provider_feeds, provider_ids, now=calibration_now, max_age_seconds=30
     )
+    # Micro-regime degraded mode (operator decision 2026-12-29;
+    # docs/FEED_DESYNC_DEGRADED_MODE.md): while a bounded micro
+    # desync episode lives degraded on its single shadow feed, the
+    # observation-readiness component of this status may be
+    # satisfied by that feed. The strict pair verdict above is
+    # computed and reported unchanged, and the 2-of-2 evidence
+    # quorum elsewhere is untouched: degraded readiness prepares
+    # observation only and authorizes no evidence.
+    degraded_micro = {
+        "active": False, "provider_id": None,
+        "episode_id": None, "entered_at": None,
+    }
+    if not dual_feeds_healthy:
+        degraded_micro = await read_degraded_micro_state(
+            conn, now=calibration_now)
+    feeds_observation_ready = bool(
+        dual_feeds_healthy or degraded_micro["active"])
     elapsed = max(0, int((calibration_now-config["started_at"]).total_seconds()))
     remaining = max(0, int(config["min_duration_seconds"])-elapsed)
     checks = {
@@ -5166,8 +5184,17 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
         "market_snapshots": int(counts["market_snapshots"]) >= int(config["required_market_snapshots"]),
         "dual_feeds_healthy": dual_feeds_healthy,
     }
-    ready = all(checks.values())
-    reasons = [name for name, passed in checks.items() if not passed]
+    gating = dict(checks)
+    gating["dual_feeds_healthy"] = feeds_observation_ready
+    ready = all(gating.values())
+    reasons = [name for name, passed in gating.items() if not passed]
+    degraded_payload = {
+        "active": bool(degraded_micro["active"]),
+        "provider_id": degraded_micro["provider_id"],
+        "episode_id": degraded_micro["episode_id"],
+        "entered_at": _json_time(degraded_micro["entered_at"]),
+        "scope": "observation_readiness_only",
+    }
     if not ready:
         LOG.warning(
             "learning_calibration_not_ready reasons=%s healthy_feeds=%d "
@@ -5195,6 +5222,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
             },
             "checks": checks, "blocking_reasons": reasons,
             "healthy_solana_providers": healthy_feeds,
+            "degraded_micro": degraded_payload,
         }
     if ready and config["completed_at"] is None:
         await conn.execute(
@@ -5221,6 +5249,7 @@ async def _runtime_calibration_status(conn, *, start_if_missing: bool = False, p
         },
         "checks": checks, "blocking_reasons": reasons,
         "healthy_solana_providers": healthy_feeds,
+        "degraded_micro": degraded_payload,
     }
 
 

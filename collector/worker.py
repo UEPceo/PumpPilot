@@ -118,7 +118,10 @@ from .perps_collector import (
     load_perps_collector_config, perps_collector_loop,
 )
 from .perps_shadow import load_perps_shadow_config, perps_shadow_loop
-from .feed_desync import feed_desync_loop, load_feed_desync_config
+from .feed_desync import (
+    feed_desync_loop, load_feed_degraded_micro_enabled,
+    load_feed_desync_config,
+)
 from .jito_experiment_collector import (
     jito_experiment_scheduler_loop,
     load_jito_experiment_scheduler_config,
@@ -8791,6 +8794,13 @@ async def main() -> None:
     feed_desync_enabled, feed_desync_cycle_seconds = (
         load_feed_desync_config())
     LOG.info("feed_desync_enabled=%s", feed_desync_enabled)
+    feed_degraded_micro_enabled = load_feed_degraded_micro_enabled()
+    LOG.info(
+        "feed_degraded_micro_enabled=%s", feed_degraded_micro_enabled)
+    if feed_degraded_micro_enabled and not feed_desync_enabled:
+        # The degraded state machine lives inside the desync loop;
+        # without the loop the switch would be a silent no-op.
+        raise RuntimeError("feed_degraded_micro_requires_feed_desync_enabled")
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -8871,6 +8881,14 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("provider_desync_episodes_schema_missing_apply_migration_170")
+        if feed_degraded_micro_enabled:
+            column_exists = await conn.fetchval(
+                "SELECT EXISTS(SELECT 1 FROM information_schema.columns "
+                "WHERE table_name='provider_desync_episodes' "
+                "AND column_name='degraded_active')"
+            )
+            if not column_exists:
+                raise RuntimeError("provider_desync_degraded_schema_missing_apply_migration_173")
     # Persistent CU usage (PR 4): tiebreak charges are recorded per
     # method/day and the in-memory budget floor re-hydrates from the table
     # after a restart. Recording is best-effort and never blocks decoding.
@@ -9009,7 +9027,8 @@ async def main() -> None:
             entries.append((
                 "feed-desync-loop",
                 lambda: feed_desync_loop(
-                    pool, cycle_seconds=feed_desync_cycle_seconds),
+                    pool, cycle_seconds=feed_desync_cycle_seconds,
+                    degraded_micro_enabled=feed_degraded_micro_enabled),
             ))
         jito_experiment_enabled, jito_experiment_interval, jito_experiment_region = load_jito_experiment_scheduler_config()
         if jito_experiment_enabled:

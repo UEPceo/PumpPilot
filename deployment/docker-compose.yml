@@ -448,6 +448,11 @@ services:
       COLLECTOR_FEED_DESYNC_ENABLED: ${COLLECTOR_FEED_DESYNC_ENABLED:-false}
       COLLECTOR_FEED_DESYNC_CYCLE_SECONDS: ${COLLECTOR_FEED_DESYNC_CYCLE_SECONDS:-60}
       COLLECTOR_FEED_DESYNC_EPISODE_RETENTION_HOURS: ${COLLECTOR_FEED_DESYNC_EPISODE_RETENTION_HOURS:-720}
+      # Micro-regime degraded mode (migration 173; operator decision
+      # 2026-12-29): bounded envelope in code (dispersion <=64,
+      # duration <=10 min, 5-cycle unique shadow); prepares PAPER
+      # observation readiness only, never evidence or quorum.
+      COLLECTOR_FEED_DEGRADED_MICRO_ENABLED: ${COLLECTOR_FEED_DEGRADED_MICRO_ENABLED:-false}
       COLLECTOR_DELTA_VIEW_RETENTION_HOURS: ${COLLECTOR_DELTA_VIEW_RETENTION_HOURS:-336}
       COLLECTOR_DECODE_VIEW_RETENTION_HOURS: ${COLLECTOR_DECODE_VIEW_RETENTION_HOURS:-168}
       # Reception-time mint attribution index (batch 61): a selection
