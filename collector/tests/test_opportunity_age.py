@@ -107,8 +107,10 @@ class FakeConnection:
         self._total = total
         self._desync = desync
         self.executed = []
+        self.fetched = []
 
     async def fetch(self, sql, *args, timeout=None):
+        self.fetched.append((sql, args))
         return list(self._rows)
 
     async def fetchval(self, sql, *args, timeout=None):
@@ -163,6 +165,18 @@ class SampleWriterTests(unittest.IsolatedAsyncioTestCase):
         # The insert never sets shadow_authorizes: the column default
         # and its CHECK pin it FALSE.
         self.assertNotIn("shadow_authorizes", sql)
+
+    async def test_sample_scans_only_the_recent_window(self):
+        # The queue retains rows for days; sampling the whole stock
+        # would report the archive's ages, not the live set's.
+        conn = FakeConnection([], total=0, desync=False)
+        await sample_opportunity_age(FakePool(conn), sampled_at=NOW)
+        self.assertEqual(len(conn.fetched), 1)
+        sql, args = conn.fetched[0]
+        self.assertIn("updated_at >= $2", sql)
+        self.assertEqual(
+            args[1], NOW - timedelta(seconds=1800),
+        )
 
 
 if __name__ == "__main__":

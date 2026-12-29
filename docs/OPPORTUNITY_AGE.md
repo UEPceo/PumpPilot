@@ -22,6 +22,15 @@ opportunity age with hand-rolled SQL — and found, at phase 0:
 
 Anecdotes do not steer a latency programme; a series does.
 
+## Population
+
+Candidates updated within the last 30 minutes
+(`RECENT_WINDOW_SECONDS`). The queue retains rows for days
+(derived retention 168 h): at first sampling it held 29,951 rows
+of which only ~2.4k were live. The series describes the live set;
+the first (unwindowed) production row was discarded for exactly
+this reason.
+
 ## Definitions
 
 - **Piece age at evaluation** — `evidence_dispersion.piece_ages_ms`
