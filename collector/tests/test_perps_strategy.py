@@ -425,6 +425,36 @@ def test_shadow_config_fail_closed():
             {"COLLECTOR_PERPS_SHADOW_CYCLE_SECONDS": "10"})
 
 
+def test_impact_bps_walk2_two_segment_marginal():
+    from collector.perps_shadow import impact_bps_for
+    book = {"bid_depth_10bps_usd": Decimal("1000"),
+            "bid_depth_25bps_usd": Decimal("3000"),
+            "ask_depth_10bps_usd": Decimal("2000"),
+            "ask_depth_25bps_usd": Decimal("4000")}
+    # No book reads as zero impact (the slippage floor applies
+    # in slippage_bps, not here).
+    assert impact_bps_for(None, "long", Decimal("500")) == 0
+    # Inside the +/-10 bps band: marginal price within the band.
+    assert impact_bps_for(book, "long", Decimal("500")) == Decimal("5")
+    assert impact_bps_for(book, "long", Decimal("1000")) == Decimal("10")
+    # Second band: 10 -> 25 bps across its depth.
+    assert impact_bps_for(book, "long", Decimal("2000")) == Decimal("17.5")
+    assert impact_bps_for(book, "long", Decimal("3000")) == Decimal("25")
+    # Beyond the collected book: second band's slope, uncapped.
+    assert impact_bps_for(book, "long", Decimal("5000")) == Decimal("40")
+    # Side convention: a short walks the ask side.
+    assert impact_bps_for(book, "short", Decimal("1000")) == Decimal("5")
+    # Missing depth reads as the documented 25 bps.
+    assert impact_bps_for({"bid_depth_25bps_usd": None},
+                          "long", Decimal("500")) == Decimal("25")
+    # Rows without the 10 bps band price exactly as walk-1 did.
+    legacy = {"bid_depth_25bps_usd": Decimal("3000")}
+    assert impact_bps_for(legacy, "long", Decimal("1500")) == (
+        Decimal("12.5"))
+    assert impact_bps_for(legacy, "long", Decimal("9000")) == (
+        Decimal("25"))
+
+
 def test_resolve_shadow_assets_follows_collection_row():
     # The collection mode row is the single source of truth for
     # the universe (spec addendum 2026-12-29, competitive
