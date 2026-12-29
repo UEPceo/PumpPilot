@@ -16,7 +16,8 @@ from collector.perps_position import (
     PerpPosition, apply_slippage, mmr_for, slippage_bps)
 from collector.perps_strategy import (
     build_features, entry_signal, exit_signal, liq_distance_ok,
-    percentile_rank, realized_vol_pct, stop_price_for, zscore)
+    percentile_rank, realized_vol_pct, rule_params, stop_price_for,
+    zscore)
 
 NOW = datetime(2026, 12, 28, 12, 0, tzinfo=timezone.utc)
 
@@ -131,6 +132,97 @@ def test_momentum_control_signals():
     sig = entry_signal("momentum_control",
                        _features(control_ret=Decimal("-0.02")))
     assert sig["enter"] and sig["side"] == "short"
+
+
+# --- aggressive variant (pre-registered 2026-12-29) ----------------------
+
+def test_rule_params_match_preregistered_bands():
+    assert rule_params("premium_reversion", "strict") == {
+        "z_enter": Decimal("2"), "z_exit": Decimal("0.5")}
+    assert rule_params("premium_reversion", "aggressive") == {
+        "z_enter": Decimal("1.5"), "z_exit": Decimal("0.5")}
+    assert rule_params("funding_contrarian", "strict") == {
+        "pct_high": Decimal("97.5"), "pct_low": Decimal("2.5"),
+        "pct_exit_low": Decimal("25"), "pct_exit_high": Decimal("75")}
+    assert rule_params("funding_contrarian", "aggressive") == {
+        "pct_high": Decimal("95"), "pct_low": Decimal("5"),
+        "pct_exit_low": Decimal("25"), "pct_exit_high": Decimal("75")}
+    # The control has exactly one rule, whatever the variant says.
+    assert rule_params("momentum_control", "aggressive") == {}
+
+
+def test_aggressive_variant_enters_where_strict_does_not():
+    # z = 1.7: inside the strict band, outside the aggressive one.
+    feats = _features(premium_z=Decimal("1.7"))
+    assert not entry_signal("premium_reversion", feats)["enter"]
+    sig = entry_signal("premium_reversion", feats,
+                       variant="aggressive")
+    assert sig["enter"] and sig["side"] == "short"
+    feats = _features(premium_z=Decimal("-1.6"))
+    sig = entry_signal("premium_reversion", feats,
+                       variant="aggressive")
+    assert sig["enter"] and sig["side"] == "long"
+    # Percentile 96 / 4: the same story for the funding arm.
+    feats = _features(funding_pct=Decimal("96"))
+    assert not entry_signal("funding_contrarian", feats)["enter"]
+    sig = entry_signal("funding_contrarian", feats,
+                       variant="aggressive")
+    assert sig["enter"] and sig["side"] == "short"
+    feats = _features(funding_pct=Decimal("4"))
+    sig = entry_signal("funding_contrarian", feats,
+                       variant="aggressive")
+    assert sig["enter"] and sig["side"] == "long"
+    # And the aggressive band is still a band: 1.2 / 90 stay out.
+    assert not entry_signal(
+        "premium_reversion", _features(premium_z=Decimal("1.2")),
+        variant="aggressive")["enter"]
+    assert not entry_signal(
+        "funding_contrarian", _features(funding_pct=Decimal("90")),
+        variant="aggressive")["enter"]
+
+
+def test_control_ignores_the_variant_axis():
+    feats = _features(control_ret=Decimal("0.05"))
+    strict = entry_signal("momentum_control", feats)
+    aggressive = entry_signal("momentum_control", feats,
+                              variant="aggressive")
+    assert strict == aggressive and strict["enter"]
+
+
+def test_aggressive_exit_reversal_uses_its_own_band():
+    pos = _position(side="short")
+    feats = _features(premium_z=Decimal("-1.7"))
+    # Strict arm: -1.7 has not crossed the -2 reversal band.
+    out = exit_signal("premium_reversion", feats, pos, NOW)
+    assert not out["exit"]
+    # Aggressive arm: the same print is a full reversal.
+    out = exit_signal("premium_reversion", feats, pos, NOW,
+                      variant="aggressive")
+    assert out["exit"] and out["reason"] == "signal_reversed"
+    # Normalization exit is shared by both arms.
+    feats = _features(premium_z=Decimal("0.2"))
+    for variant in ("strict", "aggressive"):
+        out = exit_signal("premium_reversion", feats, pos, NOW,
+                          variant=variant)
+        assert out["exit"] and out["reason"] == "signal_normalized"
+
+
+def test_features_rv_uses_real_snapshot_spacing():
+    # 721 snapshots 120 s apart (24 h), mids alternating +-0.5%:
+    # per-step sd ~0.5%, scaled by sqrt(720) steps/day -> ~13.4%.
+    # A hard-coded 300 s step would report ~8.5% instead.
+    snaps = []
+    for i in range(721):
+        mid = Decimal("100") if i % 2 == 0 else Decimal("100.5")
+        snaps.append({
+            "observed_at": NOW - timedelta(seconds=120 * (720 - i)),
+            "premium": Decimal("0.001"), "mid_px": mid,
+            "mark_px": mid, "oracle_px": mid,
+            "open_interest": Decimal("1000")})
+    features = build_features(NOW, snaps, [])
+    rv = features["rv_24h_pct"]
+    assert rv is not None
+    assert Decimal("12") < rv < Decimal("15")
 
 
 # --- exit rules -----------------------------------------------------------
@@ -264,9 +356,10 @@ def test_slippage_from_book_and_floor():
 # --- learner -----------------------------------------------------------------
 
 def _outcome(net_r, days_ago=0, strategy="premium_reversion",
-             asset="BTC", liq=False, regime="mid"):
-    return {
-        "strategy": strategy, "asset": asset, "leverage": 1,
+             asset="BTC", liq=False, regime="mid", variant=None,
+             leverage=1):
+    outcome = {
+        "strategy": strategy, "asset": asset, "leverage": leverage,
         "entry_time": NOW - timedelta(days=days_ago),
         "net_r": Decimal(str(net_r)),
         "net_pnl_usd": Decimal("0"), "entry_fee_usd": Decimal("1"),
@@ -274,6 +367,9 @@ def _outcome(net_r, days_ago=0, strategy="premium_reversion",
         "outcome_class": "liquidated_book" if liq else "closed",
         "features": {"vol_regime": regime},
     }
+    if variant is not None:
+        outcome["variant"] = variant
+    return outcome
 
 
 def test_bucket_gates_small_cohort():
@@ -296,7 +392,26 @@ def test_bucket_promotable_when_all_gates_pass():
     stats = bucket_stats(outcomes)
     assert stats["verdict"] == "PROMOTABLE", stats["verdict_reasons"]
     cohort = evaluate_cohort(outcomes)
-    assert list(cohort) == ["premium_reversion|BTC|mid|1x"]
+    assert list(cohort) == ["premium_reversion|strict|BTC|mid|1x"]
+
+
+def test_learner_buckets_split_by_variant():
+    # The aggressive arm accrues its own cohort: identical outcomes
+    # under two variant labels land in two buckets, and an outcome
+    # without a variant label is the strict baseline (everything
+    # sealed before migration 171).
+    outcomes = [
+        _outcome(0.5),
+        _outcome(0.5, variant="strict"),
+        _outcome(0.5, variant="aggressive", leverage=2),
+    ]
+    cohort = evaluate_cohort(outcomes)
+    assert set(cohort) == {
+        "premium_reversion|strict|BTC|mid|1x",
+        "premium_reversion|aggressive|BTC|mid|2x",
+    }
+    assert cohort["premium_reversion|strict|BTC|mid|1x"]["n"] == 2
+    assert cohort["premium_reversion|aggressive|BTC|mid|2x"]["n"] == 1
 
 
 def test_shadow_config_fail_closed():

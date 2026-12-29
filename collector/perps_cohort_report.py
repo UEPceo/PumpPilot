@@ -3,7 +3,9 @@
 One-shot, read-only operator CLI (same pattern as
 global_slot_coverage_cli): it reads the sealed outcomes of
 migration 169, groups them with perps_learner.evaluate_cohort and
-prints, per bucket ``strategy|asset|vol_regime|leverage``, the
+prints, per bucket ``strategy|variant|asset|vol_regime|leverage``
+(the variant axis of the 2026-12-29 addendum separates the
+aggressive arm's cohort from the strict baseline's), the
 pre-registered promotion gates of the design spec (phase-2
 addendum): n and window coverage, Newey-West LCB95 of mean net R,
 profit factor, max drawdown, liquidation bar. Nothing is scheduled
@@ -30,7 +32,7 @@ from .perps_learner import (
 from .perps_shadow import _json_object
 
 OUTCOMES_SQL = """
-SELECT strategy, asset, leverage, entry_time, net_r,
+SELECT strategy, variant, asset, leverage, entry_time, net_r,
        funding_paid_usd, entry_fee_usd, exit_fee_usd,
        outcome_class, exit_reason, features
 FROM perps_shadow_outcomes

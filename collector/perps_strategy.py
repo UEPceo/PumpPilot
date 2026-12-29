@@ -36,6 +36,23 @@ the P1 collection has accumulated; it enters only through a later
 pre-registration once >= 30 days of collected OI exist (the
 P1 -> P2 gate), never retrofitted onto data it did not watch.
 
+Variants (pre-registered 2026-12-29, operator order: aggressive
+in perps without sacrificing profitability). Every family except
+the control runs in two arms, ``strict`` (the baseline above) and
+``aggressive``: more sensitive entry thresholds (F5 z >= 1.5, F3
+percentile >= 95 / <= 5) and a higher leverage tier carried by the
+shadow mode row. Exits, the 3% price stop, the time stops and the
+section 5.3 liquidation-distance gate are IDENTICAL in both arms:
+aggressiveness is signal frequency and tier, never weaker risk
+gates. Each arm seals its outcomes under its own variant label and
+the learner buckets by variant, so the aggressive arm is promoted
+or discarded on its own net-R evidence under the same gates as
+the baseline -- it never replaces or speaks for the baseline.
+``momentum_control`` has NO aggressive arm: it is the exact
+refuted rule kept as the harness baseline, and a more sensitive
+momentum rule would be a new hypothesis, not a variant of the
+control.
+
 Features are computed point-in-time from collected rows only:
 premium/funding series from ``perps_asset_snapshots`` and
 ``perps_funding_history``, realized volatility from snapshot mids,
@@ -55,6 +72,14 @@ PREMIUM_WINDOW = timedelta(days=7)
 PREMIUM_MIN_SAMPLES = 200  # ~17 h of 5-min snapshots
 FUNDING_PCT_ENTER_HIGH = Decimal("97.5")
 FUNDING_PCT_ENTER_LOW = Decimal("2.5")
+# --- aggressive variant (pre-registered 2026-12-29) ----------------
+# Entry thresholds only. Exit bands, stops and holds below are
+# shared by both arms on purpose: the experiment isolates the
+# entry-threshold and leverage effects, nothing else.
+VARIANTS = ("strict", "aggressive")
+PREMIUM_Z_ENTER_AGGRESSIVE = Decimal("1.5")
+FUNDING_PCT_ENTER_HIGH_AGGRESSIVE = Decimal("95")
+FUNDING_PCT_ENTER_LOW_AGGRESSIVE = Decimal("5")
 FUNDING_PCT_EXIT_LOW = Decimal("25")
 FUNDING_PCT_EXIT_HIGH = Decimal("75")
 FUNDING_WINDOW = timedelta(days=90)
@@ -72,6 +97,33 @@ CONTROL_MIN_SAMPLES = 200
 # necessary condition, never a sufficient one.
 LIQ_DISTANCE_VOL_MULT = Decimal("4")
 MIN_SNAPSHOTS_FOR_VOL = 100
+
+
+def rule_params(strategy: str, variant: str = "strict") -> dict:
+    """Entry thresholds for one (strategy, variant) arm.
+
+    The strict arm is the pre-registered baseline of the design
+    doc; the aggressive arm (2026-12-29) widens only the entry
+    band. The control ignores the variant axis entirely: there is
+    exactly one control rule, the refuted one.
+    """
+    aggressive = variant == "aggressive"
+    if strategy == "premium_reversion":
+        return {
+            "z_enter": (PREMIUM_Z_ENTER_AGGRESSIVE if aggressive
+                        else PREMIUM_Z_ENTER),
+            "z_exit": PREMIUM_Z_EXIT,
+        }
+    if strategy == "funding_contrarian":
+        return {
+            "pct_high": (FUNDING_PCT_ENTER_HIGH_AGGRESSIVE if aggressive
+                         else FUNDING_PCT_ENTER_HIGH),
+            "pct_low": (FUNDING_PCT_ENTER_LOW_AGGRESSIVE if aggressive
+                        else FUNDING_PCT_ENTER_LOW),
+            "pct_exit_low": FUNDING_PCT_EXIT_LOW,
+            "pct_exit_high": FUNDING_PCT_EXIT_HIGH,
+        }
+    return {}
 
 
 def _mean(values: list[Decimal]) -> Decimal:
@@ -171,7 +223,7 @@ def build_features(now: datetime, snapshots: list[dict],
     recent = [s for s in snaps if s["observed_at"] >= day_ago]
     mids = [s["mid_px"] for s in recent if s.get("mid_px") is not None]
     features["rv_24h_pct"] = (
-        realized_vol_pct(mids, 300.0)
+        realized_vol_pct(mids, _median_step_seconds(recent))
         if len(mids) >= MIN_SNAPSHOTS_FOR_VOL else None)
 
     week = [s for s in snaps if s["observed_at"] >= now - CONTROL_LOOKBACK]
@@ -195,6 +247,28 @@ def build_features(now: datetime, snapshots: list[dict],
     return features
 
 
+def _median_step_seconds(snaps: list[dict]) -> float:
+    """Median spacing of consecutive snapshots, in seconds.
+
+    The realized-vol scaling must follow the collection's real
+    cadence, not an assumed one: the cadence is an env knob (300 s
+    at launch, 120 s since the 2026-12-29 variant addendum), and a
+    hard-coded step would silently mis-scale the volatility the
+    section 5.3 gate compares against. Falls back to 300 s when the
+    spacing cannot be derived.
+    """
+    deltas = sorted(
+        (b["observed_at"] - a["observed_at"]).total_seconds()
+        for a, b in zip(snaps, snaps[1:])
+        if b["observed_at"] > a["observed_at"])
+    if not deltas:
+        return 300.0
+    mid = len(deltas) // 2
+    if len(deltas) % 2:
+        return float(deltas[mid])
+    return float((deltas[mid - 1] + deltas[mid]) / 2)
+
+
 def _vol_regime(rv_pct: Decimal | None) -> str:
     """Coarse vol regime label for the learner buckets.
 
@@ -211,35 +285,39 @@ def _vol_regime(rv_pct: Decimal | None) -> str:
     return "high"
 
 
-def entry_signal(strategy: str, features: dict) -> dict:
+def entry_signal(strategy: str, features: dict,
+                 variant: str = "strict") -> dict:
     """Pre-registered entry rule -> {enter, side, reason, ...}.
 
     A reject always names its reason; an insufficient history is a
-    reject, never a default entry.
+    reject, never a default entry. ``variant`` selects the arm's
+    entry band (see rule_params); the control ignores it.
     """
     if features.get("data_status") != "ok":
         return {"enter": False, "reason": "no_snapshots"}
     if strategy == "premium_reversion":
+        z_enter = rule_params(strategy, variant)["z_enter"]
         z = features.get("premium_z")
         if z is None:
             return {"enter": False, "reason": "premium_history_insufficient"}
-        if z >= PREMIUM_Z_ENTER:
+        if z >= z_enter:
             return {"enter": True, "side": "short",
                     "reason": "premium_z_high", "signal_value": str(z)}
-        if z <= -PREMIUM_Z_ENTER:
+        if z <= -z_enter:
             return {"enter": True, "side": "long",
                     "reason": "premium_z_low", "signal_value": str(z)}
         return {"enter": False, "reason": "premium_z_inside_band",
                 "signal_value": str(z)}
     if strategy == "funding_contrarian":
+        params = rule_params(strategy, variant)
         pct = features.get("funding_pct")
         if pct is None:
             return {"enter": False, "reason": "funding_history_insufficient"}
-        if pct >= FUNDING_PCT_ENTER_HIGH:
+        if pct >= params["pct_high"]:
             return {"enter": True, "side": "short",
                     "reason": "funding_pct_extreme_high",
                     "signal_value": str(pct)}
-        if pct <= FUNDING_PCT_ENTER_LOW:
+        if pct <= params["pct_low"]:
             return {"enter": True, "side": "long",
                     "reason": "funding_pct_extreme_low",
                     "signal_value": str(pct)}
@@ -262,28 +340,33 @@ def entry_signal(strategy: str, features: dict) -> dict:
 
 
 def exit_signal(strategy: str, features: dict, position: dict,
-                now: datetime) -> dict:
+                now: datetime, variant: str = "strict") -> dict:
     """Pre-registered exit rule for an open shadow position.
 
     Price stop and liquidation are the risk mirror's business; this
     covers the strategy exits: normalization/reversal, adverse price
     stop (checked against the position's stop price by the runtime)
-    and the time stop.
+    and the time stop. Exit bands are shared by both arms; only the
+    F5 reversal check uses the arm's own entry band, so a position
+    is closed by the same signal strength that could have opened
+    its mirror image in the same arm.
     """
     if now >= position["max_hold_until"]:
         return {"exit": True, "reason": "time_stop"}
     if strategy == "premium_reversion":
+        params = rule_params(strategy, variant)
         z = features.get("premium_z")
-        if z is not None and abs(z) <= PREMIUM_Z_EXIT:
+        if z is not None and abs(z) <= params["z_exit"]:
             return {"exit": True, "reason": "signal_normalized"}
-        if z is not None and position["side"] == "short" and z <= -PREMIUM_Z_ENTER:
+        if z is not None and position["side"] == "short" and z <= -params["z_enter"]:
             return {"exit": True, "reason": "signal_reversed"}
-        if z is not None and position["side"] == "long" and z >= PREMIUM_Z_ENTER:
+        if z is not None and position["side"] == "long" and z >= params["z_enter"]:
             return {"exit": True, "reason": "signal_reversed"}
         return {"exit": False, "reason": "hold"}
     if strategy == "funding_contrarian":
+        params = rule_params(strategy, variant)
         pct = features.get("funding_pct")
-        if pct is not None and FUNDING_PCT_EXIT_LOW <= pct <= FUNDING_PCT_EXIT_HIGH:
+        if pct is not None and params["pct_exit_low"] <= pct <= params["pct_exit_high"]:
             return {"exit": True, "reason": "signal_normalized"}
         return {"exit": False, "reason": "hold"}
     if strategy == "momentum_control":
