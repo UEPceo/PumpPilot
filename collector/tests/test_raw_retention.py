@@ -81,7 +81,10 @@ class RetentionSettingsTests(unittest.TestCase):
         )
         # 2026-12-16 disk incident: 48 h pending + 48 h expired residence and
         # 250-row single batches could not track ~4,700 rows/min of inflow.
-        self.assertEqual(DEFAULT_PENDING_EXPIRY_HOURS, 24)
+        # 2026-12-29: default 24 h -> 6 h (the module floor); no claim
+        # phase reaches pending rows older than 3,600 s and coverage-pair
+        # rows are exempt from expiry while incomplete.
+        self.assertEqual(DEFAULT_PENDING_EXPIRY_HOURS, 6)
         self.assertEqual(DEFAULT_PENDING_EXPIRY_BATCH_SIZE, 1000)
         policy = retention_policy_from_env({})
         self.assertEqual(
@@ -168,6 +171,24 @@ class ExpireStalePendingTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("retry_exhausted = FALSE", sql)
         self.assertIn("WHEN raw.retry_exhausted THEN raw.retry_exhaustion_reason", sql)
         self.assertIn("ELSE $5 END", sql)
+
+    async def test_expire_exempts_incomplete_coverage_pair_rows(self):
+        # The coverage-pair claim is age-exempt: expiring a row whose
+        # (signature, program_id) is referenced by an incomplete coverage
+        # slot would make that slot's launch coverage uncompletable.
+        conn = FakeConnection()
+        conn.rows = [{"id": 3}]
+        await expire_stale_pending_notifications(
+            FakePool(conn), expiry_seconds=6 * 3600, batch_size=100,
+        )
+        self.assertEqual(len(conn.calls), 2)
+        for sql, _args in conn.calls:
+            self.assertIn("collector_mint_slot_pairs", sql)
+            self.assertIn("collector_mint_slot_coverage", sql)
+            self.assertIn("cov.complete = FALSE", sql)
+            self.assertIn("pair.signature = cand.signature", sql)
+            self.assertIn("pair.program_id = cand.program_id", sql)
+            self.assertIn("NOT EXISTS", sql)
 
     async def test_expire_rejects_too_short_age(self):
         conn = FakeConnection()

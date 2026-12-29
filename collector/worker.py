@@ -196,7 +196,14 @@ PENDING_MAX_AGE_SECONDS = int(os.getenv("COLLECTOR_PENDING_MAX_AGE_SECONDS", "90
 # Batch 58: fresh-create claim phase sizing. Bounded and
 # yield-exempt like the coverage-pair and hot-sibling phases;
 # validated with the rest of the pending-retry configuration.
-FRESH_CREATE_CLAIM_BATCH = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_BATCH", "6"))
+# 2026-12-29 (latency block, objective 1; census proposal P-1 taken
+# on its own gate): claimed create-evidence rows waited p50 151 s /
+# p90 430 s for a first claim and the phase claimed its 6-row cap in
+# every cycle -- saturated, not idle -- so the cap doubles to 12.
+# Same gates, same 300 s window; the extra claims are carved out of
+# the shared decode budget the general claim's last tier would have
+# spent on generic rows.
+FRESH_CREATE_CLAIM_BATCH = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_BATCH", "12"))
 FRESH_CREATE_CLAIM_WINDOW_SECONDS = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_WINDOW_SECONDS", "300"))
 FRESH_CREATE_CLAIM_PREFILTER = int(os.getenv("COLLECTOR_FRESH_CREATE_CLAIM_PREFILTER", "1200"))
 # Batch 61: reception attribution index + M3-guided claim phase
@@ -4234,7 +4241,8 @@ async def reprocess_pending(
                     await _claim_pending_rows(conn, coverage_rows, claimed)
                     coverage_claimed = len(claimed)
                     # Batch 58: fresh-create phase, yield-exempt
-                    # like coverage pairs (bounded 6/cycle). Runs
+                    # like coverage pairs (bounded by
+                    # FRESH_CREATE_CLAIM_BATCH). Runs
                     # before the general claim so a deferred create
                     # is rescued inside its freshness window instead
                     # of the general claim's last tier.
