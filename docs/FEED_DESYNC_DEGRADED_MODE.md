@@ -106,3 +106,53 @@ la activación exigiría, como mínimo y con los datos delante:
 
 Hasta entonces, el sistema sigue cerrándose ante datos no
 sincronizados, y los episodios se acumulan como evidencia.
+
+## Régimen medido (2026-12-29, bloque de latencia, objetivo 5)
+
+Primeras horas de la instrumentación (activada el 2026-12-29
+~08:26 UTC) más el episodio que la motivó dejan **dos regímenes
+distintos**, y conviene no mezclarlos al juzgar el diseño:
+
+| Régimen | Magnitud | Duración | Frecuencia observada |
+|---|---|---|---|
+| Micro-dispersión | 34–49 slots (umbral 32) | 5–180 s por episodio | 10 episodios / 13,1 min acumulados en las primeras ~2,5 h |
+| Colapso de suscripción | ~7.100–8.500 slots | ~5,5 h (2026-12-28→29) | 1 episodio (anterior a la instrumentación) |
+
+Datos del régimen micro: causa `slot_dispersion` de solana-public en
+los 10 episodios; `shadow_ready_samples` 11/14 (79 %): en la mayoría
+de los ciclos del episodio un único feed estaba individualmente sano
+y por delante. El coste del régimen micro no es la seguridad — el
+gate hace lo correcto — sino **oportunidades perdidas en ráfagas
+cortas**: cada episodio cierra la evaluación durante minutos con un
+feed sano disponible.
+
+El régimen de colapso es otra cosa: miles de slots durante horas no
+son una fuente "lenta", son una fuente rota; ahí el cierre total es
+el comportamiento deseado y ningún modo degradado debería entrar.
+
+### Propuesta acotada para el régimen micro (NO activada)
+
+Si los datos siguen acumulándose en esta forma, la variante a juzgar
+— solo con el sí del operador, y solo tras cumplir las puertas de
+promoción de arriba — es estrechar la entrada del diseño a este
+régimen:
+
+- **Entrada**: episodio de causa `slot_dispersion` con dispersión
+  máxima ≤ 64 slots (2× la cota) sostenida, feed sombra único según
+  la regla existente durante ≥ 5 ciclos consecutivos, y duración
+  total del episodio ≤ 10 min; si el episodio supera cualquiera de
+  esos límites, se reclasifica como colapso y el degradado no entra
+  (o sale de inmediato si ya hubiera entrado).
+- **Alcance**: idéntico al diseño — solo preparación de observación
+  PAPER; el quorum 2-de-2 donde dos lecturas son el control queda
+  intacto, y ninguna evidencia tomada en degradado alimenta una
+  autorización.
+- **Salida**: además de las salidas del diseño, salida inmediata si
+  la dispersión supera 64 slots en cualquier ciclo.
+
+Esto no cambia el comportamiento hoy: es la propuesta que los
+próximos episodios deben confirmar o refutar con datos. La
+revisión queda asignada al trabajo diario: episodios por régimen,
+duración acumulada por régimen y fracción de sombra lista, hasta
+que las puertas de promoción sean alcanzables o la propuesta se
+descarte.
