@@ -118,6 +118,7 @@ from .perps_collector import (
     load_perps_collector_config, perps_collector_loop,
 )
 from .perps_shadow import load_perps_shadow_config, perps_shadow_loop
+from .feed_desync import feed_desync_loop, load_feed_desync_config
 from .jito_experiment_collector import (
     jito_experiment_scheduler_loop,
     load_jito_experiment_scheduler_config,
@@ -8779,6 +8780,9 @@ async def main() -> None:
     perps_shadow_enabled, perps_shadow_cycle_seconds = (
         load_perps_shadow_config())
     LOG.info("perps_shadow_enabled=%s", perps_shadow_enabled)
+    feed_desync_enabled, feed_desync_cycle_seconds = (
+        load_feed_desync_config())
+    LOG.info("feed_desync_enabled=%s", feed_desync_enabled)
     database_url = validated_database_url(os.getenv("DATABASE_URL", ""))
     providers = load_providers()
     registry = load_registry()
@@ -8853,6 +8857,12 @@ async def main() -> None:
             )
             if not table_exists:
                 raise RuntimeError("perps_shadow_positions_schema_missing_apply_migration_169")
+        if feed_desync_enabled:
+            table_exists = await conn.fetchval(
+                "SELECT to_regclass('provider_desync_episodes') IS NOT NULL"
+            )
+            if not table_exists:
+                raise RuntimeError("provider_desync_episodes_schema_missing_apply_migration_170")
     # Persistent CU usage (PR 4): tiebreak charges are recorded per
     # method/day and the in-memory budget floor re-hydrates from the table
     # after a restart. Recording is best-effort and never blocks decoding.
@@ -8986,6 +8996,12 @@ async def main() -> None:
                 "perps-shadow-loop",
                 lambda: perps_shadow_loop(
                     pool, cycle_seconds=perps_shadow_cycle_seconds),
+            ))
+        if feed_desync_enabled:
+            entries.append((
+                "feed-desync-loop",
+                lambda: feed_desync_loop(
+                    pool, cycle_seconds=feed_desync_cycle_seconds),
             ))
         jito_experiment_enabled, jito_experiment_interval, jito_experiment_region = load_jito_experiment_scheduler_config()
         if jito_experiment_enabled:
