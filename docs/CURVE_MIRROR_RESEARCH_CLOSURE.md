@@ -3,8 +3,11 @@
 Closure of roadmap objective 2A ("finish CurveMirror") as a **research
 closure**: real epoch, checkpoint advance executed and measured, parity
 measured. The consumer decision (whether CurveMirror may ever feed
-StrategyInput) is **not** taken here; it is prepared for the operator
-at the end of this document with the evidence in front of it.
+StrategyInput) was prepared for the operator at the end of this
+document with the evidence in front of it, and the operator **took it
+on 2026-12-29: Option A — archive as closed research** (see the final
+section). This closure is therefore definitive: no consumer, no
+ingestion expansion, no further spend.
 
 Baseline before this closure (scope audit, 2026-12-28): the Rust
 mirror engine, the journal/snapshot/checkpoint schema (migrations
@@ -139,7 +142,9 @@ still hypothetical: the derived curve observation of batches 55/57
 already covers the production need CurveMirror was meant to serve
 (563 mints and growing), at a fraction of the cost.
 
-## Decision prepared for the operator (not taken here)
+## Operator decision (taken 2026-12-29)
+
+The options prepared for the operator were:
 
 - **Option A (recommended): archive as closed research.** Keep the
   epoch and this closure as the final state. No further spend.
@@ -151,5 +156,13 @@ already covers the production need CurveMirror was meant to serve
   that any StrategyInput use still starts in shadow with its own
   parity gate (≥1,000 eligible comparisons) before any decision use.
 
-Until the operator chooses, the state is Option A by default: the
-research is closed, nothing is enabled, nothing is consumed.
+**Decision: Option A.** On 2026-12-29 (01:47 CET, main chat) the
+operator decided expressly: «Perfecto, pues archivamos». CurveMirror
+is archived as closed research, definitively: no consumer will be
+authorized and no ingestion expansion will be funded under this
+closure. The research epoch in production
+(`curve-mirror-research-2026-12-29`, anchor slot 487187217) remains
+untouched as an inert, verified artifact; nothing is enabled and
+nothing consumes it. Reopening is no longer a pending default: it
+would require a new, explicit operator decision naming both costs
+in Option B.
