@@ -14,14 +14,25 @@ tolerance seals as ``data_gap`` so the cohort never silently
 carries a position through unobserved time).
 
 Risk doctrine (spec 5.3), enforced here and by the mode row:
-isolated margin only, one open position per (asset, strategy),
-leverage from the mode row (default 1x, research ceiling 3x),
-distance-to-liquidation gate at entry, 3% adverse price stop,
+isolated margin only, one open position per (asset, strategy,
+variant), leverage from the mode row (default 1x, research ceiling
+3x), distance-to-liquidation gate at entry, 3% adverse price stop,
 strategy time stops, the mirror's 1.5x-mmr buffer exit, liquidation
 as its own sealed outcome class, and the domain kill switch: when
 realized shadow loss reaches the mode row's cap the loop disables
 the row itself. Promotion out of shadow is the learner's evidence
 decision (perps_learner gates), never this loop's.
+
+Variants (spec addendum 2026-12-29): when the mode row enables
+the aggressive arm, F5/F3 are additionally evaluated with their
+pre-registered aggressive entry bands at the mode row's aggressive
+leverage tier. The arm is a second bucket of the same experiment,
+not a replacement: it shares every domain cap and the same kill
+switch (the realized-loss sum covers both arms), enters only
+after the strict baseline has had its evaluation in the cycle,
+and its outcomes seal under variant='aggressive' for the learner
+to compare against the baseline under identical gates. The
+momentum control never runs an aggressive arm.
 """
 from __future__ import annotations
 
@@ -38,7 +49,7 @@ from .perps_position import (
 from .perps_position import TAKER_FEE_RATE
 from .perps_strategy import (
     build_features, entry_signal, exit_signal, liq_distance_ok,
-    max_hold_for, stop_price_for)
+    max_hold_for, rule_params, stop_price_for)
 
 LOG = logging.getLogger("pumppilot.perps_shadow")
 
@@ -58,9 +69,19 @@ FUNDING_LOOKBACK = timedelta(days=91)
 MODE_SQL = """
 SELECT enabled, venue, paper_equity_usd, margin_per_position_usd,
        leverage, max_open_positions, max_aggregate_notional_usd,
-       max_realized_loss_usd
+       max_realized_loss_usd, aggressive_enabled, aggressive_leverage
 FROM perps_shadow_mode WHERE id = 1
 """
+
+# Arms evaluated per strategy, in order: the strict baseline is
+# always the control and is evaluated first; the aggressive arm
+# (spec addendum 2026-12-29) exists only for the designed
+# families, never for the momentum control.
+ARMS = {
+    "premium_reversion": ("strict", "aggressive"),
+    "funding_contrarian": ("strict", "aggressive"),
+    "momentum_control": ("strict",),
+}
 
 COLLECTION_MODE_SQL = """
 SELECT enabled FROM perps_collection_mode WHERE id = 1
@@ -96,12 +117,12 @@ ORDER BY entry_time ASC
 
 INSERT_POSITION_SQL = """
 INSERT INTO perps_shadow_positions (
-    venue, strategy, asset, side, leverage, margin_usd, size,
-    entry_time, entry_price, entry_mark_px, entry_fee_usd,
+    venue, strategy, variant, asset, side, leverage, margin_usd,
+    size, entry_time, entry_price, entry_mark_px, entry_fee_usd,
     entry_slippage_bps, stop_price, max_hold_until, features,
     fee_state
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-          $14, $15, $16)
+          $14, $15, $16, $17)
 RETURNING position_id
 """
 
@@ -119,14 +140,15 @@ DELETE FROM perps_shadow_positions WHERE position_id = $1
 
 INSERT_OUTCOME_SQL = """
 INSERT INTO perps_shadow_outcomes (
-    position_id, venue, strategy, asset, side, leverage,
+    position_id, venue, strategy, variant, asset, side, leverage,
     margin_usd, size, entry_time, exit_time, entry_price,
     exit_price, gross_pnl_usd, entry_fee_usd, exit_fee_usd,
     funding_paid_usd, net_pnl_usd, net_r, exit_reason,
     outcome_class, min_margin_ratio, min_dist_liq_pct,
     buffer_breached, features, fee_state
 ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-          $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)
+          $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25,
+          $26)
 """
 
 REALIZED_SQL = """
@@ -136,8 +158,8 @@ FROM perps_shadow_outcomes WHERE venue = $1
 """
 
 OUTCOMES_SQL = """
-SELECT strategy, asset, leverage, entry_time, net_r, net_pnl_usd,
-       entry_fee_usd, exit_fee_usd, funding_paid_usd,
+SELECT strategy, variant, asset, leverage, entry_time, net_r,
+       net_pnl_usd, entry_fee_usd, exit_fee_usd, funding_paid_usd,
        outcome_class, features
 FROM perps_shadow_outcomes WHERE venue = $1
 ORDER BY entry_time ASC
@@ -269,6 +291,7 @@ async def _seal(conn, position_row, position: PerpPosition,
     await conn.execute(
         INSERT_OUTCOME_SQL,
         position_row["position_id"], VENUE, position_row["strategy"],
+        position_row.get("variant", "strict"),
         position_row["asset"], position_row["side"],
         int(position_row["leverage"]), position_row["margin_usd"],
         position_row["size"], position_row["entry_time"], now,
@@ -328,7 +351,8 @@ async def _carry_position(conn, position_row, snapshots, funding,
     exit_decision = exit_signal(
         position_row["strategy"], features,
         {"side": position_row["side"],
-         "max_hold_until": position_row["max_hold_until"]}, now)
+         "max_hold_until": position_row["max_hold_until"]}, now,
+        variant=position_row.get("variant", "strict"))
     stop = position_row["stop_price"]
     stop_hit = stop is not None and (
         (position_row["side"] == "long" and mark <= stop)
@@ -365,19 +389,25 @@ async def _carry_position(conn, position_row, snapshots, funding,
 async def _maybe_enter(conn, mode, strategy: str, asset: str,
                        snapshots, funding, book, open_keys: set,
                        open_count: int, open_notional: Decimal,
-                       now: datetime) -> dict:
-    """One entry decision; every reject names its reason."""
-    if (asset, strategy) in open_keys:
+                       now: datetime, variant: str = "strict") -> dict:
+    """One entry decision; every reject names its reason.
+
+    The variant selects the arm's entry band and leverage tier;
+    margin, caps and the section 5.3 gate are the mode row's,
+    shared by both arms.
+    """
+    if (asset, strategy, variant) in open_keys:
         return {"entered": False, "reason": "position_already_open"}
     if open_count >= int(mode["max_open_positions"]):
         return {"entered": False, "reason": "max_open_positions"}
     margin = mode["margin_per_position_usd"]
-    leverage = int(mode["leverage"])
+    leverage = int(mode["aggressive_leverage"]
+                   if variant == "aggressive" else mode["leverage"])
     notional = margin * leverage
     if open_notional + notional > mode["max_aggregate_notional_usd"]:
         return {"entered": False, "reason": "aggregate_notional_cap"}
     features = build_features(now, snapshots, funding)
-    signal = entry_signal(strategy, features)
+    signal = entry_signal(strategy, features, variant=variant)
     if not signal["enter"]:
         return {"entered": False, "reason": signal["reason"]}
     latest = snapshots[-1]
@@ -417,14 +447,20 @@ async def _maybe_enter(conn, mode, strategy: str, asset: str,
     feature_pin["signal_reason"] = signal["reason"]
     if "signal_value" in signal:
         feature_pin["signal_value"] = signal["signal_value"]
+    # The arm and its exact entry band ride in the pin: a sealed
+    # outcome must be auditable against the rule that opened it.
+    feature_pin["variant"] = variant
+    feature_pin["rule_params"] = {
+        k: str(v) for k, v in rule_params(strategy, variant).items()}
     await conn.execute(
-        INSERT_POSITION_SQL, VENUE, strategy, asset, side, leverage,
-        margin, size, latest["observed_at"], fill, mark, entry_fee,
-        slip, stop_price_for(fill, side),
+        INSERT_POSITION_SQL, VENUE, strategy, variant, asset, side,
+        leverage, margin, size, latest["observed_at"], fill, mark,
+        entry_fee, slip, stop_price_for(fill, side),
         max_hold_for(strategy, latest["observed_at"]),
         json.dumps(feature_pin, default=str),
         json.dumps(fee_state, default=str))
-    return {"entered": True, "reason": signal["reason"], "side": side}
+    return {"entered": True, "reason": signal["reason"], "side": side,
+            "variant": variant}
 
 
 async def run_shadow_cycle(pool, now: datetime) -> dict:
@@ -456,15 +492,18 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
                 conn, row, snapshots, funding, book, now)
         summary["carried"].append(
             {"asset": asset, "strategy": row["strategy"],
+             "variant": row.get("variant", "strict"),
              "action": action})
 
     async with pool.acquire() as conn:
         open_rows = [dict(r) for r in await conn.fetch(
             OPEN_POSITIONS_SQL, VENUE)]
-    open_keys = {(r["asset"], r["strategy"]) for r in open_rows}
+    open_keys = {(r["asset"], r["strategy"],
+                  r.get("variant", "strict")) for r in open_rows}
     open_notional = sum(
         (r["margin_usd"] * int(r["leverage"]) for r in open_rows),
         Decimal(0))
+    aggressive_on = bool(mode["aggressive_enabled"])
     for asset in assets:
         if asset not in data_cache:
             async with pool.acquire() as conn:
@@ -472,21 +511,30 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
                     conn, asset, now)
         snapshots, funding, book = data_cache[asset]
         for strategy in STRATEGIES:
-            async with pool.acquire() as conn:
-                result = await _maybe_enter(
-                    conn, mode, strategy, asset, snapshots, funding,
-                    book, open_keys, len(open_rows), open_notional, now)
-            if result["entered"]:
-                summary["entered"].append(
-                    {"asset": asset, "strategy": strategy,
-                     "side": result["side"]})
-                open_keys.add((asset, strategy))
-                open_rows.append({})
-                open_notional += (mode["margin_per_position_usd"]
-                                  * int(mode["leverage"]))
-            else:
-                summary["rejects"][
-                    f"{asset}:{strategy}"] = result["reason"]
+            for variant in ARMS[strategy]:
+                if variant == "aggressive" and not aggressive_on:
+                    continue
+                async with pool.acquire() as conn:
+                    result = await _maybe_enter(
+                        conn, mode, strategy, asset, snapshots,
+                        funding, book, open_keys, len(open_rows),
+                        open_notional, now, variant=variant)
+                if result["entered"]:
+                    summary["entered"].append(
+                        {"asset": asset, "strategy": strategy,
+                         "variant": variant, "side": result["side"]})
+                    open_keys.add((asset, strategy, variant))
+                    open_rows.append({})
+                    arm_leverage = int(
+                        mode["aggressive_leverage"]
+                        if variant == "aggressive"
+                        else mode["leverage"])
+                    open_notional += (
+                        mode["margin_per_position_usd"] * arm_leverage)
+                else:
+                    summary["rejects"][
+                        f"{asset}:{strategy}:{variant}"] = (
+                        result["reason"])
 
     async with pool.acquire() as conn:
         realized = await conn.fetchrow(REALIZED_SQL, VENUE)

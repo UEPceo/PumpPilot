@@ -4,9 +4,14 @@ Port of the offline research learner (2026-12-27) to the repo,
 reading the shadow runtime's sealed outcomes. Deliberately
 standalone: no state, cohort or code path is shared with the spot
 NetEdgeLearner (spec section 6.5). Buckets are
-``strategy | asset | vol_regime | leverage`` -- the design doc's
-axes, with the strategy family explicit because promotion is
-decided per family, never for "perps" as a whole.
+``strategy | variant | asset | vol_regime | leverage`` -- the
+design doc's axes, with the strategy family explicit because
+promotion is decided per family, never for "perps" as a whole,
+and the variant axis (spec addendum 2026-12-29) explicit because
+the aggressive arm is a separate experiment from the strict
+baseline: each arm is promoted or discarded on its own net-R
+evidence under the identical gates below, and neither arm's
+outcomes ever count toward the other's cohort.
 
 Promotion gates (shadow -> operational PAPER), pre-registered in
 the spec addendum:
@@ -71,7 +76,12 @@ def _nw_lcb_mean(values: list[float], z: float = 1.645) -> float:
 
 def bucket_key(outcome: dict) -> str:
     features = outcome.get("features") or {}
-    return (f"{outcome['strategy']}|{outcome['asset']}|"
+    # Outcomes sealed before migration 171 carry no variant; they
+    # are the strict baseline by construction (the column default
+    # backfills them, and the feature pin names the arm as well).
+    variant = (outcome.get("variant") or features.get("variant")
+               or "strict")
+    return (f"{outcome['strategy']}|{variant}|{outcome['asset']}|"
             f"{features.get('vol_regime', 'unknown')}|"
             f"{outcome['leverage']}x")
 

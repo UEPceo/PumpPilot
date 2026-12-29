@@ -96,7 +96,9 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "margin_per_position_usd=250, leverage=1, "
                 "max_open_positions=4, "
                 "max_aggregate_notional_usd=3000, "
-                "max_realized_loss_usd=250 WHERE id=1")
+                "max_realized_loss_usd=250, "
+                "aggressive_enabled=FALSE, aggressive_leverage=2 "
+                "WHERE id=1")
 
     async def asyncTearDown(self):
         await self.pool.close()
@@ -204,6 +206,70 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(mode["enabled"])
             self.assertIn("realized_loss_cap_reached",
                           mode["disabled_reason"])
+
+    async def test_aggressive_arm_opens_at_2x_and_seals_variant(self):
+        # Pre-registered variant (addendum 2026-12-29): a premium
+        # print at z ~= 1.7 is inside the strict band (>= 2) but
+        # outside the aggressive one (>= 1.5). With the arm enabled,
+        # ONLY the aggressive bucket opens, at the 2x tier, and the
+        # sealed outcome carries variant='aggressive'.
+        now = T0
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE perps_shadow_mode "
+                "SET aggressive_enabled=TRUE WHERE id=1")
+            await _seed_terrain(conn, now=now)
+            await _insert_snapshot(
+                conn, "BTC", now, Decimal("0.00235"), Decimal("100"))
+        summary = await ps.run_shadow_cycle(self.pool, now)
+        entered = [e for e in summary["entered"]
+                   if e["strategy"] == "premium_reversion"]
+        self.assertEqual(len(entered), 1)
+        self.assertEqual(entered[0]["variant"], "aggressive")
+        self.assertEqual(entered[0]["side"], "short")
+        self.assertEqual(
+            summary["rejects"]["BTC:premium_reversion:strict"],
+            "premium_z_inside_band")
+        async with self.pool.acquire() as conn:
+            pos = await conn.fetchrow(
+                "SELECT * FROM perps_shadow_positions "
+                "WHERE strategy='premium_reversion'")
+            self.assertIsNotNone(pos)
+            self.assertEqual(pos["variant"], "aggressive")
+            self.assertEqual(pos["leverage"], 2)
+            self.assertEqual(pos["margin_usd"], Decimal("250"))
+            self.assertFalse(pos["shadow_authorizes"])
+            strict_count = await conn.fetchval(
+                "SELECT count(*) FROM perps_shadow_positions "
+                "WHERE variant='strict'")
+            self.assertEqual(strict_count, 0)
+
+        # Normalization seals the aggressive position under its
+        # own label; the strict cohort stays empty.
+        later = now + timedelta(hours=2)
+        async with self.pool.acquire() as conn:
+            for i in range(24):
+                await _insert_snapshot(
+                    conn, "BTC",
+                    now + timedelta(minutes=5 * (i + 1)),
+                    Decimal("0.0015"), Decimal("99"))
+        summary = await ps.run_shadow_cycle(self.pool, later)
+        actions = [c["action"] for c in summary["carried"]
+                   if c["strategy"] == "premium_reversion"]
+        self.assertEqual(actions, ["sealed:signal_normalized"])
+        async with self.pool.acquire() as conn:
+            outcome = await conn.fetchrow(
+                "SELECT * FROM perps_shadow_outcomes "
+                "WHERE strategy='premium_reversion'")
+            self.assertIsNotNone(outcome)
+            self.assertEqual(outcome["variant"], "aggressive")
+            self.assertEqual(outcome["leverage"], 2)
+            self.assertEqual(outcome["exit_reason"],
+                             "signal_normalized")
+            strict_outcomes = await conn.fetchval(
+                "SELECT count(*) FROM perps_shadow_outcomes "
+                "WHERE variant='strict'")
+            self.assertEqual(strict_outcomes, 0)
 
     async def test_loop_exits_while_mode_disabled(self):
         async with self.pool.acquire() as conn:

@@ -128,6 +128,61 @@ parallel, explicitly without touching the spot line.
   `collector/perps_cohort_report.py` (the promotion-gate report
   over sealed outcomes).
 
+## Status addendum (2026-12-29) — aggressive shadow variant
+
+- Operator order of 2026-12-29 01:09 CET: "tambien quiero que el
+  bot sea agresivo en perps, pero sin sacrificar rentabilidad".
+  Implemented under the same discipline as the spot relaxation
+  rule (2026-12-26): aggressiveness exists ONLY as a separately
+  bucketed shadow arm compared against the strict route, and no
+  variant is promoted without the evidence of the framework
+  pre-registered in the phase-2 addendum.
+- **Variant axis (migration 171).** `perps_shadow_positions` and
+  `perps_shadow_outcomes` gain `variant` (`strict` | `aggressive`,
+  default `strict` — everything sealed before this migration is
+  the baseline). Learner buckets become
+  `strategy | variant | asset | vol_regime | leverage`; each arm
+  accrues its own cohort and neither arm's outcomes count toward
+  the other's. `perps_shadow_mode` gains `aggressive_enabled`
+  (seeded FALSE; activation is a separate verified step) and
+  `aggressive_leverage` (default 2, inside the existing 1–3 CHECK
+  ceiling).
+- **What the aggressive arm changes — F5 and F3 only.** Entry
+  bands widen: F5 premium z ≥ **1.5** (strict 2.0); F3 funding
+  percentile ≥ **95** / ≤ **5** (strict 97.5 / 2.5). Leverage tier
+  **2x** at the same $250 margin per position. **F1
+  momentum_control has no aggressive arm**: it is the exact
+  offline-refuted rule kept as the harness control, and a more
+  sensitive momentum rule would be a new hypothesis, not a
+  variant — and would destroy the baseline it exists to provide.
+- **What it deliberately does not change.** Exit bands (F5
+  |z| ≤ 0.5, F3 percentile back to [25, 75]), the 3% price stop,
+  the time stops, and the §5.3 distance-to-liquidation gate
+  (≥ 4× realized 24 h vol) are identical in both arms — at 2x the
+  gate binds harder, not softer. All domain caps stay shared and
+  unchanged: max 4 open positions, aggregate notional ≤ $3,000,
+  and the $250 realized-loss kill switch sums BOTH arms (the
+  aggressive arm has no ruin budget of its own). One open position
+  per (venue, asset, strategy, variant): the arms may coexist in
+  one market as two arms of one experiment, with the baseline
+  evaluated first each cycle. `shadow_authorizes` stays pinned
+  FALSE; the variant authorizes nothing and replaces nothing.
+- **Cadence.** A full collection cycle costs ~14 weight against
+  Hyperliquid's public 1,200 weight/min/IP limit (~3 weight/min
+  at 300 s), so collection and shadow evaluation move from 300 s
+  to **120 s** — the minimum both existing configs already allow,
+  no limit change — doubling feature resolution and evaluating
+  stops and gates on fresher marks for BOTH arms equally. The
+  realized-volatility step is now derived from the snapshots' real
+  spacing instead of an assumed 300 s, so the §5.3 gate measures
+  true volatility at any cadence.
+- **Promotion.** Identical gates for every bucket, aggressive
+  included (n ≥ 30 across ≥ 2 windows, NW LCB95 of mean net R
+  > 0, PF ≥ 1.35, max DD ≤ 15 R, zero liquidations). If the
+  aggressive arm underperforms, it is discarded on that data; if
+  it outperforms AND passes the gates, promotion is still an
+  evidence-in-hand decision, never a flag flip.
+
 This document is the single engineering reference for a possible perpetual-futures
 module. It deliberately distinguishes facts verified against official venue sources
 (consulted 2026-12-27, listed in §10) from items that must be re-verified before any
