@@ -17,6 +17,13 @@ persists one row per run into ``collector_opportunity_age_snapshots``
 (migration 172): a standing series the daily work and the monitor
 can read instead of re-deriving.
 
+Population: candidates updated within RECENT_WINDOW_SECONDS
+(30 min) of sampling. The queue retains rows for days, so the
+unwindowed stock is an archive, not the live opportunity set --
+the first production run (2026-12-29) sampled the archive and
+reported its ages; the window is what makes the series describe
+opportunities the system is actually working on.
+
 Definitions (kept deliberately close to the persisted evidence):
 
 - Piece age at evaluation: ``evidence_dispersion.piece_ages_ms``
@@ -56,7 +63,7 @@ import json
 import os
 import sys
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 import asyncpg
@@ -66,9 +73,18 @@ import asyncpg
 # bar so "stale" means "the router would call it stale".
 FRESHNESS_GATE_MS = 75_000
 
-# Bounded scan of the live candidate queue per run; the queue holds
-# current candidates only, so this cap is headroom, not a window.
+# Bounded scan of the live candidate queue per run; the cap is
+# headroom over the recent window below, not a window itself.
 QUEUE_SCAN_LIMIT = 5_000
+
+# The queue retains rows for days (derived retention 168 h), so the
+# live opportunity set is the recently-updated population, not the
+# archived stock: at first production sampling (2026-12-29) the
+# queue held 29,951 rows of which only ~2.4k were updated in the
+# previous 30 min, and an unwindowed scan reported the archive's
+# ages (stale fraction 1.0, wallet-graph p50 ~7.5 h) instead of the
+# live set's. Only rows updated inside this window are sampled.
+RECENT_WINDOW_SECONDS = 1_800
 
 QUERY_TIMEOUT_SECONDS = 20.0
 
@@ -214,18 +230,22 @@ async def sample_opportunity_age(
 ) -> OpportunityAgeSummary:
     """Take one snapshot: read the queue, aggregate, persist, return."""
     sampled_at = sampled_at or datetime.now(timezone.utc)
+    window_start = sampled_at - timedelta(seconds=RECENT_WINDOW_SECONDS)
     async with pool.acquire() as conn:
         rows = await conn.fetch(
             """SELECT updated_at, readiness_evidence
                FROM paper_candidate_queue
                WHERE readiness_evidence IS NOT NULL
+                 AND updated_at >= $2
                ORDER BY updated_at DESC
                LIMIT $1""",
-            QUEUE_SCAN_LIMIT, timeout=QUERY_TIMEOUT_SECONDS,
+            QUEUE_SCAN_LIMIT, window_start,
+            timeout=QUERY_TIMEOUT_SECONDS,
         )
         total = await conn.fetchval(
-            "SELECT count(*) FROM paper_candidate_queue",
-            timeout=QUERY_TIMEOUT_SECONDS,
+            """SELECT count(*) FROM paper_candidate_queue
+               WHERE updated_at >= $1""",
+            window_start, timeout=QUERY_TIMEOUT_SECONDS,
         )
         desync_overlap = await conn.fetchval(
             """SELECT EXISTS (
