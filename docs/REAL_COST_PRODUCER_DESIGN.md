@@ -1,0 +1,197 @@
+# Real costs — measured baseline and authenticated producer design (2026-12-29)
+
+Roadmap objective 3, cost half. Two parts: (1) what can already be
+**measured** from data the system already stores, measured on
+2026-12-29; (2) the **design** of the authenticated producer + stateful
+BUY→SELL simulation that turns quote-implied costs into landed,
+sealed cost evidence. The producer design is downstream of the
+consolidated evidence contract — `collector/mainnet_execution_evidence.py`
+(#414+#490 consolidation, block A) on top of the manifest-v1 validator
+in `collector/execution_readiness.py`. This document defines no
+parallel validator and duplicates no contract code.
+
+Semantics fixed in advance and respected throughout: **rent is a
+recoverable reserve, never a cost** (recovered via #787;
+`collector/pump_ata_rent.py`). It enters cash requirements for
+sizing; it never enters net PnL or any cost fraction.
+
+## 1. Measured baseline: quote-implied round-trip costs
+
+Method: the all-in net figures the stored quotes already carry,
+aggregated by `collector/measured_costs.py` (pure aggregation,
+unit-tested; reproducible from `pumpfun_curve_quotes.net_quote_payload`
+and `pumpfun_pumpswap_quotes.quote_payload`). Eligibility is strict:
+curve rows need a verified post-buy state-continuity proof and
+complete execution costs; PumpSwap rows need `costs_complete`.
+Figures are **quote-implied, not landed** (see §2).
+
+Full stored set, 2026-12-29 (SQL cross-check) and a fresh-sample
+reproduction through the module agree:
+
+| Venue | Eligible quotes | All-in round-trip cost | Shape |
+|---|---|---|---|
+| Pump bonding curve (0.03 SOL) | 6,175 continuity-verified (of 21,131 with net payload) | **252 bps** at p05/p25/p50/p75/p95 (range 252–262) | Deterministic: fixed protocol+creator fee schedule; chain delta ≈3 bps (2×5,000 lamports network); 1 of 6,175 quotes carried a non-zero priority-fee sample (14,012 lamports → 262 bps) |
+| PumpSwap (0.03 SOL) | 11,517 cost-complete | p05 43 bps · **median ≈190 bps** · p95 462 bps (cost-positive orientation) | Wide dispersion: pool depth / price impact and Token-2022 transfer fees move the real figure quote by quote |
+| Jupiter routes | 32,957 rows, 0 simulated, transfer-fee complete on 813 (2.5 %) | **Unknown** — no all-in net figure is producible | Not zero: unmeasured |
+
+Against the flat **206 bps** haircut used by shadow analysis
+(`shadow_walk_forward.py`, `build_bucket_prior.py`):
+
+- Curve: the haircut **understates cost by ~46 bps on every quote**
+  (252 measured vs 206 assumed; 100 % of eligible quotes are worse
+  than the assumption).
+- PumpSwap: the haircut is roughly right at the median (~190) and
+  badly wrong in both tails (5 % of quotes cost ≥462 bps; 5 % cost
+  ≤43 bps). A flat figure is the wrong shape for this venue; the
+  per-quote all-in figure already exists in every stored payload
+  and is the honest input.
+- Jupiter: any analysis that silently prices Jupiter routes at the
+  flat haircut is inventing a number; the venue is unmeasured until
+  a producer exists.
+
+**Recommendation (analysis-side, no sealed artefact changes):**
+future shadow-analysis versions should price the curve at the
+measured 252 bps and PumpSwap at its per-quote all-in figure, and
+must label Jupiter-route costs unknown. Sealed artefacts (prior
+v1, M3 outcome netting) keep their declared 2.06 % assumption for
+comparability; the correction applies to new versions, never
+retroactively.
+
+## 2. What quote-implied still is not
+
+`paper_attempt_costs` held **0 rows** on 2026-12-29. Nothing in §1
+measures: failed-attempt cost (the declared prior q = 0.10 in
+`all_in_cost_model.py` remains **declared, not measured**), realized
+slippage against the quote, price movement between quote and
+landing, or per-account priority-fee behaviour under congestion.
+Those require landed (or fork-landed) attempts reconciled against
+finalized metadata — the producer below.
+
+## 3. Producer design (against the consolidated contract)
+
+### 3.1 Shape
+
+One producer service, three venue builders, one stateful simulator,
+one sealing path. Everything runs in PAPER/shadow or on a cloned
+state fork; nothing signs, nothing broadcasts, `execution_ready`
+remains false until the consolidated contract's gate says otherwise
+for a specific evidence bundle.
+
+```
+candidate/route ─► venue builder ─► exact unsigned BUY tx ─┐
+                                                            ├─► stateful session (fork)
+candidate/route ─► venue builder ─► exact unsigned SELL tx ─┘   BUY then SELL, same session
+                                                                        │
+dual RPC observers ─► pre/post account snapshots (both legs)            │
+                                                                        ▼
+                              manifest v1 material + simulator attestation (Ed25519)
+                                                                        │
+                              MainnetExecutionEvidence (block A contract)
+                                                                        │
+                              assess_execution_readiness (validator)
+                                                                        │
+              PAPER/localnet closure ─► attempt_cost_from_reconcile ─► seal_trade_cost_manifest
+                                                                        ▼
+                                                              paper_attempt_costs
+```
+
+### 3.2 Venue transaction builders (the missing piece #414 named)
+
+Per venue, a builder that emits the **exact unsigned transaction
+bytes** for BUY and SELL at a stated size against a stated pool
+state: curve (Pump program, incl. Token-2022 fee config), PumpSwap
+(pool reserves + fee tiers), Jupiter (route from the aggregator
+quote, stateful clone required because routes span programs).
+Builders consume the same fee-schedule evidence the quote producers
+already validate; a builder that cannot bind its route to a complete
+fee schedule fails closed and produces nothing.
+
+### 3.3 Stateful simulation session
+
+`simulateTransaction` per leg is **not** stateful: the SELL leg
+cannot see the BUY's post-state. The design therefore uses a
+cloned-state validator session (the pattern the localnet PAPER
+roundtrip already operates: isolated validator, imported state,
+BUY→SELL in one session), with the fork snapshot taken from a
+finalized mainnet slot and every imported account listed in the
+manifest. The session emits the ordered two-transition trace
+(balances pre/post per leg) that manifest v1 reconstructs. The
+simulator's identity and build are bound by the detached **Ed25519
+attestation** of the #490 design, verified against the
+operator-configured trusted pubkey
+(`PUMPPILOT_STATEFUL_SIMULATOR_TRUSTED_PUBKEY`); absent or invalid
+trust configuration fails closed, exactly as #490 specifies.
+
+### 3.4 Producer authentication (the hard requirement of the gate)
+
+Reconstruction proves internal consistency, not origin
+(`execution_readiness.py`, module docstring). The producer is
+authenticated in two layers, either of which alone fails closed:
+
+1. **Typed in-process hand-off.** Evidence reaches the readiness
+   gate only as typed producer objects constructed inside the
+   producer process (the pattern `stateful_evidence_dry.py` already
+   names: no plain dicts from the wire can become evidence).
+2. **HMAC envelope at rest.** Any manifest persisted or crossing a
+   process boundary is stored with an HMAC-SHA256 over its canonical
+   serialisation under a dedicated producer secret (Secure Vault /
+   deployment env, never in the repo), and re-verified at read.
+   The simulator's Ed25519 attestation (§3.3) is a third, independent
+   binding for the simulation leg specifically.
+
+Key custody and rotation are operator decisions at implementation
+time; the design requires only that no secret ever transits chat,
+git, or logs.
+
+### 3.5 Sealing into `paper_attempt_costs`
+
+On PAPER/localnet closure of a simulated round trip, the existing
+accounting path does the sealing — no new accounting code:
+`attempt_cost_from_reconcile` builds attempts from reconciled
+evidence and `seal_trade_cost_manifest` (both in
+`collector/all_in_cost_model.py`) writes the manifest, enforcing the
+exact expected attempt set, unique signatures, dual-RPC
+reconciliation, finalized `meta.fee`, Compute Budget priority
+attribution, complete Jito evidence and complete rent evidence
+(rent as cash requirement, never as PnL — the seal already rejects
+`rent_loss_lamports != 0` without an explicit loss-proof contract).
+
+### 3.6 Replacing the declared prior q = 0.10
+
+Only sealed manifests may replace the declared prior. Promotion
+rule, fixed in advance: after **≥30 sealed manifests** with landed
+and landed-failure attempts reconciled, publish the measured
+landed-failure rate with its Wilson interval and version the prior
+(`declared_failure_prior_v1` stays as the historical declared
+value; the measured rate becomes a new, separately named input).
+Below 30 manifests, q stays declared and every ex-ante figure that
+uses it keeps the "declared, not measured" label.
+
+### 3.7 Sequencing and gates
+
+1. **P-A (contract, block A):** `MainnetExecutionEvidence`
+   consolidation lands; this design binds to its final field names.
+2. **P-B:** curve builder + fork session + attestation, dry mode
+   only (the `stateful_evidence_dry` entry point gains a real
+   producer behind the same fail-closed shell; its verdict may
+   become internally-ready but the dry shell keeps
+   `execution_ready=False` until P-D).
+3. **P-C:** PumpSwap builder; Jupiter last (stateful route clone is
+   the hardest and its cost evidence is the thinnest).
+4. **P-D:** first sealed manifests from PAPER/localnet closures
+   (target: the ≥30 of §3.6), measured failure rate published,
+   ex-ante cost table re-issued per venue from landed data next to
+   the quote-implied table of §1.
+5. Any step that would connect a producer verdict to a live
+   decision path is a separate operator decision; nothing in this
+   design arms LIVE, signs, or broadcasts.
+
+## 4. What this design deliberately does not do
+
+- No new validator, no fork of the readiness gate, no weakening of
+  its freshness/quorum thresholds (component age ≤120 s, sell quote
+  ≤3 s, depth ratio ≥2, impact caps 3/5 pp stand).
+- No rent-as-cost accounting anywhere; rent stays a measured,
+  recoverable reserve (dual-RPC exact since #787).
+- No historical rewrite: sealed shadow artefacts keep their
+  declared assumptions; measured values version forward.
