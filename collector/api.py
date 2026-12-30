@@ -122,6 +122,7 @@ INTERNAL_DEVNET_SECRET_KEY = web.AppKey("internal_devnet_secret", str)
 INTERNAL_LIVE_SECRET_KEY = web.AppKey("internal_live_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
 DEVICE_EVENT_STREAM_SLOTS_KEY = web.AppKey("device_event_stream_slots", asyncio.Semaphore)
+DEVICE_EVENT_RETENTION_TASK_KEY = web.AppKey("device_event_retention_task", object)
 EVIDENCE_DB_SLOTS_KEY = web.AppKey("evidence_db_slots", asyncio.Semaphore)
 # Global cap on evidence-envelope database concurrency. The daemon asks
 # for 20 mints at concurrency 4; each envelope is ~25 reads. Capping
@@ -1447,6 +1448,44 @@ async def paper_last_trade_read(request: web.Request) -> web.Response:
         "opened_at": _json_time(row["opened_at"]), "closed_at": _json_time(row["closed_at"]),
         "execution_semantics": "paper_simulation_not_onchain_execution",
     })
+
+
+async def _device_event_retention_loop(app: web.Application) -> None:
+    """Prune old acknowledged/non-critical history without deleting active alerts."""
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            async with app[POOL_KEY].acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        """DELETE FROM collector_device_events e
+                           WHERE e.created_at < now()-interval '30 days'
+                             AND (e.severity <> 'critical' OR EXISTS (
+                               SELECT 1 FROM collector_device_event_acks a
+                               WHERE a.event_id=e.event_id
+                             ))
+                             AND (e.alert_id IS NULL OR EXISTS (
+                               SELECT 1 FROM collector_device_events newer
+                               WHERE newer.alert_id=e.alert_id AND newer.cursor>e.cursor
+                             ))"""
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("device event retention pass failed")
+
+
+async def _start_device_event_retention(app: web.Application) -> None:
+    app[DEVICE_EVENT_RETENTION_TASK_KEY] = asyncio.create_task(
+        _device_event_retention_loop(app), name="device-event-retention"
+    )
+
+
+async def _stop_device_event_retention(app: web.Application) -> None:
+    task = app.get(DEVICE_EVENT_RETENTION_TASK_KEY)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def list_device_events(request: web.Request) -> web.Response:
@@ -10050,6 +10089,8 @@ def create_app(
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    app.on_startup.append(_start_device_event_retention)
+    app.on_cleanup.append(_stop_device_event_retention)
     return app
 
 
