@@ -58,4 +58,4 @@ class DeviceEventValidationTests(unittest.TestCase):
 
     def test_rejects_unknown_entity_shape(self):
         with self.assertRaisesRegex(ValueError, "invalid_entity"):
-            validate_monitor_event({**BASE, "entity": {"kind": "provider", "id": "x", "secret": "y"}})
+            validate_monitor_event({**BASE, "entity": {"kind": "provider", "id": "x", "region": "west"}})
