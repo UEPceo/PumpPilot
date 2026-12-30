@@ -310,6 +310,12 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 ["events:read"], datetime.now(timezone.utc) + timedelta(days=1),
             )
         other_token = issue_access_token(JWT_SECRET, other_device, str(other_session), ["events:read"])
+        cross_session_retry = await self.client.post(
+            "/v1/device/muse/replies",
+            json={"request_id": request_id, "message": "different session"},
+            headers={"Authorization": "Bearer " + other_token},
+        )
+        self.assertEqual(cross_session_retry.status, 409)
         other_response = await self.client.get(
             "/v1/device/events?after_id=0",
             headers={"Authorization": "Bearer " + other_token},
