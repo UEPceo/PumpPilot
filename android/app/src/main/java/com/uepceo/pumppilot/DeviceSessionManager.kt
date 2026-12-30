@@ -148,6 +148,17 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
     fun executeReadOnlyVoiceCommand(command: ParsedVoiceCommand, bearerToken: String): JSONObject {
         require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
         return when (command.operation) {
+            VoiceOperation.ASK_ASSISTANT -> {
+                val question = command.question ?: throw IllegalArgumentException("question_required")
+                require(question.length in 1..500)
+                val body = JSONObject().put("message", question).put("history", org.json.JSONArray())
+                val request = Request.Builder()
+                    .url(apiBaseUrl.trimEnd('/') + "/v1/assistant/chat")
+                    .header("Authorization", "Bearer " + bearerToken)
+                    .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                execute(request)
+            }
             VoiceOperation.GET_ALERTS -> {
                 val request = Request.Builder()
                     .url(apiBaseUrl.trimEnd('/') + "/v1/device/events?latest=1&limit=50")
