@@ -23,11 +23,13 @@ class DeviceEventConnection(
     private val dedupe = DeviceEventDeduplicator(context)
     private val executor = ScheduledThreadPoolExecutor(1)
     private val stopped = AtomicBoolean(false)
+    private val started = AtomicBoolean(false)
+    private val reconnectScheduled = AtomicBoolean(false)
     private val socket = AtomicReference<WebSocket?>(null)
     @Volatile private var failures = 0
 
     fun start() {
-        if (stopped.get()) return
+        if (stopped.get() || !started.compareAndSet(false, true)) return
         executor.execute { connect() }
     }
 
@@ -78,11 +80,14 @@ class DeviceEventConnection(
     }
 
     private fun scheduleReconnect() {
-        if (stopped.get()) return
+        if (stopped.get() || !reconnectScheduled.compareAndSet(false, true)) return
         failures = (failures + 1).coerceAtMost(6)
         val base = (1L shl (failures - 1)).coerceAtMost(30L)
         val delay = base * 1000L + ThreadLocalRandom.current().nextLong(0L, 501L)
-        executor.schedule({ connect() }, delay, TimeUnit.MILLISECONDS)
+        executor.schedule({
+            reconnectScheduled.set(false)
+            connect()
+        }, delay, TimeUnit.MILLISECONDS)
     }
 
     override fun close() {
