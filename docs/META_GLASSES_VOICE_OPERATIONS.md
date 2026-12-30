@@ -218,3 +218,6 @@ This is a user-mediated WhatsApp handoff, not a programmatic Meta AI invocation.
 - The API persists a bounded (2,000-character) reply as a durable event scoped to the originating device session. Other paired sessions cannot read it.
 - The authenticated WSS event gateway replays the event at least once; Android deduplicates by event ID, speaks the reply through the glasses, and ACKs only after audio or notification handoff succeeds.
 - This completes a consented, user-mediated round trip. It is not automatic WhatsApp inbox access, and does not claim that Meta AI exposes a programmatic send/receive API.
+
+
+Operator flow: keep the paired Meta glasses service running on Android; in WhatsApp, use the message's Share action on Muse's reply and choose PumpPilot. Check the sender and text in PumpPilot, then tap **ENVIAR A LAS GAFAS**. The API acknowledgement means the reply is queued for the paired glasses, not that the audio has already played. If the glasses are disconnected, the durable event is replayed after reconnection.
