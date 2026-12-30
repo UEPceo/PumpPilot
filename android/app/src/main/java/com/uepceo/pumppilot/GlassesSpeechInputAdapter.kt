@@ -1,6 +1,5 @@
 package com.uepceo.pumppilot
 
-import android.os.SystemClock
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
@@ -13,7 +12,7 @@ import java.util.concurrent.atomic.AtomicInteger
  * Only final transcriptions enter the command path; partials never trigger network requests.
  */
 class GlassesSpeechInputAdapter(
-    private val controller: VoiceController,
+    private val controller: VoiceCommandExecutor,
     private val accessTokenProvider: () -> String?,
     private val onResult: (VoiceExecutionResult) -> Unit,
 ) : AutoCloseable {
@@ -36,7 +35,7 @@ class GlassesSpeechInputAdapter(
         val normalized = text.trim()
         if (normalized.isEmpty() || normalized.length > 600) return false
         val score = confidence ?: return false
-        val now = SystemClock.elapsedRealtime()
+        val now = System.nanoTime() / 1_000_000L
         synchronized(lock) {
             if (normalized == lastText && now - lastAcceptedAt < DEDUPE_WINDOW_MS) return false
             lastText = normalized
@@ -45,13 +44,17 @@ class GlassesSpeechInputAdapter(
         return try {
             worker.execute {
                 if (closed) return@execute
-                val token = accessTokenProvider()
-                val result = if (token.isNullOrBlank()) {
-                    VoiceExecutionResult.Rejected("authenticated_session_required")
-                } else {
-                    controller.execute(normalized, score, token)
+                val result = try {
+                    val token = accessTokenProvider()
+                    if (token.isNullOrBlank()) {
+                        VoiceExecutionResult.Rejected("authenticated_session_required")
+                    } else {
+                        controller.execute(normalized, score, token)
+                    }
+                } catch (_: Exception) {
+                    VoiceExecutionResult.Unavailable
                 }
-                onResult(result)
+                try { onResult(result) } catch (_: Exception) { }
             }
             true
         } catch (_: RejectedExecutionException) {
