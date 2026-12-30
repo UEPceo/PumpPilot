@@ -15,7 +15,7 @@ async def collect() -> dict:
         os.getenv("SOLANA_PROVIDER_A_ID", "").strip(),
         os.getenv("SOLANA_PROVIDER_B_ID", "").strip(),
     ]
-    if not dsn or not all(provider_ids):
+    if not dsn or not all(provider_ids) or len(set(provider_ids)) != 2:
         return {"ok": False, "error": "monitor_database_or_provider_config_missing"}
     conn = None
     try:
@@ -53,7 +53,10 @@ async def collect() -> dict:
                 {
                     "provider_id": row["provider_id"],
                     "connected": bool(row["connected"]),
-                    "age_seconds": max(0.0, float(row["age_seconds"] or 0.0)),
+                    "age_seconds": (
+                        max(0.0, float(row["age_seconds"]))
+                        if row["age_seconds"] is not None else None
+                    ),
                 }
                 for row in feed_rows
             ],
