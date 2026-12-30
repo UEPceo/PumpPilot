@@ -5,6 +5,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VoiceControllerTest {
+    @Test fun normalizesSpanishAccents() {
+        val result = VoiceCommandParser.parse("última operación", 0.95f)
+        assertTrue(result is VoiceParseResult.Accepted)
+        assertEquals(VoiceOperation.GET_LAST_TRADE, (result as VoiceParseResult.Accepted).command.operation)
+    }
+
     @Test fun parsesSpanishReadOnlyCommands() {
         val result = VoiceCommandParser.parse("beneficio realizado", 0.95f)
         assertTrue(result is VoiceParseResult.Accepted)
@@ -29,6 +35,12 @@ class VoiceControllerTest {
     @Test fun rejectsMarketWithoutMint() {
         assertEquals("unsupported_or_ambiguous_command",
             (VoiceCommandParser.parse("mercado", 0.99f) as VoiceParseResult.Rejected).reason)
+    }
+
+    @Test fun acceptsExplicitAssistantQuestionOnly() {
+        val result = VoiceCommandParser.parse("pregunta ¿cómo está el runtime?", 0.96f)
+        assertTrue(result is VoiceParseResult.Accepted)
+        assertEquals(VoiceOperation.ASK_ASSISTANT, (result as VoiceParseResult.Accepted).command.operation)
     }
 
     @Test fun mapsAlertsToDedicatedScope() {
