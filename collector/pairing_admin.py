@@ -16,7 +16,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     issue = sub.add_parser("issue")
-    issue.add_argument("--scopes", default="graph:read,wallet:read,market:read,assistant:chat,strategy:read")
+    issue.add_argument("--scopes", default="graph:read,wallet:read,market:read,assistant:chat,strategy:read,events:read")
     issue.add_argument("--ttl-minutes", type=int, default=10)
     return parser.parse_args()
 
