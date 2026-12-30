@@ -9,10 +9,12 @@ and fail closed under any other; the dry shell must still never
 authorize. Session amounts are cross-checked against the production
 quote producer's net round trip for the identical state and schedule.
 """
+import asyncio
 import base64
 import hashlib
 import json
 import unittest
+from unittest import mock
 from datetime import datetime, timezone
 
 from solders.keypair import Keypair
@@ -25,12 +27,14 @@ from collector.pumpfun_curve_quotes import (
 from collector.pumpfun_net_quote import (
     FeeScheduleEvidence, PumpFeeRates, TokenProgram,
 )
+from collector import real_cost_producer as producer_module
+from collector.execution_readiness import MAINNET_GENESIS_HASH
 from collector.real_cost_producer import (
     AccountState, AtaInput, BlockhashObservation, FeeScheduleInput,
-    PriorityFeeInput, RealCostProducerError, ReferenceForkSimulator,
-    SessionRequest, SourceSnapshot, TipPolicyInput,
+    PriorityFeeInput, ProviderDescriptor, RealCostProducerError,
+    ReferenceForkSimulator, SessionRequest, SourceSnapshot, TipPolicyInput,
     build_venue_transactions, curve_account_map, derive_curve_fee_schedule,
-    hmac_secret_from_env,
+    hmac_secret_from_env, observe_source_snapshot,
     open_manifest_envelope, produce_curve_evidence, seal_manifest_envelope,
     simulator_keypair_from_env, _curve_amounts,
 )
@@ -457,6 +461,69 @@ class CurveFeeScheduleDerivationTests(unittest.TestCase):
         self.assertEqual(schedule.token_fee_epoch, 700)
         self.assertEqual(schedule.transfer_fee_basis_points, 0)
         self.assertEqual(schedule.transfer_fee_max_raw, 0)
+
+
+class SnapshotBatchingTests(unittest.TestCase):
+    """Regression: publicnode's free gateway rejects getMultipleAccounts
+    batches above 10 accounts (403), so snapshot observation must chunk
+    to RPC_ACCOUNTS_BATCH_LIMIT while keeping exact dual agreement.
+    The live VPS validation hit the 403 on the full curve account set.
+    """
+
+    ADDRESSES = [str(Keypair.from_seed(bytes([i]) * 32).pubkey())
+                 for i in range(25)]
+
+    def _providers(self):
+        return (
+            ProviderDescriptor(provider_id="publicnode",
+                               url="https://provider-a.example"),
+            ProviderDescriptor(provider_id="solana-public",
+                               url="https://provider-b.example"))
+
+    def _fake_rpc(self, chunk_sizes, *, disagree=False):
+        slots = {"publicnode": [500, 499, 501], "solana-public": [500]}
+
+        async def fake(session, provider, method, params):
+            if method == "getGenesisHash":
+                return MAINNET_GENESIS_HASH
+            assert method == "getMultipleAccounts"
+            chunk_sizes.append(len(params[0]))
+            slot_list = slots[provider.provider_id]
+            slot = slot_list.pop(0) if len(slot_list) > 1 else slot_list[0]
+            values = []
+            for address in params[0]:
+                lamports = 1000
+                if disagree and provider.provider_id == "solana-public" \
+                        and address == self.ADDRESSES[7]:
+                    lamports = 2000
+                values.append({
+                    "owner": TOKEN_PROGRAM, "lamports": lamports,
+                    "data": [base64.b64encode(b"\x01\x02").decode(), "base64"],
+                })
+            return {"context": {"slot": slot}, "value": values}
+
+        return fake
+
+    def test_snapshot_chunks_to_batch_limit(self):
+        chunk_sizes = []
+        with mock.patch.object(
+                producer_module, "_rpc", self._fake_rpc(chunk_sizes)):
+            snapshot = asyncio.run(observe_source_snapshot(
+                self._providers(), list(self.ADDRESSES), attempts=1))
+        self.assertEqual(len(snapshot.accounts), 25)
+        self.assertTrue(all(size <= 10 for size in chunk_sizes))
+        self.assertEqual(chunk_sizes, [10, 10, 5, 10, 10, 5])
+        # Provider slot is the minimum chunk slot it vouched for.
+        self.assertEqual(snapshot.provider_slots, (499, 500))
+
+    def test_snapshot_disagreement_still_fails_closed(self):
+        chunk_sizes = []
+        with mock.patch.object(
+                producer_module, "_rpc",
+                self._fake_rpc(chunk_sizes, disagree=True)):
+            with self.assertRaises(RealCostProducerError):
+                asyncio.run(observe_source_snapshot(
+                    self._providers(), list(self.ADDRESSES), attempts=1))
 
 
 if __name__ == "__main__":

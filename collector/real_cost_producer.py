@@ -1512,6 +1512,15 @@ def assemble_evidence(
 # ---------------------------------------------------------------------------
 
 
+# The strictest provider in the production pair (publicnode's free
+# gateway) rejects getMultipleAccounts batches above 10 accounts with
+# a 403, although the Solana API allows 100. Snapshot observation
+# therefore chunks to this limit for every provider; chunking does not
+# change the agreement semantics (finalized state is immutable and
+# every account is still compared exactly across both providers).
+RPC_ACCOUNTS_BATCH_LIMIT = 10
+
+
 async def _rpc(session, provider: ProviderDescriptor, method: str,
                params: list) -> Any:
     import aiohttp
@@ -1519,13 +1528,16 @@ async def _rpc(session, provider: ProviderDescriptor, method: str,
     headers = {}
     if provider.bearer_token:
         headers["Authorization"] = f"Bearer {provider.bearer_token}"
-    async with session.post(
-        provider.url,
-        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-        headers=headers,
-    ) as response:
-        response.raise_for_status()
-        body = await response.json()
+    try:
+        async with session.post(
+            provider.url,
+            json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+            headers=headers,
+        ) as response:
+            response.raise_for_status()
+            body = await response.json()
+    except aiohttp.ClientError:
+        raise RealCostProducerError(f"producer_rpc_{method}_failed") from None
     if not isinstance(body, dict) or body.get("error") or "result" not in body:
         raise RealCostProducerError(f"producer_rpc_{method}_failed")
     return body["result"]
@@ -1587,6 +1599,9 @@ async def observe_source_snapshot(
     Finalized account state is immutable, so disagreement means the
     providers are looking at different finalized slots; retrying is
     the honest resolution. Persistent disagreement fails closed.
+    Requests are chunked to RPC_ACCOUNTS_BATCH_LIMIT (see the note at
+    ``_rpc``); the provider slot recorded for the snapshot is the
+    minimum chunk slot, the oldest point the provider vouched for.
     """
     import aiohttp
 
@@ -1597,36 +1612,44 @@ async def observe_source_snapshot(
         for _attempt in range(max(1, attempts)):
             per_provider: list[tuple[int, dict[str, AccountState]]] = []
             for provider in providers:
-                result = await _rpc(session, provider, "getMultipleAccounts", [
-                    list(addresses),
-                    {"encoding": "base64", "commitment": "finalized"},
-                ])
-                slot = result.get("context", {}).get("slot")
-                values = result.get("value")
-                if (not isinstance(slot, int) or isinstance(slot, bool)
-                        or not isinstance(values, list)
-                        or len(values) != len(addresses)):
-                    raise RealCostProducerError("producer_snapshot_response_invalid")
                 observed: dict[str, AccountState] = {}
-                for address, value in zip(addresses, values):
-                    if value is None:
-                        observed[address] = AccountState(
-                            address=address, owner=SYSTEM_PROGRAM,
-                            lamports=0, data=b"")
-                        continue
-                    data_field = value.get("data")
-                    encoded = (
-                        data_field[0] if isinstance(data_field, list)
-                        and data_field else "")
-                    try:
-                        raw = base64.b64decode(encoded, validate=True)
-                    except (ValueError, TypeError):
+                provider_slot: int | None = None
+                for start in range(0, len(addresses), RPC_ACCOUNTS_BATCH_LIMIT):
+                    chunk = list(addresses[start:start + RPC_ACCOUNTS_BATCH_LIMIT])
+                    result = await _rpc(session, provider, "getMultipleAccounts", [
+                        chunk,
+                        {"encoding": "base64", "commitment": "finalized"},
+                    ])
+                    slot = result.get("context", {}).get("slot")
+                    values = result.get("value")
+                    if (not isinstance(slot, int) or isinstance(slot, bool)
+                            or not isinstance(values, list)
+                            or len(values) != len(chunk)):
                         raise RealCostProducerError(
-                            "producer_snapshot_account_data_invalid") from None
-                    observed[address] = AccountState(
-                        address=address, owner=str(value.get("owner")),
-                        lamports=int(value.get("lamports")), data=raw)
-                per_provider.append((slot, observed))
+                            "producer_snapshot_response_invalid")
+                    # The provider's snapshot slot is the oldest
+                    # finalized point it vouched for across the chunks.
+                    provider_slot = (slot if provider_slot is None
+                                     else min(provider_slot, slot))
+                    for address, value in zip(chunk, values):
+                        if value is None:
+                            observed[address] = AccountState(
+                                address=address, owner=SYSTEM_PROGRAM,
+                                lamports=0, data=b"")
+                            continue
+                        data_field = value.get("data")
+                        encoded = (
+                            data_field[0] if isinstance(data_field, list)
+                            and data_field else "")
+                        try:
+                            raw = base64.b64decode(encoded, validate=True)
+                        except (ValueError, TypeError):
+                            raise RealCostProducerError(
+                                "producer_snapshot_account_data_invalid") from None
+                        observed[address] = AccountState(
+                            address=address, owner=str(value.get("owner")),
+                            lamports=int(value.get("lamports")), data=raw)
+                per_provider.append((provider_slot, observed))
             (slot_a, map_a), (slot_b, map_b) = per_provider
             if abs(slot_a - slot_b) <= 2 and all(
                     map_a[address] == map_b[address] for address in addresses):
