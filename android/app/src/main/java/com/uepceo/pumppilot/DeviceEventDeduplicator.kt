@@ -15,6 +15,10 @@ class DeviceEventDeduplicator(context: Context) {
     fun lastCursor(): Long = preferences.getLong("last_cursor", 0L).coerceAtLeast(0L)
 
     @Synchronized
+    fun resetCursor(cursor: Long): Boolean =
+        preferences.edit().putLong("last_cursor", cursor.coerceAtLeast(0L)).commit()
+
+    @Synchronized
     fun shouldDeliver(event: JSONObject): Boolean {
         val id = event.optString("event_id", "")
         val cursor = event.optLong("cursor", -1L)
