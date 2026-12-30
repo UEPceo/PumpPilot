@@ -57,8 +57,11 @@ Issue a new device pairing code including `assistant:chat` and `strategy:read`; 
 
 
 ## Meta glasses voice operations (feature branch)
-The voice bridge is read-only at this stage. Spanish allowlisted phrases are parsed into a closed enum; ambiguous/low-confidence speech is rejected. Strategy status, PAPER balance/positions and PnL read from telemetry; market queries require an explicit base58 mint; alert reads use the dedicated `events:read` scope. No generic speech-to-tool execution exists.
+The voice bridge is read-only at this stage. Meta DAT Speech 1.2.0 supplies on-glasses transcriptions; Spanish allowlisted phrases are parsed into a closed enum; partial, ambiguous and low-confidence speech is rejected. Strategy status, PAPER balance/positions/PnL and last trade use read-only endpoints; market queries require an explicit base58 mint; alert reads use the dedicated `events:read` scope; assistant chat requires an explicit `pregunta`/`consulta` prefix. No generic speech-to-tool execution exists.
 
 The collector exposes durable event replay at `GET /v1/device/events`, WSS at `/v1/device/events/ws`, and per-session receipt acknowledgement at `POST /v1/device/events/{event_id}/ack`. Acknowledgement does not resolve an alert. The Android receiver persists a bounded dedupe set and replay cursor. Android TextToSpeech uses the system audio route; this does not prove that the exact Ray-Ban Meta Gen 3 SKU is connected or that Meta DAT provides microphone input. Hardware adapter and end-to-end testing remain gated on official SKU compatibility and physical-device validation.
 
 Pair a new device token with `events:read`; existing sessions do not acquire this scope. No voice command can enable LIVE, place orders, sign/broadcast transactions, withdraw funds or change risk limits.
+
+
+The DAT integration is enabled in the feature branch using mwdat-core and mwdat-speech 1.2.0. Android build compatibility was raised to compileSdk 37, minSdk 31 and targetSdk 36, with AGP 9.3.3, Kotlin 2.4.21 and Gradle 9.7.1. Developer Mode uses manifest placeholders mwdat_application_id=0 and mwdat_client_token=0; production attestation requires Wearables Developer Center credentials. Configure the Meta AI callback scheme as pumppilot.
