@@ -1582,7 +1582,7 @@ async def create_muse_repair_request(request: web.Request) -> web.Response:
                 )
                 if existing is None or existing["session_id"] != session_id:
                     raise web.HTTPConflict(text="repair_request_id_conflict")
-                if existing["report"] != report and json.loads(existing["report"]) != report:
+                if _json_object(existing["report"]) != report:
                     raise web.HTTPConflict(text="repair_request_payload_conflict")
                 return web.json_response({
                     "status": "duplicate", "request_id": str(request_id),
