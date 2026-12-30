@@ -178,6 +178,38 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         replay = await self.client.post("/internal/v1/monitor/events", data=body, headers=headers)
         self.assertEqual(replay.status, 409)
 
+    async def test_expired_http_cursor_returns_minimum_cursor_for_resync(self):
+        stored = []
+        for label in ("old", "new"):
+            event = {
+                "schema_version": 1,
+                "event_type": "monitor.alert.opened",
+                "severity": "warning",
+                "occurred_at": datetime.now(timezone.utc).isoformat(),
+                "source": "monitor",
+                "title": "Cursor " + label,
+                "summary": "Cursor resynchronization test.",
+                "dedupe_key": "resync:" + label + ":" + uuid.uuid4().hex,
+                "requires_ack": True,
+                "alert_id": "alert-" + label + "-" + uuid.uuid4().hex,
+            }
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    stored.append(await persist_monitor_event(conn, event))
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_device_events WHERE cursor < $1",
+                stored[1]["cursor"],
+            )
+        response = await self.client.get(
+            "/v1/device/events?after_id=0",
+            headers={"Authorization": "Bearer " + self.token},
+        )
+        self.assertEqual(response.status, 410)
+        payload = await response.json()
+        self.assertEqual(payload["status"], "resync_required")
+        self.assertEqual(payload["min_cursor"], stored[1]["cursor"])
+
     async def test_event_endpoints_require_dedicated_scope(self):
         token = issue_access_token(JWT_SECRET, self.device_id, str(self.session_id), ["strategy:read"])
         response = await self.client.get(
