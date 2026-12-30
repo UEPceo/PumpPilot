@@ -345,3 +345,7 @@ The separate adaptive soak reports positive OOS results, but its own mode is `sy
 - [x] Finalized Jito tip transfer evidence: dual-RPC finalized messages, top-level + inner SystemProgram transfers, Jito tip-account allowlist, loaded-address resolution, and fail-closed missing/ambiguous evidence. Overall all-in remains blocked on ATA/WSOL rent.
 
 - [x] Finalized ATA/token-account rent cashflow evidence: wallet-funded SPL Token/Token-2022 CreateAccount deposits, ATA create binding, observed CloseAccount refunds, WSOL principal exclusion, and unknown on missing/unsupported evidence. Historical metrics rebuild remains outstanding.
+
+
+### P1 — Meta glasses voice operations and monitor alerts
+- [ ] Implement the B/C/D voice controller, authenticated realtime event gateway and deterministic voice response engine, plus forwarding of existing monitor alert transitions/recoveries to Ray-Ban Meta via Android. Contract and acceptance gates: `docs/META_GLASSES_VOICE_OPERATIONS.md`. Keep LIVE/order/sign/broadcast paths inaccessible.
