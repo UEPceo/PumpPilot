@@ -123,6 +123,7 @@ INTERNAL_LIVE_SECRET_KEY = web.AppKey("internal_live_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
 DEVICE_EVENT_STREAM_SLOTS_KEY = web.AppKey("device_event_stream_slots", asyncio.Semaphore)
 DEVICE_EVENT_RETENTION_TASK_KEY = web.AppKey("device_event_retention_task", object)
+MONITOR_EVENT_SECRET_KEY = web.AppKey("monitor_event_secret", str)
 EVIDENCE_DB_SLOTS_KEY = web.AppKey("evidence_db_slots", asyncio.Semaphore)
 # Global cap on evidence-envelope database concurrency. The daemon asks
 # for 20 mints at concurrency 4; each envelope is ~25 reads. Capping
@@ -1362,6 +1363,43 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
     })
 
 
+
+
+async def publish_monitor_event_http(request: web.Request) -> web.Response:
+    """Accept only timestamped HMAC-signed events from the host monitor."""
+    secret = request.app[MONITOR_EVENT_SECRET_KEY]
+    if not secret:
+        raise web.HTTPServiceUnavailable(text="monitor_event_ingest_not_configured")
+    path = "/internal/v1/monitor/events"
+    raw_body = await request.read()
+    timestamp = request.headers.get("X-PumpPilot-Timestamp", "")
+    nonce = request.headers.get("X-PumpPilot-Nonce", "")
+    signature = request.headers.get("X-PumpPilot-Signature", "")
+    try:
+        verify_internal_request(secret, timestamp, nonce, request.method, path, raw_body, signature)
+    except ValueError as error:
+        raise web.HTTPUnauthorized(text=str(error)) from None
+    try:
+        event = json.loads(raw_body)
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_monitor_event_json") from None
+    if not isinstance(event, dict):
+        raise web.HTTPBadRequest(text="monitor_event_must_be_object")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            inserted_nonce = await conn.fetchval(
+                """INSERT INTO collector_monitor_event_nonces(nonce)
+                   VALUES($1) ON CONFLICT(nonce) DO NOTHING RETURNING nonce""",
+                nonce,
+            )
+            if inserted_nonce is None:
+                raise web.HTTPConflict(text="monitor_request_nonce_replayed")
+            from .device_events import persist_monitor_event
+            try:
+                stored = await persist_monitor_event(conn, event)
+            except ValueError as error:
+                raise web.HTTPBadRequest(text=str(error)) from None
+    return web.json_response({"status": "persisted", **stored})
 
 
 async def paper_positions_read(request: web.Request) -> web.Response:
@@ -9971,6 +10009,7 @@ async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
 
 def _validate_internal_secrets(
     internal_paper_secret: str, internal_devnet_secret: str, internal_live_secret: str,
+    monitor_event_secret: str = "",
 ) -> None:
     """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
 
@@ -9983,6 +10022,7 @@ def _validate_internal_secrets(
         ("PUMPPILOT_INTERNAL_PAPER_SECRET", internal_paper_secret),
         ("PUMPPILOT_INTERNAL_DEVNET_SECRET", internal_devnet_secret),
         ("PUMPPILOT_INTERNAL_LIVE_SECRET", internal_live_secret),
+        ("PUMPPILOT_MONITOR_EVENT_SECRET", monitor_event_secret),
     ]
     present = [(name, value) for name, value in configured if value]
     for name, value in present:
@@ -10001,11 +10041,13 @@ def _validate_internal_secrets(
 def create_app(
     pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
     internal_devnet_secret: str = "", internal_live_secret: str = "",
+    monitor_event_secret: str = "",
 ) -> web.Application:
     if len(jwt_secret.encode("utf-8")) < 32:
         raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
     _validate_internal_secrets(
         internal_paper_secret, internal_devnet_secret, internal_live_secret,
+        monitor_event_secret,
     )
     app = web.Application(client_max_size=64 * 1024)
     app[POOL_KEY] = pool
@@ -10013,6 +10055,7 @@ def create_app(
     app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
     app[INTERNAL_DEVNET_SECRET_KEY] = internal_devnet_secret
     app[INTERNAL_LIVE_SECRET_KEY] = internal_live_secret
+    app[MONITOR_EVENT_SECRET_KEY] = monitor_event_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
     app[DEVICE_EVENT_STREAM_SLOTS_KEY] = asyncio.Semaphore(20)
     app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
@@ -10028,6 +10071,7 @@ def create_app(
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
     app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_post("/internal/v1/monitor/events", publish_monitor_event_http)
     app.router.add_get("/v1/device/events", list_device_events)
     app.router.add_post("/v1/device/events/{event_id}/ack", acknowledge_device_event)
     app.router.add_get("/v1/device/events/ws", device_events_socket)
@@ -10122,6 +10166,7 @@ async def main() -> None:
     internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
     internal_devnet_secret = os.getenv("PUMPPILOT_INTERNAL_DEVNET_SECRET", "")
     internal_live_secret = os.getenv("PUMPPILOT_INTERNAL_LIVE_SECRET", "")
+    monitor_event_secret = os.getenv("PUMPPILOT_MONITOR_EVENT_SECRET", "")
     # The api spends the same providers' free-tier budget as the
     # collector (fresh decision-boundary quotes): validate the shared
     # COLLECTOR_RPC_* pacing config and claim global PostgreSQL slots
@@ -10131,7 +10176,7 @@ async def main() -> None:
     configure_global_rpc_pacing_pool(pool)
     app = create_app(
         pool, jwt_secret, internal_paper_secret,
-        internal_devnet_secret, internal_live_secret,
+        internal_devnet_secret, internal_live_secret, monitor_event_secret,
     )
     # Audit §6 F5: Turnkey signing credentials live in this container. Flag
     # the exposure when they are configured but no Devnet signing path can
