@@ -98,6 +98,18 @@ class DeviceEventConnection(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     socket.compareAndSet(webSocket, null)
+                    if (response?.code == 410) {
+                        val minimum = try {
+                            JSONObject(response.body?.string().orEmpty()).optLong("min_cursor", -1L)
+                        } catch (_: Exception) { -1L }
+                        if (minimum > 0L && dedupe.resetCursor(minimum - 1L)) {
+                            onStatus("Historial anterior caducado; resincronizando desde el cursor $minimum.")
+                        } else {
+                            onStatus("Cursor de alertas caducado; reintentando resincronización.")
+                        }
+                        scheduleReconnect()
+                        return
+                    }
                     if (response?.code == 401 || response?.code == 403) {
                         onStatus("Vuelve a vincular PumpPilot con el scope events:read para recibir alertas.")
                         stopped.set(true)
