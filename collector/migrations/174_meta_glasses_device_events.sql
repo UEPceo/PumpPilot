@@ -35,3 +35,5 @@ CREATE TABLE IF NOT EXISTS collector_device_event_acks (
   acknowledged_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY(event_id,session_id)
 );
+CREATE INDEX IF NOT EXISTS collector_device_event_acks_session_idx
+  ON collector_device_event_acks(session_id,event_id);
