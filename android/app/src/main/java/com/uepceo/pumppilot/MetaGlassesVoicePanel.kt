@@ -37,15 +37,15 @@ fun MetaGlassesVoicePanel(
     val bluetoothGranted = ContextCompat.checkSelfPermission(
         context, Manifest.permission.BLUETOOTH_CONNECT,
     ) == PackageManager.PERMISSION_GRANTED
-    val startServiceWhenAllowed = {
-        if (bluetoothGranted) onStartService()
-        else bluetoothLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
-    }
     val bluetoothLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
         if (grants.values.all { it }) controller.initialize()
         else controller.bluetoothPermissionDenied()
+    }
+    val startServiceWhenAllowed = {
+        if (bluetoothGranted) onStartService()
+        else bluetoothLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
     }
     val microphoneLauncher = rememberLauncherForActivityResult(
         Wearables.RequestPermissionContract()
