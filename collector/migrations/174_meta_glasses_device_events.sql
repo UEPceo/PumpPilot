@@ -37,3 +37,11 @@ CREATE TABLE IF NOT EXISTS collector_device_event_acks (
 );
 CREATE INDEX IF NOT EXISTS collector_device_event_acks_session_idx
   ON collector_device_event_acks(session_id,event_id);
+
+-- Replay protection for the host monitor's signed event-publish endpoint.
+CREATE TABLE IF NOT EXISTS collector_monitor_event_nonces (
+  nonce TEXT PRIMARY KEY CHECK (length(nonce) BETWEEN 16 AND 128),
+  used_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS collector_monitor_event_nonces_used_idx
+  ON collector_monitor_event_nonces(used_at);
