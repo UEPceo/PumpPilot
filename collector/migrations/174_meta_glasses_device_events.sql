@@ -29,9 +29,6 @@ CREATE TABLE IF NOT EXISTS collector_device_events (
   CHECK (expires_at IS NULL OR expires_at > occurred_at),
   CHECK (entity IS NULL OR jsonb_typeof(entity)='object')
 );
-CREATE INDEX IF NOT EXISTS collector_device_events_replay_idx
-  ON collector_device_events(cursor);
-
 CREATE TABLE IF NOT EXISTS collector_device_event_acks (
   event_id UUID NOT NULL REFERENCES collector_device_events(event_id) ON DELETE CASCADE,
   session_id UUID NOT NULL REFERENCES collector_device_sessions(session_id) ON DELETE CASCADE,
