@@ -4,8 +4,6 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.os.Handler
-import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
@@ -22,6 +20,10 @@ class VoiceOutputEngine(context: Context) : TextToSpeech.OnInitListener, AutoClo
         .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
         .build()
+    @Volatile private var ready = false
+    @Volatile private var closed = false
+    @Volatile private var hasFocus = false
+    private val tts = TextToSpeech(context.applicationContext, this)
     private val focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
         .setAudioAttributes(audioAttributes)
         .setOnAudioFocusChangeListener { change ->
@@ -34,11 +36,6 @@ class VoiceOutputEngine(context: Context) : TextToSpeech.OnInitListener, AutoClo
         .setAcceptsDelayedFocusGain(false)
         .setWillPauseWhenDucked(false)
         .build()
-
-    @Volatile private var ready = false
-    @Volatile private var closed = false
-    @Volatile private var hasFocus = false
-    private val tts = TextToSpeech(context.applicationContext, this)
 
     override fun onInit(status: Int) {
         if (closed) return
