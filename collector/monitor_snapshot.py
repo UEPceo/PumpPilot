@@ -35,10 +35,15 @@ async def collect() -> dict:
         )
         if {row["provider_id"] for row in feed_rows} != set(provider_ids):
             return {"ok": False, "error": "monitor_provider_rows_incomplete"}
-        received_10m = await asyncio.wait_for(
-            conn.fetchval(
-                """SELECT count(*) FROM collector_raw_notifications
-                   WHERE received_at >= now() - interval '10 minutes'"""
+        ingestion = await asyncio.wait_for(
+            conn.fetchrow(
+                """SELECT count(*) FILTER (
+                           WHERE received_at >= now() - interval '10 minutes'
+                       )::bigint AS received_10m,
+                       EXTRACT(EPOCH FROM (now() - max(received_at)))::double precision
+                           AS last_received_age_seconds
+                   FROM collector_raw_notifications
+                   WHERE received_at >= now() - interval '24 hours'"""
             ),
             timeout=5,
         )
@@ -52,7 +57,11 @@ async def collect() -> dict:
                 }
                 for row in feed_rows
             ],
-            "received_10m": int(received_10m or 0),
+            "received_10m": int(ingestion["received_10m"] or 0),
+            "last_received_age_seconds": (
+                max(0.0, float(ingestion["last_received_age_seconds"]))
+                if ingestion["last_received_age_seconds"] is not None else None
+            ),
         }
     except Exception as error:
         return {"ok": False, "error": type(error).__name__}
