@@ -1571,23 +1571,28 @@ async def create_muse_repair_request(request: web.Request) -> web.Response:
                 """INSERT INTO collector_muse_repair_requests
                    (request_id,session_id,event_id,severity,report)
                    VALUES($1,$2,$3,$4,$5::jsonb)
-                   ON CONFLICT(request_id) DO NOTHING
+                   ON CONFLICT DO NOTHING
                    RETURNING request_id,status,created_at""",
                 request_id, session_id, event_id, severity,
                 json.dumps(report, separators=(",", ":")),
             )
             if inserted is None:
                 existing = await conn.fetchrow(
-                    """SELECT session_id,report,status,created_at
-                       FROM collector_muse_repair_requests WHERE request_id=$1""",
-                    request_id,
+                    """SELECT request_id,session_id,report,status
+                       FROM collector_muse_repair_requests
+                       WHERE request_id=$1 OR event_id=$2
+                       ORDER BY (request_id=$1) DESC LIMIT 1""",
+                    request_id, event_id,
                 )
-                if existing is None or existing["session_id"] != session_id:
-                    raise web.HTTPConflict(text="repair_request_id_conflict")
-                if _json_object(existing["report"]) != report:
-                    raise web.HTTPConflict(text="repair_request_payload_conflict")
+                if existing is None:
+                    raise web.HTTPConflict(text="repair_request_conflict")
+                if existing["request_id"] == request_id:
+                    if existing["session_id"] != session_id:
+                        raise web.HTTPConflict(text="repair_request_id_conflict")
+                    if _json_object(existing["report"]) != report:
+                        raise web.HTTPConflict(text="repair_request_payload_conflict")
                 return web.json_response({
-                    "status": "duplicate", "request_id": str(request_id),
+                    "status": "duplicate", "request_id": str(existing["request_id"]),
                     "queue_status": existing["status"],
                 })
     return web.json_response({
