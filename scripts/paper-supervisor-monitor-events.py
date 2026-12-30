@@ -156,12 +156,14 @@ def current_conditions(
     if db.get("ok") is True:
         for feed in db.get("feeds", []):
             provider = str(feed.get("provider_id", "unknown"))[:160]
-            age = float(feed.get("age_seconds") or 0)
+            age_value = feed.get("age_seconds")
+            age = float(age_value) if age_value is not None else None
             connected = bool(feed.get("connected"))
-            if not connected or age > FEED_STALE_SECONDS:
+            if not connected or age is None or age > FEED_STALE_SECONDS:
+                age_text = f"{age:.0f} segundos" if age is not None else "edad desconocida"
                 conditions["feed_stale:" + provider] = {
                     "severity": "warning", "title": "Feed Solana sin heartbeat fresco",
-                    "summary": f"El proveedor {provider} no está conectado o su heartbeat tiene {age:.0f} segundos.",
+                    "summary": f"El proveedor {provider} no está conectado o su heartbeat tiene {age_text}.",
                     "entity": {"kind": "provider", "id": provider},
                 }
     if diagnostic_exit != 0 or not compose_ok or db.get("ok") is not True:
@@ -318,6 +320,7 @@ def main() -> int:
     ps = run_compose(compose, "ps", "-a", "--format", "json")
     compose_ok = ps.returncode == 0
     containers = parse_compose_ps(ps.stdout) if compose_ok else []
+    compose_ok = compose_ok and bool(containers)
     db = collect_db_snapshot(compose) if compose_ok else {"ok": False, "error": "compose_snapshot_failed"}
 
     conditions = current_conditions(
