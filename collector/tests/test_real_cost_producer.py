@@ -29,7 +29,8 @@ from collector.real_cost_producer import (
     AccountState, AtaInput, BlockhashObservation, FeeScheduleInput,
     PriorityFeeInput, RealCostProducerError, ReferenceForkSimulator,
     SessionRequest, SourceSnapshot, TipPolicyInput,
-    build_venue_transactions, curve_account_map, hmac_secret_from_env,
+    build_venue_transactions, curve_account_map, derive_curve_fee_schedule,
+    hmac_secret_from_env,
     open_manifest_envelope, produce_curve_evidence, seal_manifest_envelope,
     simulator_keypair_from_env, _curve_amounts,
 )
@@ -346,6 +347,97 @@ class EnvelopeAndSecretsTests(unittest.TestCase):
                            tip_account=OWNER)
         with self.assertRaises(RealCostProducerError):
             TipPolicyInput(mode="none", tip_lamports=5)
+
+
+def global_fees_data():
+    raw = bytearray(1104)
+    raw[0:8] = bytes((167, 232, 232, 177, 200, 108, 114, 127))
+    raw[105:113] = (95).to_bytes(8, "little")   # fee_basis_points
+    raw[145] = 0                                # enable_migrate
+    raw[154:162] = (30).to_bytes(8, "little")   # creator_fee_basis_points
+    raw[1096:1104] = (0).to_bytes(8, "little")  # block0_tax_bps
+    return bytes(raw)
+
+
+def fee_config_data():
+    raw = bytearray(137)
+    raw[0:8] = bytes((143, 52, 146, 187, 219, 123, 76, 155))
+    raw[8] = 0                                  # bump; admin stays zeroed
+    # On-chain fee order is (lp, protocol, creator): RATES is (95, 30, 20)
+    # as (protocol, creator, lp), so the file order is (20, 95, 30).
+    for i, v in enumerate((20, 95, 30)):        # flat fees at 41
+        raw[41 + i * 8:49 + i * 8] = v.to_bytes(8, "little")
+    raw[65:69] = (1).to_bytes(4, "little")      # one fee tier
+    raw[69:85] = (0).to_bytes(16, "little")     # tier threshold (u128)
+    for i, v in enumerate((20, 95, 30)):        # tier fees at 85
+        raw[85 + i * 8:93 + i * 8] = v.to_bytes(8, "little")
+    raw[109:113] = (0).to_bytes(4, "little")    # zero stable tiers
+    return bytes(raw)                           # exotic fees stay zeroed
+
+
+def derive_snapshot(accounts_map):
+    snapshot = build_snapshot(accounts_map)
+    entries = dict(snapshot.accounts)
+    entries[accounts_map["global"]] = account(
+        accounts_map["global"],
+        "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
+        1_000_000, global_fees_data())
+    entries[accounts_map["fee_config"]] = account(
+        accounts_map["fee_config"],
+        "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+        1_000_000, fee_config_data())
+    return SourceSnapshot(
+        accounts=entries, provider_ids=PROVIDERS, provider_slots=(500, 501))
+
+
+def token2022_mint_data():
+    raw = bytearray(166 + 4 + 108)
+    raw[36:44] = (1_000_000_000_000_000).to_bytes(8, "little")
+    raw[165] = 1
+    raw[166:168] = (1).to_bytes(2, "little")    # TLV type: TransferFeeConfig
+    raw[168:170] = (108).to_bytes(2, "little")  # TLV length
+    base = 170 + 72                             # older fee inside the payload
+    raw[base:base + 8] = (0).to_bytes(8, "little")
+    raw[base + 8:base + 16] = (1_000_000).to_bytes(8, "little")
+    raw[base + 16:base + 18] = (50).to_bytes(2, "little")
+    base = 170 + 90                             # newer fee
+    raw[base:base + 8] = (500).to_bytes(8, "little")
+    raw[base + 8:base + 16] = (2_000_000).to_bytes(8, "little")
+    raw[base + 16:base + 18] = (100).to_bytes(2, "little")
+    return bytes(raw)
+
+
+class CurveFeeScheduleDerivationTests(unittest.TestCase):
+    """Regression: the CLI's derive step must yield the schedule's token
+    program NAME (``spl_token``/``token_2022``), never the program id.
+    The inverted lookup shipped in P-B made every real derivation fail
+    closed with ``producer_fee_schedule_token_program_unknown``; only
+    the live VPS validation exposed it, because no test called derive.
+    """
+
+    def test_derive_spl_token_schedule(self):
+        accounts_map = curve_account_map(MINT, OWNER)
+        mint_data = bytearray(82)
+        mint_data[36:44] = (1_000_000_000_000_000).to_bytes(8, "little")
+        schedule = derive_curve_fee_schedule(
+            derive_snapshot(accounts_map), accounts_map,
+            mint_data=bytes(mint_data), mint_owner=TOKEN_PROGRAM,
+            epoch=700, slot=500, trader=OWNER, observed_at=NOW)
+        self.assertEqual(schedule.token_program, "spl_token")
+        self.assertEqual(schedule.protocol_fee_bps, 95)
+        self.assertEqual(schedule.creator_fee_bps, 30)
+        self.assertEqual(schedule.lp_fee_bps, 20)
+
+    def test_derive_token2022_schedule(self):
+        accounts_map = curve_account_map(MINT, OWNER)
+        schedule = derive_curve_fee_schedule(
+            derive_snapshot(accounts_map), accounts_map,
+            mint_data=token2022_mint_data(), mint_owner=TOKEN_2022_PROGRAM,
+            epoch=700, slot=500, trader=OWNER, observed_at=NOW)
+        self.assertEqual(schedule.token_program, "token_2022")
+        self.assertEqual(schedule.token_fee_epoch, 700)
+        self.assertEqual(schedule.transfer_fee_basis_points, 100)
+        self.assertEqual(schedule.transfer_fee_max_raw, 2_000_000)
 
 
 if __name__ == "__main__":
