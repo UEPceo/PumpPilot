@@ -380,6 +380,8 @@ class MainActivity : ComponentActivity() {
         val share = incoming ?: return
         if (share.action != Intent.ACTION_SEND || share.type?.startsWith("text/") != true) return
         val shared = share.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        // Consume the share intent so Activity recreation cannot re-prompt or resubmit it.
+        setIntent(Intent())
         if (shared.isNotEmpty() && shared.length <= 2000) {
             MuseReplyShareState.pendingText.value = shared
         } else {
