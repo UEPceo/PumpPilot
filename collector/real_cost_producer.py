@@ -1845,7 +1845,7 @@ def derive_curve_fee_schedule(
     quote producers validate -- never from defaults.
     """
     from .pump_account_decoders import (
-        decode_pump_fee_config, decode_pump_global_fees,
+        AccountDecodeError, decode_pump_fee_config, decode_pump_global_fees,
         decode_token2022_transfer_fee_config,
     )
     from .pumpfun_curve_quotes import decode_curve_raw
@@ -1890,12 +1890,22 @@ def derive_curve_fee_schedule(
     transfer_bps = transfer_max = 0
     token_epoch = None
     if token_program == "token_2022":
-        transfer_config = decode_token2022_transfer_fee_config(
-            mint_data, actual_owner=mint_owner)
-        chosen = transfer_config.for_epoch(epoch)
+        try:
+            transfer_config = decode_token2022_transfer_fee_config(
+                mint_data, actual_owner=mint_owner)
+        except AccountDecodeError as exc:
+            # Missing transfer-fee extension means a valid zero-tax
+            # Token-2022 mint (the quote producers' established
+            # semantics); the snapshot bytes are the evidence. Any
+            # other decode failure stays fail-closed.
+            if "extension_missing" not in str(exc):
+                raise
+            transfer_config = None
         token_epoch = epoch
-        transfer_bps = chosen.basis_points
-        transfer_max = chosen.maximum_fee
+        if transfer_config is not None:
+            chosen = transfer_config.for_epoch(epoch)
+            transfer_bps = chosen.basis_points
+            transfer_max = chosen.maximum_fee
     slots = snapshot.provider_slots
     return FeeScheduleInput(
         token_program=token_program,
@@ -2048,9 +2058,9 @@ def derive_pumpswap_fee_schedule(
     from dataclasses import replace
 
     from .pump_account_decoders import (
-        decode_pump_fee_config, decode_pumpswap_global_config,
-        decode_pumpswap_pool, decode_pumpswap_vault,
-        decode_token2022_transfer_fee_config,
+        AccountDecodeError, decode_pump_fee_config,
+        decode_pumpswap_global_config, decode_pumpswap_pool,
+        decode_pumpswap_vault, decode_token2022_transfer_fee_config,
     )
     from .pumpfun_net_quote import FeeTier, PumpFeeRates, pump_swap_fee_rates
 
@@ -2105,12 +2115,22 @@ def derive_pumpswap_fee_schedule(
     transfer_bps = transfer_max = 0
     token_epoch = None
     if token_program == "token_2022":
-        transfer_config = decode_token2022_transfer_fee_config(
-            mint_data, actual_owner=mint_owner)
-        chosen = transfer_config.for_epoch(epoch)
+        try:
+            transfer_config = decode_token2022_transfer_fee_config(
+                mint_data, actual_owner=mint_owner)
+        except AccountDecodeError as exc:
+            # Missing transfer-fee extension means a valid zero-tax
+            # Token-2022 mint (the quote producers' established
+            # semantics); the snapshot bytes are the evidence. Any
+            # other decode failure stays fail-closed.
+            if "extension_missing" not in str(exc):
+                raise
+            transfer_config = None
         token_epoch = epoch
-        transfer_bps = chosen.basis_points
-        transfer_max = chosen.maximum_fee
+        if transfer_config is not None:
+            chosen = transfer_config.for_epoch(epoch)
+            transfer_bps = chosen.basis_points
+            transfer_max = chosen.maximum_fee
     slots = snapshot.provider_slots
     return FeeScheduleInput(
         token_program=token_program,
