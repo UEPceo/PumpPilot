@@ -1,5 +1,7 @@
 package com.uepceo.pumppilot
 
+import java.text.Normalizer
+
 /** Closed command vocabulary. Unknown speech is never converted into an API action. */
 enum class VoiceOperation {
     GET_STATUS, GET_BALANCE, GET_POSITIONS, GET_PNL, GET_LAST_TRADE, GET_ALERTS, GET_MARKET
