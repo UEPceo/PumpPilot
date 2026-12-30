@@ -1197,7 +1197,6 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="entity_id must be a base58 public key")
     try:
         limit = int(request.query.get("limit", "50"))
-        latest = request.query.get("latest", "0") == "1"
     except ValueError:
         raise web.HTTPBadRequest(text="invalid limit")
     limit = max(1, min(limit, MAX_GRAPH_EDGES))
@@ -1368,6 +1367,7 @@ async def list_device_events(request: web.Request) -> web.Response:
     try:
         after_id = int(request.query.get("after_id", "0"))
         limit = int(request.query.get("limit", "50"))
+        latest = request.query.get("latest", "0") == "1"
     except ValueError:
         raise web.HTTPBadRequest(text="invalid event cursor or limit")
     if after_id < 0 or not 1 <= limit <= 100:
@@ -1380,7 +1380,7 @@ async def list_device_events(request: web.Request) -> web.Response:
                FROM collector_device_events WHERE expires_at IS NULL OR expires_at>now()"""
         )
         min_cursor, max_cursor = int(bounds["min_cursor"]), int(bounds["max_cursor"])
-        if min_cursor and after_id < min_cursor - 1:
+        if not latest and min_cursor and after_id < min_cursor - 1:
             return web.json_response({
                 "status": "resync_required", "reason": "event_retention_expired",
                 "min_cursor": min_cursor, "cursor": max_cursor, "events": [],
@@ -1389,10 +1389,10 @@ async def list_device_events(request: web.Request) -> web.Response:
             """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
                FROM collector_device_events e
                LEFT JOIN collector_device_event_acks a
-                 ON a.event_id=e.event_id AND a.session_id=$2
-               WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
-               ORDER BY e.cursor DESC LIMIT $3""",
-            after_id, session_id, limit,
+                 ON a.event_id=e.event_id AND a.session_id=$1
+               WHERE e.expires_at IS NULL OR e.expires_at>now()
+               ORDER BY e.cursor DESC LIMIT $2""",
+            session_id, limit,
         ) if latest else await conn.fetch(
             """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
                FROM collector_device_events e
