@@ -34,25 +34,25 @@ object VoiceCommandParser {
         "ultima operacion cerrada" to VoiceOperation.GET_LAST_TRADE,
         "alertas" to VoiceOperation.GET_ALERTS,
         "avisos" to VoiceOperation.GET_ALERTS,
-        "mercado" to VoiceOperation.GET_MARKET
     )
 
     fun parse(transcript: String, confidence: Float): VoiceParseResult {
         if (!confidence.isFinite() || confidence !in 0.0f..1.0f || confidence < 0.80f) {
             return VoiceParseResult.Rejected("low_confidence")
         }
-        val normalized = Normalizer.normalize(transcript.trim().lowercase(), Normalizer.Form.NFD)
+        val raw = transcript.trim()
+        val marketMatch = Regex("(?i)^(mercado|market)\\s+([1-9A-HJ-NP-Za-km-z]{32,64})$").matchEntire(raw)
+        if (marketMatch != null) {
+            return VoiceParseResult.Accepted(
+                ParsedVoiceCommand(VoiceOperation.GET_MARKET, "mercado", confidence, marketMatch.groupValues[2])
+            )
+        }
+        val normalized = Normalizer.normalize(raw.lowercase(), Normalizer.Form.NFD)
             .replace(Regex("\\p{M}+"), "")
             .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
         if (normalized.isEmpty()) return VoiceParseResult.Rejected("empty_transcript")
-        val marketMatch = Regex("^(mercado|market) ([1-9A-HJ-NP-Za-km-z]{32,64})$").matchEntire(normalized)
-        if (marketMatch != null) {
-            return VoiceParseResult.Accepted(
-                ParsedVoiceCommand(VoiceOperation.GET_MARKET, normalized, confidence, marketMatch.groupValues[2])
-            )
-        }
         val operation = vocabulary[normalized]
             ?: return VoiceParseResult.Rejected("unsupported_or_ambiguous_command")
         return VoiceParseResult.Accepted(ParsedVoiceCommand(operation, normalized, confidence))
