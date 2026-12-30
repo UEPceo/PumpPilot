@@ -1540,6 +1540,12 @@ async def create_muse_repair_request(request: web.Request) -> web.Response:
     report = body.get("report")
     if not isinstance(report, dict) or len(json.dumps(report, separators=(",", ":")).encode("utf-8")) > 4096:
         raise web.HTTPBadRequest(text="invalid_or_oversized_repair_report")
+    allowed_fields = {
+        "schema_version", "event_id", "event_type", "severity", "occurred_at",
+        "title", "summary", "source", "requested_action",
+    }
+    if set(report) - allowed_fields or contains_sensitive_key(report):
+        raise web.HTTPBadRequest(text="repair_report_contains_forbidden_field")
     event_id = report.get("event_id")
     event_type = report.get("event_type")
     severity = report.get("severity")
@@ -1547,21 +1553,17 @@ async def create_muse_repair_request(request: web.Request) -> web.Response:
     title = report.get("title")
     summary = report.get("summary")
     if (not isinstance(event_id, str) or not 1 <= len(event_id) <= 80
-            or event_type not in {
+            or not isinstance(event_type, str) or event_type not in {
                 "monitor.alert.opened", "monitor.alert.escalated",
                 "monitor.alert.recovered", "status.diagnostic",
             }
-            or severity not in {"critical", "warning", "info", "unknown"}
+            or not isinstance(severity, str) or severity not in {"critical", "warning", "info", "unknown"}
             or not isinstance(occurred_at, str) or not 1 <= len(occurred_at) <= 40
             or not isinstance(title, str) or not 1 <= len(title.strip()) <= 120
             or not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 800):
         raise web.HTTPBadRequest(text="repair_report_schema_invalid")
-    # Keep the report diagnostic-only. Never accept credentials, keys, shell
-    # commands, arbitrary URLs or instructions as executable payload.
-    forbidden = {"authorization", "access_token", "refresh_token", "private_key",
-                 "secret", "password", "command", "shell", "url"}
-    if any(str(key).lower() in forbidden for key in report):
-        raise web.HTTPBadRequest(text="repair_report_contains_forbidden_field")
+    if report.get("schema_version") != 1 or report.get("requested_action") != "diagnose_and_repair":
+        raise web.HTTPBadRequest(text="repair_report_contract_invalid")
     session_id = uuid.UUID(claims["sid"])
     async with request.app[POOL_KEY].acquire() as conn:
         async with conn.transaction():
