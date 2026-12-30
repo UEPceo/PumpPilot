@@ -87,8 +87,13 @@ class MetaDatSpeechController(
             return
         }
         scope.launch {
-            if (Wearables.registrationState.first { it != RegistrationState.UNAVAILABLE } == RegistrationState.REGISTERED) {
+            val registration = withTimeoutOrNull(10_000L) {
+                Wearables.registrationState.first { it != RegistrationState.UNAVAILABLE }
+            }
+            if (registration == RegistrationState.REGISTERED) {
                 _state.value = "Aplicación PumpPilot ya registrada en Meta AI."
+            } else if (registration == null) {
+                _state.value = "Meta DAT no respondió al estado de registro. Vuelve a preparar la conexión."
             } else {
                 Wearables.startRegistration(activity)
                 _state.value = "Completa el registro de PumpPilot en Meta AI."
@@ -131,7 +136,9 @@ class MetaDatSpeechController(
             }
             session.start()
             val started = withTimeoutOrNull(25_000L) {
-                session.state.first { it == DeviceSessionState.STARTED }
+                session.state.first {
+                    it == DeviceSessionState.STARTED || it == DeviceSessionState.STOPPED
+                }
             }
             if (started != DeviceSessionState.STARTED) {
                 _state.value = "La sesión Meta DAT no llegó a STARTED."
@@ -179,6 +186,7 @@ class MetaDatSpeechController(
             }
             speech.start().onFailure { error, _ ->
                 _state.value = "No se pudo iniciar Speech: ${error.description}"
+                stopActiveSession()
             }
         }
     }
