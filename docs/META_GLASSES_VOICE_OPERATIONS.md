@@ -90,20 +90,27 @@ Event envelope:
 
 The envelope is an illustrative schema, not a claim that the endpoint exists.
 
-## Existing monitor alert integration
+## Host supervisor event producer
 
-The monitor must remain the source of truth for alert detection. Do not reimplement thresholds in Android or infer alerts from a dashboard snapshot.
+Repository inspection found no persistent monitor-transition producer behind the documented exception-monitor standard. The existing operational source was the five-minute systemd PAPER supervisor timer, which generated a read-only diagnostic report but did not persist alert state or publish events. This branch extends that existing host supervisor as the canonical event producer; it does not claim to have connected an unverified external/Muse monitor process.
 
-Connect the monitor's existing alert emission point to the durable event outbox. Preserve monitor alert identity, severity, first/last observed times, current state, recovery state and evidence. If the current monitor emits only logs or transient notifications, first add a typed alert adapter at that exact emission point.
+Implemented on this branch:
+- `scripts/paper-supervisor-report.sh` captures the diagnostic exit code and invokes `scripts/paper-supervisor-monitor-events.py` from the existing timer.
+- The host producer uses only Python stdlib, reads the dedicated monitor HMAC secret from the VPS `deployment/.env`, and posts to the API's loopback listener. No secret is passed in command-line arguments or written to the report.
+- `collector/monitor_snapshot.py` provides a bounded read-only DB snapshot from the running collector container. It checks only the configured primary A/B provider pair and recent raw-notification reception.
+- A root-only supervisor state file at `/var/lib/pumppilot-supervisor/monitor-state.json` persists active alert identities, disk samples, zero-funnel timing and a pending event queue. Writes are atomic and mode 0600. Pending transitions survive API outages and are retried with the same idempotency key.
+- Open/escalated/recovered events preserve one `alert_id`; a recovery references the same alert. Unknown observations do not resolve existing alerts. Android does not evaluate these conditions.
 
-The documented exception-monitor categories include:
-- Disk usage and projected exhaustion.
-- Stale provider feeds.
-- Sustained zero-received funnel.
-- Dead containers.
-- Monitor exceptions / monitor process failure.
+Initial host-monitor policy (explicitly documented because the repo contained categories but no numeric producer thresholds):
+- Root-volume projection: only after at least six hours of samples; warning at 7 days to exhaustion, critical at 1 day.
+- Provider stale: disconnected or heartbeat older than 90 seconds, matching the existing collector healthcheck threshold. The five-minute supervisor cadence bounds detection latency; it is not a 90-second alerting SLA.
+- Zero raw-reception funnel: warning after 10 minutes with no received notifications, critical after 30 minutes.
+- Docker container state `Dead`: critical.
+- Diagnostic/DB/Compose monitor-cycle exception: warning. An unavailable observation is UNKNOWN and does not clear an alert from that subsystem.
 
-Only emit state transitions (opened, escalated, recovered), plus a bounded reminder cadence for unacknowledged critical alerts. Coalesce repeated identical alerts by stable dedupe key. A recovery event must reference the original alert ID. Never announce every polling sample.
+The producer runs every five minutes with the existing timer. It is not deployed to the VPS by this PR. Publishing remains disabled until `PUMPPILOT_MONITOR_EVENT_SECRET` is set independently (at least 32 characters) in the VPS `deployment/.env`; the API already accepts that dedicated secret. The host script will not emit events when the secret is absent.
+
+Only emit state transitions (opened, escalated, recovered); no polling-sample spam. The event outbox remains durable and client replay handles disconnected phones. No thresholds are duplicated in Android.
 
 Glasses routing policy:
 - Critical: immediate spoken announcement; repeat only on escalation or bounded reminder if unacknowledged.
@@ -180,4 +187,6 @@ The on-glasses Speech capability is still labelled experimental by Meta. It requ
 - Gradle manifest properties: `mwdat_application_id` and `mwdat_client_token`. Both default to `0` for Developer Mode; production attestation requires the real Wearables Developer Center values.
 - Configure the app's Meta AI callback scheme as `pumppilot`; the manifest routes `pumppilot://` back to the singleTask MainActivity.
 - DAT Speech is experimental and may only be used for development/beta testing, not public production release channels.
-- The current implementation is foreground-app scoped. Do not claim that speech capture or event announcements survive force-stop, task removal or process death until a dedicated connected-device foreground service and hardware lifecycle tests are implemented.
+- DAT Speech and the authenticated WSS receiver now run inside `MetaGlassesService`, a user-started Android foreground service declared as `connectedDevice`. It survives Activity disposal and ordinary removal of the app task while Android keeps the service alive. It is `START_NOT_STICKY`: force-stop or process death ends microphone capture and requires an explicit user restart; no silent microphone auto-restart is attempted.
+- Android TTS requests transient may-duck audio focus. If spoken alert delivery is unavailable, the service attempts a normal Android notification; if neither delivery path accepts the event, it is not acknowledged and WSS replay can retry it.
+- Quiet-hours preferences, user-configurable alert priority and sustained hardware/background validation remain open.
