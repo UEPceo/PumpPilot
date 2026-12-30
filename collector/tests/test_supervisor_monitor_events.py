@@ -3,6 +3,9 @@ from __future__ import annotations
 import importlib.util
 import tempfile
 import unittest
+from unittest import mock
+import hashlib
+import hmac
 from pathlib import Path
 
 MODULE_PATH = Path(__file__).resolve().parents[2] / "scripts" / "paper-supervisor-monitor-events.py"
@@ -114,6 +117,45 @@ class SupervisorMonitorEventsTests(unittest.TestCase):
         )
         self.assertIn("monitor_exception", conditions)
         self.assertFalse(any(key.startswith("feed_stale:") for key in conditions))
+
+    def test_signed_publish_matches_api_hmac_canonical_form(self):
+        secret = "monitor-secret-" + "x" * 40
+        event = MONITOR.make_event(
+            "monitor.alert.opened",
+            "container_dead:api",
+            {
+                "severity": "critical",
+                "title": "Container Dead",
+                "summary": "The API container is dead.",
+                "entity": {"kind": "container", "id": "api"},
+            },
+            "12345678-1234-4234-8234-123456789abc",
+            1_800_000_000.0,
+        )
+
+        class Response:
+            status = 200
+            def __enter__(self):
+                return self
+            def __exit__(self, *_args):
+                return False
+            def read(self):
+                return b'{"status":"persisted"}'
+
+        with mock.patch.object(MONITOR.urllib.request, "urlopen", return_value=Response()) as urlopen:
+            MONITOR.sign_and_post(secret, "http://127.0.0.1:8080", event)
+        request = urlopen.call_args.args[0]
+        headers = {key.lower(): value for key, value in request.header_items()}
+        body = request.data
+        body_hash = hashlib.sha256(body).hexdigest()
+        canonical = (
+            f"{headers['x-pumppilot-timestamp']}\\n"
+            f"{headers['x-pumppilot-nonce']}\\nPOST\\n"
+            f"{MONITOR.API_PATH}\\n{body_hash}"
+        )
+        expected = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+        self.assertEqual(expected, headers["x-pumppilot-signature"])
+        self.assertEqual("POST", request.get_method())
 
     def test_state_file_is_atomic_and_round_trips_pending_events(self):
         with tempfile.TemporaryDirectory() as directory:
