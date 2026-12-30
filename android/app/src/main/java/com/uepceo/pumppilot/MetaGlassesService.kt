@@ -179,11 +179,11 @@ class MetaGlassesService : Service() {
             if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
             val summary = report.optString("summary", "Sin detalle").take(800)
             val message = buildString {
-                append("PumpPilot - diagnóstico para Muse\\n")
-                append("Severidad: ").append(report.optString("severity", "unknown")).append("\\n")
-                append("Incidencia: ").append(report.optString("title", "Incidencia")).append("\\n")
-                append("Fecha: ").append(report.optString("occurred_at", "desconocida")).append("\\n")
-                append("Detalle: ").append(summary).append("\\n")
+                append("PumpPilot - diagnóstico para Muse\n")
+                append("Severidad: ").append(report.optString("severity", "unknown")).append("\n")
+                append("Incidencia: ").append(report.optString("title", "Incidencia")).append("\n")
+                append("Fecha: ").append(report.optString("occurred_at", "desconocida")).append("\n")
+                append("Detalle: ").append(summary).append("\n")
                 append("Acción solicitada: diagnosticar y reparar. No autoriza cambios destructivos ni trading.")
             }
             val shareIntent = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_SUBJECT, "PumpPilot - diagnóstico para Muse"); putExtra(Intent.EXTRA_TEXT, message) }
