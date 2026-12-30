@@ -1197,6 +1197,7 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         raise web.HTTPBadRequest(text="entity_id must be a base58 public key")
     try:
         limit = int(request.query.get("limit", "50"))
+        latest = request.query.get("latest", "0") == "1"
     except ValueError:
         raise web.HTTPBadRequest(text="invalid limit")
     limit = max(1, min(limit, MAX_GRAPH_EDGES))
@@ -1390,13 +1391,21 @@ async def list_device_events(request: web.Request) -> web.Response:
                LEFT JOIN collector_device_event_acks a
                  ON a.event_id=e.event_id AND a.session_id=$2
                WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
+               ORDER BY e.cursor DESC LIMIT $3""",
+            after_id, session_id, limit,
+        ) if latest else await conn.fetch(
+            """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
+               FROM collector_device_events e
+               LEFT JOIN collector_device_event_acks a
+                 ON a.event_id=e.event_id AND a.session_id=$2
+               WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
                ORDER BY e.cursor LIMIT $3""",
             after_id, session_id, limit,
         )
     from .device_events import event_to_json
     return web.json_response({
         "status": "ok", "cursor": max_cursor,
-        "events": [event_to_json(row, bool(row["acknowledged"])) for row in rows],
+        "events": [event_to_json(row, bool(row["acknowledged"])) for row in (list(reversed(rows)) if latest else rows)],
     })
 
 
