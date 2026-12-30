@@ -8,6 +8,7 @@ import com.meta.wearable.dat.core.session.DeviceSession
 import com.meta.wearable.dat.core.session.DeviceSessionState
 import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
+import com.meta.wearable.dat.core.types.RegistrationState
 import com.meta.wearable.dat.speech.Speech
 import com.meta.wearable.dat.speech.addSpeech
 import com.meta.wearable.dat.speech.removeSpeech
@@ -87,7 +88,7 @@ class MetaDatSpeechController(
             return
         }
         scope.launch {
-            if (Wearables.registrationState.first() == com.meta.wearable.dat.core.types.RegistrationState.REGISTERED) {
+            if (Wearables.registrationState.first { it != RegistrationState.UNAVAILABLE } == RegistrationState.REGISTERED) {
                 _state.value = "Aplicación PumpPilot ya registrada en Meta AI."
             } else {
                 Wearables.startRegistration(activity)
@@ -105,8 +106,10 @@ class MetaDatSpeechController(
         sessionJob?.cancel()
         stopActiveSession()
         sessionJob = scope.launch {
-            val registration = Wearables.registrationState.first()
-            if (registration != com.meta.wearable.dat.core.types.RegistrationState.REGISTERED) {
+            val registration = withTimeoutOrNull(10_000L) {
+                Wearables.registrationState.first { it != RegistrationState.UNAVAILABLE }
+            }
+            if (registration != RegistrationState.REGISTERED) {
                 _state.value = "Registra PumpPilot en Meta AI antes de activar la voz."
                 return@launch
             }
