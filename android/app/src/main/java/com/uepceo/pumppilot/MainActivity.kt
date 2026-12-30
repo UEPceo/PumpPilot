@@ -1127,7 +1127,7 @@ fun PumpPilotScreen() {
                 title = { Text("Respuesta de Muse") },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Has compartido este mensaje desde WhatsApp. ¿Quieres enviarlo al canal seguro de PumpPilot para que las gafas lo reproduzcan?")
+                        Text("Has compartido este texto desde WhatsApp. Comprueba que el remitente es Muse y que el contenido es correcto. ¿Quieres reenviarlo al canal seguro de PumpPilot para que las gafas lo reproduzcan?")
                         Text(pendingMuseReply, color = BrandSilver)
                         museReplyError?.let { Text(it, color = Danger) }
                     }
