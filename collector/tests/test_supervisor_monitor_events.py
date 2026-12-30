@@ -149,9 +149,9 @@ class SupervisorMonitorEventsTests(unittest.TestCase):
         body = request.data
         body_hash = hashlib.sha256(body).hexdigest()
         canonical = (
-            f"{headers['x-pumppilot-timestamp']}\\n"
-            f"{headers['x-pumppilot-nonce']}\\nPOST\\n"
-            f"{MONITOR.API_PATH}\\n{body_hash}"
+            f"{headers['x-pumppilot-timestamp']}\n"
+            f"{headers['x-pumppilot-nonce']}\nPOST\n"
+            f"{MONITOR.API_PATH}\n{body_hash}"
         )
         expected = hmac.new(secret.encode(), canonical.encode(), hashlib.sha256).hexdigest()
         self.assertEqual(expected, headers["x-pumppilot-signature"])
