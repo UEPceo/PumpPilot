@@ -383,8 +383,14 @@ fun PumpPilotScreen() {
     val voiceOutput = remember { VoiceOutputEngine(context) }
     val voiceController = remember(sessionManager, voiceOutput) { VoiceController(sessionManager, voiceOutput) }
     val glassesAlertPresenter = remember(voiceOutput) { GlassesAlertPresenter(voiceOutput) }
+    val eventStatus = remember { kotlinx.coroutines.flow.MutableStateFlow("Alertas inactivas") }
+    val eventStatusText by eventStatus.collectAsState()
     val deviceEventConnection = remember(sessionManager, glassesAlertPresenter) {
-        DeviceEventConnection(context, sessionManager) { event -> glassesAlertPresenter.present(event) }
+        DeviceEventConnection(
+            context, sessionManager,
+            onEvent = { event -> glassesAlertPresenter.present(event) },
+            onStatus = { value -> eventStatus.value = value },
+        )
     }
     DisposableEffect(deviceEventConnection) {
         onDispose { deviceEventConnection.close() }
@@ -1097,7 +1103,7 @@ fun PumpPilotScreen() {
                         turnkeyWalletLabel=turnkeyWalletLabel,
                     )
                     Tab.SETTINGS -> Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                        MetaGlassesVoicePanel(metaSpeechController, metaSpeechState) {
+                        MetaGlassesVoicePanel(metaSpeechController, metaSpeechState, eventStatusText) {
                             deviceEventConnection.start()
                         }
                         LocalRuntimePanel()
