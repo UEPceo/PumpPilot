@@ -71,13 +71,17 @@ object VoiceResponseEngine {
         if (events.length() == 0) return "No hay alertas recientes disponibles."
         val latest = events.optJSONObject(events.length() - 1)
             ?: return "Hay eventos, pero no se pueden interpretar."
+        val freshness = GlassesAlertPresenter.freshnessPrefix(latest)
+            ?: return "La fecha de la última alerta no se puede verificar; no la presentaré como actual."
         val title = latest.optString("title", "Alerta")
         val summary = latest.optString("summary", "Sin resumen")
         return if (latest.optString("event_type") == "monitor.alert.recovered") {
-            "Recuperación del monitor: ${VoiceResponseRenderer.sanitizeSpeech(title, 120)}. ${VoiceResponseRenderer.sanitizeSpeech(summary, 240)}"
+            val ageText = freshness.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
+            "Recuperación del monitor$ageText: ${VoiceResponseRenderer.sanitizeSpeech(title, 120)}. ${VoiceResponseRenderer.sanitizeSpeech(summary, 240)}"
         } else {
+            val freshnessText = freshness.takeIf { it.isNotBlank() }?.plus(". ") ?: ""
             VoiceResponseRenderer.renderAlert(
-                latest.optString("severity", "unknown"), title, summary
+                latest.optString("severity", "unknown"), title, freshnessText + summary
             )
         }
     }
