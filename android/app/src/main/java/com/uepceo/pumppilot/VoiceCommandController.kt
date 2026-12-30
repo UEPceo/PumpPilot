@@ -62,9 +62,9 @@ object VoiceEndpointMap {
     fun path(command: ParsedVoiceCommand): String = when (command.operation) {
         VoiceOperation.GET_STATUS,
         VoiceOperation.GET_BALANCE,
-        VoiceOperation.GET_POSITIONS,
-        VoiceOperation.GET_PNL,
-        VoiceOperation.GET_LAST_TRADE -> "/v1/strategy/telemetry"
+        VoiceOperation.GET_PNL -> "/v1/strategy/telemetry"
+        VoiceOperation.GET_POSITIONS -> "/v1/paper/positions?status=open&limit=20"
+        VoiceOperation.GET_LAST_TRADE -> "/v1/paper/last-trade"
         VoiceOperation.GET_ALERTS -> "/v1/device/events"
         VoiceOperation.GET_MARKET -> "/v1/market/flow?mint=" + (command.entityId ?: throw IllegalArgumentException("mint_required"))
     }
