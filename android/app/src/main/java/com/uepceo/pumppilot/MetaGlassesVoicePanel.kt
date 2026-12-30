@@ -59,7 +59,6 @@ fun MetaGlassesVoicePanel(controller: MetaDatSpeechController, state: String) {
                 onClick = {
                     val required = listOf(
                         Manifest.permission.BLUETOOTH_CONNECT,
-                        Manifest.permission.BLUETOOTH_SCAN,
                     )
                     val missing = required.filter {
                         ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
