@@ -1615,7 +1615,14 @@ async def device_events_socket(request: web.Request) -> web.StreamResponse:
                WHERE expires_at IS NULL OR expires_at>now()"""
         )
     if min_cursor and cursor < int(min_cursor) - 1:
-        raise web.HTTPGone(text="event_retention_expired; resync required")
+        raise web.HTTPGone(
+            text=json.dumps({
+                "status": "resync_required",
+                "reason": "event_retention_expired",
+                "min_cursor": int(min_cursor),
+            }),
+            content_type="application/json",
+        )
     slots = request.app[DEVICE_EVENT_STREAM_SLOTS_KEY]
     try:
         await asyncio.wait_for(slots.acquire(), timeout=0.1)
