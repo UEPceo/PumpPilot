@@ -114,14 +114,7 @@ class MetaDatSpeechController(
                 return@launch
             }
             activeSession = session
-            var startError: String? = null
-            session.start().onFailure { error, _ -> startError = error.description }
-            if (startError != null) {
-                _state.value = "No se pudo iniciar la sesión Meta DAT: $startError"
-                session.stop()
-                activeSession = null
-                return@launch
-            }
+            session.start()
             launch {
                 session.errors.collect { error ->
                     _state.value = "Error de sesión Meta DAT: ${error.description}"
