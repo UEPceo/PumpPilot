@@ -45,12 +45,8 @@ class GlassesSpeechInputAdapter(
             worker.execute {
                 if (closed) return@execute
                 val result = try {
-                    val token = accessTokenProvider()
-                    if (token.isNullOrBlank()) {
-                        VoiceExecutionResult.Rejected("authenticated_session_required")
-                    } else {
-                        controller.execute(normalized, score, token)
-                    }
+                    val token = accessTokenProvider().orEmpty()
+                    controller.execute(normalized, score, token)
                 } catch (_: Exception) {
                     VoiceExecutionResult.Unavailable
                 }
