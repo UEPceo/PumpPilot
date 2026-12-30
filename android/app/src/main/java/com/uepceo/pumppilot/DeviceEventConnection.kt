@@ -36,7 +36,13 @@ class DeviceEventConnection(
 
     private fun connect() {
         if (stopped.get()) return
-        val token = sessions.currentAccessToken()
+        val token = try {
+            sessions.currentAccessToken()
+        } catch (_: Exception) {
+            onStatus("No se pudo renovar la sesión del dispositivo; reintentando.")
+            scheduleReconnect()
+            return
+        }
         if (token.isNullOrBlank()) {
             onStatus("Dispositivo sin sesión autenticada.")
             scheduleReconnect()
