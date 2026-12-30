@@ -338,7 +338,7 @@ class LocalRuntimeStore(context: Context) : SQLiteOpenHelper(
         require(status in setOf(STOPPED, ACTIVE, PAUSED))
         writableDatabase.execSQL(
             "UPDATE runtime_state SET status = ?, updated_at_ms = ?, reason = ? WHERE id = 1",
-            arrayOf(status, System.currentTimeMillis(), reason.take(240)),
+            arrayOf<Any?>(status, System.currentTimeMillis(), reason.take(240)),
         )
     }
 
