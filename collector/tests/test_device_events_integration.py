@@ -1,3 +1,4 @@
+import asyncio
 import os
 import unittest
 import uuid
@@ -90,6 +91,55 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         payload = await response.json()
         match = next(item for item in payload["events"] if item["event_id"] == stored["event_id"])
         self.assertTrue(match["acknowledged"])
+
+    async def test_concurrent_duplicate_publish_is_idempotent(self):
+        event = {
+            "schema_version": 1,
+            "event_type": "monitor.alert.escalated",
+            "severity": "critical",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "source": "monitor",
+            "title": "Collector container dead",
+            "summary": "The collector container is not running.",
+            "dedupe_key": "concurrent:" + uuid.uuid4().hex,
+            "requires_ack": True,
+            "alert_id": "alert-" + uuid.uuid4().hex,
+        }
+
+        async def publish():
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    return await persist_monitor_event(conn, event)
+
+        first, second = await asyncio.gather(publish(), publish())
+        self.assertEqual(first["event_id"], second["event_id"])
+        self.assertEqual(sorted([first["duplicate"], second["duplicate"]]), [False, True])
+        self.assertEqual(first["cursor"], second["cursor"])
+
+    async def test_websocket_replays_durable_event(self):
+        event = {
+            "schema_version": 1,
+            "event_type": "monitor.alert.opened",
+            "severity": "warning",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "source": "monitor",
+            "title": "Feed stale",
+            "summary": "A provider heartbeat is stale.",
+            "dedupe_key": "ws:" + uuid.uuid4().hex,
+            "requires_ack": True,
+            "alert_id": "alert-" + uuid.uuid4().hex,
+        }
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                stored = await persist_monitor_event(conn, event)
+        ws = await self.client.ws_connect(
+            "/v1/device/events/ws?after_id=" + str(stored["cursor"] - 1),
+            headers={"Authorization": "Bearer " + self.token},
+        )
+        message = await ws.receive_json(timeout=3)
+        self.assertEqual(message["type"], "monitor.event")
+        self.assertEqual(message["event"]["event_id"], stored["event_id"])
+        await ws.close()
 
     async def test_event_endpoints_require_dedicated_scope(self):
         token = issue_access_token(JWT_SECRET, self.device_id, str(self.session_id), ["strategy:read"])
