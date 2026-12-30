@@ -21,9 +21,14 @@ class VoiceControllerTest {
     }
 
     @Test fun parsesMarketOnlyWithValidMint() {
-        val mint = "11111111111111111111111111111111"
+        val mint = "So11111111111111111111111111111111111111112"
         val parsed = VoiceCommandParser.parse("mercado $mint", 0.99f) as VoiceParseResult.Accepted
         assertEquals(mint, parsed.command.entityId)
+    }
+
+    @Test fun rejectsMarketWithoutMint() {
+        assertEquals("unsupported_or_ambiguous_command",
+            (VoiceCommandParser.parse("mercado", 0.99f) as VoiceParseResult.Rejected).reason)
     }
 
     @Test fun mapsAlertsToDedicatedScope() {
