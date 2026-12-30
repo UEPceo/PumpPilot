@@ -51,9 +51,9 @@ For each command record: device/session ID, intent, normalized arguments, parser
 - `collector/device_events.py` validates monitor transition envelopes, rejects credential-like fields, bounds payload/text sizes and persists idempotently inside a caller-owned transaction.
 - `collector/api.py` exposes bounded HTTP replay, authenticated WSS replay with periodic session/revocation re-check, and per-device acknowledgement. Replay cursors older than retained events fail with an explicit resync response.
 - `events:read` is a new explicit scope. Existing device sessions/tokens are not widened; the pairing-code issuer must deliberately grant it.
-- Android now has an authenticated replay/WSS client, a bounded persistent deduplicator, a strict Spanish read-only phrase parser and deterministic response formatting. These are client primitives, not yet wired to a Meta DAT voice/audio lifecycle.
+- Android now has an authenticated replay/WSS client, a bounded persistent deduplicator, a strict Spanish read-only phrase parser, typed dispatch to telemetry/positions/last-trade/market/alerts endpoints, deterministic response rendering and a lifecycle-safe Android TextToSpeech output wrapper. The parser is not yet wired to Meta DAT microphone input or a verified glasses lifecycle.
 
-Not yet implemented: a production caller at the actual monitor alert emission point, notification/audio delivery orchestration, automatic reconnect policy, and a verified DAT adapter for the exact Gen 3 SKU. The monitor source is not identified in this repository pass; do not synthesize monitor alerts from telemetry or deployment checks.
+Not yet implemented: a production caller at the actual monitor alert emission point, notification/audio priority and interruption orchestration, automatic reconnect policy, PAPER pause/resume voice confirmation, and a verified DAT adapter for the exact Gen 3 SKU. The monitor source is not identified in this repository pass; do not synthesize monitor alerts from telemetry or deployment checks.
 
 
 Add a dedicated authenticated WSS channel for operational events. Keep the existing graph stream contract separate.
@@ -156,10 +156,10 @@ Use a response priority queue: critical alert > explicit user query > warning di
 
 ## Delivery sequence
 
-- B1: intent model, parser/dispatcher, typed read-only intents, command audit.
-- C1: durable event outbox and authenticated WSS replay gateway.
+- B1: typed read-only parser/dispatcher and deterministic API rendering (partial implementation present; command audit and DAT speech input remain open).
+- C1: durable event outbox and authenticated HTTP/WSS replay gateway (code and integration tests added; CI validation pending).
 - M1: adapter from the existing monitor alert source to the outbox, transition dedupe and recovery correlation.
-- D1: deterministic response renderer, priority/quiet-hours policy and alert speech.
+- D1: deterministic response renderer and Android TTS primitive (implemented); priority/quiet-hours/interruption policy and alert delivery integration remain open.
 - B2: guarded PAPER pause/resume voice confirmation.
 - Hardware DAT adapter and end-to-end acceptance only after exact SKU compatibility is confirmed.
 
