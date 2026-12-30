@@ -70,11 +70,15 @@ object VoiceResponseEngine {
         if (events.length() == 0) return "No hay alertas recientes disponibles."
         val latest = events.optJSONObject(events.length() - 1)
             ?: return "Hay eventos, pero no se pueden interpretar."
-        return VoiceResponseRenderer.renderAlert(
-            latest.optString("severity", "unknown"),
-            latest.optString("title", "Alerta"),
-            latest.optString("summary", "Sin resumen")
-        )
+        val title = latest.optString("title", "Alerta")
+        val summary = latest.optString("summary", "Sin resumen")
+        return if (latest.optString("event_type") == "monitor.alert.recovered") {
+            "Recuperación del monitor: ${title.take(120)}. ${summary.take(240)}"
+        } else {
+            VoiceResponseRenderer.renderAlert(
+                latest.optString("severity", "unknown"), title, summary
+            )
+        }
     }
 
     private fun market(json: JSONObject): String {
