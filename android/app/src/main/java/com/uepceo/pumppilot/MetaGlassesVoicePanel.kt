@@ -28,6 +28,7 @@ import com.meta.wearable.dat.core.types.PermissionStatus
 fun MetaGlassesVoicePanel(
     controller: MetaDatSpeechController,
     state: String,
+    eventsState: String,
     onStartEvents: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -59,6 +60,7 @@ fun MetaGlassesVoicePanel(
         ) {
             Text("META RAY-BAN · CONTROL POR VOZ", style = MaterialTheme.typography.titleMedium)
             Text(state, style = MaterialTheme.typography.bodyMedium)
+            Text(eventsState, style = MaterialTheme.typography.bodySmall)
             Button(
                 modifier = Modifier.fillMaxWidth(),
                 onClick = {
