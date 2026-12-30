@@ -6,7 +6,7 @@ import org.json.JSONObject
 class GlassesAlertPresenter(private val output: VoiceOutputEngine) {
     fun present(event: JSONObject): Boolean {
         val severity = event.optString("severity", "unknown").lowercase()
-        if (severity == "info") return true
+        if (severity == "info" && event.optString("event_type") != "monitor.alert.recovered") return true
         val title = event.optString("title", "Alerta de PumpPilot").take(120)
         val summary = event.optString("summary", "").take(240)
         val spoken = if (event.optString("event_type") == "monitor.alert.recovered") {
