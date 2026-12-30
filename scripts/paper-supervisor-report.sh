@@ -23,7 +23,8 @@ trap 'rm -f "$TMP"' EXIT
   printf 'Generated UTC: %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
   printf 'Host: %s\n' "$(hostname)"
   printf '\n'
-  bash "$ROOT/scripts/paper-runtime-vps-diagnostic.sh"
+  DIAGNOSTIC_EXIT=0
+  bash "$ROOT/scripts/paper-runtime-vps-diagnostic.sh" || DIAGNOSTIC_EXIT=$?
 } >"$TMP" 2>&1 || true
 
 # Defense in depth: remove common credential forms before any report is served.
@@ -41,3 +42,13 @@ find "$REPORT_DIR" -maxdepth 1 -type f -name 'paper-*.txt' -mtime +3 -delete
 trap - EXIT
 rm -f "$TMP"
 echo "PAPER supervisor snapshot written: $REPORT_DIR/latest.txt"
+
+# The five-minute supervisor timer is also the canonical host-monitor producer.
+# It publishes only opened/escalated/recovered transitions through the signed
+# internal API; a missing secret leaves ingestion disabled without affecting
+# the read-only diagnostic report.
+if command -v python3 >/dev/null 2>&1; then
+  python3 "$ROOT/scripts/paper-supervisor-monitor-events.py" \
+    --root "$ROOT" --report-dir "$REPORT_DIR" --diagnostic-exit "${DIAGNOSTIC_EXIT:-0}" \
+    || echo "WARNING: monitor event cycle failed; inspect supervisor logs." >&2
+fi
