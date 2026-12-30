@@ -202,3 +202,10 @@ Implemented on this feature branch:
 - Reports contain event identity, severity, timestamp, title and bounded diagnostic summary. No audio, tokens, private keys or arbitrary shell/URL instructions are included. The API only queues a request; it does not run repairs, deploy code, change risk controls or execute trading operations.
 
 **External dispatch is not yet complete:** the queue currently returns `dispatch_status=awaiting_muse_dispatch`. Repository and available account integrations do not identify a configured WhatsApp provider, Muse WhatsApp recipient, or outbound webhook. Do not report the request as delivered to Muse/WhatsApp until a Muse-side consumer and the WhatsApp delivery channel are configured and receipt is confirmed. Required remaining integration: Muse consumer claims queued requests over the private authenticated channel, sends the diagnostic report to the agreed WhatsApp destination, and acknowledges dispatch with a delivery receipt/status. No WhatsApp credentials or destination are hardcoded in the app.
+
+
+## WhatsApp handoff to Muse
+
+After the user confirms a repair request by voice, the VPS durably queues the bounded diagnostic report. Android then posts a notification with an explicit **Compartir informe** action. The action opens the Android Sharesheet with the report as plain text; the user selects WhatsApp and the saved Muse contact, reviews the content and confirms sending inside WhatsApp. The spoken response and notification explicitly state that queueing is not delivery. No WhatsApp credentials, phone number or third-party messaging provider are stored by PumpPilot.
+
+This is a user-mediated WhatsApp handoff, not a programmatic Meta AI invocation. Meta does not currently expose a documented public API for PumpPilot to command Meta AI to send a WhatsApp message or to consume the full WhatsApp conversation. Inbound Muse replies are therefore not yet automatically ingested or spoken by the glasses; that requires a supported inbound integration or an explicit user-mediated return path. Do not mark a request as delivered or a repair as completed based solely on queue acceptance or opening the Sharesheet.
