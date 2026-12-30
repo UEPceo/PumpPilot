@@ -40,6 +40,11 @@ object VoiceResponseRenderer {
             "info" -> "Información"
             else -> "Evento de severidad desconocida"
         }
-        return "$level: ${title.replace(Regex("[\\r\\n\\p{Cntrl}]"), " ").take(120)}. ${summary.replace(Regex("[\\r\\n\\p{Cntrl}]"), " ").take(240)}"
+        return "$level: ${sanitizeSpeech(title, 120)}. ${sanitizeSpeech(summary, 240)}"
     }
+
+    fun sanitizeSpeech(value: String, maxLength: Int): String =
+        value.replace(Regex("[\\r\\n\\p{Cntrl}]"), " ")
+            .replace(Regex("[1-9A-HJ-NP-Za-km-z]{32,44}"), "identificador omitido")
+            .take(maxLength)
 }
