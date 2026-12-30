@@ -264,6 +264,7 @@ def load_state(path: Path) -> dict[str, Any]:
         raise ValueError("monitor_state_corrupt")
     value.setdefault("disk_samples", [])
     value.setdefault("zero_funnel_since", None)
+    value.setdefault("pending_events", [])
     return value
 
 
@@ -327,11 +328,25 @@ def main() -> int:
         compose_ok=compose_ok,
     )
 
+    # A failed/insufficient observation is UNKNOWN, not recovery. Preserve
+    # the last known state for the affected subsystem until it can be checked.
+    for key, previous in state["active"].items():
+        if key.startswith("container_dead:") and not compose_ok:
+            conditions.setdefault(key, previous)
+        if (key.startswith("feed_stale:") or key == "funnel_zero") and db.get("ok") is not True:
+            conditions.setdefault(key, previous)
+        if key == "disk_projection" and disk_days is None:
+            conditions.setdefault(key, previous)
+
     zero_since = state.get("zero_funnel_since")
     if db.get("ok") is True:
         if int(db.get("received_10m", 0)) == 0:
-            zero_since = float(zero_since) if zero_since is not None else now
-            zero_duration = max(0.0, now - zero_since)
+            last_age = db.get("last_received_age_seconds")
+            if last_age is not None:
+                zero_duration = max(0.0, float(last_age))
+            else:
+                zero_since = float(zero_since) if zero_since is not None else now
+                zero_duration = max(0.0, now - zero_since)
             if zero_duration >= FUNNEL_ZERO_SECONDS:
                 severity = "critical" if zero_duration >= FUNNEL_CRITICAL_SECONDS else "warning"
                 conditions["funnel_zero"] = {
@@ -343,19 +358,24 @@ def main() -> int:
             zero_since = None
 
     events, next_active = transition_events(state["active"], conditions, now)
-    api_base = os.environ.get("PUMPPILOT_MONITOR_EVENT_URL", "http://127.0.0.1:8080")
-    try:
-        for event in events:
-            sign_and_post(secret, api_base, event)
-    except (OSError, ValueError, RuntimeError, urllib.error.URLError) as error:
-        print(f"Monitor event publish failed ({type(error).__name__}); state not advanced.", file=sys.stderr)
-        return 1
-
     state["active"] = next_active
     state["disk_samples"] = samples
     state["zero_funnel_since"] = zero_since
     state["last_checked_at"] = utc_iso(now)
+    state["pending_events"] = list(state.get("pending_events", [])) + events
     save_state(state_path, state)
+
+    api_base = os.environ.get("PUMPPILOT_MONITOR_EVENT_URL", "http://127.0.0.1:8080")
+    while state["pending_events"]:
+        event = state["pending_events"][0]
+        try:
+            sign_and_post(secret, api_base, event)
+        except (OSError, ValueError, RuntimeError, urllib.error.URLError) as error:
+            print(f"Monitor event publish failed ({type(error).__name__}); event remains queued.", file=sys.stderr)
+            return 1
+        state["pending_events"].pop(0)
+        save_state(state_path, state)
+
     print(f"Monitor snapshot complete: {len(conditions)} active condition(s), {len(events)} transition event(s).")
     return 0
 
