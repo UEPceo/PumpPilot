@@ -248,6 +248,16 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         duplicate_payload = await duplicate.json()
         self.assertEqual(duplicate_payload["status"], "duplicate")
 
+        # A client retry after a timeout may create a fresh UUID. The same
+        # monitor event must still map to the existing active repair request.
+        second_id = str(uuid.uuid4())
+        repeated = await self.client.post(
+            "/v1/device/muse/repair-requests",
+            json={"request_id": second_id, "report": report}, headers=headers,
+        )
+        self.assertEqual(repeated.status, 200)
+        self.assertEqual((await repeated.json())["status"], "duplicate")
+
         async with self.pool.acquire() as conn:
             row = await conn.fetchrow(
                 """SELECT session_id,event_id,severity,status,report
