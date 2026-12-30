@@ -4,14 +4,15 @@ import java.text.Normalizer
 
 /** Closed command vocabulary. Unknown speech is never converted into an API action. */
 enum class VoiceOperation {
-    GET_STATUS, GET_BALANCE, GET_POSITIONS, GET_PNL, GET_LAST_TRADE, GET_ALERTS, GET_MARKET
+    GET_STATUS, GET_BALANCE, GET_POSITIONS, GET_PNL, GET_LAST_TRADE, GET_ALERTS, GET_MARKET, ASK_ASSISTANT
 }
 
 data class ParsedVoiceCommand(
     val operation: VoiceOperation,
     val normalizedPhrase: String,
     val confidence: Float,
-    val entityId: String? = null
+    val entityId: String? = null,
+    val question: String? = null
 )
 
 sealed interface VoiceParseResult {
@@ -41,6 +42,14 @@ object VoiceCommandParser {
             return VoiceParseResult.Rejected("low_confidence")
         }
         val raw = transcript.trim()
+        val assistantMatch = Regex("(?i)^(pregunta|consulta)\\s+(.+)$").matchEntire(raw)
+        if (assistantMatch != null) {
+            val question = assistantMatch.groupValues[2].trim()
+            if (question.length !in 1..500) return VoiceParseResult.Rejected("invalid_question_length")
+            return VoiceParseResult.Accepted(
+                ParsedVoiceCommand(VoiceOperation.ASK_ASSISTANT, "pregunta", confidence, question = question)
+            )
+        }
         val marketMatch = Regex("^(?i:mercado|market)\\s+([1-9A-HJ-NP-Za-km-z]{32,64})$").matchEntire(raw)
         if (marketMatch != null) {
             return VoiceParseResult.Accepted(
@@ -69,12 +78,14 @@ object VoiceEndpointMap {
         VoiceOperation.GET_LAST_TRADE -> "/v1/paper/last-trade"
         VoiceOperation.GET_ALERTS -> "/v1/device/events"
         VoiceOperation.GET_MARKET -> "/v1/market/flow?mint=" + (command.entityId ?: throw IllegalArgumentException("mint_required"))
+        VoiceOperation.ASK_ASSISTANT -> "/v1/assistant/chat"
     }
 
     fun requiredScope(operation: VoiceOperation): String = when (operation) {
         VoiceOperation.GET_BALANCE -> "strategy:read"
         VoiceOperation.GET_ALERTS -> "events:read"
         VoiceOperation.GET_MARKET -> "market:read"
+        VoiceOperation.ASK_ASSISTANT -> "assistant:chat"
         else -> "strategy:read"
     }
 }
