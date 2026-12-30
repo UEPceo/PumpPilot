@@ -13,6 +13,7 @@ import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 
 /** API client. Access tokens stay in memory; only refresh tokens are encrypted at rest. */
 class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
@@ -21,14 +22,14 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         .readTimeout(12, TimeUnit.SECONDS)
         .build()
     private val webSocketClient = client.newBuilder().readTimeout(0, TimeUnit.MILLISECONDS).build()
-    private val tokenStore = SecureTokenStore(context.applicationContext, apiBaseUrl.trimEnd('/'))
+    private val normalizedApiBaseUrl = apiBaseUrl.trimEnd('/')
+    private val tokenStore = SecureTokenStore(context.applicationContext, normalizedApiBaseUrl)
+    private val sharedTokenState = sharedTokenStates.computeIfAbsent(normalizedApiBaseUrl) { SharedTokenState() }
+    private val sharedTokenLock = sharedTokenLocks.computeIfAbsent(normalizedApiBaseUrl) { Any() }
     private val identityPreferences = context.getSharedPreferences("pumppilot_device_identity", Context.MODE_PRIVATE)
     private val deviceId: String = identityPreferences.getString("device_id", null) ?: UUID.randomUUID().toString().also {
         identityPreferences.edit().putString("device_id", it).commit()
     }
-
-    @Volatile private var accessToken: String? = null
-    @Volatile private var accessExpiresAtMs: Long = 0L
 
     fun checkHealth(): JSONObject {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
@@ -39,35 +40,37 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         return execute(request)
     }
 
-    @Synchronized
-    fun pair(pairingCode: String): String {
+    fun pair(pairingCode: String): String = synchronized(sharedTokenLock) {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
         require(pairingCode.length in 32..128)
         val body = JSONObject()
             .put("pairing_code", pairingCode)
             .put("device_id", deviceId)
-        val response = post("/v1/device/pair", body)
-        return acceptTokenResponse(response)
+        acceptTokenResponse(post("/v1/device/pair", body))
     }
 
-    @Synchronized
-    fun currentAccessToken(): String? {
-        if (!accessToken.isNullOrBlank() && System.currentTimeMillis() < accessExpiresAtMs) {
-            return accessToken
+    fun currentAccessToken(): String? = synchronized(sharedTokenLock) {
+        if (!sharedTokenState.accessToken.isNullOrBlank() &&
+            System.currentTimeMillis() < sharedTokenState.accessExpiresAtMs) {
+            return@synchronized sharedTokenState.accessToken
         }
-        val refresh = tokenStore.load() ?: return null
-        return try {
+        val refresh = tokenStore.load() ?: return@synchronized null
+        try {
             acceptTokenResponse(post("/v1/device/refresh", JSONObject().put("refresh_token", refresh)))
         } catch (error: IOException) {
             if (error.message?.contains("HTTP 401") == true) tokenStore.clear()
-            accessToken = null
-            accessExpiresAtMs = 0L
+            sharedTokenState.accessToken = null
+            sharedTokenState.accessExpiresAtMs = 0L
             null
         }
     }
 
-    @Synchronized
-    fun revoke() {
+    fun invalidateAccessToken() = synchronized(sharedTokenLock) {
+        sharedTokenState.accessToken = null
+        sharedTokenState.accessExpiresAtMs = 0L
+    }
+
+    fun revoke() = synchronized(sharedTokenLock) {
         val refresh = tokenStore.load()
         if (refresh != null && apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid")) {
             post("/v1/device/revoke", JSONObject().put("refresh_token", refresh))
@@ -75,8 +78,8 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         } else {
             tokenStore.clear()
         }
-        accessToken = null
-        accessExpiresAtMs = 0L
+        sharedTokenState.accessToken = null
+        sharedTokenState.accessExpiresAtMs = 0L
     }
 
 
@@ -246,8 +249,8 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         val refresh = response.getString("refresh_token")
         val expiresIn = response.optLong("expires_in", 900L).coerceIn(60L, 900L)
         tokenStore.save(refresh)
-        accessToken = newAccess
-        accessExpiresAtMs = System.currentTimeMillis() + expiresIn * 1000L - 30_000L
+        sharedTokenState.accessToken = newAccess
+        sharedTokenState.accessExpiresAtMs = System.currentTimeMillis() + expiresIn * 1000L - 30_000L
         return newAccess
     }
 
@@ -269,7 +272,14 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         }
     }
 
+    private class SharedTokenState {
+        @Volatile var accessToken: String? = null
+        @Volatile var accessExpiresAtMs: Long = 0L
+    }
+
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val sharedTokenStates = ConcurrentHashMap<String, SharedTokenState>()
+        private val sharedTokenLocks = ConcurrentHashMap<String, Any>()
     }
 }
