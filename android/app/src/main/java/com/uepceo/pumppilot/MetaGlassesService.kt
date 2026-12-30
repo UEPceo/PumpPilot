@@ -64,7 +64,12 @@ class MetaGlassesService : Service() {
     }
 
     private fun startRuntime() {
-        if (events != null || speech != null) return
+        if (events != null || speech != null) {
+            events?.start()
+            speech?.startSpeech()
+            updateStatus("Reanudando voz y alertas de PumpPilot.")
+            return
+        }
         val apiBaseUrl = ApiEndpointStore(applicationContext).load(BuildConfig.PUMPPILOT_API_URL)
         if (!ApiEndpointValidator.isConfigured(apiBaseUrl)) {
             updateStatus("Configura primero el endpoint HTTPS de PumpPilot.")
