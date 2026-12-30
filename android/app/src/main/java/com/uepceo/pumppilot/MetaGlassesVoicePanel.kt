@@ -73,7 +73,7 @@ fun MetaGlassesVoicePanel(controller: MetaDatSpeechController, state: String) {
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),
                 enabled = activity != null,
-                onClick = { activity?.let(controller::register) },
+                onClick = { controller.register() },
             ) {
                 Text("Registrar PumpPilot en Meta AI")
             }
