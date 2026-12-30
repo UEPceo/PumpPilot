@@ -50,7 +50,22 @@ class DeviceEventConnection(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     try {
                         val envelope = JSONObject(text)
-                        val event = envelope.optJSONObject("event") ?: return
+                        if (envelope.optString("type") != "monitor.event") {
+                            webSocket.close(1008, "unsupported event envelope")
+                            return
+                        }
+                        val event = envelope.optJSONObject("event") ?: run {
+                            webSocket.close(1008, "missing event payload")
+                            return
+                        }
+                        if (event.optInt("schema_version", -1) != 1 ||
+                            event.optString("source") != "monitor" ||
+                            event.optString("event_type") !in setOf(
+                                "monitor.alert.opened", "monitor.alert.escalated", "monitor.alert.recovered"
+                            )) {
+                            webSocket.close(1008, "invalid monitor event")
+                            return
+                        }
                         if (!dedupe.shouldDeliver(event)) return
                         if (!onEvent(event) || !dedupe.markDelivered(event)) {
                             webSocket.close(1011, "event delivery not committed locally")
