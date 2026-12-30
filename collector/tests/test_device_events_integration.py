@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -9,13 +11,14 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from collector import migrate
 from collector.api import create_app
-from collector.auth import hash_secret, issue_access_token
+from collector.auth import hash_secret, issue_access_token, internal_request_signature
 from collector.device_events import persist_monitor_event
 from collector.test_database_guard import integration_database_url
 
 
 DATABASE_URL = integration_database_url()
 JWT_SECRET = "device-events-integration-secret-" + ("x" * 40)
+MONITOR_SECRET = "monitor-event-integration-secret-" + ("x" * 40)
 
 
 @unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
@@ -38,7 +41,7 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.token = issue_access_token(
             JWT_SECRET, self.device_id, str(self.session_id), ["events:read"],
         )
-        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
+        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET, monitor_event_secret=MONITOR_SECRET)))
         await self.client.start_server()
 
     async def asyncTearDown(self):
@@ -140,6 +143,40 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["type"], "monitor.event")
         self.assertEqual(message["event"]["event_id"], stored["event_id"])
         await ws.close()
+
+    async def test_signed_monitor_ingest_and_nonce_replay_protection(self):
+        event = {
+            "schema_version": 1,
+            "event_type": "monitor.alert.opened",
+            "severity": "warning",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "source": "monitor",
+            "title": "Monitor test",
+            "summary": "Signed monitor event accepted.",
+            "dedupe_key": "signed:" + uuid.uuid4().hex,
+            "requires_ack": True,
+            "alert_id": "alert-" + uuid.uuid4().hex,
+        }
+        body = json.dumps(event, separators=(",", ":")).encode("utf-8")
+        timestamp = str(int(time.time()))
+        nonce = uuid.uuid4().hex
+        signature = internal_request_signature(
+            MONITOR_SECRET, timestamp, nonce, "POST", "/internal/v1/monitor/events", body,
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "X-PumpPilot-Timestamp": timestamp,
+            "X-PumpPilot-Nonce": nonce,
+            "X-PumpPilot-Signature": signature,
+        }
+        response = await self.client.post("/internal/v1/monitor/events", data=body, headers=headers)
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        self.assertEqual(payload["status"], "persisted")
+        self.assertFalse(payload["duplicate"])
+
+        replay = await self.client.post("/internal/v1/monitor/events", data=body, headers=headers)
+        self.assertEqual(replay.status, 409)
 
     async def test_event_endpoints_require_dedicated_scope(self):
         token = issue_access_token(JWT_SECRET, self.device_id, str(self.session_id), ["strategy:read"])
