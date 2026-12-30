@@ -52,14 +52,17 @@ class DeviceEventConnection(
                         val envelope = JSONObject(text)
                         val event = envelope.optJSONObject("event") ?: return
                         if (!dedupe.shouldDeliver(event)) return
-                        if (onEvent(event) && dedupe.markDelivered(event)) {
-                            val eventId = event.optString("event_id", "")
-                            executor.execute {
-                                try { sessions.acknowledgeDeviceEvent(eventId, token) } catch (_: Exception) { }
-                            }
+                        if (!onEvent(event) || !dedupe.markDelivered(event)) {
+                            webSocket.close(1011, "event delivery not committed locally")
+                            return
+                        }
+                        val eventId = event.optString("event_id", "")
+                        executor.execute {
+                            try { sessions.acknowledgeDeviceEvent(eventId, token) } catch (_: Exception) { }
                         }
                     } catch (_: Exception) {
-                        // Malformed/untrusted event is ignored and not acknowledged.
+                        // Replay from the last locally committed cursor on a fresh socket.
+                        webSocket.close(1011, "invalid device event envelope")
                     }
                 }
 
