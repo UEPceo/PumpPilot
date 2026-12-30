@@ -248,6 +248,21 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         return execute(request)
     }
 
+    /** Submit a WhatsApp reply explicitly shared by the user; no inbox scraping or background access. */
+    fun submitMuseReply(requestId: String, message: String, bearerToken: String): JSONObject {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        require(requestId.matches(Regex("[0-9a-fA-F-]{36}")))
+        require(message.isNotBlank() && message.length <= 2000)
+        require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
+        val body = JSONObject().put("request_id", requestId).put("message", message)
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/device/muse/replies")
+            .header("Authorization", "Bearer " + bearerToken)
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return execute(request)
+    }
+
     fun openDeviceEventsSocket(afterId: Long, bearerToken: String, listener: WebSocketListener): WebSocket {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
         require(afterId >= 0)
