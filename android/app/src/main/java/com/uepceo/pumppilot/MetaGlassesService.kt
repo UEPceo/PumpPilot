@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -116,6 +117,10 @@ class MetaGlassesService : Service() {
 
     private fun postAlertNotification(event: JSONObject): Boolean {
         return try {
+            if (Build.VERSION.SDK_INT >= 33 &&
+                checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                return false
+            }
             val severity = event.optString("severity", "warning").lowercase()
             val critical = severity == "critical"
             val title = event.optString("title", "Alerta de PumpPilot").take(100)
