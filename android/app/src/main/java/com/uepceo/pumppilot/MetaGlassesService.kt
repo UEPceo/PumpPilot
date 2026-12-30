@@ -13,6 +13,7 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
@@ -34,6 +35,7 @@ class MetaGlassesService : Service() {
     private var adapter: GlassesSpeechInputAdapter? = null
     private var events: DeviceEventConnection? = null
     private var presenter: GlassesAlertPresenter? = null
+    private var speechStateJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -103,7 +105,8 @@ class MetaGlassesService : Service() {
         speech = speechController
 
         speechController.initialize()
-        serviceScope.launch {
+        speechStateJob?.cancel()
+        speechStateJob = serviceScope.launch {
             speechController.state.collect(::updateStatus)
         }
         speechController.startSpeech()
@@ -155,6 +158,8 @@ class MetaGlassesService : Service() {
     private fun stopRuntime() {
         events?.close()
         events = null
+        speechStateJob?.cancel()
+        speechStateJob = null
         speech?.close()
         speech = null
         adapter?.close()
@@ -163,7 +168,6 @@ class MetaGlassesService : Service() {
         output = null
         presenter = null
         sessions = null
-        serviceScope.coroutineContext.let { /* service scope remains reusable until onDestroy */ }
         MetaGlassesRuntimeState.set("Voz y alertas detenidas.")
     }
 
