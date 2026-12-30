@@ -1617,9 +1617,14 @@ async def create_muse_reply(request: web.Request) -> web.Response:
     if set(body) != {"request_id", "message"}:
         raise web.HTTPBadRequest(text="unsupported_muse_reply_fields")
     session_id = uuid.UUID(claims["sid"])
-    async with request.app[POOL_KEY].acquire() as conn:
-        async with conn.transaction():
-            stored = await persist_muse_reply(conn, session_id, request_id, message)
+    try:
+        async with request.app[POOL_KEY].acquire() as conn:
+            async with conn.transaction():
+                stored = await persist_muse_reply(conn, session_id, request_id, message)
+    except ValueError as error:
+        if str(error) == "reply_request_id_conflict":
+            raise web.HTTPConflict(text="muse_reply_request_id_conflict") from None
+        raise web.HTTPBadRequest(text="invalid_muse_reply") from None
     return web.json_response({
         "status": "duplicate" if stored["duplicate"] else "accepted",
         "event_id": stored["event_id"],
