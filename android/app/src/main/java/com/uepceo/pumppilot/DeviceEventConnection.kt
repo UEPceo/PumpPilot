@@ -1,0 +1,93 @@
+package com.uepceo.pumppilot
+
+import android.content.Context
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import org.json.JSONObject
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Reconnect supervisor for the authenticated event stream. The callback must
+ * return true only after handing an event to a durable/local delivery layer.
+ */
+class DeviceEventConnection(
+    context: Context,
+    private val sessions: DeviceSessionManager,
+    private val onEvent: (JSONObject) -> Boolean
+) : AutoCloseable {
+    private val dedupe = DeviceEventDeduplicator(context)
+    private val executor = ScheduledThreadPoolExecutor(1)
+    private val stopped = AtomicBoolean(false)
+    private val socket = AtomicReference<WebSocket?>(null)
+    @Volatile private var failures = 0
+
+    fun start() {
+        if (stopped.get()) return
+        executor.execute { connect() }
+    }
+
+    private fun connect() {
+        if (stopped.get()) return
+        val token = sessions.currentAccessToken()
+        if (token.isNullOrBlank()) {
+            scheduleReconnect()
+            return
+        }
+        try {
+            val next = sessions.openDeviceEventsSocket(dedupe.lastCursor(), token, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    failures = 0
+                    socket.set(webSocket)
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    try {
+                        val envelope = JSONObject(text)
+                        val event = envelope.optJSONObject("event") ?: return
+                        if (!dedupe.shouldDeliver(event)) return
+                        if (onEvent(event) && dedupe.markDelivered(event)) {
+                            val eventId = event.optString("event_id", "")
+                            executor.execute {
+                                try { sessions.acknowledgeDeviceEvent(eventId, token) } catch (_: Exception) { }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Malformed/untrusted event is ignored and not acknowledged.
+                    }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    socket.compareAndSet(webSocket, null)
+                    scheduleReconnect()
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    socket.compareAndSet(webSocket, null)
+                    scheduleReconnect()
+                }
+            })
+            socket.set(next)
+        } catch (_: Exception) {
+            scheduleReconnect()
+        }
+    }
+
+    private fun scheduleReconnect() {
+        if (stopped.get()) return
+        failures = (failures + 1).coerceAtMost(6)
+        val base = (1L shl (failures - 1)).coerceAtMost(30L)
+        val delay = base * 1000L + ThreadLocalRandom.current().nextLong(0L, 501L)
+        executor.schedule({ connect() }, delay, TimeUnit.MILLISECONDS)
+    }
+
+    override fun close() {
+        if (!stopped.compareAndSet(false, true)) return
+        socket.getAndSet(null)?.close(1000, "device event stream stopped")
+        executor.shutdownNow()
+    }
+}
