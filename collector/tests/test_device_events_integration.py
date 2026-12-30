@@ -1,0 +1,111 @@
+import os
+import unittest
+import uuid
+from datetime import datetime, timedelta, timezone
+
+import asyncpg
+from aiohttp.test_utils import TestClient, TestServer
+
+from collector import migrate
+from collector.api import create_app
+from collector.auth import hash_secret, issue_access_token
+from collector.device_events import persist_monitor_event
+from collector.test_database_guard import integration_database_url
+
+
+DATABASE_URL = integration_database_url()
+JWT_SECRET = "device-events-integration-secret-" + ("x" * 40)
+
+
+@unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
+class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        os.environ["DATABASE_URL"] = DATABASE_URL
+        await migrate.main()
+        self.pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=4)
+        self.session_id = uuid.uuid4()
+        self.device_id = "glasses-test-" + uuid.uuid4().hex[:12]
+        self.refresh = "refresh-" + uuid.uuid4().hex
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_device_sessions
+                   (session_id,device_id,refresh_token_hash,scopes,expires_at)
+                   VALUES($1,$2,$3,$4,$5)""",
+                self.session_id, self.device_id, hash_secret(self.refresh),
+                ["events:read"], datetime.now(timezone.utc) + timedelta(days=1),
+            )
+        self.token = issue_access_token(
+            JWT_SECRET, self.device_id, str(self.session_id), ["events:read"],
+        )
+        self.client = TestClient(TestServer(create_app(self.pool, JWT_SECRET)))
+        await self.client.start_server()
+
+    async def asyncTearDown(self):
+        await self.client.close()
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_device_sessions WHERE session_id=$1", self.session_id,
+            )
+        await self.pool.close()
+
+    async def test_event_persists_replays_and_acknowledgement_is_session_scoped(self):
+        event = {
+            "schema_version": 1,
+            "event_type": "monitor.alert.opened",
+            "severity": "critical",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "source": "monitor",
+            "title": "Collector feed stale",
+            "summary": "Provider heartbeat exceeded the configured freshness limit.",
+            "entity": {"kind": "provider", "id": "integration-provider"},
+            "dedupe_key": "integration:" + uuid.uuid4().hex,
+            "requires_ack": True,
+        }
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                stored = await persist_monitor_event(conn, event)
+            async with conn.transaction():
+                duplicate = await persist_monitor_event(conn, event)
+        self.assertFalse(stored["duplicate"])
+        self.assertTrue(duplicate["duplicate"])
+        self.assertEqual(stored["event_id"], duplicate["event_id"])
+
+        headers = {"Authorization": "Bearer " + self.token}
+        response = await self.client.get("/v1/device/events?after_id=0", headers=headers)
+        self.assertEqual(response.status, 200)
+        payload = await response.json()
+        match = next(item for item in payload["events"] if item["event_id"] == stored["event_id"])
+        self.assertFalse(match["acknowledged"])
+
+        response = await self.client.post(
+            "/v1/device/events/" + stored["event_id"] + "/ack", headers=headers,
+        )
+        self.assertEqual(response.status, 200)
+        ack = await response.json()
+        self.assertTrue(ack["acknowledged"])
+        self.assertFalse(ack["alert_resolved"])
+
+        response = await self.client.get("/v1/device/events?after_id=0", headers=headers)
+        payload = await response.json()
+        match = next(item for item in payload["events"] if item["event_id"] == stored["event_id"])
+        self.assertTrue(match["acknowledged"])
+
+    async def test_event_endpoints_require_dedicated_scope(self):
+        token = issue_access_token(JWT_SECRET, self.device_id, str(self.session_id), ["strategy:read"])
+        response = await self.client.get(
+            "/v1/device/events?after_id=0",
+            headers={"Authorization": "Bearer " + token},
+        )
+        self.assertEqual(response.status, 403)
+
+    async def test_revoked_session_cannot_replay_events(self):
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE collector_device_sessions SET revoked_at=now() WHERE session_id=$1",
+                self.session_id,
+            )
+        response = await self.client.get(
+            "/v1/device/events?after_id=0",
+            headers={"Authorization": "Bearer " + self.token},
+        )
+        self.assertEqual(response.status, 401)
