@@ -18,6 +18,13 @@ class VoiceResponseEngineTest {
         assertTrue(text.contains("no beneficio on-chain"))
     }
 
+    @Test fun spokenAlertsRedactBase58WalletLikeIdentifiers() {
+        val address = "So11111111111111111111111111111111111111112"
+        val spoken = VoiceResponseRenderer.renderAlert("warning", "Wallet alert", "Observed " + address)
+        assertTrue(spoken.contains("identificador omitido"))
+        assertTrue(!spoken.contains(address))
+    }
+
     @Test fun rendersEmptyPositionsExplicitly() {
         val response = JSONObject().put("positions", JSONArray())
         val text = VoiceResponseEngine.render(
