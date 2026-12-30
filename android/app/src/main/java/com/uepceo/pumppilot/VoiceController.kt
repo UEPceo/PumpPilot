@@ -2,6 +2,10 @@ package com.uepceo.pumppilot
 
 import java.io.IOException
 
+fun interface VoiceCommandExecutor {
+    fun execute(transcript: String, confidence: Float, accessToken: String): VoiceExecutionResult
+}
+
 sealed interface VoiceExecutionResult {
     data class Completed(val spokenText: String) : VoiceExecutionResult
     data class Rejected(val reason: String) : VoiceExecutionResult
@@ -9,8 +13,8 @@ sealed interface VoiceExecutionResult {
 }
 
 /** Caller must invoke execute off the main thread (it performs an HTTPS request). */
-class VoiceController(private val sessions: DeviceSessionManager, private val output: VoiceOutputEngine) {
-    fun execute(transcript: String, confidence: Float, accessToken: String): VoiceExecutionResult {
+class VoiceController(private val sessions: DeviceSessionManager, private val output: VoiceOutputEngine) : VoiceCommandExecutor {
+    override fun execute(transcript: String, confidence: Float, accessToken: String): VoiceExecutionResult {
         val parsed = VoiceCommandParser.parse(transcript, confidence)
         if (parsed is VoiceParseResult.Rejected) return VoiceExecutionResult.Rejected(parsed.reason)
         if (accessToken.isBlank() || accessToken.any { it.isWhitespace() }) {
