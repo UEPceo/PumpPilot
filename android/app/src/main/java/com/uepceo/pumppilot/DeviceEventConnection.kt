@@ -18,7 +18,8 @@ import java.util.concurrent.atomic.AtomicReference
 class DeviceEventConnection(
     context: Context,
     private val sessions: DeviceSessionManager,
-    private val onEvent: (JSONObject) -> Boolean
+    private val onEvent: (JSONObject) -> Boolean,
+    private val onStatus: (String) -> Unit = {},
 ) : AutoCloseable {
     private val dedupe = DeviceEventDeduplicator(context)
     private val executor = ScheduledThreadPoolExecutor(1)
@@ -37,6 +38,7 @@ class DeviceEventConnection(
         if (stopped.get()) return
         val token = sessions.currentAccessToken()
         if (token.isNullOrBlank()) {
+            onStatus("Dispositivo sin sesión autenticada.")
             scheduleReconnect()
             return
         }
@@ -45,6 +47,7 @@ class DeviceEventConnection(
                 override fun onOpen(webSocket: WebSocket, response: Response) {
                     failures = 0
                     socket.set(webSocket)
+                    onStatus("Alertas de PumpPilot conectadas.")
                 }
 
                 override fun onMessage(webSocket: WebSocket, text: String) {
@@ -83,11 +86,19 @@ class DeviceEventConnection(
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     socket.compareAndSet(webSocket, null)
+                    if (!stopped.get()) onStatus("Canal de alertas cerrado; reconectando.")
                     scheduleReconnect()
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     socket.compareAndSet(webSocket, null)
+                    if (response?.code == 401 || response?.code == 403) {
+                        onStatus("Vuelve a vincular PumpPilot con el scope events:read para recibir alertas.")
+                        stopped.set(true)
+                        executor.shutdownNow()
+                        return
+                    }
+                    onStatus("Canal de alertas no disponible; reintentando.")
                     scheduleReconnect()
                 }
             })
@@ -112,5 +123,6 @@ class DeviceEventConnection(
         if (!stopped.compareAndSet(false, true)) return
         socket.getAndSet(null)?.close(1000, "device event stream stopped")
         executor.shutdownNow()
+        onStatus("Alertas de PumpPilot detenidas.")
     }
 }
