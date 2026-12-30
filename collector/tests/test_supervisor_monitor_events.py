@@ -80,6 +80,41 @@ class SupervisorMonitorEventsTests(unittest.TestCase):
         self.assertIn("feed_stale:rpc-c", conditions)
         self.assertNotIn("monitor_exception", conditions)
 
+    def test_zero_funnel_requires_sustained_absence_and_escalates(self):
+        now = 1_800_000_000.0
+        db = {"ok": True, "received_10m": 0, "last_received_age_seconds": None}
+        condition, since = MONITOR.zero_funnel_condition(db, None, now)
+        self.assertIsNone(condition)
+        self.assertEqual(now, since)
+
+        condition, since = MONITOR.zero_funnel_condition(db, since, now + 9 * 60)
+        self.assertIsNone(condition)
+        condition, since = MONITOR.zero_funnel_condition(db, since, now + 10 * 60)
+        self.assertEqual("warning", condition["severity"])
+
+        aged_db = {"ok": True, "received_10m": 0, "last_received_age_seconds": 31 * 60}
+        condition, _ = MONITOR.zero_funnel_condition(aged_db, None, now + 11 * 60)
+        self.assertEqual("critical", condition["severity"])
+
+        recovered, since = MONITOR.zero_funnel_condition(
+            {"ok": True, "received_10m": 2, "last_received_age_seconds": 20},
+            since,
+            now + 12 * 60,
+        )
+        self.assertIsNone(recovered)
+        self.assertIsNone(since)
+
+    def test_unknown_db_snapshot_is_monitor_exception_not_feed_recovery(self):
+        conditions = MONITOR.current_conditions(
+            disk_days=None,
+            containers=[],
+            db={"ok": False, "error": "DatabaseError"},
+            diagnostic_exit=0,
+            compose_ok=True,
+        )
+        self.assertIn("monitor_exception", conditions)
+        self.assertFalse(any(key.startswith("feed_stale:") for key in conditions))
+
     def test_state_file_is_atomic_and_round_trips_pending_events(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "monitor-state.json"
