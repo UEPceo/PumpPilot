@@ -23,15 +23,14 @@ class DeviceEventDeduplicator(context: Context) {
         val id = event.optString("event_id", "")
         val cursor = event.optLong("cursor", -1L)
         return id.matches(Regex("[0-9a-fA-F-]{36}")) && cursor > lastCursor() &&
-            !preferences.getStringSet("delivered_ids", mutableSetOf()).orEmpty().contains(id)
+            !deliveredCursors().has(id)
     }
 
     @Synchronized
     fun advanceCursorIfAlreadyDelivered(event: JSONObject): Boolean {
         val id = event.optString("event_id", "")
         val cursor = event.optLong("cursor", -1L)
-        val ids = preferences.getStringSet("delivered_ids", emptySet()).orEmpty()
-        if (id !in ids || cursor <= lastCursor()) return false
+        if (!deliveredCursors().has(id) || cursor <= lastCursor()) return false
         return preferences.edit().putLong("last_cursor", cursor).commit()
     }
 
@@ -40,14 +39,26 @@ class DeviceEventDeduplicator(context: Context) {
         val id = event.optString("event_id", "")
         val cursor = event.optLong("cursor", -1L)
         if (!id.matches(Regex("[0-9a-fA-F-]{36}")) || cursor <= 0L) return false
-        val ids = preferences.getStringSet("delivered_ids", emptySet()).orEmpty().toMutableSet()
-        if (id in ids) return false
-        ids.add(id)
-        // Bounded local dedupe state; server replay remains authoritative.
-        val bounded = ids.sorted().takeLast(500).toMutableSet()
+        val ids = deliveredCursors()
+        if (ids.has(id)) return false
+        ids.put(id, cursor)
+        while (ids.length() > MAX_DEDUPE_IDS) {
+            val oldest = ids.keys().asSequence().minByOrNull { ids.optLong(it) } ?: break
+            ids.remove(oldest)
+        }
         return preferences.edit()
-            .putStringSet("delivered_ids", bounded)
+            .putString("delivered_cursors", ids.toString())
             .putLong("last_cursor", maxOf(lastCursor(), cursor))
             .commit()
+    }
+
+    private fun deliveredCursors(): JSONObject = try {
+        JSONObject(preferences.getString("delivered_cursors", "{}").orEmpty())
+    } catch (_: Exception) {
+        JSONObject()
+    }
+
+    private companion object {
+        const val MAX_DEDUPE_IDS = 500
     }
 }
