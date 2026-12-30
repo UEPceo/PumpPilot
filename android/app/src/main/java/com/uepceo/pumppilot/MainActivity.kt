@@ -377,8 +377,9 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun acceptSharedMuseReply(incoming: Intent?) {
-        if (incoming?.action != Intent.ACTION_SEND || incoming.type?.startsWith("text/") != true) return
-        val shared = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val share = incoming ?: return
+        if (share.action != Intent.ACTION_SEND || share.type?.startsWith("text/") != true) return
+        val shared = share.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
         if (shared.isNotEmpty() && shared.length <= 2000) {
             MuseReplyShareState.pendingText.value = shared
         } else {
