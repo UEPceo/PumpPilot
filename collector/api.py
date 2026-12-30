@@ -1529,6 +1529,72 @@ async def _stop_device_event_retention(app: web.Application) -> None:
         await asyncio.gather(task, return_exceptions=True)
 
 
+async def create_muse_repair_request(request: web.Request) -> web.Response:
+    """Queue a user-confirmed repair request; never executes repairs or trading actions."""
+    claims = await authenticate(request, "events:read")
+    body = await _body(request)
+    try:
+        request_id = uuid.UUID(body.get("request_id", ""))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_request_id") from None
+    report = body.get("report")
+    if not isinstance(report, dict) or len(json.dumps(report, separators=(",", ":")).encode("utf-8")) > 4096:
+        raise web.HTTPBadRequest(text="invalid_or_oversized_repair_report")
+    event_id = report.get("event_id")
+    event_type = report.get("event_type")
+    severity = report.get("severity")
+    occurred_at = report.get("occurred_at")
+    title = report.get("title")
+    summary = report.get("summary")
+    if (not isinstance(event_id, str) or not 1 <= len(event_id) <= 80
+            or event_type not in {
+                "monitor.alert.opened", "monitor.alert.escalated",
+                "monitor.alert.recovered", "status.diagnostic",
+            }
+            or severity not in {"critical", "warning", "info", "unknown"}
+            or not isinstance(occurred_at, str) or not 1 <= len(occurred_at) <= 40
+            or not isinstance(title, str) or not 1 <= len(title.strip()) <= 120
+            or not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 800):
+        raise web.HTTPBadRequest(text="repair_report_schema_invalid")
+    # Keep the report diagnostic-only. Never accept credentials, keys, shell
+    # commands, arbitrary URLs or instructions as executable payload.
+    forbidden = {"authorization", "access_token", "refresh_token", "private_key",
+                 "secret", "password", "command", "shell", "url"}
+    if any(str(key).lower() in forbidden for key in report):
+        raise web.HTTPBadRequest(text="repair_report_contains_forbidden_field")
+    session_id = uuid.UUID(claims["sid"])
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            inserted = await conn.fetchrow(
+                """INSERT INTO collector_muse_repair_requests
+                   (request_id,session_id,event_id,severity,report)
+                   VALUES($1,$2,$3,$4,$5::jsonb)
+                   ON CONFLICT(request_id) DO NOTHING
+                   RETURNING request_id,status,created_at""",
+                request_id, session_id, event_id, severity,
+                json.dumps(report, separators=(",", ":")),
+            )
+            if inserted is None:
+                existing = await conn.fetchrow(
+                    """SELECT session_id,report,status,created_at
+                       FROM collector_muse_repair_requests WHERE request_id=$1""",
+                    request_id,
+                )
+                if existing is None or existing["session_id"] != session_id:
+                    raise web.HTTPConflict(text="repair_request_id_conflict")
+                if existing["report"] != report and json.loads(existing["report"]) != report:
+                    raise web.HTTPConflict(text="repair_request_payload_conflict")
+                return web.json_response({
+                    "status": "duplicate", "request_id": str(request_id),
+                    "queue_status": existing["status"],
+                })
+    return web.json_response({
+        "status": "queued", "request_id": str(request_id),
+        "dispatch_status": "awaiting_muse_dispatch",
+        "message": "Repair request durably queued; no repair action has been executed.",
+    }, status=202)
+
+
 async def list_device_events(request: web.Request) -> web.Response:
     """Bounded durable replay for the paired Android bridge."""
     claims = await authenticate(request, "events:read")
@@ -10084,6 +10150,7 @@ def create_app(
     app.router.add_post("/internal/v1/monitor/events", publish_monitor_event_http)
     app.router.add_get("/v1/device/events", list_device_events)
     app.router.add_post("/v1/device/events/{event_id}/ack", acknowledge_device_event)
+    app.router.add_post("/v1/device/muse/repair-requests", create_muse_repair_request)
     app.router.add_get("/v1/device/events/ws", device_events_socket)
     app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
