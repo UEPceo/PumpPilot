@@ -12,9 +12,11 @@ import java.util.UUID
  */
 class VoiceOutputEngine(context: Context) : TextToSpeech.OnInitListener, AutoCloseable {
     @Volatile private var ready = false
+    @Volatile private var closed = false
     private val tts = TextToSpeech(context.applicationContext, this)
 
     override fun onInit(status: Int) {
+        if (closed) return
         ready = status == TextToSpeech.SUCCESS
         if (ready) {
             val languageStatus = tts.setLanguage(Locale.forLanguageTag("es-ES"))
@@ -42,6 +44,7 @@ class VoiceOutputEngine(context: Context) : TextToSpeech.OnInitListener, AutoClo
     }
 
     override fun close() {
+        closed = true
         ready = false
         tts.stop()
         tts.shutdown()
