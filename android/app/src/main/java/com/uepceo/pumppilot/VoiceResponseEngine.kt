@@ -13,6 +13,7 @@ object VoiceResponseEngine {
         VoiceOperation.GET_LAST_TRADE -> lastTrade(response)
         VoiceOperation.GET_ALERTS -> alerts(response)
         VoiceOperation.GET_MARKET -> market(response)
+        VoiceOperation.ASK_ASSISTANT -> assistant(response)
     }
 
     private fun status(json: JSONObject): String {
@@ -79,6 +80,12 @@ object VoiceResponseEngine {
                 latest.optString("severity", "unknown"), title, summary
             )
         }
+    }
+
+    private fun assistant(json: JSONObject): String {
+        val answer = json.optString("answer", "").trim()
+        if (answer.isBlank()) return "El asistente no ha devuelto una respuesta disponible."
+        return "Respuesta del asistente, no una confirmación operativa: ${VoiceResponseRenderer.sanitizeSpeech(answer, 900)}"
     }
 
     private fun market(json: JSONObject): String {
