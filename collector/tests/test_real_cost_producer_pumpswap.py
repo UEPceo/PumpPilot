@@ -24,7 +24,8 @@ from collector.real_cost_producer import (
     AccountState, AtaInput, BlockhashObservation, FeeScheduleInput,
     PriorityFeeInput, RealCostProducerError, ReferenceForkSimulator,
     SessionRequest, SourceSnapshot, TipPolicyInput, assemble_evidence,
-    build_venue_transactions, pumpswap_account_map, _pumpswap_amounts,
+    build_venue_transactions, derive_pumpswap_fee_schedule,
+    pumpswap_account_map, _pumpswap_amounts,
 )
 from collector.stateful_evidence_dry import producer_stateful_evidence_assessment
 
@@ -263,6 +264,78 @@ class PumpSwapProducerPipelineTests(unittest.TestCase):
     def test_mayhem_pool_fails_closed(self):
         with self.assertRaises(RealCostProducerError):
             produce(mayhem=True)
+
+
+def global_config_data():
+    raw = bytearray(907)
+    raw[0:8] = bytes((149, 8, 156, 202, 160, 252, 176, 217))
+    raw[40:48] = (20).to_bytes(8, "little")     # lp_fee_basis_points
+    raw[48:56] = (25).to_bytes(8, "little")     # protocol_fee_basis_points
+    raw[56] = 0                                 # disable_flags
+    raw[313:321] = (30).to_bytes(8, "little")   # coin_creator_fee_basis_points
+    raw[899:907] = (0).to_bytes(8, "little")    # buyback_basis_points
+    return bytes(raw)
+
+
+def fee_config_data():
+    raw = bytearray(137)
+    raw[0:8] = bytes((143, 52, 146, 187, 219, 123, 76, 155))
+    raw[8] = 0                                  # bump; admin stays zeroed
+    # On-chain fee order is (lp, protocol, creator).
+    for i, v in enumerate((20, 95, 30)):        # flat fees at 41
+        raw[41 + i * 8:49 + i * 8] = v.to_bytes(8, "little")
+    raw[65:69] = (1).to_bytes(4, "little")      # one fee tier
+    raw[69:85] = (0).to_bytes(16, "little")     # tier threshold (u128)
+    for i, v in enumerate((20, 95, 30)):        # tier fees at 85
+        raw[85 + i * 8:93 + i * 8] = v.to_bytes(8, "little")
+    raw[109:113] = (0).to_bytes(4, "little")    # zero stable tiers
+    return bytes(raw)
+
+
+class PumpSwapFeeScheduleDerivationTests(unittest.TestCase):
+    """Regression: a Token-2022 base mint without a TransferFeeConfig
+    extension is a valid zero-tax mint; the derive must produce a
+    zero-transfer-fee schedule instead of dying on the decoder's
+    extension_missing error (the live VPS validation hit exactly
+    this on a real pool)."""
+
+    def test_derive_token2022_zero_tax_schedule(self):
+        token2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
+        pool, bump = pool_address_and_bump()
+        pool_state = decode_pumpswap_pool(
+            pool_data(pool, bump), actual_owner=PUMPSWAP_PROGRAM,
+            address=pool, expected_base_mint=MINT)
+        accounts_map = pumpswap_account_map(
+            pool, pool_state, OWNER, base_token_program=token2022,
+            quote_token_program=TOKEN_PROGRAM)
+        snapshot = build_snapshot(accounts_map, pool, bump)
+        entries = dict(snapshot.accounts)
+        entries[accounts_map["global_config"]] = account(
+            accounts_map["global_config"], PUMPSWAP_PROGRAM,
+            1_000_000, global_config_data())
+        entries[accounts_map["fee_config"]] = account(
+            accounts_map["fee_config"],
+            "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
+            1_000_000, fee_config_data())
+        mint_data = bytearray(166 + 4)
+        mint_data[36:44] = (1_000_000_000_000_000).to_bytes(8, "little")
+        mint_data[165] = 1  # mint account type; TLV area holds only
+        # the (0, 0) sentinel at 166: no extension is present.
+        entries[MINT] = account(MINT, token2022, 1_462_000, bytes(mint_data))
+        entries[accounts_map["pool_base_token_account"]] = account(
+            accounts_map["pool_base_token_account"], token2022, 2_039_280,
+            token_account_data(MINT, pool, BASE_RESERVE))
+        snapshot = SourceSnapshot(
+            accounts=entries, provider_ids=PROVIDERS,
+            provider_slots=(500, 501))
+        schedule = derive_pumpswap_fee_schedule(
+            snapshot, accounts_map, mint_data=bytes(mint_data),
+            mint_owner=token2022, epoch=700, observed_at=NOW)
+        self.assertEqual(schedule.token_program, "token_2022")
+        self.assertEqual(schedule.token_fee_epoch, 700)
+        self.assertEqual(schedule.transfer_fee_basis_points, 0)
+        self.assertEqual(schedule.transfer_fee_max_raw, 0)
+        self.assertEqual(schedule.protocol_fee_bps, 95)
 
 
 if __name__ == "__main__":

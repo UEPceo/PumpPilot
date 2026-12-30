@@ -439,6 +439,25 @@ class CurveFeeScheduleDerivationTests(unittest.TestCase):
         self.assertEqual(schedule.transfer_fee_basis_points, 100)
         self.assertEqual(schedule.transfer_fee_max_raw, 2_000_000)
 
+    def test_derive_token2022_zero_tax_schedule(self):
+        # A Token-2022 mint without a TransferFeeConfig extension is a
+        # valid zero-tax mint (the common pump.fun shape: metadata
+        # extensions only). The derive must not die on the decoder's
+        # extension_missing error; the snapshot bytes prove the zero.
+        accounts_map = curve_account_map(MINT, OWNER)
+        mint_data = bytearray(166 + 4)
+        mint_data[36:44] = (1_000_000_000_000_000).to_bytes(8, "little")
+        mint_data[165] = 1  # mint account type; TLV area holds only
+        # the (0, 0) sentinel at 166: no extension is present.
+        schedule = derive_curve_fee_schedule(
+            derive_snapshot(accounts_map), accounts_map,
+            mint_data=bytes(mint_data), mint_owner=TOKEN_2022_PROGRAM,
+            epoch=700, slot=500, trader=OWNER, observed_at=NOW)
+        self.assertEqual(schedule.token_program, "token_2022")
+        self.assertEqual(schedule.token_fee_epoch, 700)
+        self.assertEqual(schedule.transfer_fee_basis_points, 0)
+        self.assertEqual(schedule.transfer_fee_max_raw, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
