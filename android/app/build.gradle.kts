@@ -5,6 +5,8 @@ plugins {
 }
 val wsEndpoint = providers.gradleProperty("PUMPPILOT_WS_URL").orElse("wss://endpoint-not-configured.invalid/feed")
 val apiEndpoint = providers.gradleProperty("PUMPPILOT_API_URL").orElse("https://api-not-configured.invalid")
+val mwdatApplicationId = providers.gradleProperty("mwdat_application_id").orElse("0")
+val mwdatClientToken = providers.gradleProperty("mwdat_client_token").orElse("0")
 
 // Permanent signing for the parallel app. The keystore and its passwords
 // live only in GitHub Actions secrets; CI decodes the keystore into the
@@ -22,11 +24,11 @@ val parallelSigningConfigured = listOf(
 
 android {
     namespace = "com.uepceo.pumppilot"
-    compileSdk = 35
+    compileSdk = 37
     defaultConfig {
         applicationId = "com.uepceo.pumppilot"
-        minSdk = 26
-        targetSdk = 35
+        minSdk = 31
+        targetSdk = 36
         versionCode = 3
         versionName = "0.2.0"
         buildConfigField("String", "PUMPPILOT_WS_URL", "\""+wsEndpoint.get()+"\"")
@@ -83,6 +85,8 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.meta.wearable:mwdat-core:1.2.0")
+    implementation("com.meta.wearable:mwdat-speech:1.2.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
