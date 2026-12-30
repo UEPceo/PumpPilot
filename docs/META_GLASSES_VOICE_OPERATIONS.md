@@ -54,7 +54,7 @@ For each command record: device/session ID, intent, normalized arguments, parser
 - The host monitor can publish through `POST /internal/v1/monitor/events` using the dedicated `PUMPPILOT_MONITOR_EVENT_SECRET` HMAC key and timestamp/nonce/signature headers. Nonces are single-use and expire from replay storage; the secret is separate from PAPER/Devnet/LIVE secrets. The key is optional and the endpoint remains disabled until configured.
 - Android now has an authenticated replay/WSS client with exponential reconnect and jitter, a bounded persistent deduplicator, a strict Spanish read-only phrase parser, typed dispatch to telemetry/positions/last-trade/market/alerts and explicit assistant-question endpoints, deterministic response rendering, alert presenter and a lifecycle-safe Android TextToSpeech output wrapper. The parser is not yet wired to Meta DAT microphone input or a verified glasses lifecycle.
 
-Not yet implemented: a production caller at the actual monitor alert emission point, notification/audio priority and interruption orchestration, automatic reconnect policy, PAPER pause/resume voice confirmation, and a verified DAT adapter for the exact Gen 3 SKU. The monitor source is not identified in this repository pass; do not synthesize monitor alerts from telemetry or deployment checks.
+Not yet implemented: a production caller at the actual monitor alert emission point, notification/audio priority and interruption orchestration, automatic reconnect policy, PAPER pause/resume voice confirmation, and a DAT speech adapter and app lifecycle integration. Meta's SDK marks Speech experimental; the current Android toolchain must be checked/upgraded against the official sample (mwdat 1.2.0, compileSdk 37, minSdk 31) before adding the dependency. The monitor source is not identified in this repository pass; do not synthesize monitor alerts from telemetry or deployment checks.
 
 
 Add a dedicated authenticated WSS channel for operational events. Keep the existing graph stream contract separate.
@@ -165,3 +165,10 @@ Use a response priority queue: critical alert > explicit user query > warning di
 - Hardware DAT adapter and end-to-end acceptance only after exact SKU compatibility is confirmed.
 
 This sequencing avoids shipping a voice surface that can issue commands before its authentication, replay and alert semantics are proven.
+
+
+## DAT compatibility and rollout constraints
+
+Meta's Wearables Device Access Toolkit team confirmed that Ray-Ban Meta Gen 3 is supported by DAT 1.0. The SDK's Android DeviceType is not a reliable generation discriminator; capability detection must be based on the capabilities actually available, not a Gen 2-only enum check. See the Meta maintainer confirmation in the [Gen 3 support discussion](https://github.com/meta/meta-wearables-dat-android/discussions/185) and the [DAT 1.2.0 changelog](https://github.com/meta/meta-wearables-dat-android/blob/main/CHANGELOG.md).
+
+The on-glasses Speech capability is still labelled experimental by Meta. It requires the app to be enabled in Wearables Developer Center and the user to grant DAT Permission.MICROPHONE through Meta AI; the Android app then attaches Speech to a STARTED DeviceSession and collects final/partial transcriptions. Meta currently limits this capability to development/beta use rather than public production release channels. The current PumpPilot Android build uses an older Android toolchain and minSdk 26; the official DAT 1.2.0 sample uses compileSdk 37 and minSdk 31. Do not add the SDK dependency or raise the app's minimum Android version without treating that as a deliberate build compatibility change and getting CI green.
