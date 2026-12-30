@@ -41,6 +41,29 @@ class VoiceResponseEngineTest {
         assertTrue(text.contains("Aviso atrasado, generado hace 3 horas"))
     }
 
+    @Test fun unhealthyStatusTriggersRepairReportButHealthyStatusDoesNot() {
+        val unhealthy = JSONObject()
+            .put("strategy_health_status", "degraded")
+            .put("strategy_health_reason", "collector_stale")
+            .put("paper_runtime", JSONObject()
+                .put("alive", false)
+                .put("reported_status", "degraded")
+                .put("heartbeat_age_seconds", 95)
+                .put("last_error", "heartbeat timeout"))
+        assertTrue(VoiceResponseEngine.statusNeedsRepair(unhealthy))
+        val report = VoiceResponseEngine.statusRepairReport(unhealthy, VoiceResponseEngine.render(
+            ParsedVoiceCommand(VoiceOperation.GET_STATUS, "status", 0.99f), unhealthy
+        ))
+        assertEquals("status.diagnostic", report.getString("event_type"))
+        assertEquals("critical", report.getString("severity"))
+        assertTrue(report.getString("summary").contains("collector_stale"))
+
+        val healthy = JSONObject()
+            .put("strategy_health_status", "healthy")
+            .put("paper_runtime", JSONObject().put("alive", true).put("last_error", ""))
+        assertFalse(VoiceResponseEngine.statusNeedsRepair(healthy))
+    }
+
     @Test fun rendersEmptyPositionsExplicitly() {
         val response = JSONObject().put("positions", JSONArray())
         val text = VoiceResponseEngine.render(
