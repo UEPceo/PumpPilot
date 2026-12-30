@@ -15,6 +15,7 @@ BASE = {
     "entity": {"kind": "provider", "id": "provider-a"},
     "dedupe_key": "monitor:feed-stale:provider-a:opened:1",
     "requires_ack": True,
+    "alert_id": "alert-integration-001",
     "expires_at": "2026-12-30T00:10:00Z",
 }
 
