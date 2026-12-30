@@ -19,3 +19,9 @@ CREATE INDEX IF NOT EXISTS collector_muse_repair_requests_queue_idx
   WHERE status='queued';
 CREATE INDEX IF NOT EXISTS collector_muse_repair_requests_session_idx
   ON collector_muse_repair_requests(session_id,created_at DESC);
+
+-- A repeated voice confirmation for the same monitor event must not create
+-- another active repair task even if the client generated a new request UUID.
+CREATE UNIQUE INDEX IF NOT EXISTS collector_muse_repair_requests_active_event_uidx
+  ON collector_muse_repair_requests(event_id)
+  WHERE status IN ('queued','claimed','dispatched');
