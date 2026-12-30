@@ -209,3 +209,12 @@ Implemented on this feature branch:
 After the user confirms a repair request by voice, the VPS durably queues the bounded diagnostic report. Android then posts a notification with an explicit **Compartir informe** action. The action opens the Android Sharesheet with the report as plain text; the user selects WhatsApp and the saved Muse contact, reviews the content and confirms sending inside WhatsApp. The spoken response and notification explicitly state that queueing is not delivery. No WhatsApp credentials, phone number or third-party messaging provider are stored by PumpPilot.
 
 This is a user-mediated WhatsApp handoff, not a programmatic Meta AI invocation. Meta does not currently expose a documented public API for PumpPilot to command Meta AI to send a WhatsApp message or to consume the full WhatsApp conversation. Inbound Muse replies are therefore not yet automatically ingested or spoken by the glasses; that requires a supported inbound integration or an explicit user-mediated return path. Do not mark a request as delivered or a repair as completed based solely on queue acceptance or opening the Sharesheet.
+
+
+### User-mediated WhatsApp reply return path
+
+- Muse's WhatsApp message is not read or scraped by PumpPilot. The user explicitly shares the WhatsApp message to the PumpPilot Android share target.
+- PumpPilot previews the shared text and asks for a second, in-app confirmation before forwarding it to the paired-device API.
+- The API persists a bounded (2,000-character) reply as a durable event scoped to the originating device session. Other paired sessions cannot read it.
+- The authenticated WSS event gateway replays the event at least once; Android deduplicates by event ID, speaks the reply through the glasses, and ACKs only after audio or notification handoff succeeds.
+- This completes a consented, user-mediated round trip. It is not automatic WhatsApp inbox access, and does not claim that Meta AI exposes a programmatic send/receive API.
