@@ -76,7 +76,7 @@ object VoiceEndpointMap {
         VoiceOperation.GET_PNL -> "/v1/strategy/telemetry"
         VoiceOperation.GET_POSITIONS -> "/v1/paper/positions?status=open&limit=20"
         VoiceOperation.GET_LAST_TRADE -> "/v1/paper/last-trade"
-        VoiceOperation.GET_ALERTS -> "/v1/device/events"
+        VoiceOperation.GET_ALERTS -> "/v1/device/events?latest=1&limit=50"
         VoiceOperation.GET_MARKET -> "/v1/market/flow?mint=" + (command.entityId ?: throw IllegalArgumentException("mint_required"))
         VoiceOperation.ASK_ASSISTANT -> "/v1/assistant/chat"
     }
