@@ -17,6 +17,7 @@ from decimal import Decimal, InvalidOperation
 import asyncpg
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
+from .device_events import persist_muse_reply
 from .auth import (
     ACCESS_TTL_SECONDS, hash_secret, has_scope, issue_access_token,
     validate_lab_event, verify_access_token, verify_internal_request, contains_sensitive_key,
@@ -1600,6 +1601,31 @@ async def create_muse_repair_request(request: web.Request) -> web.Response:
         "dispatch_status": "awaiting_muse_dispatch",
         "message": "Repair request durably queued; no repair action has been executed.",
     }, status=202)
+
+
+async def create_muse_reply(request: web.Request) -> web.Response:
+    """Accept only a reply explicitly shared by the paired user from WhatsApp."""
+    claims = await authenticate(request, "events:read")
+    body = await _body(request)
+    try:
+        request_id = uuid.UUID(body.get("request_id", ""))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_request_id") from None
+    message = body.get("message")
+    if not isinstance(message, str) or not message.strip() or len(message.strip()) > 2000:
+        raise web.HTTPBadRequest(text="invalid_or_oversized_muse_reply")
+    if set(body) != {"request_id", "message"}:
+        raise web.HTTPBadRequest(text="unsupported_muse_reply_fields")
+    session_id = uuid.UUID(claims["sid"])
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            stored = await persist_muse_reply(conn, session_id, request_id, message)
+    return web.json_response({
+        "status": "duplicate" if stored["duplicate"] else "accepted",
+        "event_id": stored["event_id"],
+        "cursor": stored["cursor"],
+        "delivery": "queued_for_glasses",
+    }, status=200 if stored["duplicate"] else 202)
 
 
 async def list_device_events(request: web.Request) -> web.Response:
@@ -10158,6 +10184,7 @@ def create_app(
     app.router.add_get("/v1/device/events", list_device_events)
     app.router.add_post("/v1/device/events/{event_id}/ack", acknowledge_device_event)
     app.router.add_post("/v1/device/muse/repair-requests", create_muse_repair_request)
+    app.router.add_post("/v1/device/muse/replies", create_muse_reply)
     app.router.add_get("/v1/device/events/ws", device_events_socket)
     app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
