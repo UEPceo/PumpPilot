@@ -36,6 +36,7 @@ class MuseRepairVoiceCoordinatorTest {
         assertFalse(coordinator.hasPendingConfirmation())
         assertTrue(coordinator.execute("sí", 0.96f, "valid-token") is VoiceExecutionResult.Unavailable)
         assertEquals(1, submitted.size)
+        assertTrue(spoken.last().contains("WhatsApp todavía no ha enviado"))
     }
 
     @Test
