@@ -108,8 +108,15 @@ class MetaGlassesService : Service() {
             applicationContext,
             deviceSessions,
             onEvent = { event ->
-                val spoken = alertPresenter.present(event)
-                if (spoken && event.optString("severity").equals("critical", ignoreCase = true) &&
+                val isMuseReply = event.optString("source") == "muse" &&
+                    event.optString("event_type") == "muse.reply.received"
+                val spoken = if (isMuseReply) {
+                    val reply = VoiceResponseRenderer.sanitizeSpeech(event.optString("summary"), 1600)
+                    voiceOutput.speak("Muse responde: $reply", false)
+                } else {
+                    alertPresenter.present(event)
+                }
+                if (!isMuseReply && spoken && event.optString("severity").equals("critical", ignoreCase = true) &&
                     event.optString("event_type") in setOf("monitor.alert.opened", "monitor.alert.escalated")) {
                     coordinator.ask(event)
                 }
