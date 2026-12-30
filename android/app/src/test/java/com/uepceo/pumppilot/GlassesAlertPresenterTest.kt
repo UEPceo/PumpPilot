@@ -12,7 +12,7 @@ class GlassesAlertPresenterTest {
     fun delayedAlertIsExplicitlyLabelledStale() {
         val spoken = mutableListOf<Pair<String, Boolean>>()
         val presenter = GlassesAlertPresenter { text, interrupt ->
-            spoken += text to interrupt
+            spoken.add(text to interrupt)
             true
         }
         val event = JSONObject()
