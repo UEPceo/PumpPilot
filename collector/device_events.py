@@ -171,3 +171,40 @@ async def publish_monitor_event(pool, event: dict[str, Any]) -> dict[str, Any]:
     async with pool.acquire() as conn:
         async with conn.transaction():
             return await persist_monitor_event(conn, event)
+
+
+async def persist_muse_reply(conn, session_id: uuid.UUID, request_id: uuid.UUID, message: str) -> dict[str, Any]:
+    """Persist an explicitly user-shared Muse reply for delivery to paired glasses."""
+    if not isinstance(session_id, uuid.UUID) or not isinstance(request_id, uuid.UUID):
+        raise ValueError("invalid_reply_identity")
+    if not isinstance(message, str):
+        raise ValueError("invalid_reply_message")
+    normalized = message.strip()
+    if not normalized or len(normalized) > 2000:
+        raise ValueError("invalid_reply_message")
+    await conn.fetchval(
+        "SELECT last_cursor FROM collector_device_event_cursor WHERE singleton=TRUE FOR UPDATE"
+    )
+    dedupe_key = "muse:reply:" + str(request_id)
+    existing = await conn.fetchrow(
+        "SELECT event_id,cursor FROM collector_device_events WHERE dedupe_key=$1 AND event_type='muse.reply.received'",
+        dedupe_key,
+    )
+    if existing:
+        return {"event_id": str(existing["event_id"]), "cursor": int(existing["cursor"]), "duplicate": True}
+    await conn.execute(
+        "UPDATE collector_device_event_cursor SET last_cursor=last_cursor+1 WHERE singleton=TRUE"
+    )
+    cursor = await conn.fetchval(
+        "SELECT last_cursor FROM collector_device_event_cursor WHERE singleton=TRUE"
+    )
+    event_id = uuid.uuid4()
+    await conn.execute(
+        """INSERT INTO collector_device_events
+           (event_id,cursor,event_type,severity,occurred_at,source,title,summary,
+            entity,dedupe_key,requires_ack,expires_at,alert_id)
+           VALUES($1,$2,'muse.reply.received','info',now(),'muse',
+                  'Respuesta de Muse',$3,NULL,$4,TRUE,NULL,$5)""",
+        event_id, cursor, normalized, dedupe_key, "muse-reply-" + str(request_id),
+    )
+    return {"event_id": str(event_id), "cursor": int(cursor), "duplicate": False}
