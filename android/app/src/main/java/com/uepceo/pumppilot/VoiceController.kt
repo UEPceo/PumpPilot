@@ -16,8 +16,17 @@ sealed interface VoiceExecutionResult {
 class VoiceController(private val sessions: DeviceSessionManager, private val output: VoiceOutputEngine) : VoiceCommandExecutor {
     override fun execute(transcript: String, confidence: Float, accessToken: String): VoiceExecutionResult {
         val parsed = VoiceCommandParser.parse(transcript, confidence)
-        if (parsed is VoiceParseResult.Rejected) return VoiceExecutionResult.Rejected(parsed.reason)
+        if (parsed is VoiceParseResult.Rejected) {
+            val message = if (parsed.reason == "low_confidence") {
+                "No he entendido bien. Repite el comando."
+            } else {
+                "Ese comando no está disponible desde las gafas."
+            }
+            output.speak(message)
+            return VoiceExecutionResult.Rejected(parsed.reason)
+        }
         if (accessToken.isBlank() || accessToken.any { it.isWhitespace() }) {
+            output.speak("PumpPilot no tiene una sesión autenticada.")
             return VoiceExecutionResult.Rejected("authenticated_session_required")
         }
         val command = (parsed as VoiceParseResult.Accepted).command
@@ -27,8 +36,10 @@ class VoiceController(private val sessions: DeviceSessionManager, private val ou
             if (output.speak(spoken)) VoiceExecutionResult.Completed(spoken)
             else VoiceExecutionResult.Unavailable
         } catch (_: IOException) {
+            output.speak("No puedo consultar PumpPilot ahora.")
             VoiceExecutionResult.Unavailable
         } catch (_: IllegalArgumentException) {
+            output.speak("El comando no contiene los datos necesarios.")
             VoiceExecutionResult.Rejected("invalid_command_arguments")
         }
     }
