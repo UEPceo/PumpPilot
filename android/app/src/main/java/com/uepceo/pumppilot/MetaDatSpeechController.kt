@@ -34,7 +34,6 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 class MetaDatSpeechController(
     context: Context,
-    private val activity: ComponentActivity,
     private val onTranscription: (text: String, isFinal: Boolean, confidence: Float?) -> Unit,
 ) : AutoCloseable {
     private val appContext = context.applicationContext
@@ -81,7 +80,7 @@ class MetaDatSpeechController(
         _state.value = "Permiso de micrófono Meta DAT denegado."
     }
 
-    fun register() {
+    fun register(activity: ComponentActivity) {
         if (closed.get()) return
         if (!initialized.get()) {
             _state.value = "Primero concede Bluetooth e inicializa DAT."
