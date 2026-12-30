@@ -17,6 +17,7 @@ from decimal import Decimal, InvalidOperation
 import asyncpg
 from aiohttp import ClientSession, ClientTimeout, WSMsgType, web
 
+from .device_events import persist_muse_reply
 from .auth import (
     ACCESS_TTL_SECONDS, hash_secret, has_scope, issue_access_token,
     validate_lab_event, verify_access_token, verify_internal_request, contains_sensitive_key,
@@ -121,6 +122,9 @@ INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 INTERNAL_DEVNET_SECRET_KEY = web.AppKey("internal_devnet_secret", str)
 INTERNAL_LIVE_SECRET_KEY = web.AppKey("internal_live_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
+DEVICE_EVENT_STREAM_SLOTS_KEY = web.AppKey("device_event_stream_slots", asyncio.Semaphore)
+DEVICE_EVENT_RETENTION_TASK_KEY = web.AppKey("device_event_retention_task", object)
+MONITOR_EVENT_SECRET_KEY = web.AppKey("monitor_event_secret", str)
 EVIDENCE_DB_SLOTS_KEY = web.AppKey("evidence_db_slots", asyncio.Semaphore)
 # Global cap on evidence-envelope database concurrency. The daemon asks
 # for 20 mints at concurrency 4; each envelope is ~25 reads. Capping
@@ -880,6 +884,8 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                 "reason": "audit_observability_query_failed_or_timed_out",
             }
     return web.json_response({
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "source": "collector_api",
         "account_id": str(account["account_id"]) if account else None,
         "strategy_health_status": account["strategy_health_status"] if account else "unavailable",
         "strategy_health_reason": account["strategy_health_reason"] if account else None,
@@ -1357,6 +1363,422 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         "requested_by": claims["sub"],
     })
 
+
+
+
+async def publish_monitor_event_http(request: web.Request) -> web.Response:
+    """Accept only timestamped HMAC-signed events from the host monitor."""
+    secret = request.app[MONITOR_EVENT_SECRET_KEY]
+    if not secret:
+        raise web.HTTPServiceUnavailable(text="monitor_event_ingest_not_configured")
+    path = "/internal/v1/monitor/events"
+    raw_body = await request.read()
+    timestamp = request.headers.get("X-PumpPilot-Timestamp", "")
+    nonce = request.headers.get("X-PumpPilot-Nonce", "")
+    signature = request.headers.get("X-PumpPilot-Signature", "")
+    try:
+        verify_internal_request(secret, timestamp, nonce, request.method, path, raw_body, signature)
+    except ValueError as error:
+        raise web.HTTPUnauthorized(text=str(error)) from None
+    try:
+        event = json.loads(raw_body)
+    except (TypeError, ValueError):
+        raise web.HTTPBadRequest(text="invalid_monitor_event_json") from None
+    if not isinstance(event, dict):
+        raise web.HTTPBadRequest(text="monitor_event_must_be_object")
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            inserted_nonce = await conn.fetchval(
+                """INSERT INTO collector_monitor_event_nonces(nonce)
+                   VALUES($1) ON CONFLICT(nonce) DO NOTHING RETURNING nonce""",
+                nonce,
+            )
+            if inserted_nonce is None:
+                raise web.HTTPConflict(text="monitor_request_nonce_replayed")
+            from .device_events import persist_monitor_event
+            try:
+                stored = await persist_monitor_event(conn, event)
+            except ValueError as error:
+                raise web.HTTPBadRequest(text=str(error)) from None
+    return web.json_response({"status": "persisted", **stored})
+
+
+async def paper_positions_read(request: web.Request) -> web.Response:
+    """Read-only PAPER positions; open exposure is cost basis, never mark-to-market."""
+    await authenticate(request, "strategy:read")
+    account_id_raw = request.query.get("account_id")
+    status = request.query.get("status", "open")
+    if status not in {"open", "closed", "all"}:
+        raise web.HTTPBadRequest(text="invalid_position_status")
+    try:
+        limit = int(request.query.get("limit", "20"))
+        account_id = uuid.UUID(account_id_raw) if account_id_raw else None
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_account_id_or_limit")
+    if not 1 <= limit <= 100:
+        raise web.HTTPBadRequest(text="position_limit_out_of_range")
+    async with request.app[POOL_KEY].acquire() as conn:
+        if account_id is None:
+            account_id = await conn.fetchval(
+                "SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"
+            )
+        if account_id is None:
+            raise web.HTTPNotFound(text="paper_account_unavailable")
+        rows = await conn.fetch(
+            """SELECT position_id,mint,position_mode,status,
+                      remaining_token_quantity::text AS remaining_token_quantity,
+                      remaining_cost_basis_sol::text AS remaining_cost_basis_sol,
+                      realized_net_pnl_sol::text AS realized_net_pnl_sol,
+                      opened_at,closed_at
+               FROM paper_positions
+               WHERE account_id=$1 AND ($2='all' OR status=$2)
+               ORDER BY opened_at DESC,position_id LIMIT $3""",
+            account_id, status, limit,
+        )
+    return web.json_response({
+        "account_id": str(account_id), "as_of": datetime.now(timezone.utc).isoformat(),
+        "source": "paper_ledger", "valuation": "open_positions_at_cost_no_mark_to_market",
+        "positions": [{
+            "position_id": row["position_id"], "mint": row["mint"],
+            "position_mode": row["position_mode"], "status": row["status"],
+            "remaining_token_quantity": row["remaining_token_quantity"],
+            "remaining_cost_basis_sol": row["remaining_cost_basis_sol"],
+            "realized_net_pnl_sol": row["realized_net_pnl_sol"],
+            "opened_at": _json_time(row["opened_at"]),
+            "closed_at": _json_time(row["closed_at"]),
+        } for row in rows],
+    })
+
+
+async def paper_last_trade_read(request: web.Request) -> web.Response:
+    """Return the latest closed PAPER position from the persisted ledger."""
+    await authenticate(request, "strategy:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account_id = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"
+        )
+        if account_id is None:
+            raise web.HTTPNotFound(text="paper_account_unavailable")
+        row = await conn.fetchrow(
+            """SELECT p.position_id,p.mint,p.position_mode,p.status,
+                      p.realized_net_pnl_sol::text AS realized_net_pnl_sol,
+                      p.opened_at,p.closed_at,
+                      COUNT(f.fill_id) AS fill_count,
+                      COALESCE(SUM(f.fee_sol),0)::text AS total_fees_sol
+               FROM paper_positions p
+               LEFT JOIN paper_fills f ON f.position_id=p.position_id
+               WHERE p.account_id=$1 AND p.status='closed'
+               GROUP BY p.position_id
+               ORDER BY p.closed_at DESC NULLS LAST,p.position_id DESC LIMIT 1""",
+            account_id,
+        )
+    if row is None:
+        return web.json_response({
+            "status": "unavailable", "reason": "no_closed_paper_trade",
+            "source": "paper_ledger", "as_of": datetime.now(timezone.utc).isoformat(),
+        })
+    return web.json_response({
+        "status": "ok", "source": "paper_ledger",
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "account_id": str(account_id), "position_id": row["position_id"],
+        "mint": row["mint"], "position_mode": row["position_mode"],
+        "realized_net_pnl_sol": row["realized_net_pnl_sol"],
+        "total_fees_sol": row["total_fees_sol"], "fill_count": int(row["fill_count"]),
+        "opened_at": _json_time(row["opened_at"]), "closed_at": _json_time(row["closed_at"]),
+        "execution_semantics": "paper_simulation_not_onchain_execution",
+    })
+
+
+async def _device_event_retention_loop(app: web.Application) -> None:
+    """Prune old acknowledged/non-critical history without deleting active alerts."""
+    while True:
+        await asyncio.sleep(3600)
+        try:
+            async with app[POOL_KEY].acquire() as conn:
+                async with conn.transaction():
+                    await conn.execute(
+                        """DELETE FROM collector_device_events e
+                           WHERE e.created_at < now()-interval '30 days'
+                             AND (e.severity <> 'critical' OR EXISTS (
+                               SELECT 1 FROM collector_device_event_acks a
+                               WHERE a.event_id=e.event_id
+                             ))
+                             AND (e.alert_id IS NULL OR EXISTS (
+                               SELECT 1 FROM collector_device_events newer
+                               WHERE newer.alert_id=e.alert_id AND newer.cursor>e.cursor
+                             ))"""
+                    )
+                    await conn.execute(
+                        "DELETE FROM collector_monitor_event_nonces WHERE used_at < now()-interval '10 minutes'"
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOG.exception("device event retention pass failed")
+
+
+async def _start_device_event_retention(app: web.Application) -> None:
+    app[DEVICE_EVENT_RETENTION_TASK_KEY] = asyncio.create_task(
+        _device_event_retention_loop(app), name="device-event-retention"
+    )
+
+
+async def _stop_device_event_retention(app: web.Application) -> None:
+    task = app.get(DEVICE_EVENT_RETENTION_TASK_KEY)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def create_muse_repair_request(request: web.Request) -> web.Response:
+    """Queue a user-confirmed repair request; never executes repairs or trading actions."""
+    claims = await authenticate(request, "events:read")
+    body = await _body(request)
+    try:
+        request_id = uuid.UUID(body.get("request_id", ""))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_request_id") from None
+    report = body.get("report")
+    if not isinstance(report, dict) or len(json.dumps(report, separators=(",", ":")).encode("utf-8")) > 4096:
+        raise web.HTTPBadRequest(text="invalid_or_oversized_repair_report")
+    allowed_fields = {
+        "schema_version", "event_id", "event_type", "severity", "occurred_at",
+        "title", "summary", "source", "requested_action",
+    }
+    if set(report) - allowed_fields or contains_sensitive_key(report):
+        raise web.HTTPBadRequest(text="repair_report_contains_forbidden_field")
+    event_id = report.get("event_id")
+    event_type = report.get("event_type")
+    severity = report.get("severity")
+    occurred_at = report.get("occurred_at")
+    title = report.get("title")
+    summary = report.get("summary")
+    if (not isinstance(event_id, str) or not 1 <= len(event_id) <= 80
+            or not isinstance(event_type, str) or event_type not in {
+                "monitor.alert.opened", "monitor.alert.escalated",
+                "monitor.alert.recovered", "status.diagnostic",
+            }
+            or not isinstance(severity, str) or severity not in {"critical", "warning", "info", "unknown"}
+            or not isinstance(occurred_at, str) or not 1 <= len(occurred_at) <= 40
+            or not isinstance(title, str) or not 1 <= len(title.strip()) <= 120
+            or not isinstance(summary, str) or not 1 <= len(summary.strip()) <= 800):
+        raise web.HTTPBadRequest(text="repair_report_schema_invalid")
+    if report.get("schema_version") != 1 or report.get("requested_action") != "diagnose_and_repair":
+        raise web.HTTPBadRequest(text="repair_report_contract_invalid")
+    session_id = uuid.UUID(claims["sid"])
+    async with request.app[POOL_KEY].acquire() as conn:
+        async with conn.transaction():
+            inserted = await conn.fetchrow(
+                """INSERT INTO collector_muse_repair_requests
+                   (request_id,session_id,event_id,severity,report)
+                   VALUES($1,$2,$3,$4,$5::jsonb)
+                   ON CONFLICT DO NOTHING
+                   RETURNING request_id,status,created_at""",
+                request_id, session_id, event_id, severity,
+                json.dumps(report, separators=(",", ":")),
+            )
+            if inserted is None:
+                existing = await conn.fetchrow(
+                    """SELECT request_id,session_id,report,status
+                       FROM collector_muse_repair_requests
+                       WHERE request_id=$1 OR event_id=$2
+                       ORDER BY (request_id=$1) DESC LIMIT 1""",
+                    request_id, event_id,
+                )
+                if existing is None:
+                    raise web.HTTPConflict(text="repair_request_conflict")
+                if existing["request_id"] == request_id:
+                    if existing["session_id"] != session_id:
+                        raise web.HTTPConflict(text="repair_request_id_conflict")
+                    if _json_object(existing["report"]) != report:
+                        raise web.HTTPConflict(text="repair_request_payload_conflict")
+                return web.json_response({
+                    "status": "duplicate", "request_id": str(existing["request_id"]),
+                    "queue_status": existing["status"],
+                })
+    return web.json_response({
+        "status": "queued", "request_id": str(request_id),
+        "dispatch_status": "awaiting_muse_dispatch",
+        "message": "Repair request durably queued; no repair action has been executed.",
+    }, status=202)
+
+
+async def create_muse_reply(request: web.Request) -> web.Response:
+    """Accept only a reply explicitly shared by the paired user from WhatsApp."""
+    claims = await authenticate(request, "events:read")
+    body = await _body(request)
+    try:
+        request_id = uuid.UUID(body.get("request_id", ""))
+    except (ValueError, TypeError, AttributeError):
+        raise web.HTTPBadRequest(text="invalid_request_id") from None
+    message = body.get("message")
+    if not isinstance(message, str) or not message.strip() or len(message.strip()) > 2000:
+        raise web.HTTPBadRequest(text="invalid_or_oversized_muse_reply")
+    if set(body) != {"request_id", "message"}:
+        raise web.HTTPBadRequest(text="unsupported_muse_reply_fields")
+    session_id = uuid.UUID(claims["sid"])
+    try:
+        async with request.app[POOL_KEY].acquire() as conn:
+            async with conn.transaction():
+                stored = await persist_muse_reply(conn, session_id, request_id, message)
+    except ValueError as error:
+        if str(error) in {"reply_request_id_conflict", "reply_request_payload_conflict"}:
+            raise web.HTTPConflict(text="muse_reply_idempotency_conflict") from None
+        raise web.HTTPBadRequest(text="invalid_muse_reply") from None
+    return web.json_response({
+        "status": "duplicate" if stored["duplicate"] else "accepted",
+        "event_id": stored["event_id"],
+        "cursor": stored["cursor"],
+        "delivery": "queued_for_glasses",
+    }, status=200 if stored["duplicate"] else 202)
+
+
+async def list_device_events(request: web.Request) -> web.Response:
+    """Bounded durable replay for the paired Android bridge."""
+    claims = await authenticate(request, "events:read")
+    try:
+        after_id = int(request.query.get("after_id", "0"))
+        limit = int(request.query.get("limit", "50"))
+        latest = request.query.get("latest", "0") == "1"
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid event cursor or limit")
+    if after_id < 0 or not 1 <= limit <= 100:
+        raise web.HTTPBadRequest(text="event cursor or limit out of range")
+    session_id = uuid.UUID(claims["sid"])
+    async with request.app[POOL_KEY].acquire() as conn:
+        bounds = await conn.fetchrow(
+            """SELECT COALESCE(MIN(cursor),0) AS min_cursor,
+                      COALESCE(MAX(cursor),0) AS max_cursor
+               FROM collector_device_events WHERE expires_at IS NULL OR expires_at>now()"""
+        )
+        min_cursor, max_cursor = int(bounds["min_cursor"]), int(bounds["max_cursor"])
+        if not latest and min_cursor and after_id < min_cursor - 1:
+            return web.json_response({
+                "status": "resync_required", "reason": "event_retention_expired",
+                "min_cursor": min_cursor, "cursor": max_cursor, "events": [],
+            }, status=410)
+        rows = await conn.fetch(
+            """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
+               FROM collector_device_events e
+               LEFT JOIN collector_device_event_acks a
+                 ON a.event_id=e.event_id AND a.session_id=$1
+               WHERE (e.expires_at IS NULL OR e.expires_at>now())
+                 AND (e.source='monitor' OR e.device_session_id=$1)
+               ORDER BY e.cursor DESC LIMIT $2""",
+            session_id, limit,
+        ) if latest else await conn.fetch(
+            """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
+               FROM collector_device_events e
+               LEFT JOIN collector_device_event_acks a
+                 ON a.event_id=e.event_id AND a.session_id=$2
+               WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
+                 AND (e.source='monitor' OR e.device_session_id=$2)
+               ORDER BY e.cursor LIMIT $3""",
+            after_id, session_id, limit,
+        )
+    from .device_events import event_to_json
+    return web.json_response({
+        "status": "ok", "cursor": max_cursor,
+        "events": [event_to_json(row, bool(row["acknowledged"])) for row in (list(reversed(rows)) if latest else rows)],
+    })
+
+
+async def acknowledge_device_event(request: web.Request) -> web.Response:
+    """Acknowledge delivery for this device session; never resolves the alert."""
+    claims = await authenticate(request, "events:read")
+    try:
+        event_id = uuid.UUID(request.match_info["event_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_event_id") from None
+    session_id = uuid.UUID(claims["sid"])
+    async with request.app[POOL_KEY].acquire() as conn:
+        exists = await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM collector_device_events WHERE event_id=$1)",
+            event_id,
+        )
+        if not exists:
+            raise web.HTTPNotFound(text="event_not_found")
+        await conn.execute(
+            """INSERT INTO collector_device_event_acks(event_id,session_id)
+               VALUES($1,$2) ON CONFLICT(event_id,session_id) DO NOTHING""",
+            event_id, session_id,
+        )
+    return web.json_response({"acknowledged": True, "alert_resolved": False})
+
+
+async def device_events_socket(request: web.Request) -> web.StreamResponse:
+    """Authenticated at-least-once event stream; client deduplicates event_id."""
+    claims = await authenticate(request, "events:read")
+    try:
+        cursor = int(request.query.get("after_id", "0"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid event cursor")
+    if cursor < 0:
+        raise web.HTTPBadRequest(text="invalid event cursor")
+    async with request.app[POOL_KEY].acquire() as conn:
+        min_cursor = await conn.fetchval(
+            """SELECT COALESCE(MIN(cursor),0) FROM collector_device_events
+               WHERE expires_at IS NULL OR expires_at>now()"""
+        )
+    if min_cursor and cursor < int(min_cursor) - 1:
+        raise web.HTTPGone(
+            text=json.dumps({
+                "status": "resync_required",
+                "reason": "event_retention_expired",
+                "min_cursor": int(min_cursor),
+            }),
+            content_type="application/json",
+        )
+    slots = request.app[DEVICE_EVENT_STREAM_SLOTS_KEY]
+    try:
+        await asyncio.wait_for(slots.acquire(), timeout=0.1)
+    except asyncio.TimeoutError:
+        raise web.HTTPServiceUnavailable(text="device event stream capacity reached")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16 * 1024, autoping=True)
+    try:
+        await ws.prepare(request)
+        last_auth_check = asyncio.get_running_loop().time()
+        while not ws.closed:
+            try:
+                incoming = await asyncio.wait_for(ws.receive(), timeout=0.5)
+                if incoming.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR}:
+                    break
+                if incoming.type == WSMsgType.TEXT:
+                    await ws.close(code=1008, message=b"device event stream is server-push only")
+                    break
+            except asyncio.TimeoutError:
+                pass
+            now = asyncio.get_running_loop().time()
+            if now - last_auth_check >= 15:
+                try:
+                    claims = await authenticate(request, "events:read")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                last_auth_check = now
+            session_id = uuid.UUID(claims["sid"])
+            async with request.app[POOL_KEY].acquire() as conn:
+                rows = await conn.fetch(
+                    """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
+                       FROM collector_device_events e
+                       LEFT JOIN collector_device_event_acks a
+                         ON a.event_id=e.event_id AND a.session_id=$2
+                       WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
+                         AND (e.source='monitor' OR e.device_session_id=$2)
+                       ORDER BY e.cursor LIMIT 50""",
+                    cursor, session_id,
+                )
+            if rows:
+                from .device_events import event_to_json
+                for row in rows:
+                    await ws.send_json({"type": "monitor.event", "event": event_to_json(
+                        row, bool(row["acknowledged"])
+                    )})
+                    cursor = int(row["cursor"])
+        return ws
+    finally:
+        slots.release()
 
 
 async def graph_stream(request: web.Request) -> web.StreamResponse:
@@ -9704,6 +10126,7 @@ async def internal_devnet_orca_recover(request: web.Request) -> web.Response:
 
 def _validate_internal_secrets(
     internal_paper_secret: str, internal_devnet_secret: str, internal_live_secret: str,
+    monitor_event_secret: str = "",
 ) -> None:
     """Fail startup when internal HMAC secrets are weak or shared (audit §6 F3).
 
@@ -9716,6 +10139,7 @@ def _validate_internal_secrets(
         ("PUMPPILOT_INTERNAL_PAPER_SECRET", internal_paper_secret),
         ("PUMPPILOT_INTERNAL_DEVNET_SECRET", internal_devnet_secret),
         ("PUMPPILOT_INTERNAL_LIVE_SECRET", internal_live_secret),
+        ("PUMPPILOT_MONITOR_EVENT_SECRET", monitor_event_secret),
     ]
     present = [(name, value) for name, value in configured if value]
     for name, value in present:
@@ -9734,11 +10158,13 @@ def _validate_internal_secrets(
 def create_app(
     pool: asyncpg.Pool, jwt_secret: str, internal_paper_secret: str = "",
     internal_devnet_secret: str = "", internal_live_secret: str = "",
+    monitor_event_secret: str = "",
 ) -> web.Application:
     if len(jwt_secret.encode("utf-8")) < 32:
         raise ValueError("PUMPPILOT_JWT_SECRET must contain at least 32 bytes")
     _validate_internal_secrets(
         internal_paper_secret, internal_devnet_secret, internal_live_secret,
+        monitor_event_secret,
     )
     app = web.Application(client_max_size=64 * 1024)
     app[POOL_KEY] = pool
@@ -9746,10 +10172,14 @@ def create_app(
     app[INTERNAL_PAPER_SECRET_KEY] = internal_paper_secret
     app[INTERNAL_DEVNET_SECRET_KEY] = internal_devnet_secret
     app[INTERNAL_LIVE_SECRET_KEY] = internal_live_secret
+    app[MONITOR_EVENT_SECRET_KEY] = monitor_event_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app[DEVICE_EVENT_STREAM_SLOTS_KEY] = asyncio.Semaphore(20)
     app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_get("/v1/paper/positions", paper_positions_read)
+    app.router.add_get("/v1/paper/last-trade", paper_last_trade_read)
     app.router.add_post("/v1/paper/control", paper_runtime_control)
     app.router.add_post("/v1/runtime/first-open", runtime_first_open)
     app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
@@ -9758,6 +10188,12 @@ def create_app(
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
     app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_post("/internal/v1/monitor/events", publish_monitor_event_http)
+    app.router.add_get("/v1/device/events", list_device_events)
+    app.router.add_post("/v1/device/events/{event_id}/ack", acknowledge_device_event)
+    app.router.add_post("/v1/device/muse/repair-requests", create_muse_repair_request)
+    app.router.add_post("/v1/device/muse/replies", create_muse_reply)
+    app.router.add_get("/v1/device/events/ws", device_events_socket)
     app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
@@ -9823,6 +10259,8 @@ def create_app(
     app.router.add_get("/v1/lab/sessions/{session_id}/events", list_lab_events)
     app.router.add_post("/v1/lab/sessions/{session_id}/end", end_lab_session)
     app.router.add_get("/v1/lab/sessions/{session_id}/ws", lab_events_socket)
+    app.on_startup.append(_start_device_event_retention)
+    app.on_cleanup.append(_stop_device_event_retention)
     return app
 
 
@@ -9847,6 +10285,7 @@ async def main() -> None:
     internal_paper_secret = os.getenv("PUMPPILOT_INTERNAL_PAPER_SECRET", "")
     internal_devnet_secret = os.getenv("PUMPPILOT_INTERNAL_DEVNET_SECRET", "")
     internal_live_secret = os.getenv("PUMPPILOT_INTERNAL_LIVE_SECRET", "")
+    monitor_event_secret = os.getenv("PUMPPILOT_MONITOR_EVENT_SECRET", "")
     # The api spends the same providers' free-tier budget as the
     # collector (fresh decision-boundary quotes): validate the shared
     # COLLECTOR_RPC_* pacing config and claim global PostgreSQL slots
@@ -9856,7 +10295,7 @@ async def main() -> None:
     configure_global_rpc_pacing_pool(pool)
     app = create_app(
         pool, jwt_secret, internal_paper_secret,
-        internal_devnet_secret, internal_live_secret,
+        internal_devnet_secret, internal_live_secret, monitor_event_secret,
     )
     # Audit §6 F5: Turnkey signing credentials live in this container. Flag
     # the exposure when they are configured but no Devnet signing path can

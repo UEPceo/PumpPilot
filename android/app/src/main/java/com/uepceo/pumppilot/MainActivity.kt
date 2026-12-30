@@ -359,10 +359,36 @@ private class AssistantChatClient(
     }
 }
 
+private object MuseReplyShareState {
+    val pendingText = mutableStateOf<String?>(null)
+    val pendingRequestId = mutableStateOf<String?>(null)
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        acceptSharedMuseReply(intent)
         setContent { PumpPilotScreen() }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        acceptSharedMuseReply(intent)
+    }
+
+    private fun acceptSharedMuseReply(incoming: Intent?) {
+        val share = incoming ?: return
+        if (share.action != Intent.ACTION_SEND || share.type?.startsWith("text/") != true) return
+        val shared = share.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        // Consume the share intent so Activity recreation cannot re-prompt or resubmit it.
+        setIntent(Intent())
+        if (shared.isNotEmpty() && shared.length <= 2000) {
+            MuseReplyShareState.pendingRequestId.value = java.util.UUID.randomUUID().toString()
+            MuseReplyShareState.pendingText.value = shared
+        } else {
+            Toast.makeText(this, "El mensaje compartido está vacío o supera 2.000 caracteres.", Toast.LENGTH_LONG).show()
+        }
     }
 }
 
@@ -380,12 +406,22 @@ fun PumpPilotScreen() {
         mutableStateOf(if (ApiEndpointValidator.isConfigured(apiBaseUrl)) "Endpoint HTTPS configurado" else "Backend HTTPS sin configurar")
     }
     val sessionManager = remember(apiBaseUrl) { DeviceSessionManager(context, apiBaseUrl) }
+    val metaSpeechController = remember {
+        MetaDatSpeechController(context) { _, _, _ -> }
+    }
+    val metaSpeechState by metaSpeechController.state.collectAsState()
+    val eventStatusText by MetaGlassesRuntimeState.state.collectAsState()
+    DisposableEffect(metaSpeechController) {
+        onDispose { metaSpeechController.close() }
+    }
     val repository = remember(apiBaseUrl) { FeedRepository(apiBaseUrl) }
     val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf(Tab.HOME) }
     var running by remember { mutableStateOf(false) }
     var connected by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("Backend no configurado") }
+    var museReplyBusy by remember { mutableStateOf(false) }
+    var museReplyError by remember { mutableStateOf<String?>(null) }
     var pairingCode by remember { mutableStateOf("") }
     var authStatus by remember { mutableStateOf("Dispositivo sin vincular") }
     var accessToken by remember { mutableStateOf<String?>(null) }
@@ -1065,6 +1101,13 @@ fun PumpPilotScreen() {
                         turnkeyWalletLabel=turnkeyWalletLabel,
                     )
                     Tab.SETTINGS -> Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                        MetaGlassesVoicePanel(
+                            metaSpeechController,
+                            metaSpeechState,
+                            eventStatusText,
+                            onStartService = { MetaGlassesService.start(context) },
+                            onStopService = { MetaGlassesService.stop(context) },
+                        )
                         LocalRuntimePanel()
                         RadarScreen(
                             running, connected, status, pairingCode, authStatus, accessToken!=null,
@@ -1076,6 +1119,69 @@ fun PumpPilotScreen() {
                     }
                 }
             }
+        }
+        val pendingMuseReply = MuseReplyShareState.pendingText.value
+        if (pendingMuseReply != null) {
+            AlertDialog(
+                onDismissRequest = {
+                    if (!museReplyBusy) {
+                        MuseReplyShareState.pendingText.value = null
+                        MuseReplyShareState.pendingRequestId.value = null
+                        museReplyError = null
+                    }
+                },
+                title = { Text("Respuesta de Muse") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Has compartido este texto desde WhatsApp. Comprueba que el remitente es Muse y que el contenido es correcto. ¿Quieres reenviarlo al canal seguro de PumpPilot para que las gafas lo reproduzcan?")
+                        Text(pendingMuseReply, color = BrandSilver)
+                        museReplyError?.let { Text(it, color = Danger) }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = !museReplyBusy,
+                        onClick = {
+                            museReplyBusy = true
+                            museReplyError = null
+                            val requestId = MuseReplyShareState.pendingRequestId.value
+                                ?: java.util.UUID.randomUUID().toString().also {
+                                    MuseReplyShareState.pendingRequestId.value = it
+                                }
+                            scope.launch {
+                                try {
+                                    val token = withContext(Dispatchers.IO) {
+                                        sessionManager.currentAccessToken()
+                                    } ?: throw IllegalStateException("Vincula el dispositivo antes de reenviar una respuesta de Muse.")
+                                    val result = withContext(Dispatchers.IO) {
+                                        sessionManager.submitMuseReply(requestId, pendingMuseReply, token)
+                                    }
+                                    if (result.optString("status") !in setOf("accepted", "duplicate")) {
+                                        throw IllegalStateException("El VPS no confirmó la recepción de la respuesta.")
+                                    }
+                                    status = "Respuesta de Muse recibida por PumpPilot y encolada para las gafas."
+                                    MuseReplyShareState.pendingText.value = null
+                                    MuseReplyShareState.pendingRequestId.value = null
+                                } catch (error: Exception) {
+                                    museReplyError = error.message ?: "No se pudo reenviar la respuesta de Muse."
+                                } finally {
+                                    museReplyBusy = false
+                                }
+                            }
+                        },
+                    ) { Text(if (museReplyBusy) "ENVIANDO…" else "ENVIAR A LAS GAFAS") }
+                },
+                dismissButton = {
+                    TextButton(
+                        enabled = !museReplyBusy,
+                        onClick = {
+                            MuseReplyShareState.pendingText.value = null
+                            MuseReplyShareState.pendingRequestId.value = null
+                            museReplyError = null
+                        },
+                    ) { Text("CANCELAR") }
+                },
+            )
         }
     }
 

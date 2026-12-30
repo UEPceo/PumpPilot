@@ -16,7 +16,7 @@ The default build URL remains deliberately `https://api-not-configured.invalid`.
 ## Pairing
 1. Deploy the collector API behind TLS and set a random server-only `PUMPPILOT_JWT_SECRET`.
 2. Issue a one-time code from the server/operator environment:
-   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write,assistant:chat,strategy:read,strategy:control --ttl-minutes 10`
+   `docker compose -f docker-compose.collector.yml run --rm collector python -m collector.pairing_admin issue --scopes graph:read,lab:read,lab:write,assistant:chat,strategy:read,strategy:control,events:read --ttl-minutes 10`
 3. Enter the code in Radar > Vinculación > Vincular. The code is used once and is not stored.
 4. The access token stays in process memory for 15 minutes. The rotating refresh token is encrypted using AES-GCM with a non-exportable Android Keystore key. App backup is disabled.
 5. Use Revocar to invalidate the server session and clear local refresh-token storage.
@@ -54,3 +54,17 @@ The chat calls `POST /v1/assistant/chat` through the collector API. Configure th
 - `PUMPPILOT_ASSISTANT_MODEL`: model identifier.
 
 Issue a new device pairing code including `assistant:chat` and `strategy:read`; existing tokens do not gain scopes automatically. If the model variables are absent, the chat returns service-unavailable and does not fabricate an answer.
+
+
+## Meta glasses voice operations (feature branch)
+The voice bridge is read-only at this stage. Meta DAT Speech 1.2.0 supplies on-glasses transcriptions; Spanish allowlisted phrases are parsed into a closed enum; partial, ambiguous and low-confidence speech is rejected. Strategy status, PAPER balance/positions/PnL and last trade use read-only endpoints; market queries require an explicit base58 mint; alert reads use the dedicated `events:read` scope; assistant chat requires an explicit `pregunta`/`consulta` prefix. No generic speech-to-tool execution exists.
+
+The collector exposes durable event replay at `GET /v1/device/events`, WSS at `/v1/device/events/ws`, and per-session receipt acknowledgement at `POST /v1/device/events/{event_id}/ack`. Acknowledgement does not resolve an alert. The Android receiver persists a bounded dedupe set and replay cursor. Android TextToSpeech uses the system audio route; this does not prove that the exact Ray-Ban Meta Gen 3 SKU is connected or that Meta DAT provides microphone input. Hardware adapter and end-to-end testing remain gated on official SKU compatibility and physical-device validation.
+
+Pair a new device token with `events:read`; existing sessions do not acquire this scope. No voice command can enable LIVE, place orders, sign/broadcast transactions, withdraw funds or change risk limits.
+
+
+The DAT integration is enabled in the feature branch using mwdat-core and mwdat-speech 1.2.0. Android build compatibility was raised to compileSdk 37, minSdk 31 and targetSdk 36, with AGP 9.3.3, Kotlin 2.4.21 and Gradle 9.7.1. Developer Mode uses manifest placeholders mwdat_application_id=0 and mwdat_client_token=0; production attestation requires Wearables Developer Center credentials. Configure the Meta AI callback scheme as pumppilot.
+
+
+The existing five-minute `pumppilot-paper-supervisor.timer` now invokes `scripts/paper-supervisor-monitor-events.py` after the read-only diagnostic report. The host producer persists alert state/pending transitions under `/var/lib/pumppilot-supervisor/monitor-state.json` and publishes through the signed internal API. Configure an independent `PUMPPILOT_MONITOR_EVENT_SECRET` (>=32 chars) in the VPS `deployment/.env`; until configured, monitor-event publication remains disabled.
