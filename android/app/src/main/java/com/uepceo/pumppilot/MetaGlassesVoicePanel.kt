@@ -78,14 +78,26 @@ fun MetaGlassesVoicePanel(
             }
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),
-                enabled = activity != null,
+                enabled = activity != null && ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.BLUETOOTH_CONNECT,
+                ) == PackageManager.PERMISSION_GRANTED,
                 onClick = { activity?.let(controller::register) },
             ) {
                 Text("Registrar PumpPilot en Meta AI")
             }
             Button(
                 modifier = Modifier.fillMaxWidth(),
-                onClick = { microphoneLauncher.launch(Permission.MICROPHONE) },
+                onClick = {
+                    val bluetoothGranted = ContextCompat.checkSelfPermission(
+                        context, Manifest.permission.BLUETOOTH_CONNECT,
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (bluetoothGranted) {
+                        controller.initialize()
+                        microphoneLauncher.launch(Permission.MICROPHONE)
+                    } else {
+                        bluetoothLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+                    }
+                },
             ) {
                 Text("Activar reconocimiento en las gafas")
             }
