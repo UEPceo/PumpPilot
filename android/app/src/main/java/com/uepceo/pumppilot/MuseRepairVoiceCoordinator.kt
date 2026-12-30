@@ -41,8 +41,8 @@ class MuseRepairVoiceCoordinator(
                         speak("No he podido enviar la solicitud a Muse. No se ha confirmado la reparación.", false)
                         VoiceExecutionResult.Unavailable
                     } else {
-                        val ok = speak("Solicitud enviada a Muse con el informe del fallo. La reparación aún no está confirmada.", false)
-                        if (ok) VoiceExecutionResult.Completed("Solicitud enviada a Muse.")
+                        val ok = speak("Solicitud guardada en PumpPilot. WhatsApp todavía no ha enviado nada a Muse. Abre la notificación de PumpPilot y pulsa Compartir informe; selecciona WhatsApp y el contacto Muse. Confirma el envío en WhatsApp.", false)
+                        if (ok) VoiceExecutionResult.Completed("Solicitud guardada; envío por WhatsApp pendiente de confirmación.")
                         else VoiceExecutionResult.Unavailable
                     }
                 } catch (_: Exception) {
