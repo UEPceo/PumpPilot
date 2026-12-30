@@ -13,7 +13,11 @@ sealed interface VoiceExecutionResult {
 }
 
 /** Caller must invoke execute off the main thread (it performs an HTTPS request). */
-class VoiceController(private val sessions: DeviceSessionManager, private val output: VoiceOutputEngine) : VoiceCommandExecutor {
+class VoiceController(
+    private val sessions: DeviceSessionManager,
+    private val output: VoiceOutputEngine,
+    private val onStatusFailure: (org.json.JSONObject) -> Unit = {},
+) : VoiceCommandExecutor {
     override fun execute(transcript: String, confidence: Float, accessToken: String): VoiceExecutionResult {
         val parsed = VoiceCommandParser.parse(transcript, confidence)
         if (parsed is VoiceParseResult.Rejected) {
@@ -33,8 +37,11 @@ class VoiceController(private val sessions: DeviceSessionManager, private val ou
         return try {
             val response = sessions.executeReadOnlyVoiceCommand(command, accessToken)
             val spoken = VoiceResponseEngine.render(command, response)
-            if (output.speak(spoken)) VoiceExecutionResult.Completed(spoken)
-            else VoiceExecutionResult.Unavailable
+            if (!output.speak(spoken)) return VoiceExecutionResult.Unavailable
+            if (command.operation == VoiceOperation.GET_STATUS && VoiceResponseEngine.statusNeedsRepair(response)) {
+                onStatusFailure(VoiceResponseEngine.statusRepairReport(response, spoken))
+            }
+            VoiceExecutionResult.Completed(spoken)
         } catch (_: IOException) {
             output.speak("No puedo consultar PumpPilot ahora.")
             VoiceExecutionResult.Unavailable
