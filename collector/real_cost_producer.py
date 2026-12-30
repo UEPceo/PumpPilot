@@ -1883,9 +1883,8 @@ def derive_curve_fee_schedule(
             and slot == curve_state.created_at_slot
             and trader != curve_state.tax_exempt_creator):
         block0 = global_fees.block0_tax_bps
-    token_program = TOKEN_PROGRAM_IDS.get(
-        {str(TOKEN_PROGRAM_ID): "spl_token",
-         str(TOKEN_2022_PROGRAM_ID): "token_2022"}.get(mint_owner, ""), "")
+    token_program = {str(TOKEN_PROGRAM_ID): "spl_token",
+                     str(TOKEN_2022_PROGRAM_ID): "token_2022"}.get(mint_owner, "")
     if not token_program:
         raise RealCostProducerError("producer_mint_token_program_unknown")
     transfer_bps = transfer_max = 0
