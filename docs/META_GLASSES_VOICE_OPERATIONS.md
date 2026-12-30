@@ -1,0 +1,156 @@
+# PumpPilot Glasses — voice operations and monitor alerts
+
+Status: implementation contract for the Meta Wearables integration. This document does not claim that Meta DAT hardware integration or the runtime event relay is already implemented.
+
+## Scope
+
+This work adds three Android/VPS capabilities and routes existing PumpPilot monitor alerts to the Ray-Ban Meta Gen 3 through the paired Android phone:
+
+- B — typed voice command controller.
+- C — authenticated realtime event gateway.
+- D — deterministic voice response renderer.
+- Existing monitor alert delivery to the glasses, with deduplication, severity routing, acknowledgement and replay after reconnect.
+
+The VPS remains authoritative. Android is the Meta device bridge and authenticated client, never the trading host. The glasses cannot sign, submit, broadcast, withdraw, enable LIVE or alter risk limits.
+
+## Existing integration to reuse
+
+The current Android client already has device pairing, rotating refresh tokens encrypted with Android Keystore, authenticated HTTPS, WSS graph streaming, `GET /v1/strategy/telemetry`, `POST /v1/paper/control` (pause/resume only), and `POST /v1/assistant/chat`. Device scopes include `assistant:chat`, `strategy:read` and `strategy:control`.
+
+Do not create a second device-authentication system. Reuse device sessions and require explicit scopes for new endpoints. Existing tokens do not acquire new scopes automatically.
+
+Meta Wearables Device Access Toolkit (DAT) is a new Android adapter dependency. Before enabling hardware features, validate the exact Gen 3 SKU and DAT compatibility matrix against a physical device. No undocumented Hey Meta invocation or background microphone capability may be assumed.
+
+## B — Voice command controller
+
+Add a platform-neutral command model and Android voice controller. Speech recognition must produce a typed intent, not an arbitrary URL, SQL fragment, shell command or direct API call.
+
+Initial allowlist:
+
+| Intent | Required scope | Effect |
+|---|---|---|
+| GET_STATUS | strategy:read | Read runtime and health |
+| GET_BALANCE | wallet:read | Read wallet/account balance |
+| GET_POSITIONS | strategy:read | Read open positions |
+| GET_PNL | strategy:read | Read reconciled realized PnL |
+| GET_LAST_TRADE | strategy:read | Read last closed/reconciled trade |
+| GET_ALERTS | strategy:read | Read active/recent monitor alerts |
+| GET_MARKET | market:read | Read market observations with freshness labels |
+| ASK_ASSISTANT | assistant:chat | Ask existing assistant endpoint |
+| PAUSE_PAPER | strategy:control | Pause explicitly selected PAPER account |
+| RESUME_PAPER | strategy:control | Request existing guarded resume path |
+
+Do not add a generic command or free-form tool execution intent. The parser must reject ambiguous account, amount, token or action references. Read-only intents may execute after confidence and entity validation. Pause/resume require spoken read-back and explicit confirmation; resume must still pass all server-side quorum, integrity and risk gates. A voice confirmation cannot override a server refusal.
+
+For each command record: device/session ID, intent, normalized arguments, parser confidence, confirmation state, request ID, server result, timestamps and failure code. Do not persist raw audio by default. Redact secrets and wallet-private material.
+
+## C — Realtime event gateway
+
+Add a dedicated authenticated WSS channel for operational events. Keep the existing graph stream contract separate.
+
+Proposed endpoint: `GET /v1/device/events/ws?after_id=<opaque-cursor>`.
+
+Requirements:
+- Authenticate the existing short-lived access token and re-check revocation/expiry while connected.
+- Require a dedicated `events:read` scope; do not silently widen existing tokens.
+- Persist events in a durable outbox before publishing. Use monotonic commit-ordered IDs or opaque replay cursors; do not rely on PostgreSQL sequence allocation alone where commits can overtake.
+- At-least-once delivery with client deduplication by immutable event ID. Exactly-once network delivery is not claimed.
+- Bounded queues, backpressure, heartbeat, ping/pong, reconnect with exponential backoff and jitter, cursor replay and retention-expired resync response.
+- Do not let a slow glasses client block collector ingestion, the Rust runtime, or alert production.
+- Event payloads are versioned, size-limited, schema-validated and contain no credentials or private keys.
+
+Event envelope:
+```json
+{
+  "schema_version": 1,
+  "event_id": "opaque-monotonic-id",
+  "event_type": "monitor.alert",
+  "severity": "warning",
+  "occurred_at": "2026-12-30T00:00:00Z",
+  "source": "monitor",
+  "title": "Collector feed stale",
+  "summary": "Provider heartbeat exceeded the configured freshness limit.",
+  "entity": {"kind": "provider", "id": "provider-id"},
+  "dedupe_key": "monitor:feed-stale:provider-id",
+  "requires_ack": true,
+  "expires_at": "2026-12-30T00:10:00Z"
+}
+```
+
+The envelope is an illustrative schema, not a claim that the endpoint exists.
+
+## Existing monitor alert integration
+
+The monitor must remain the source of truth for alert detection. Do not reimplement thresholds in Android or infer alerts from a dashboard snapshot.
+
+Connect the monitor's existing alert emission point to the durable event outbox. Preserve monitor alert identity, severity, first/last observed times, current state, recovery state and evidence. If the current monitor emits only logs or transient notifications, first add a typed alert adapter at that exact emission point.
+
+The documented exception-monitor categories include:
+- Disk usage and projected exhaustion.
+- Stale provider feeds.
+- Sustained zero-received funnel.
+- Dead containers.
+- Monitor exceptions / monitor process failure.
+
+Only emit state transitions (opened, escalated, recovered), plus a bounded reminder cadence for unacknowledged critical alerts. Coalesce repeated identical alerts by stable dedupe key. A recovery event must reference the original alert ID. Never announce every polling sample.
+
+Glasses routing policy:
+- Critical: immediate spoken announcement; repeat only on escalation or bounded reminder if unacknowledged.
+- Warning: announce once; batch/coalesce during quiet mode.
+- Info/recovery: include in a spoken digest unless explicitly requested.
+- User acknowledgement is receipt only; it does not resolve the monitor alert or clear a server-side safety latch.
+- A disconnected phone must not cause alert loss; replay pending unexpired events on reconnect.
+- Stale events must be labelled stale or omitted, never presented as current.
+
+Provide read endpoints for active alerts and alert history, and an authenticated acknowledgement endpoint. Acknowledgement is per device/user and must not mutate the monitor's underlying alert state.
+
+## D — Voice response engine
+
+Build a deterministic renderer over typed API responses. The model may help phrase open-ended assistant answers, but must not fabricate operational facts or transform untrusted transcript text into actions.
+
+Response contract:
+- Every operational answer carries `as_of`, source, freshness and confidence/availability status.
+- Distinguish realized PnL from unrealized estimates; never call mark-to-market or cost-basis figures realized profit.
+- Distinguish PAPER simulation from landed on-chain execution.
+- Distinguish provider heartbeat from complete feed coverage and provider agreement.
+- Say “unknown / stale / unconfirmed” rather than filling missing values.
+- Keep routine responses short; allow “explain more” follow-up.
+- Critical alerts interrupt only according to user preference and OS/DAT capabilities; never claim an audio channel is available when it is not.
+- Voice output must not read secrets, full wallet identifiers or sensitive logs aloud by default.
+
+Use a response priority queue: critical alert > explicit user query > warning digest > informational digest. Apply interruption policy, quiet hours, rate limits and cancellation so old responses do not play after newer state supersedes them.
+
+## Security and safety
+
+- Glasses are a presentation/input surface, not an execution authority.
+- No LIVE activation, order placement, transaction signing/broadcast, withdrawal, key management or risk-limit mutation.
+- No voice-only authentication for sensitive actions.
+- All actions revalidate permissions and current server state.
+- Pair/revoke uses existing device session lifecycle.
+- WSS TLS only; no public plain HTTP.
+- No raw audio retention by default; camera capture is explicit and short-lived.
+- Do not send private keys, seed phrases, access/refresh tokens, provider credentials or unrestricted logs to Meta services or the assistant.
+- Fail closed on stale state, expired command, ambiguous intent, replay, missing scope or disconnected backend.
+
+## Validation / acceptance gates
+
+1. Unit tests for intent parsing, ambiguity rejection, typed dispatch, confirmation and scope enforcement.
+2. API tests for event auth, revocation during idle WSS, cursor replay, retention expiry, dedupe, acknowledgement isolation and payload validation.
+3. Monitor adapter tests proving every existing alert category is forwarded once per transition and recovery links to the originating alert.
+4. Backpressure and reconnect tests; a slow/disconnected client must not affect ingestion/runtime health.
+5. Android tests for DAT adapter lifecycle, Bluetooth/Wi-Fi loss, audio focus, interruption, cancellation, quiet hours and notification permission denial.
+6. Hardware acceptance on the exact Ray-Ban Meta Gen 3 SKU: pairing, mic, audio output, user-initiated camera, background/foreground transitions and sustained session.
+7. Measure end-to-end p50/p95/p99 separately: speech completion, intent dispatch, API response, event-to-audio start. Do not claim SLO attainment without measured hardware results.
+8. Verify no endpoint or command can enable LIVE or submit/sign/broadcast transactions.
+9. CI must pass before merge. This PR must remain unmerged until review and hardware compatibility evidence are available.
+
+## Delivery sequence
+
+- B1: intent model, parser/dispatcher, typed read-only intents, command audit.
+- C1: durable event outbox and authenticated WSS replay gateway.
+- M1: adapter from the existing monitor alert source to the outbox, transition dedupe and recovery correlation.
+- D1: deterministic response renderer, priority/quiet-hours policy and alert speech.
+- B2: guarded PAPER pause/resume voice confirmation.
+- Hardware DAT adapter and end-to-end acceptance only after exact SKU compatibility is confirmed.
+
+This sequencing avoids shipping a voice surface that can issue commands before its authentication, replay and alert semantics are proven.
