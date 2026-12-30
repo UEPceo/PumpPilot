@@ -881,6 +881,8 @@ async def strategy_telemetry(request: web.Request) -> web.Response:
                 "reason": "audit_observability_query_failed_or_timed_out",
             }
     return web.json_response({
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "source": "collector_api",
         "account_id": str(account["account_id"]) if account else None,
         "strategy_health_status": account["strategy_health_status"] if account else "unavailable",
         "strategy_health_reason": account["strategy_health_reason"] if account else None,
