@@ -89,7 +89,9 @@ class MetaGlassesService : Service() {
             speak = { text, interrupt -> voiceOutput.speak(text, interrupt) },
             submit = { requestId, report, token ->
                 val result = deviceSessions.requestMuseRepair(requestId, report, token)
-                result.optString("status") in setOf("queued", "accepted", "duplicate")
+                val queued = result.optString("status") in setOf("queued", "accepted", "duplicate")
+                if (queued) postMuseRepairHandoffNotification(report)
+                queued
             },
         )
         repairCoordinator = coordinator
@@ -168,6 +170,35 @@ class MetaGlassesService : Service() {
             false
         } catch (error: Exception) {
             Log.w(TAG, "Unable to post monitor notification", error)
+            false
+        }
+    }
+
+    private fun postMuseRepairHandoffNotification(report: JSONObject): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
+            val message = buildString {
+                append("PumpPilot - diagnóstico para Muse\\n")
+                append("Severidad: ").append(report.optString("severity", "unknown")).append("\\n")
+                append("Incidencia: ").append(report.optString("title", "Incidencia")).append("\\n")
+                append("Fecha: ").append(report.optString("occurred_at", "desconocida")).append("\\n")
+                append("Detalle: ").append(report.optString("summary", "Sin detalle")).append("\\n")
+                append("Acción solicitada: diagnosticar y reparar. No autoriza cambios destructivos ni trading.")
+            }
+            val shareIntent = Intent(Intent.ACTION_SEND).apply { type = "text/plain"; putExtra(Intent.EXTRA_SUBJECT, "PumpPilot - diagnóstico para Muse"); putExtra(Intent.EXTRA_TEXT, message) }
+            val chooser = Intent.createChooser(shareIntent, "Enviar informe a Muse por WhatsApp")
+            val pending = PendingIntent.getActivity(this, report.optString("event_id").hashCode(), chooser, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val notification = Notification.Builder(this, ALERT_CHANNEL)
+                .setSmallIcon(android.R.drawable.ic_dialog_info)
+                .setContentTitle("PumpPilot - informe preparado para Muse")
+                .setContentText("Solicitud guardada. WhatsApp todavía no ha enviado el mensaje.")
+                .setStyle(Notification.BigTextStyle().bigText("Abre Compartir informe, selecciona WhatsApp y el contacto Muse. El envío requiere tu confirmación en WhatsApp."))
+                .addAction(android.R.drawable.ic_menu_share, "Compartir informe", pending)
+                .setAutoCancel(true).setCategory(Notification.CATEGORY_MESSAGE).build()
+            getSystemService(NotificationManager::class.java).notify(("muse-" + report.optString("event_id")).hashCode(), notification)
+            true
+        } catch (error: Exception) {
+            Log.w(TAG, "Unable to post Muse WhatsApp handoff notification", error)
             false
         }
     }
