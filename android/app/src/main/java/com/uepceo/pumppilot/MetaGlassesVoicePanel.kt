@@ -1,0 +1,100 @@
+package com.uepceo.pumppilot
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.meta.wearable.dat.core.Wearables
+import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionStatus
+
+@Composable
+fun MetaGlassesVoicePanel(controller: MetaDatSpeechController, state: String) {
+    val context = LocalContext.current
+    val activity = context as? ComponentActivity
+    val bluetoothLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.all { it }) controller.initialize()
+        else controller.bluetoothPermissionDenied()
+    }
+    val microphoneLauncher = rememberLauncherForActivityResult(
+        Wearables.RequestPermissionContract()
+    ) { result ->
+        if (result.getOrDefault(PermissionStatus.Denied) == PermissionStatus.Granted) {
+            controller.startSpeech()
+        } else {
+            controller.microphonePermissionDenied()
+        }
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("META RAY-BAN · CONTROL POR VOZ", style = MaterialTheme.typography.titleMedium)
+            Text(state, style = MaterialTheme.typography.bodyMedium)
+            Button(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    val required = listOf(
+                        Manifest.permission.BLUETOOTH_CONNECT,
+                        Manifest.permission.BLUETOOTH_SCAN,
+                    )
+                    val missing = required.filter {
+                        ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED
+                    }
+                    if (missing.isEmpty()) controller.initialize()
+                    else bluetoothLauncher.launch(missing.toTypedArray())
+                },
+            ) {
+                Text("Preparar conexión Meta")
+            }
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth(),
+                enabled = activity != null,
+                onClick = { activity?.let(controller::register) },
+            ) {
+                Text("Registrar PumpPilot en Meta AI")
+            }
+            Button(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { microphoneLauncher.launch(Permission.MICROPHONE) },
+            ) {
+                Text("Activar reconocimiento en las gafas")
+            }
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = controller::stopSpeech,
+            ) {
+                Text("Detener reconocimiento")
+            }
+            Text(
+                "El reconocimiento se ejecuta en las gafas. No se solicita RECORD_AUDIO al teléfono. " +
+                    "Meta DAT Speech es experimental y requiere habilitación de la app en Wearables Developer Center.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
