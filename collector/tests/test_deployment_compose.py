@@ -71,6 +71,30 @@ class CollectorComposeBackpressureTests(unittest.TestCase):
         self.assertIn("COLLECTOR_RPC_MIN_INTERVAL_SECONDS: ${COLLECTOR_RPC_MIN_INTERVAL_SECONDS:-1.5}", block)
 
 
+class RealCostProducerComposeTests(unittest.TestCase):
+    """2026-12-30: the producer's secrets existed in deployment/.env
+    but no compose service passed them, so the dry validation CLI
+    inside the collector always failed closed with
+    producer_simulator_secret_missing. Pin the collector wiring."""
+
+    def test_collector_receives_producer_secrets_with_empty_default(self):
+        compose = COMPOSE.read_text(encoding="utf-8")
+        start = compose.index("  collector:\n")
+        block = compose[start:compose.index("\n  paper-runtime:\n", start)]
+        for setting in (
+            "PUMPPILOT_STATEFUL_SIMULATOR_SECRET_KEY_B58: ${PUMPPILOT_STATEFUL_SIMULATOR_SECRET_KEY_B58:-}",
+            "PUMPPILOT_COST_PRODUCER_HMAC_SECRET: ${PUMPPILOT_COST_PRODUCER_HMAC_SECRET:-}",
+        ):
+            with self.subTest(setting=setting):
+                self.assertIn(setting, block)
+
+    def test_env_example_documents_producer_secrets(self):
+        root = Path(__file__).resolve().parents[2]
+        env = (root / "deployment" / ".env.example").read_text(encoding="utf-8")
+        self.assertIn("PUMPPILOT_STATEFUL_SIMULATOR_SECRET_KEY_B58=", env)
+        self.assertIn("PUMPPILOT_COST_PRODUCER_HMAC_SECRET=", env)
+
+
 class LiveSecurityHardeningComposeTests(unittest.TestCase):
     """Audit §6 F3/F6/F8: separate HMAC secrets, PAPER-only taker, loopback API."""
 
