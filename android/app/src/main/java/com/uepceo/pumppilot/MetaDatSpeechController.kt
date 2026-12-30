@@ -64,6 +64,14 @@ class MetaDatSpeechController(
         }
     }
 
+    fun bluetoothPermissionDenied() {
+        _state.value = "Permisos Bluetooth denegados; Meta DAT no puede detectar las gafas."
+    }
+
+    fun microphonePermissionDenied() {
+        _state.value = "Permiso de micrófono Meta DAT denegado."
+    }
+
     fun register() {
         if (closed.get()) return
         if (!initialized.get()) {
