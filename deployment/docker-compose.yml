@@ -311,6 +311,17 @@ services:
       # Audit §6 F6: PAPER quotes use a dedicated PAPER-only taker identity, never
       # the real Turnkey wallet pubkey. See the api service for details.
       PUMPPILOT_PAPER_TAKER_PUBKEY: ${PUMPPILOT_PAPER_TAKER_PUBKEY:-}
+      # Real-cost producer (collector/real_cost_producer.py, design
+      # docs/REAL_COST_PRODUCER_DESIGN.md §3.4): the dry CLI/validation
+      # path loads its simulator keypair seed and its HMAC envelope
+      # secret from these two variables. They exist in deployment/.env
+      # but reached no container before this wiring, so every producer
+      # run in the collector failed closed with
+      # producer_simulator_secret_missing. Empty default keeps the
+      # producer fail-closed; the values never authorize anything
+      # (execution_ready stays False by construction).
+      PUMPPILOT_STATEFUL_SIMULATOR_SECRET_KEY_B58: ${PUMPPILOT_STATEFUL_SIMULATOR_SECRET_KEY_B58:-}
+      PUMPPILOT_COST_PRODUCER_HMAC_SECRET: ${PUMPPILOT_COST_PRODUCER_HMAC_SECRET:-}
       COLLECTOR_COMMITMENT: confirmed
       COLLECTOR_PERSIST_TRADE_EVENTS: ${COLLECTOR_PERSIST_TRADE_EVENTS:-false}
       # Batch 55: bounded TradeEvent persistence (candidate-queue
