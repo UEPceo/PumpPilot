@@ -72,7 +72,7 @@ def validate_monitor_event(value: dict[str, Any]) -> dict[str, Any]:
     ):
         raise ValueError("invalid_entity")
     alert_id = value.get("alert_id")
-    if alert_id is not None and (not isinstance(alert_id, str) or len(alert_id) > 64):
+    if not isinstance(alert_id, str) or not 1 <= len(alert_id) <= 64:
         raise ValueError("invalid_alert_id")
     normalized = {
         "schema_version": 1,
