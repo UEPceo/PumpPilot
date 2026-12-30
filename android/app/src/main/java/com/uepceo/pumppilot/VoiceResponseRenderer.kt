@@ -40,6 +40,6 @@ object VoiceResponseRenderer {
             "info" -> "Información"
             else -> "Evento de severidad desconocida"
         }
-        return "$level: ${title.take(120)}. ${summary.take(240)}"
+        return "$level: ${title.replace(Regex("[\\r\\n\\p{Cntrl}]"), " ").take(120)}. ${summary.replace(Regex("[\\r\\n\\p{Cntrl}]"), " ").take(240)}"
     }
 }
