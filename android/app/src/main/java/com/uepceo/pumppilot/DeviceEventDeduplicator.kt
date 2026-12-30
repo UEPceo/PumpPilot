@@ -27,6 +27,15 @@ class DeviceEventDeduplicator(context: Context) {
     }
 
     @Synchronized
+    fun advanceCursorIfAlreadyDelivered(event: JSONObject): Boolean {
+        val id = event.optString("event_id", "")
+        val cursor = event.optLong("cursor", -1L)
+        val ids = preferences.getStringSet("delivered_ids", emptySet()).orEmpty()
+        if (id !in ids || cursor <= lastCursor()) return false
+        return preferences.edit().putLong("last_cursor", cursor).commit()
+    }
+
+    @Synchronized
     fun markDelivered(event: JSONObject): Boolean {
         val id = event.optString("event_id", "")
         val cursor = event.optLong("cursor", -1L)
