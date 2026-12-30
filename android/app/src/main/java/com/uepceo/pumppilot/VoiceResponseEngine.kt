@@ -73,7 +73,7 @@ object VoiceResponseEngine {
         val title = latest.optString("title", "Alerta")
         val summary = latest.optString("summary", "Sin resumen")
         return if (latest.optString("event_type") == "monitor.alert.recovered") {
-            "Recuperación del monitor: ${title.take(120)}. ${summary.take(240)}"
+            "Recuperación del monitor: ${VoiceResponseRenderer.sanitizeSpeech(title, 120)}. ${VoiceResponseRenderer.sanitizeSpeech(summary, 240)}"
         } else {
             VoiceResponseRenderer.renderAlert(
                 latest.optString("severity", "unknown"), title, summary
