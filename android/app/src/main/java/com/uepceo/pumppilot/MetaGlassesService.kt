@@ -80,13 +80,25 @@ class MetaGlassesService : Service() {
 
         val deviceSessions = DeviceSessionManager(applicationContext, apiBaseUrl)
         val voiceOutput = VoiceOutputEngine(applicationContext)
-        val voiceController = VoiceController(deviceSessions, voiceOutput)
+        var repairCoordinator: MuseRepairVoiceCoordinator? = null
+        val voiceController = VoiceController(deviceSessions, voiceOutput) { report ->
+            repairCoordinator?.ask(report)
+        }
+        val coordinator = MuseRepairVoiceCoordinator(
+            delegate = voiceController,
+            speak = { text, interrupt -> voiceOutput.speak(text, interrupt) },
+            submit = { requestId, report, token ->
+                val result = deviceSessions.requestMuseRepair(requestId, report, token)
+                result.optString("status") in setOf("queued", "accepted", "duplicate")
+            },
+        )
+        repairCoordinator = coordinator
         val speechAdapter = GlassesSpeechInputAdapter(
-            voiceController,
+            coordinator,
             { deviceSessions.currentAccessToken() },
         ) { result ->
             if (result is VoiceExecutionResult.Unavailable) {
-                updateStatus("Consulta de voz no disponible; revisa la conexión.")
+                updateStatus("Consulta de voz o solicitud de reparación no disponible; revisa la conexión.")
             }
         }
         val alertPresenter = GlassesAlertPresenter(voiceOutput)
@@ -95,6 +107,10 @@ class MetaGlassesService : Service() {
             deviceSessions,
             onEvent = { event ->
                 val spoken = alertPresenter.present(event)
+                if (spoken && event.optString("severity").equals("critical", ignoreCase = true) &&
+                    event.optString("event_type") in setOf("monitor.alert.opened", "monitor.alert.escalated")) {
+                    coordinator.ask(event)
+                }
                 spoken || postAlertNotification(event)
             },
             onStatus = ::updateStatus,
