@@ -25,6 +25,12 @@ class DeviceEventValidationTests(unittest.TestCase):
         self.assertEqual(event["event_type"], "monitor.alert.opened")
         self.assertEqual(event["occurred_at"].tzinfo, timezone.utc)
 
+    def test_rejects_untyped_event_type_and_severity(self):
+        with self.assertRaisesRegex(ValueError, "unsupported_event_type"):
+            validate_monitor_event({**BASE, "event_type": []})
+        with self.assertRaisesRegex(ValueError, "invalid_severity"):
+            validate_monitor_event({**BASE, "severity": []})
+
     def test_rejects_unknown_event_type(self):
         with self.assertRaisesRegex(ValueError, "unsupported_event_type"):
             validate_monitor_event({**BASE, "event_type": "trade.buy"})
