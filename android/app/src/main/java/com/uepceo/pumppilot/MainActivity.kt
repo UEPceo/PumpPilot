@@ -361,6 +361,7 @@ private class AssistantChatClient(
 
 private object MuseReplyShareState {
     val pendingText = mutableStateOf<String?>(null)
+    val pendingRequestId = mutableStateOf<String?>(null)
 }
 
 class MainActivity : ComponentActivity() {
@@ -383,6 +384,7 @@ class MainActivity : ComponentActivity() {
         // Consume the share intent so Activity recreation cannot re-prompt or resubmit it.
         setIntent(Intent())
         if (shared.isNotEmpty() && shared.length <= 2000) {
+            MuseReplyShareState.pendingRequestId.value = java.util.UUID.randomUUID().toString()
             MuseReplyShareState.pendingText.value = shared
         } else {
             Toast.makeText(this, "El mensaje compartido está vacío o supera 2.000 caracteres.", Toast.LENGTH_LONG).show()
@@ -1124,6 +1126,7 @@ fun PumpPilotScreen() {
                 onDismissRequest = {
                     if (!museReplyBusy) {
                         MuseReplyShareState.pendingText.value = null
+                        MuseReplyShareState.pendingRequestId.value = null
                         museReplyError = null
                     }
                 },
@@ -1141,7 +1144,10 @@ fun PumpPilotScreen() {
                         onClick = {
                             museReplyBusy = true
                             museReplyError = null
-                            val requestId = java.util.UUID.randomUUID().toString()
+                            val requestId = MuseReplyShareState.pendingRequestId.value
+                                ?: java.util.UUID.randomUUID().toString().also {
+                                    MuseReplyShareState.pendingRequestId.value = it
+                                }
                             scope.launch {
                                 try {
                                     val token = withContext(Dispatchers.IO) {
@@ -1155,6 +1161,7 @@ fun PumpPilotScreen() {
                                     }
                                     status = "Respuesta de Muse recibida por PumpPilot y encolada para las gafas."
                                     MuseReplyShareState.pendingText.value = null
+                                    MuseReplyShareState.pendingRequestId.value = null
                                 } catch (error: Exception) {
                                     museReplyError = error.message ?: "No se pudo reenviar la respuesta de Muse."
                                 } finally {
@@ -1169,6 +1176,7 @@ fun PumpPilotScreen() {
                         enabled = !museReplyBusy,
                         onClick = {
                             MuseReplyShareState.pendingText.value = null
+                            MuseReplyShareState.pendingRequestId.value = null
                             museReplyError = null
                         },
                     ) { Text("CANCELAR") }
