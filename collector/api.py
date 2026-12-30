@@ -1585,6 +1585,15 @@ async def device_events_socket(request: web.Request) -> web.StreamResponse:
         await ws.prepare(request)
         last_auth_check = asyncio.get_running_loop().time()
         while not ws.closed:
+            try:
+                incoming = await asyncio.wait_for(ws.receive(), timeout=0.5)
+                if incoming.type in {WSMsgType.CLOSE, WSMsgType.CLOSED, WSMsgType.CLOSING, WSMsgType.ERROR}:
+                    break
+                if incoming.type == WSMsgType.TEXT:
+                    await ws.close(code=1008, message=b"device event stream is server-push only")
+                    break
+            except asyncio.TimeoutError:
+                pass
             now = asyncio.get_running_loop().time()
             if now - last_auth_check >= 15:
                 try:
@@ -1612,8 +1621,6 @@ async def device_events_socket(request: web.Request) -> web.StreamResponse:
                         row, bool(row["acknowledged"])
                     )})
                     cursor = int(row["cursor"])
-            else:
-                await asyncio.sleep(0.5)
         return ws
     finally:
         slots.release()
