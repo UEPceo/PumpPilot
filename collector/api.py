@@ -1379,7 +1379,7 @@ async def list_device_events(request: web.Request) -> web.Response:
                FROM collector_device_events WHERE expires_at IS NULL OR expires_at>now()"""
         )
         min_cursor, max_cursor = int(bounds["min_cursor"]), int(bounds["max_cursor"])
-        if after_id and min_cursor and after_id < min_cursor - 1:
+        if min_cursor and after_id < min_cursor - 1:
             return web.json_response({
                 "status": "resync_required", "reason": "event_retention_expired",
                 "min_cursor": min_cursor, "cursor": max_cursor, "events": [],
@@ -1432,6 +1432,13 @@ async def device_events_socket(request: web.Request) -> web.StreamResponse:
         raise web.HTTPBadRequest(text="invalid event cursor")
     if cursor < 0:
         raise web.HTTPBadRequest(text="invalid event cursor")
+    async with request.app[POOL_KEY].acquire() as conn:
+        min_cursor = await conn.fetchval(
+            """SELECT COALESCE(MIN(cursor),0) FROM collector_device_events
+               WHERE expires_at IS NULL OR expires_at>now()"""
+        )
+    if min_cursor and cursor < int(min_cursor) - 1:
+        raise web.HTTPGone(text="event_retention_expired; resync required")
     slots = request.app[DEVICE_EVENT_STREAM_SLOTS_KEY]
     try:
         await asyncio.wait_for(slots.acquire(), timeout=0.1)
