@@ -267,7 +267,8 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(row["session_id"], self.session_id)
         self.assertEqual(row["severity"], "critical")
         self.assertEqual(row["status"], "queued")
-        self.assertEqual(row["report"], report)
+        stored_report = json.loads(row["report"]) if isinstance(row["report"], str) else row["report"]
+        self.assertEqual(stored_report, report)
 
     async def test_muse_repair_request_rejects_sensitive_report_fields(self):
         headers = {"Authorization": "Bearer " + self.token}
