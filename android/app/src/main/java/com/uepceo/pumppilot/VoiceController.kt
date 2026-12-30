@@ -1,0 +1,31 @@
+package com.uepceo.pumppilot
+
+import java.io.IOException
+
+sealed interface VoiceExecutionResult {
+    data class Completed(val spokenText: String) : VoiceExecutionResult
+    data class Rejected(val reason: String) : VoiceExecutionResult
+    data object Unavailable : VoiceExecutionResult
+}
+
+/** Caller must invoke execute off the main thread (it performs an HTTPS request). */
+class VoiceController(private val sessions: DeviceSessionManager, private val output: VoiceOutputEngine) {
+    fun execute(transcript: String, confidence: Float, accessToken: String): VoiceExecutionResult {
+        val parsed = VoiceCommandParser.parse(transcript, confidence)
+        if (parsed is VoiceParseResult.Rejected) return VoiceExecutionResult.Rejected(parsed.reason)
+        if (accessToken.isBlank() || accessToken.any { it.isWhitespace() }) {
+            return VoiceExecutionResult.Rejected("authenticated_session_required")
+        }
+        val command = (parsed as VoiceParseResult.Accepted).command
+        return try {
+            val response = sessions.executeReadOnlyVoiceCommand(command, accessToken)
+            val spoken = VoiceResponseEngine.render(command, response)
+            if (output.speak(spoken)) VoiceExecutionResult.Completed(spoken)
+            else VoiceExecutionResult.Unavailable
+        } catch (_: IOException) {
+            VoiceExecutionResult.Unavailable
+        } catch (_: IllegalArgumentException) {
+            VoiceExecutionResult.Rejected("invalid_command_arguments")
+        }
+    }
+}
