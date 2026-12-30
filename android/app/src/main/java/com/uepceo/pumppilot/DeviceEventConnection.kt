@@ -78,7 +78,10 @@ class DeviceEventConnection(
                             webSocket.close(1008, "invalid monitor event")
                             return
                         }
-                        if (!dedupe.shouldDeliver(event)) return
+                        if (!dedupe.shouldDeliver(event)) {
+                            dedupe.advanceCursorIfAlreadyDelivered(event)
+                            return
+                        }
                         if (!onEvent(event) || !dedupe.markDelivered(event)) {
                             webSocket.close(1011, "event delivery not committed locally")
                             return
