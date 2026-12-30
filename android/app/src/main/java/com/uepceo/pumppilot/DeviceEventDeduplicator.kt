@@ -19,7 +19,7 @@ class DeviceEventDeduplicator(context: Context) {
         val id = event.optString("event_id", "")
         val cursor = event.optLong("cursor", -1L)
         return id.matches(Regex("[0-9a-fA-F-]{36}")) && cursor > lastCursor() &&
-            !preferences.getStringSet("delivered_ids", emptySet()).orEmpty().contains(id)
+            !preferences.getStringSet("delivered_ids", mutableSetOf()).orEmpty().contains(id)
     }
 
     @Synchronized
@@ -31,7 +31,7 @@ class DeviceEventDeduplicator(context: Context) {
         if (id in ids) return false
         ids.add(id)
         // Bounded local dedupe state; server replay remains authoritative.
-        val bounded = ids.sorted().takeLast(500).toSet()
+        val bounded = ids.sorted().takeLast(500).toMutableSet()
         return preferences.edit()
             .putStringSet("delivered_ids", bounded)
             .putLong("last_cursor", maxOf(lastCursor(), cursor))
