@@ -32,11 +32,11 @@ def validate_monitor_event(value: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("event_missing_required_fields")
     if value["schema_version"] != 1 or isinstance(value["schema_version"], bool):
         raise ValueError("unsupported_schema_version")
-    if value["event_type"] not in EVENT_TYPES:
+    if not isinstance(value["event_type"], str) or value["event_type"] not in EVENT_TYPES:
         raise ValueError("unsupported_event_type")
-    if value["severity"] not in SEVERITIES:
+    if not isinstance(value["severity"], str) or value["severity"] not in SEVERITIES:
         raise ValueError("invalid_severity")
-    if value["source"] != "monitor":
+    if not isinstance(value["source"], str) or value["source"] != "monitor":
         raise ValueError("invalid_event_source")
     if not isinstance(value["title"], str) or not value["title"].strip() or len(value["title"]) > MAX_TITLE:
         raise ValueError("invalid_title")
@@ -161,3 +161,10 @@ def event_to_json(row: Any, acknowledged: bool = False) -> dict[str, Any]:
         "alert_id": row["alert_id"],
         "acknowledged": acknowledged,
     }
+
+
+async def publish_monitor_event(pool, event: dict[str, Any]) -> dict[str, Any]:
+    """Public adapter contract for the monitor process; commits before delivery."""
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            return await persist_monitor_event(conn, event)
