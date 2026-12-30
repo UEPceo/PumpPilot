@@ -231,6 +231,23 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
         return execute(request)
     }
 
+    /** Submit a user-confirmed diagnostic repair request; the VPS owns dispatch and audit. */
+    fun requestMuseRepair(requestId: String, report: JSONObject, bearerToken: String): JSONObject {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        require(requestId.matches(Regex("[0-9a-fA-F-]{36}")))
+        require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
+        require(report.toString().length <= 4096)
+        val body = JSONObject()
+            .put("request_id", requestId)
+            .put("report", report)
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/device/muse/repair-requests")
+            .header("Authorization", "Bearer " + bearerToken)
+            .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return execute(request)
+    }
+
     fun openDeviceEventsSocket(afterId: Long, bearerToken: String, listener: WebSocketListener): WebSocket {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
         require(afterId >= 0)
