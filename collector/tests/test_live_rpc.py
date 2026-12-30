@@ -92,7 +92,7 @@ class LiveRpcPairTests(unittest.TestCase):
 
     def test_mainnet_genesis_hash_is_the_well_known_value(self):
         self.assertEqual(
-            MAINNET_GENESIS_HASH, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+            MAINNET_GENESIS_HASH, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
         )
 
 
@@ -1133,10 +1133,10 @@ class RentAccountHistoryTests(unittest.TestCase):
         first_seen = min(item["finalized_slot"] for item in unique.values())
         through = max(item["finalized_slot"] for item in unique.values())
         providers = [
-            {"provider_id": "rpc-provider-a.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+            {"provider_id": "rpc-provider-a.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
              "pagination_complete": True, "first_seen_slot": first_seen,
              "finalized_through_slot": through, "signature_count": len(signatures), "signature_digest": digest},
-            {"provider_id": "rpc-provider-b.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+            {"provider_id": "rpc-provider-b.example", "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
              "pagination_complete": True, "first_seen_slot": first_seen,
              "finalized_through_slot": through, "signature_count": len(signatures), "signature_digest": digest},
         ]

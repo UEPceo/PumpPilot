@@ -77,7 +77,7 @@ class CostAdapterSealTests(unittest.TestCase):
             "provider_a": "rpc-a.example", "provider_b": "rpc-b.example",
             "signature": "sig-never-landed", "status_a": None, "status_b": None,
             "recent_blockhash": "11111111111111111111111111111111",
-            "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2",
+            "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
             "commitment": "finalized", "search_transaction_history": True,
             "last_valid_block_height": 500,
             "finalized_block_height_a": 501, "finalized_block_height_b": 502,

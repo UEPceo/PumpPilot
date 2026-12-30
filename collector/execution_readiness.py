@@ -61,7 +61,7 @@ import json
 import re
 from typing import Any
 
-MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+MAINNET_GENESIS_HASH = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
 
 
 class ExecutionEvidenceError(ValueError):

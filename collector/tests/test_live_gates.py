@@ -122,7 +122,7 @@ class LiveGateEvaluationTests(unittest.TestCase):
 
     def test_mainnet_genesis_hash_is_the_well_known_value(self):
         self.assertEqual(
-            MAINNET_GENESIS_HASH, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2"
+            MAINNET_GENESIS_HASH, "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
         )
 
 
