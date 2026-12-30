@@ -178,6 +178,31 @@ def current_conditions(
     return conditions
 
 
+def zero_funnel_condition(
+    db: dict[str, Any], zero_since: float | None, now: float,
+) -> tuple[dict[str, Any] | None, float | None]:
+    if db.get("ok") is not True:
+        return None, zero_since
+    if int(db.get("received_10m", 0)) > 0:
+        return None, None
+    last_age = db.get("last_received_age_seconds")
+    if last_age is not None:
+        zero_duration = max(0.0, float(last_age))
+        next_zero_since = None
+    else:
+        next_zero_since = float(zero_since) if zero_since is not None else now
+        zero_duration = max(0.0, now - next_zero_since)
+    if zero_duration < FUNNEL_ZERO_SECONDS:
+        return None, next_zero_since
+    severity = "critical" if zero_duration >= FUNNEL_CRITICAL_SECONDS else "warning"
+    return {
+        "severity": severity,
+        "title": "Funnel de recepción sin eventos",
+        "summary": f"No se reciben notificaciones raw desde hace al menos {zero_duration / 60:.0f} minutos.",
+        "entity": {"kind": "collector", "id": "raw-ingestion"},
+    }, next_zero_since
+
+
 def make_event(event_type: str, key: str, alert: dict[str, Any], alert_id: str, now: float) -> dict[str, Any]:
     severity = str(alert["severity"])
     identity = hashlib.sha256(key.encode("utf-8")).hexdigest()[:20]
@@ -341,24 +366,11 @@ def main() -> int:
         if key == "disk_projection" and disk_days is None:
             conditions.setdefault(key, previous)
 
-    zero_since = state.get("zero_funnel_since")
-    if db.get("ok") is True:
-        if int(db.get("received_10m", 0)) == 0:
-            last_age = db.get("last_received_age_seconds")
-            if last_age is not None:
-                zero_duration = max(0.0, float(last_age))
-            else:
-                zero_since = float(zero_since) if zero_since is not None else now
-                zero_duration = max(0.0, now - zero_since)
-            if zero_duration >= FUNNEL_ZERO_SECONDS:
-                severity = "critical" if zero_duration >= FUNNEL_CRITICAL_SECONDS else "warning"
-                conditions["funnel_zero"] = {
-                    "severity": severity, "title": "Funnel de recepción sin eventos",
-                    "summary": f"No se reciben notificaciones raw desde hace al menos {zero_duration / 60:.0f} minutos.",
-                    "entity": {"kind": "collector", "id": "raw-ingestion"},
-                }
-        else:
-            zero_since = None
+    funnel_condition, zero_since = zero_funnel_condition(
+        db, state.get("zero_funnel_since"), now,
+    )
+    if funnel_condition is not None:
+        conditions["funnel_zero"] = funnel_condition
 
     events, next_active = transition_events(state["active"], conditions, now)
     state["active"] = next_active
