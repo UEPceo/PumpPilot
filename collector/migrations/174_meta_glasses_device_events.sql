@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS collector_device_events (
   CHECK (entity IS NULL OR jsonb_typeof(entity)='object')
 );
 CREATE INDEX IF NOT EXISTS collector_device_events_replay_idx
-  ON collector_device_events(cursor) WHERE expires_at IS NULL OR expires_at > now();
+  ON collector_device_events(cursor);
 
 CREATE TABLE IF NOT EXISTS collector_device_event_acks (
   event_id UUID NOT NULL REFERENCES collector_device_events(event_id) ON DELETE CASCADE,
