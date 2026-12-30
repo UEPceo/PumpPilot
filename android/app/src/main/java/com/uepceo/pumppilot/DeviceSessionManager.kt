@@ -148,7 +148,13 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
     fun executeReadOnlyVoiceCommand(command: ParsedVoiceCommand, bearerToken: String): JSONObject {
         require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
         return when (command.operation) {
-            VoiceOperation.GET_ALERTS -> listDeviceEvents(bearerToken, 0L)
+            VoiceOperation.GET_ALERTS -> {
+                val request = Request.Builder()
+                    .url(apiBaseUrl.trimEnd('/') + "/v1/device/events?latest=1&limit=50")
+                    .header("Authorization", "Bearer " + bearerToken)
+                    .get().build()
+                execute(request)
+            }
             VoiceOperation.GET_MARKET -> {
                 val mint = command.entityId ?: throw IllegalArgumentException("mint_required")
                 require(mint.length in 32..64 && mint.all {
