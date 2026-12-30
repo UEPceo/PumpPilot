@@ -37,6 +37,12 @@ class VoiceControllerTest {
             (VoiceCommandParser.parse("mercado", 0.99f) as VoiceParseResult.Rejected).reason)
     }
 
+    @Test fun rejectsAnyTradeOrControlPhrase() {
+        assertTrue(VoiceCommandParser.parse("compra este token", 0.99f) is VoiceParseResult.Rejected)
+        assertTrue(VoiceCommandParser.parse("vende ahora", 0.99f) is VoiceParseResult.Rejected)
+        assertTrue(VoiceCommandParser.parse("pausa el bot", 0.99f) is VoiceParseResult.Rejected)
+    }
+
     @Test fun acceptsExplicitAssistantQuestionOnly() {
         val result = VoiceCommandParser.parse("pregunta ¿cómo está el runtime?", 0.96f)
         assertTrue(result is VoiceParseResult.Accepted)
