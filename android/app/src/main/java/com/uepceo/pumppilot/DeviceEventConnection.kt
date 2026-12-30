@@ -70,11 +70,14 @@ class DeviceEventConnection(
                             webSocket.close(1008, "missing event payload")
                             return
                         }
+                        val eventType = event.optString("event_type")
+                        val source = event.optString("source")
+                        val validMonitorEvent = source == "monitor" && eventType in setOf(
+                            "monitor.alert.opened", "monitor.alert.escalated", "monitor.alert.recovered"
+                        )
+                        val validMuseReply = source == "muse" && eventType == "muse.reply.received"
                         if (event.optInt("schema_version", -1) != 1 ||
-                            event.optString("source") != "monitor" ||
-                            event.optString("event_type") !in setOf(
-                                "monitor.alert.opened", "monitor.alert.escalated", "monitor.alert.recovered"
-                            )) {
+                            (!validMonitorEvent && !validMuseReply)) {
                             webSocket.close(1008, "invalid monitor event")
                             return
                         }
