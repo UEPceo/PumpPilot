@@ -17,7 +17,9 @@ class VoiceOutputEngine(context: Context) : TextToSpeech.OnInitListener, AutoClo
     override fun onInit(status: Int) {
         ready = status == TextToSpeech.SUCCESS
         if (ready) {
-            tts.language = Locale.forLanguageTag("es-ES")
+            val languageStatus = tts.setLanguage(Locale.forLanguageTag("es-ES"))
+            ready = languageStatus != TextToSpeech.LANG_MISSING_DATA &&
+                languageStatus != TextToSpeech.LANG_NOT_SUPPORTED
             tts.setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
