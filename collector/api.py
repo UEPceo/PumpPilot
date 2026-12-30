@@ -1622,8 +1622,8 @@ async def create_muse_reply(request: web.Request) -> web.Response:
             async with conn.transaction():
                 stored = await persist_muse_reply(conn, session_id, request_id, message)
     except ValueError as error:
-        if str(error) == "reply_request_id_conflict":
-            raise web.HTTPConflict(text="muse_reply_request_id_conflict") from None
+        if str(error) in {"reply_request_id_conflict", "reply_request_payload_conflict"}:
+            raise web.HTTPConflict(text="muse_reply_idempotency_conflict") from None
         raise web.HTTPBadRequest(text="invalid_muse_reply") from None
     return web.json_response({
         "status": "duplicate" if stored["duplicate"] else "accepted",
