@@ -29,7 +29,8 @@ fun MetaGlassesVoicePanel(
     controller: MetaDatSpeechController,
     state: String,
     eventsState: String,
-    onStartEvents: () -> Unit,
+    onStartService: () -> Unit,
+    onStopService: () -> Unit,
 ) {
     val context = LocalContext.current
     val activity = context as? ComponentActivity
@@ -43,8 +44,7 @@ fun MetaGlassesVoicePanel(
         Wearables.RequestPermissionContract()
     ) { result ->
         if (result.getOrDefault(PermissionStatus.Denied) == PermissionStatus.Granted) {
-            controller.startSpeech()
-            onStartEvents()
+            onStartService()
         } else {
             controller.microphonePermissionDenied()
         }
@@ -79,7 +79,7 @@ fun MetaGlassesVoicePanel(
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),
                 enabled = activity != null,
-                onClick = { controller.register() },
+                onClick = { activity?.let(controller::register) },
             ) {
                 Text("Registrar PumpPilot en Meta AI")
             }
@@ -91,15 +91,15 @@ fun MetaGlassesVoicePanel(
             }
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),
-                onClick = onStartEvents,
+                onClick = onStartService,
             ) {
                 Text("Activar alertas en tiempo real")
             }
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),
-                onClick = controller::stopSpeech,
+                onClick = onStopService,
             ) {
-                Text("Detener reconocimiento")
+                Text("Detener voz y alertas")
             }
             Text(
                 "El reconocimiento se ejecuta en las gafas. No se solicita RECORD_AUDIO al teléfono. " +
