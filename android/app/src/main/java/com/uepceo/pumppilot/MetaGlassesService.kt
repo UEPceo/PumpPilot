@@ -128,8 +128,11 @@ class MetaGlassesService : Service() {
             }
             val severity = event.optString("severity", "warning").lowercase()
             val critical = severity == "critical"
+            val freshness = GlassesAlertPresenter.freshnessPrefix(event) ?: return false
             val title = event.optString("title", "Alerta de PumpPilot").take(100)
-            val summary = event.optString("summary", "Hay una alerta operativa.").take(220)
+            val baseSummary = event.optString("summary", "Hay una alerta operativa.").take(220)
+            val summary = listOf(freshness.takeIf { it.isNotBlank() }, baseSummary)
+                .filterNotNull().joinToString(". ")
             val notification = Notification.Builder(
                 this,
                 if (critical) CRITICAL_ALERT_CHANNEL else ALERT_CHANNEL,
