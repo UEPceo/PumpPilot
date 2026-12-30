@@ -1657,7 +1657,8 @@ async def list_device_events(request: web.Request) -> web.Response:
                FROM collector_device_events e
                LEFT JOIN collector_device_event_acks a
                  ON a.event_id=e.event_id AND a.session_id=$1
-               WHERE e.expires_at IS NULL OR e.expires_at>now()
+               WHERE (e.expires_at IS NULL OR e.expires_at>now())
+                 AND (e.source='monitor' OR e.device_session_id=$1)
                ORDER BY e.cursor DESC LIMIT $2""",
             session_id, limit,
         ) if latest else await conn.fetch(
@@ -1666,6 +1667,7 @@ async def list_device_events(request: web.Request) -> web.Response:
                LEFT JOIN collector_device_event_acks a
                  ON a.event_id=e.event_id AND a.session_id=$2
                WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
+                 AND (e.source='monitor' OR e.device_session_id=$2)
                ORDER BY e.cursor LIMIT $3""",
             after_id, session_id, limit,
         )
@@ -1758,6 +1760,7 @@ async def device_events_socket(request: web.Request) -> web.StreamResponse:
                        LEFT JOIN collector_device_event_acks a
                          ON a.event_id=e.event_id AND a.session_id=$2
                        WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
+                         AND (e.source='monitor' OR e.device_session_id=$2)
                        ORDER BY e.cursor LIMIT 50""",
                     cursor, session_id,
                 )
