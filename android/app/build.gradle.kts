@@ -33,6 +33,8 @@ android {
         versionName = "0.2.0"
         buildConfigField("String", "PUMPPILOT_WS_URL", "\""+wsEndpoint.get()+"\"")
         buildConfigField("String", "PUMPPILOT_API_URL", "\""+apiEndpoint.get()+"\"")
+        manifestPlaceholders["mwdat_application_id"] = mwdatApplicationId.get()
+        manifestPlaceholders["mwdat_client_token"] = mwdatClientToken.get()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
