@@ -50,9 +50,17 @@ class MetaDatSpeechController(
 
     fun initialize() {
         if (closed.get() || !initialized.compareAndSet(false, true)) return
-        Wearables.initialize(appContext).onFailure { error, _ ->
-            initialized.set(false)
-            _state.value = "No se pudo inicializar Meta DAT: ${error.description}"
+        if (sdkInitialized.compareAndSet(false, true)) {
+            var initializationError: String? = null
+            Wearables.initialize(appContext).onFailure { error, _ ->
+                initializationError = error.description
+                sdkInitialized.set(false)
+                initialized.set(false)
+            }
+            if (initializationError != null) {
+                _state.value = "No se pudo inicializar Meta DAT: $initializationError"
+                return
+            }
         }
         registrationJob?.cancel()
         registrationJob = scope.launch {
@@ -198,5 +206,9 @@ class MetaDatSpeechController(
         registrationJob?.cancel()
         stopActiveSession()
         scope.cancel()
+    }
+
+    private companion object {
+        val sdkInitialized = AtomicBoolean(false)
     }
 }
