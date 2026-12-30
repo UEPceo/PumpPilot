@@ -316,6 +316,10 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         other_payload = await other_response.json()
         self.assertFalse(any(event["event_type"] == "muse.reply.received" for event in other_payload["events"]))
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM collector_device_sessions WHERE session_id=$1", other_session,
+            )
 
     async def test_muse_repair_request_rejects_sensitive_report_fields(self):
         headers = {"Authorization": "Bearer " + self.token}
