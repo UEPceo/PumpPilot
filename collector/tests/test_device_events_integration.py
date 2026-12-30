@@ -290,6 +290,12 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(duplicate.status, 200)
         self.assertEqual((await duplicate.json())["status"], "duplicate")
+        changed_retry = await self.client.post(
+            "/v1/device/muse/replies",
+            json={"request_id": request_id, "message": "changed reply content"},
+            headers=headers,
+        )
+        self.assertEqual(changed_retry.status, 409)
 
         response = await self.client.get("/v1/device/events?after_id=0", headers=headers)
         payload = await response.json()
