@@ -1,6 +1,6 @@
 # PumpPilot Glasses — voice operations and monitor alerts
 
-Status: implementation contract for the Meta Wearables integration. This document does not claim that Meta DAT hardware integration or the runtime event relay is already implemented.
+Status: implementation in progress on feat/meta-glasses-voice-ops-alerts. This document distinguishes implemented code from the monitor/DAT/hardware acceptance work still open.
 
 ## Scope
 
@@ -51,7 +51,7 @@ For each command record: device/session ID, intent, normalized arguments, parser
 - `collector/device_events.py` validates monitor transition envelopes, rejects credential-like fields, bounds payload/text sizes and persists idempotently inside a caller-owned transaction.
 - `collector/api.py` exposes bounded HTTP replay, authenticated WSS replay with periodic session/revocation re-check, and per-device acknowledgement. Replay cursors older than retained events fail with an explicit resync response.
 - `events:read` is a new explicit scope. Existing device sessions/tokens are not widened; the pairing-code issuer must deliberately grant it.
-- Android now has an authenticated replay/WSS client, a bounded persistent deduplicator, a strict Spanish read-only phrase parser, typed dispatch to telemetry/positions/last-trade/market/alerts endpoints, deterministic response rendering and a lifecycle-safe Android TextToSpeech output wrapper. The parser is not yet wired to Meta DAT microphone input or a verified glasses lifecycle.
+- Android now has an authenticated replay/WSS client with exponential reconnect and jitter, a bounded persistent deduplicator, a strict Spanish read-only phrase parser, typed dispatch to telemetry/positions/last-trade/market/alerts and explicit assistant-question endpoints, deterministic response rendering, alert presenter and a lifecycle-safe Android TextToSpeech output wrapper. The parser is not yet wired to Meta DAT microphone input or a verified glasses lifecycle.
 
 Not yet implemented: a production caller at the actual monitor alert emission point, notification/audio priority and interruption orchestration, automatic reconnect policy, PAPER pause/resume voice confirmation, and a verified DAT adapter for the exact Gen 3 SKU. The monitor source is not identified in this repository pass; do not synthesize monitor alerts from telemetry or deployment checks.
 
