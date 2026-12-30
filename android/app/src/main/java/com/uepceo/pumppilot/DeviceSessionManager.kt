@@ -146,6 +146,7 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
     }
 
     fun executeReadOnlyVoiceCommand(command: ParsedVoiceCommand, bearerToken: String): JSONObject {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
         require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
         return when (command.operation) {
             VoiceOperation.ASK_ASSISTANT -> {
