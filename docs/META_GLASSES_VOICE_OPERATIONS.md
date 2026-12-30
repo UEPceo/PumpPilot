@@ -46,6 +46,16 @@ For each command record: device/session ID, intent, normalized arguments, parser
 
 ## C — Realtime event gateway
 
+### Implemented on the feature branch (not yet CI-verified)
+- PostgreSQL migration `174_meta_glasses_device_events.sql` creates the durable event outbox, session-scoped acknowledgements and a serialized cursor allocator. The allocator locks a singleton row before checking idempotency and incrementing the cursor; it does not depend on sequence allocation order.
+- `collector/device_events.py` validates monitor transition envelopes, rejects credential-like fields, bounds payload/text sizes and persists idempotently inside a caller-owned transaction.
+- `collector/api.py` exposes bounded HTTP replay, authenticated WSS replay with periodic session/revocation re-check, and per-device acknowledgement. Replay cursors older than retained events fail with an explicit resync response.
+- `events:read` is a new explicit scope. Existing device sessions/tokens are not widened; the pairing-code issuer must deliberately grant it.
+- Android now has an authenticated replay/WSS client, a bounded persistent deduplicator, a strict Spanish read-only phrase parser and deterministic response formatting. These are client primitives, not yet wired to a Meta DAT voice/audio lifecycle.
+
+Not yet implemented: a production caller at the actual monitor alert emission point, notification/audio delivery orchestration, automatic reconnect policy, and a verified DAT adapter for the exact Gen 3 SKU. The monitor source is not identified in this repository pass; do not synthesize monitor alerts from telemetry or deployment checks.
+
+
 Add a dedicated authenticated WSS channel for operational events. Keep the existing graph stream contract separate.
 
 Proposed endpoint: `GET /v1/device/events/ws?after_id=<opaque-cursor>`.
