@@ -380,6 +380,31 @@ fun PumpPilotScreen() {
         mutableStateOf(if (ApiEndpointValidator.isConfigured(apiBaseUrl)) "Endpoint HTTPS configurado" else "Backend HTTPS sin configurar")
     }
     val sessionManager = remember(apiBaseUrl) { DeviceSessionManager(context, apiBaseUrl) }
+    val voiceOutput = remember { VoiceOutputEngine(context) }
+    val voiceController = remember(sessionManager, voiceOutput) { VoiceController(sessionManager, voiceOutput) }
+    val voiceAdapterRef = remember { java.util.concurrent.atomic.AtomicReference<GlassesSpeechInputAdapter?>(null) }
+    val voiceAdapter = remember(voiceController, sessionManager) {
+        GlassesSpeechInputAdapter(voiceController, { sessionManager.currentAccessToken() }) { }
+    }
+    val metaSpeechController = remember {
+        MetaDatSpeechController(context, context as ComponentActivity) { text, isFinal, confidence ->
+            voiceAdapterRef.get()?.onTranscription(text, isFinal, confidence)
+        }
+    }
+    val metaSpeechState by metaSpeechController.state.collectAsState()
+    DisposableEffect(voiceAdapter) {
+        voiceAdapterRef.set(voiceAdapter)
+        onDispose {
+            voiceAdapterRef.compareAndSet(voiceAdapter, null)
+            voiceAdapter.close()
+        }
+    }
+    DisposableEffect(metaSpeechController, voiceOutput) {
+        onDispose {
+            metaSpeechController.close()
+            voiceOutput.close()
+        }
+    }
     val repository = remember(apiBaseUrl) { FeedRepository(apiBaseUrl) }
     val scope = rememberCoroutineScope()
     var tab by remember { mutableStateOf(Tab.HOME) }
@@ -1065,6 +1090,7 @@ fun PumpPilotScreen() {
                         turnkeyWalletLabel=turnkeyWalletLabel,
                     )
                     Tab.SETTINGS -> Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                        MetaGlassesVoicePanel(metaSpeechController, metaSpeechState)
                         LocalRuntimePanel()
                         RadarScreen(
                             running, connected, status, pairingCode, authStatus, accessToken!=null,
