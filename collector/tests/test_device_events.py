@@ -32,6 +32,10 @@ class DeviceEventValidationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid_severity"):
             validate_monitor_event({**BASE, "severity": []})
 
+    def test_rejects_unknown_top_level_fields(self):
+        with self.assertRaisesRegex(ValueError, "unsupported_event_fields"):
+            validate_monitor_event({**BASE, "debug": "untrusted"})
+
     def test_rejects_unknown_event_type(self):
         with self.assertRaisesRegex(ValueError, "unsupported_event_type"):
             validate_monitor_event({**BASE, "event_type": "trade.buy"})
