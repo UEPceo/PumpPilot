@@ -4,6 +4,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.time.Duration
+import java.time.Instant
 
 class VoiceResponseEngineTest {
     @Test fun rendersPaperPnlWithSimulationSemantics() {
@@ -25,6 +27,20 @@ class VoiceResponseEngineTest {
         assertTrue(!spoken.contains(address))
     }
 
+    @Test fun labelsDelayedAlertAsStaleWhenQueriedByVoice() {
+        val event = JSONObject()
+            .put("severity", "critical")
+            .put("event_type", "monitor.alert.opened")
+            .put("occurred_at", Instant.now().minus(Duration.ofHours(3)).toString())
+            .put("title", "Container Dead")
+            .put("summary", "El contenedor API está en estado Dead.")
+        val response = JSONObject().put("events", JSONArray().put(event))
+        val text = VoiceResponseEngine.render(
+            ParsedVoiceCommand(VoiceOperation.GET_ALERTS, "alertas", 0.99f), response
+        )
+        assertTrue(text.contains("Aviso atrasado, generado hace 3 horas"))
+    }
+
     @Test fun rendersEmptyPositionsExplicitly() {
         val response = JSONObject().put("positions", JSONArray())
         val text = VoiceResponseEngine.render(
@@ -35,6 +51,8 @@ class VoiceResponseEngineTest {
 
     @Test fun rendersLatestAlertWithoutClaimingResolution() {
         val event = JSONObject().put("severity", "critical")
+            .put("event_type", "monitor.alert.opened")
+            .put("occurred_at", Instant.now().toString())
             .put("title", "Feed stale").put("summary", "Provider heartbeat is old.")
         val response = JSONObject().put("events", JSONArray().put(event))
         val text = VoiceResponseEngine.render(
