@@ -20,6 +20,12 @@ class VoiceControllerTest {
             (VoiceCommandParser.parse("compra este token", 0.99f) as VoiceParseResult.Rejected).reason)
     }
 
+    @Test fun parsesMarketOnlyWithValidMint() {
+        val mint = "11111111111111111111111111111111"
+        val parsed = VoiceCommandParser.parse("mercado $mint", 0.99f) as VoiceParseResult.Accepted
+        assertEquals(mint, parsed.command.entityId)
+    }
+
     @Test fun mapsAlertsToDedicatedScope() {
         assertEquals("events:read", VoiceEndpointMap.requiredScope(VoiceOperation.GET_ALERTS))
     }
