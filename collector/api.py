@@ -121,6 +121,7 @@ INTERNAL_PAPER_SECRET_KEY = web.AppKey("internal_paper_secret", str)
 INTERNAL_DEVNET_SECRET_KEY = web.AppKey("internal_devnet_secret", str)
 INTERNAL_LIVE_SECRET_KEY = web.AppKey("internal_live_secret", str)
 GRAPH_STREAM_SLOTS_KEY = web.AppKey("graph_stream_slots", asyncio.Semaphore)
+DEVICE_EVENT_STREAM_SLOTS_KEY = web.AppKey("device_event_stream_slots", asyncio.Semaphore)
 EVIDENCE_DB_SLOTS_KEY = web.AppKey("evidence_db_slots", asyncio.Semaphore)
 # Global cap on evidence-envelope database concurrency. The daemon asks
 # for 20 mints at concurrency 4; each envelope is ~25 reads. Capping
@@ -1357,6 +1358,122 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
         "requested_by": claims["sub"],
     })
 
+
+
+
+async def list_device_events(request: web.Request) -> web.Response:
+    """Bounded durable replay for the paired Android bridge."""
+    claims = await authenticate(request, "events:read")
+    try:
+        after_id = int(request.query.get("after_id", "0"))
+        limit = int(request.query.get("limit", "50"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid event cursor or limit")
+    if after_id < 0 or not 1 <= limit <= 100:
+        raise web.HTTPBadRequest(text="event cursor or limit out of range")
+    session_id = uuid.UUID(claims["sid"])
+    async with request.app[POOL_KEY].acquire() as conn:
+        bounds = await conn.fetchrow(
+            """SELECT COALESCE(MIN(cursor),0) AS min_cursor,
+                      COALESCE(MAX(cursor),0) AS max_cursor
+               FROM collector_device_events WHERE expires_at IS NULL OR expires_at>now()"""
+        )
+        min_cursor, max_cursor = int(bounds["min_cursor"]), int(bounds["max_cursor"])
+        if after_id and min_cursor and after_id < min_cursor - 1:
+            return web.json_response({
+                "status": "resync_required", "reason": "event_retention_expired",
+                "min_cursor": min_cursor, "cursor": max_cursor, "events": [],
+            }, status=410)
+        rows = await conn.fetch(
+            """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
+               FROM collector_device_events e
+               LEFT JOIN collector_device_event_acks a
+                 ON a.event_id=e.event_id AND a.session_id=$2
+               WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
+               ORDER BY e.cursor LIMIT $3""",
+            after_id, session_id, limit,
+        )
+    from .device_events import event_to_json
+    return web.json_response({
+        "status": "ok", "cursor": max_cursor,
+        "events": [event_to_json(row, bool(row["acknowledged"])) for row in rows],
+    })
+
+
+async def acknowledge_device_event(request: web.Request) -> web.Response:
+    """Acknowledge delivery for this device session; never resolves the alert."""
+    claims = await authenticate(request, "events:read")
+    try:
+        event_id = uuid.UUID(request.match_info["event_id"])
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_event_id") from None
+    session_id = uuid.UUID(claims["sid"])
+    async with request.app[POOL_KEY].acquire() as conn:
+        exists = await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM collector_device_events WHERE event_id=$1)",
+            event_id,
+        )
+        if not exists:
+            raise web.HTTPNotFound(text="event_not_found")
+        await conn.execute(
+            """INSERT INTO collector_device_event_acks(event_id,session_id)
+               VALUES($1,$2) ON CONFLICT(event_id,session_id) DO NOTHING""",
+            event_id, session_id,
+        )
+    return web.json_response({"acknowledged": True, "alert_resolved": False})
+
+
+async def device_events_socket(request: web.Request) -> web.StreamResponse:
+    """Authenticated at-least-once event stream; client deduplicates event_id."""
+    claims = await authenticate(request, "events:read")
+    try:
+        cursor = int(request.query.get("after_id", "0"))
+    except ValueError:
+        raise web.HTTPBadRequest(text="invalid event cursor")
+    if cursor < 0:
+        raise web.HTTPBadRequest(text="invalid event cursor")
+    slots = request.app[DEVICE_EVENT_STREAM_SLOTS_KEY]
+    try:
+        await asyncio.wait_for(slots.acquire(), timeout=0.1)
+    except asyncio.TimeoutError:
+        raise web.HTTPServiceUnavailable(text="device event stream capacity reached")
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16 * 1024, autoping=True)
+    try:
+        await ws.prepare(request)
+        last_auth_check = asyncio.get_running_loop().time()
+        while not ws.closed:
+            now = asyncio.get_running_loop().time()
+            if now - last_auth_check >= 15:
+                try:
+                    claims = await authenticate(request, "events:read")
+                except web.HTTPException:
+                    await ws.send_json({"type": "error", "error": "session_auth_expired"})
+                    await ws.close(code=1008, message=b"session authentication expired")
+                    break
+                last_auth_check = now
+            session_id = uuid.UUID(claims["sid"])
+            async with request.app[POOL_KEY].acquire() as conn:
+                rows = await conn.fetch(
+                    """SELECT e.*, (a.event_id IS NOT NULL) AS acknowledged
+                       FROM collector_device_events e
+                       LEFT JOIN collector_device_event_acks a
+                         ON a.event_id=e.event_id AND a.session_id=$2
+                       WHERE e.cursor>$1 AND (e.expires_at IS NULL OR e.expires_at>now())
+                       ORDER BY e.cursor LIMIT 50""",
+                    cursor, session_id,
+                )
+            if rows:
+                from .device_events import event_to_json
+                for row in rows:
+                    await ws.send_json({"type": "monitor.event", "event": event_to_json(
+                        row, bool(row["acknowledged"])
+                    )})
+                    cursor = int(row["cursor"])
+            else:
+                await asyncio.sleep(0.5)
+        return ws
+    finally:
+        slots.release()
 
 
 async def graph_stream(request: web.Request) -> web.StreamResponse:
@@ -9747,6 +9864,7 @@ def create_app(
     app[INTERNAL_DEVNET_SECRET_KEY] = internal_devnet_secret
     app[INTERNAL_LIVE_SECRET_KEY] = internal_live_secret
     app[GRAPH_STREAM_SLOTS_KEY] = asyncio.Semaphore(50)
+    app[DEVICE_EVENT_STREAM_SLOTS_KEY] = asyncio.Semaphore(20)
     app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
@@ -9758,6 +9876,9 @@ def create_app(
     app.router.add_post("/v1/device/pair", pair_device)
     app.router.add_post("/v1/device/refresh", refresh_device)
     app.router.add_post("/v1/device/revoke", revoke_device)
+    app.router.add_get("/v1/device/events", list_device_events)
+    app.router.add_post("/v1/device/events/{event_id}/ack", acknowledge_device_event)
+    app.router.add_get("/v1/device/events/ws", device_events_socket)
     app.router.add_get("/v1/graph/cursor", graph_cursor)
     app.router.add_get("/v1/graph/neighborhood", graph_neighborhood)
     app.router.add_get("/v1/wallet/balance-ledger", wallet_balance_ledger)
