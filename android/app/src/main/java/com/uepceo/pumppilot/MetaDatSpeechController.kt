@@ -78,12 +78,14 @@ class MetaDatSpeechController(
             _state.value = "Primero concede Bluetooth e inicializa DAT."
             return
         }
-        if (Wearables.registrationState.value == com.meta.wearable.dat.core.types.RegistrationState.REGISTERED) {
-            _state.value = "Aplicación PumpPilot ya registrada en Meta AI."
-            return
+        scope.launch {
+            if (Wearables.registrationState.first() == com.meta.wearable.dat.core.types.RegistrationState.REGISTERED) {
+                _state.value = "Aplicación PumpPilot ya registrada en Meta AI."
+            } else {
+                Wearables.startRegistration(activity)
+                _state.value = "Completa el registro de PumpPilot en Meta AI."
+            }
         }
-        Wearables.startRegistration(activity)
-        _state.value = "Completa el registro de PumpPilot en Meta AI."
     }
 
     fun startSpeech() {
@@ -92,44 +94,53 @@ class MetaDatSpeechController(
             _state.value = "Meta DAT no está inicializado."
             return
         }
-        if (Wearables.registrationState.value != com.meta.wearable.dat.core.types.RegistrationState.REGISTERED) {
-            _state.value = "Registra PumpPilot en Meta AI antes de activar la voz."
-            return
-        }
-        scope.launch {
+        sessionJob?.cancel()
+        stopActiveSession()
+        sessionJob = scope.launch {
+            val registration = Wearables.registrationState.first()
+            if (registration != com.meta.wearable.dat.core.types.RegistrationState.REGISTERED) {
+                _state.value = "Registra PumpPilot en Meta AI antes de activar la voz."
+                return@launch
+            }
             val permission = Wearables.checkPermissionStatus(Permission.MICROPHONE).getOrNull()
             if (permission != PermissionStatus.Granted) {
                 _state.value = "Falta conceder el permiso de micrófono de Meta DAT."
                 return@launch
             }
-            stopActiveSession()
             _state.value = "Conectando sesión de voz con las gafas…"
-            val created = Wearables.createSession(AutoDeviceSelector())
-            val session = created.getOrNull()
+            val session = Wearables.createSession(AutoDeviceSelector()).getOrNull()
             if (session == null) {
                 _state.value = "Meta DAT no encuentra unas gafas compatibles y conectadas."
                 return@launch
             }
             activeSession = session
-            sessionJob = launch {
+            var startError: String? = null
+            session.start().onFailure { error, _ -> startError = error.description }
+            if (startError != null) {
+                _state.value = "No se pudo iniciar la sesión Meta DAT: $startError"
+                session.stop()
+                activeSession = null
+                return@launch
+            }
+            launch {
                 session.errors.collect { error ->
                     _state.value = "Error de sesión Meta DAT: ${error.description}"
                 }
             }
-            session.start()
             val started = withTimeoutOrNull(25_000L) {
                 session.state.first { it == DeviceSessionState.STARTED || it == DeviceSessionState.STOPPED }
             }
             if (started != DeviceSessionState.STARTED) {
-                stopActiveSession()
                 _state.value = "La sesión Meta DAT no llegó a STARTED."
+                session.stop()
+                activeSession = null
                 return@launch
             }
-            val added = session.addSpeech()
-            val speech = added.getOrNull()
+            val speech = session.addSpeech().getOrNull()
             if (speech == null) {
-                stopActiveSession()
                 _state.value = "El servicio Speech no está disponible en estas gafas."
+                session.stop()
+                activeSession = null
                 return@launch
             }
             activeSpeech = speech
@@ -171,10 +182,8 @@ class MetaDatSpeechController(
 
     fun stopSpeech() {
         if (closed.get()) return
-        scope.launch {
-            stopActiveSession()
-            _state.value = "Reconocimiento de voz detenido."
-        }
+        stopActiveSession()
+        _state.value = "Reconocimiento de voz detenido."
     }
 
     private fun stopActiveSession() {
@@ -194,9 +203,7 @@ class MetaDatSpeechController(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         registrationJob?.cancel()
-        scope.launch {
-            stopActiveSession()
-            scope.cancel()
-        }
+        stopActiveSession()
+        scope.cancel()
     }
 }
