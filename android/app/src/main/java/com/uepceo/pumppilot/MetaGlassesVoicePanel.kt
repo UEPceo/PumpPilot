@@ -25,7 +25,11 @@ import com.meta.wearable.dat.core.types.Permission
 import com.meta.wearable.dat.core.types.PermissionStatus
 
 @Composable
-fun MetaGlassesVoicePanel(controller: MetaDatSpeechController, state: String) {
+fun MetaGlassesVoicePanel(
+    controller: MetaDatSpeechController,
+    state: String,
+    onStartEvents: () -> Unit,
+) {
     val context = LocalContext.current
     val activity = context as? ComponentActivity
     val bluetoothLauncher = rememberLauncherForActivityResult(
@@ -39,6 +43,7 @@ fun MetaGlassesVoicePanel(controller: MetaDatSpeechController, state: String) {
     ) { result ->
         if (result.getOrDefault(PermissionStatus.Denied) == PermissionStatus.Granted) {
             controller.startSpeech()
+            onStartEvents()
         } else {
             controller.microphonePermissionDenied()
         }
@@ -81,6 +86,12 @@ fun MetaGlassesVoicePanel(controller: MetaDatSpeechController, state: String) {
                 onClick = { microphoneLauncher.launch(Permission.MICROPHONE) },
             ) {
                 Text("Activar reconocimiento en las gafas")
+            }
+            OutlinedButton(
+                modifier = Modifier.fillMaxWidth(),
+                onClick = onStartEvents,
+            ) {
+                Text("Activar alertas en tiempo real")
             }
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),
