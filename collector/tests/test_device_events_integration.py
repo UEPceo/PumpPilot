@@ -218,6 +218,66 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(response.status, 403)
 
+    async def test_confirmed_muse_repair_request_is_durable_and_idempotent(self):
+        headers = {"Authorization": "Bearer " + self.token}
+        request_id = str(uuid.uuid4())
+        report = {
+            "schema_version": 1,
+            "event_id": "critical-" + uuid.uuid4().hex,
+            "event_type": "monitor.alert.opened",
+            "severity": "critical",
+            "occurred_at": datetime.now(timezone.utc).isoformat(),
+            "title": "Collector container dead",
+            "summary": "The collector container is not running.",
+            "source": "pumppilot-android",
+            "requested_action": "diagnose_and_repair",
+        }
+        payload = {"request_id": request_id, "report": report}
+        response = await self.client.post(
+            "/v1/device/muse/repair-requests", json=payload, headers=headers,
+        )
+        self.assertEqual(response.status, 202)
+        accepted = await response.json()
+        self.assertEqual(accepted["status"], "queued")
+        self.assertEqual(accepted["dispatch_status"], "awaiting_muse_dispatch")
+
+        duplicate = await self.client.post(
+            "/v1/device/muse/repair-requests", json=payload, headers=headers,
+        )
+        self.assertEqual(duplicate.status, 200)
+        duplicate_payload = await duplicate.json()
+        self.assertEqual(duplicate_payload["status"], "duplicate")
+
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT session_id,event_id,severity,status,report
+                   FROM collector_muse_repair_requests WHERE request_id=$1""",
+                uuid.UUID(request_id),
+            )
+        self.assertEqual(row["session_id"], self.session_id)
+        self.assertEqual(row["severity"], "critical")
+        self.assertEqual(row["status"], "queued")
+        self.assertEqual(row["report"], report)
+
+    async def test_muse_repair_request_rejects_sensitive_report_fields(self):
+        headers = {"Authorization": "Bearer " + self.token}
+        payload = {
+            "request_id": str(uuid.uuid4()),
+            "report": {
+                "event_id": "event-secret",
+                "event_type": "status.diagnostic",
+                "severity": "critical",
+                "occurred_at": datetime.now(timezone.utc).isoformat(),
+                "title": "Diagnostic",
+                "summary": "Failure report.",
+                "authorization": "Bearer must-not-be-here",
+            },
+        }
+        response = await self.client.post(
+            "/v1/device/muse/repair-requests", json=payload, headers=headers,
+        )
+        self.assertEqual(response.status, 400)
+
     async def test_revoked_session_cannot_replay_events(self):
         async with self.pool.acquire() as conn:
             await conn.execute(
