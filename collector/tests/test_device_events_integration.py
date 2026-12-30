@@ -270,6 +270,53 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
         stored_report = json.loads(row["report"]) if isinstance(row["report"], str) else row["report"]
         self.assertEqual(stored_report, report)
 
+    async def test_user_shared_muse_reply_is_scoped_and_replayed_to_originating_device(self):
+        headers = {"Authorization": "Bearer " + self.token}
+        request_id = str(uuid.uuid4())
+        response = await self.client.post(
+            "/v1/device/muse/replies",
+            json={"request_id": request_id, "message": "Muse confirma que el collector ya está recuperado."},
+            headers=headers,
+        )
+        self.assertEqual(response.status, 202)
+        accepted = await response.json()
+        self.assertEqual(accepted["status"], "accepted")
+        self.assertEqual(accepted["delivery"], "queued_for_glasses")
+
+        duplicate = await self.client.post(
+            "/v1/device/muse/replies",
+            json={"request_id": request_id, "message": "Muse confirma que el collector ya está recuperado."},
+            headers=headers,
+        )
+        self.assertEqual(duplicate.status, 200)
+        self.assertEqual((await duplicate.json())["status"], "duplicate")
+
+        response = await self.client.get("/v1/device/events?after_id=0", headers=headers)
+        payload = await response.json()
+        matches = [event for event in payload["events"] if event["event_type"] == "muse.reply.received"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["summary"], "Muse confirma que el collector ya está recuperado.")
+        self.assertEqual(matches[0]["source"], "muse")
+
+        other_session = uuid.uuid4()
+        other_device = "glasses-other-" + uuid.uuid4().hex[:12]
+        other_refresh = "refresh-" + uuid.uuid4().hex
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO collector_device_sessions
+                   (session_id,device_id,refresh_token_hash,scopes,expires_at)
+                   VALUES($1,$2,$3,$4,$5)""",
+                other_session, other_device, hash_secret(other_refresh),
+                ["events:read"], datetime.now(timezone.utc) + timedelta(days=1),
+            )
+        other_token = issue_access_token(JWT_SECRET, other_device, str(other_session), ["events:read"])
+        other_response = await self.client.get(
+            "/v1/device/events?after_id=0",
+            headers={"Authorization": "Bearer " + other_token},
+        )
+        other_payload = await other_response.json()
+        self.assertFalse(any(event["event_type"] == "muse.reply.received" for event in other_payload["events"]))
+
     async def test_muse_repair_request_rejects_sensitive_report_fields(self):
         headers = {"Authorization": "Bearer " + self.token}
         payload = {
