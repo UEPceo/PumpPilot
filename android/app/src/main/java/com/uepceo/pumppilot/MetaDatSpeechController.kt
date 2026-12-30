@@ -122,14 +122,14 @@ class MetaDatSpeechController(
                 return@launch
             }
             activeSession = session
-            session.start()
             launch {
                 session.errors.collect { error ->
                     _state.value = "Error de sesión Meta DAT: ${error.description}"
                 }
             }
+            session.start()
             val started = withTimeoutOrNull(25_000L) {
-                session.state.first { it == DeviceSessionState.STARTED || it == DeviceSessionState.STOPPED }
+                session.state.first { it == DeviceSessionState.STARTED }
             }
             if (started != DeviceSessionState.STARTED) {
                 _state.value = "La sesión Meta DAT no llegó a STARTED."
