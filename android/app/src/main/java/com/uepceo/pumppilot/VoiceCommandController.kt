@@ -38,7 +38,8 @@ object VoiceCommandParser {
         if (!confidence.isFinite() || confidence !in 0.0f..1.0f || confidence < 0.80f) {
             return VoiceParseResult.Rejected("low_confidence")
         }
-        val normalized = transcript.trim().lowercase()
+        val normalized = Normalizer.normalize(transcript.trim().lowercase(), Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "")
             .replace(Regex("[^\\p{L}\\p{N}\\s]"), " ")
             .replace(Regex("\\s+"), " ")
             .trim()
