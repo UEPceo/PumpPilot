@@ -167,11 +167,23 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
                     .get().build()
                 execute(request)
             }
+            VoiceOperation.GET_POSITIONS -> {
+                val request = Request.Builder()
+                    .url(apiBaseUrl.trimEnd('/') + "/v1/paper/positions?status=open&limit=20")
+                    .header("Authorization", "Bearer " + bearerToken)
+                    .get().build()
+                execute(request)
+            }
+            VoiceOperation.GET_LAST_TRADE -> {
+                val request = Request.Builder()
+                    .url(apiBaseUrl.trimEnd('/') + "/v1/paper/last-trade")
+                    .header("Authorization", "Bearer " + bearerToken)
+                    .get().build()
+                execute(request)
+            }
             VoiceOperation.GET_STATUS,
             VoiceOperation.GET_BALANCE,
-            VoiceOperation.GET_POSITIONS,
-            VoiceOperation.GET_PNL,
-            VoiceOperation.GET_LAST_TRADE -> {
+            VoiceOperation.GET_PNL -> {
                 val request = Request.Builder()
                     .url(apiBaseUrl.trimEnd('/') + "/v1/strategy/telemetry")
                     .header("Authorization", "Bearer " + bearerToken)
