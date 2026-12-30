@@ -65,3 +65,6 @@ Pair a new device token with `events:read`; existing sessions do not acquire thi
 
 
 The DAT integration is enabled in the feature branch using mwdat-core and mwdat-speech 1.2.0. Android build compatibility was raised to compileSdk 37, minSdk 31 and targetSdk 36, with AGP 9.3.3, Kotlin 2.4.21 and Gradle 9.7.1. Developer Mode uses manifest placeholders mwdat_application_id=0 and mwdat_client_token=0; production attestation requires Wearables Developer Center credentials. Configure the Meta AI callback scheme as pumppilot.
+
+
+The existing five-minute `pumppilot-paper-supervisor.timer` now invokes `scripts/paper-supervisor-monitor-events.py` after the read-only diagnostic report. The host producer persists alert state/pending transitions under `/var/lib/pumppilot-supervisor/monitor-state.json` and publishes through the signed internal API. Configure an independent `PUMPPILOT_MONITOR_EVENT_SECRET` (>=32 chars) in the VPS `deployment/.env`; until configured, monitor-event publication remains disabled.
