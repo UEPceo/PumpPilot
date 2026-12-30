@@ -98,7 +98,12 @@ fun MetaGlassesVoicePanel(
                 enabled = activity != null && ContextCompat.checkSelfPermission(
                     context, Manifest.permission.BLUETOOTH_CONNECT,
                 ) == PackageManager.PERMISSION_GRANTED,
-                onClick = { activity?.let(controller::register) },
+                onClick = {
+                    activity?.let {
+                        controller.initialize()
+                        controller.register(it)
+                    }
+                },
             ) {
                 Text("Registrar PumpPilot en Meta AI")
             }
