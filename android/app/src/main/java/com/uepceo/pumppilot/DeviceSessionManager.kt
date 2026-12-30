@@ -145,6 +145,36 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
             "/v1/graph/stream?after_id=" + afterId
     }
 
+    fun executeReadOnlyVoiceCommand(command: ParsedVoiceCommand, bearerToken: String): JSONObject {
+        require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
+        return when (command.operation) {
+            VoiceOperation.GET_ALERTS -> listDeviceEvents(bearerToken, 0L)
+            VoiceOperation.GET_MARKET -> {
+                val mint = command.entityId ?: throw IllegalArgumentException("mint_required")
+                require(mint.length in 32..64 && mint.all {
+                    it in "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+                })
+                val encoded = URLEncoder.encode(mint, StandardCharsets.UTF_8.name())
+                val request = Request.Builder()
+                    .url(apiBaseUrl.trimEnd('/') + "/v1/market/flow?mint=" + encoded)
+                    .header("Authorization", "Bearer " + bearerToken)
+                    .get().build()
+                execute(request)
+            }
+            VoiceOperation.GET_STATUS,
+            VoiceOperation.GET_BALANCE,
+            VoiceOperation.GET_POSITIONS,
+            VoiceOperation.GET_PNL,
+            VoiceOperation.GET_LAST_TRADE -> {
+                val request = Request.Builder()
+                    .url(apiBaseUrl.trimEnd('/') + "/v1/strategy/telemetry")
+                    .header("Authorization", "Bearer " + bearerToken)
+                    .get().build()
+                execute(request)
+            }
+        }
+    }
+
     fun listDeviceEvents(bearerToken: String, afterId: Long, limit: Int = 50): JSONObject {
         require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
         require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
