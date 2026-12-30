@@ -67,6 +67,7 @@ class SupervisorMonitorEventsTests(unittest.TestCase):
                 "feeds": [
                     {"provider_id": "rpc-a", "connected": True, "age_seconds": 91},
                     {"provider_id": "rpc-b", "connected": False, "age_seconds": 2},
+                    {"provider_id": "rpc-c", "connected": True, "age_seconds": None},
                 ],
             },
             diagnostic_exit=0,
@@ -76,6 +77,7 @@ class SupervisorMonitorEventsTests(unittest.TestCase):
         self.assertEqual("critical", conditions["container_dead:api"]["severity"])
         self.assertIn("feed_stale:rpc-a", conditions)
         self.assertIn("feed_stale:rpc-b", conditions)
+        self.assertIn("feed_stale:rpc-c", conditions)
         self.assertNotIn("monitor_exception", conditions)
 
     def test_state_file_is_atomic_and_round_trips_pending_events(self):
