@@ -34,6 +34,13 @@ fun MetaGlassesVoicePanel(
 ) {
     val context = LocalContext.current
     val activity = context as? ComponentActivity
+    val bluetoothGranted = ContextCompat.checkSelfPermission(
+        context, Manifest.permission.BLUETOOTH_CONNECT,
+    ) == PackageManager.PERMISSION_GRANTED
+    val startServiceWhenAllowed = {
+        if (bluetoothGranted) onStartService()
+        else bluetoothLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+    }
     val bluetoothLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { grants ->
@@ -103,7 +110,7 @@ fun MetaGlassesVoicePanel(
             }
             OutlinedButton(
                 modifier = Modifier.fillMaxWidth(),
-                onClick = onStartService,
+                onClick = startServiceWhenAllowed,
             ) {
                 Text("Activar alertas en tiempo real")
             }
