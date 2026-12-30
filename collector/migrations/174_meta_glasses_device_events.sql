@@ -23,7 +23,7 @@ CREATE TABLE IF NOT EXISTS collector_device_events (
   dedupe_key TEXT NOT NULL CHECK (length(dedupe_key) BETWEEN 1 AND 192),
   requires_ack BOOLEAN NOT NULL,
   expires_at TIMESTAMPTZ,
-  alert_id TEXT,
+  alert_id TEXT NOT NULL CHECK (length(alert_id) BETWEEN 1 AND 64),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE(dedupe_key,event_type),
   CHECK (expires_at IS NULL OR expires_at > occurred_at),
