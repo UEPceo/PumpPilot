@@ -1507,6 +1507,9 @@ async def _device_event_retention_loop(app: web.Application) -> None:
                                WHERE newer.alert_id=e.alert_id AND newer.cursor>e.cursor
                              ))"""
                     )
+                    await conn.execute(
+                        "DELETE FROM collector_monitor_event_nonces WHERE used_at < now()-interval '10 minutes'"
+                    )
         except asyncio.CancelledError:
             raise
         except Exception:
