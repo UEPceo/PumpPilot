@@ -2,6 +2,7 @@ package com.uepceo.pumppilot
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,15 +44,24 @@ fun MetaGlassesVoicePanel(
         if (grants.values.all { it }) controller.initialize()
         else controller.bluetoothPermissionDenied()
     }
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { onStartService() }
     val startServiceWhenAllowed = {
-        if (bluetoothGranted) onStartService()
-        else bluetoothLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+        if (!bluetoothGranted) {
+            bluetoothLauncher.launch(arrayOf(Manifest.permission.BLUETOOTH_CONNECT))
+        } else if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            onStartService()
+        }
     }
     val microphoneLauncher = rememberLauncherForActivityResult(
         Wearables.RequestPermissionContract()
     ) { result ->
         if (result.getOrDefault(PermissionStatus.Denied) == PermissionStatus.Granted) {
-            onStartService()
+            startServiceWhenAllowed()
         } else {
             controller.microphonePermissionDenied()
         }
