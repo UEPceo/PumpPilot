@@ -56,9 +56,15 @@ def load_dotenv_value(path: Path, key: str) -> str:
 
 
 def run_compose(compose: list[str], *args: str, timeout: int = 12) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        [*compose, *args], text=True, capture_output=True, timeout=timeout, check=False,
-    )
+    command = [*compose, *args]
+    try:
+        return subprocess.run(
+            command, text=True, capture_output=True, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(command, 124, "", "compose_command_timeout")
+    except OSError as error:
+        return subprocess.CompletedProcess(command, 127, "", type(error).__name__)
 
 
 def parse_compose_ps(raw: str) -> list[dict[str, Any]]:
