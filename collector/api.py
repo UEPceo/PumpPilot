@@ -1361,6 +1361,92 @@ async def graph_neighborhood(request: web.Request) -> web.Response:
 
 
 
+async def paper_positions_read(request: web.Request) -> web.Response:
+    """Read-only PAPER positions; open exposure is cost basis, never mark-to-market."""
+    await authenticate(request, "strategy:read")
+    account_id_raw = request.query.get("account_id")
+    status = request.query.get("status", "open")
+    if status not in {"open", "closed", "all"}:
+        raise web.HTTPBadRequest(text="invalid_position_status")
+    try:
+        limit = int(request.query.get("limit", "20"))
+        account_id = uuid.UUID(account_id_raw) if account_id_raw else None
+    except (ValueError, TypeError):
+        raise web.HTTPBadRequest(text="invalid_account_id_or_limit")
+    if not 1 <= limit <= 100:
+        raise web.HTTPBadRequest(text="position_limit_out_of_range")
+    async with request.app[POOL_KEY].acquire() as conn:
+        if account_id is None:
+            account_id = await conn.fetchval(
+                "SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"
+            )
+        if account_id is None:
+            raise web.HTTPNotFound(text="paper_account_unavailable")
+        rows = await conn.fetch(
+            """SELECT position_id,mint,position_mode,status,
+                      remaining_token_quantity::text AS remaining_token_quantity,
+                      remaining_cost_basis_sol::text AS remaining_cost_basis_sol,
+                      realized_net_pnl_sol::text AS realized_net_pnl_sol,
+                      opened_at,closed_at
+               FROM paper_positions
+               WHERE account_id=$1 AND ($2='all' OR status=$2)
+               ORDER BY opened_at DESC,position_id LIMIT $3""",
+            account_id, status, limit,
+        )
+    return web.json_response({
+        "account_id": str(account_id), "as_of": datetime.now(timezone.utc).isoformat(),
+        "source": "paper_ledger", "valuation": "open_positions_at_cost_no_mark_to_market",
+        "positions": [{
+            "position_id": row["position_id"], "mint": row["mint"],
+            "position_mode": row["position_mode"], "status": row["status"],
+            "remaining_token_quantity": row["remaining_token_quantity"],
+            "remaining_cost_basis_sol": row["remaining_cost_basis_sol"],
+            "realized_net_pnl_sol": row["realized_net_pnl_sol"],
+            "opened_at": _json_time(row["opened_at"]),
+            "closed_at": _json_time(row["closed_at"]),
+        } for row in rows],
+    })
+
+
+async def paper_last_trade_read(request: web.Request) -> web.Response:
+    """Return the latest closed PAPER position from the persisted ledger."""
+    await authenticate(request, "strategy:read")
+    async with request.app[POOL_KEY].acquire() as conn:
+        account_id = await conn.fetchval(
+            "SELECT account_id FROM paper_accounts ORDER BY created_at DESC LIMIT 1"
+        )
+        if account_id is None:
+            raise web.HTTPNotFound(text="paper_account_unavailable")
+        row = await conn.fetchrow(
+            """SELECT p.position_id,p.mint,p.position_mode,p.status,
+                      p.realized_net_pnl_sol::text AS realized_net_pnl_sol,
+                      p.opened_at,p.closed_at,
+                      COUNT(f.fill_id) AS fill_count,
+                      COALESCE(SUM(f.fee_sol),0)::text AS total_fees_sol
+               FROM paper_positions p
+               LEFT JOIN paper_fills f ON f.position_id=p.position_id
+               WHERE p.account_id=$1 AND p.status='closed'
+               GROUP BY p.position_id
+               ORDER BY p.closed_at DESC NULLS LAST,p.position_id DESC LIMIT 1""",
+            account_id,
+        )
+    if row is None:
+        return web.json_response({
+            "status": "unavailable", "reason": "no_closed_paper_trade",
+            "source": "paper_ledger", "as_of": datetime.now(timezone.utc).isoformat(),
+        })
+    return web.json_response({
+        "status": "ok", "source": "paper_ledger",
+        "as_of": datetime.now(timezone.utc).isoformat(),
+        "account_id": str(account_id), "position_id": row["position_id"],
+        "mint": row["mint"], "position_mode": row["position_mode"],
+        "realized_net_pnl_sol": row["realized_net_pnl_sol"],
+        "total_fees_sol": row["total_fees_sol"], "fill_count": int(row["fill_count"]),
+        "opened_at": _json_time(row["opened_at"]), "closed_at": _json_time(row["closed_at"]),
+        "execution_semantics": "paper_simulation_not_onchain_execution",
+    })
+
+
 async def list_device_events(request: web.Request) -> web.Response:
     """Bounded durable replay for the paired Android bridge."""
     claims = await authenticate(request, "events:read")
@@ -9884,6 +9970,8 @@ def create_app(
     app[EVIDENCE_DB_SLOTS_KEY] = asyncio.Semaphore(EVIDENCE_DB_SLOTS)
     app.router.add_get("/health", health)
     app.router.add_get("/v1/strategy/telemetry", strategy_telemetry)
+    app.router.add_get("/v1/paper/positions", paper_positions_read)
+    app.router.add_get("/v1/paper/last-trade", paper_last_trade_read)
     app.router.add_post("/v1/paper/control", paper_runtime_control)
     app.router.add_post("/v1/runtime/first-open", runtime_first_open)
     app.router.add_get("/internal/v1/runtime/calibration", internal_runtime_calibration_status)
