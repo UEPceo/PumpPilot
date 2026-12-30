@@ -26,12 +26,15 @@ class DeviceEventConnection(
     private val stopped = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
     private val reconnectScheduled = AtomicBoolean(false)
+    private val authBlocked = AtomicBoolean(false)
     private val socket = AtomicReference<WebSocket?>(null)
     @Volatile private var failures = 0
 
     fun start() {
-        if (stopped.get() || !started.compareAndSet(false, true)) return
-        executor.execute { connect() }
+        if (stopped.get()) return
+        if (started.compareAndSet(false, true) || authBlocked.compareAndSet(true, false)) {
+            executor.execute { connect() }
+        }
     }
 
     private fun connect() {
@@ -112,8 +115,7 @@ class DeviceEventConnection(
                     }
                     if (response?.code == 401 || response?.code == 403) {
                         onStatus("Vuelve a vincular PumpPilot con el scope events:read para recibir alertas.")
-                        stopped.set(true)
-                        executor.shutdownNow()
+                        authBlocked.set(true)
                         return
                     }
                     onStatus("Canal de alertas no disponible; reintentando.")
