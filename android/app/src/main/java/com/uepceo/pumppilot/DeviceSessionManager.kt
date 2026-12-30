@@ -145,6 +145,42 @@ class DeviceSessionManager(context: Context, private val apiBaseUrl: String) {
             "/v1/graph/stream?after_id=" + afterId
     }
 
+    fun listDeviceEvents(bearerToken: String, afterId: Long, limit: Int = 50): JSONObject {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
+        require(afterId >= 0 && limit in 1..100)
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/device/events?after_id=" + afterId + "&limit=" + limit)
+            .header("Authorization", "Bearer " + bearerToken)
+            .get().build()
+        return execute(request)
+    }
+
+    fun acknowledgeDeviceEvent(eventId: String, bearerToken: String): JSONObject {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        require(eventId.matches(Regex("[0-9a-fA-F-]{36}")))
+        require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
+        val request = Request.Builder()
+            .url(apiBaseUrl.trimEnd('/') + "/v1/device/events/" + eventId + "/ack")
+            .header("Authorization", "Bearer " + bearerToken)
+            .post(JSONObject().toString().toRequestBody(JSON_MEDIA_TYPE))
+            .build()
+        return execute(request)
+    }
+
+    fun openDeviceEventsSocket(afterId: Long, bearerToken: String, listener: WebSocketListener): WebSocket {
+        require(apiBaseUrl.startsWith("https://") && !apiBaseUrl.contains(".invalid"))
+        require(afterId >= 0)
+        require(bearerToken.isNotBlank() && !bearerToken.any { it.isWhitespace() })
+        val url = apiBaseUrl.trimEnd('/').replaceFirst("https://", "wss://") +
+            "/v1/device/events/ws?after_id=" + afterId
+        val request = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer " + bearerToken)
+            .build()
+        return webSocketClient.newWebSocket(request, listener)
+    }
+
     private fun acceptTokenResponse(response: JSONObject): String {
         val newAccess = response.getString("access_token")
         val refresh = response.getString("refresh_token")
