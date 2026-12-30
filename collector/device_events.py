@@ -202,9 +202,9 @@ async def persist_muse_reply(conn, session_id: uuid.UUID, request_id: uuid.UUID,
     await conn.execute(
         """INSERT INTO collector_device_events
            (event_id,cursor,event_type,severity,occurred_at,source,title,summary,
-            entity,dedupe_key,requires_ack,expires_at,alert_id)
+            entity,dedupe_key,requires_ack,expires_at,alert_id,device_session_id)
            VALUES($1,$2,'muse.reply.received','info',now(),'muse',
-                  'Respuesta de Muse',$3,NULL,$4,TRUE,NULL,$5)""",
-        event_id, cursor, normalized, dedupe_key, "muse-reply-" + str(request_id),
+                  'Respuesta de Muse',$3,NULL,$4,TRUE,NULL,$5,$6)""",
+        event_id, cursor, normalized, dedupe_key, "muse-reply-" + str(request_id), session_id,
     )
     return {"event_id": str(event_id), "cursor": int(cursor), "duplicate": False}
