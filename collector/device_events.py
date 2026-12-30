@@ -105,6 +105,12 @@ async def persist_monitor_event(conn, event: dict[str, Any]) -> dict[str, Any]:
     commit, so a later cursor cannot commit before an earlier cursor.
     """
     normalized = validate_monitor_event(event)
+    # Acquire the singleton lock before checking the idempotency key. This
+    # serializes concurrent duplicate producers and keeps cursor order aligned
+    # with transaction commit order.
+    await conn.fetchval(
+        "SELECT last_cursor FROM collector_device_event_cursor WHERE singleton=TRUE FOR UPDATE"
+    )
     existing = await conn.fetchrow(
         """SELECT event_id,cursor FROM collector_device_events
            WHERE dedupe_key=$1 AND event_type=$2""",
