@@ -15,7 +15,7 @@ class GlassesSpeechInputAdapterTest {
         val executor = VoiceCommandExecutor { transcript, confidence, token ->
             calls.incrementAndGet()
             assertEquals("saldo", transcript)
-            assertEquals(0.95f, confidence)
+            assertEquals(0.95f, confidence, 0.0001f)
             assertEquals("test-token", token)
             VoiceExecutionResult.Completed("ok")
         }
