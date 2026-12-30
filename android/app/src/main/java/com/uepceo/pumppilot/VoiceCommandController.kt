@@ -8,7 +8,8 @@ enum class VoiceOperation {
 data class ParsedVoiceCommand(
     val operation: VoiceOperation,
     val normalizedPhrase: String,
-    val confidence: Float
+    val confidence: Float,
+    val entityId: String? = null
 )
 
 sealed interface VoiceParseResult {
@@ -44,6 +45,12 @@ object VoiceCommandParser {
             .replace(Regex("\\s+"), " ")
             .trim()
         if (normalized.isEmpty()) return VoiceParseResult.Rejected("empty_transcript")
+        val marketMatch = Regex("^(mercado|market) ([1-9A-HJ-NP-Za-km-z]{32,64})$").matchEntire(normalized)
+        if (marketMatch != null) {
+            return VoiceParseResult.Accepted(
+                ParsedVoiceCommand(VoiceOperation.GET_MARKET, normalized, confidence, marketMatch.groupValues[2])
+            )
+        }
         val operation = vocabulary[normalized]
             ?: return VoiceParseResult.Rejected("unsupported_or_ambiguous_command")
         return VoiceParseResult.Accepted(ParsedVoiceCommand(operation, normalized, confidence))
@@ -52,18 +59,18 @@ object VoiceCommandParser {
 
 /** Dispatch is intentionally an enum, never a URL, shell command or arbitrary tool name. */
 object VoiceEndpointMap {
-    fun path(operation: VoiceOperation): String = when (operation) {
+    fun path(command: ParsedVoiceCommand): String = when (command.operation) {
         VoiceOperation.GET_STATUS,
         VoiceOperation.GET_BALANCE,
         VoiceOperation.GET_POSITIONS,
         VoiceOperation.GET_PNL,
         VoiceOperation.GET_LAST_TRADE -> "/v1/strategy/telemetry"
         VoiceOperation.GET_ALERTS -> "/v1/device/events"
-        VoiceOperation.GET_MARKET -> "/v1/market/flow"
+        VoiceOperation.GET_MARKET -> "/v1/market/flow?mint=" + (command.entityId ?: throw IllegalArgumentException("mint_required"))
     }
 
     fun requiredScope(operation: VoiceOperation): String = when (operation) {
-        VoiceOperation.GET_BALANCE -> "wallet:read"
+        VoiceOperation.GET_BALANCE -> "strategy:read"
         VoiceOperation.GET_ALERTS -> "events:read"
         VoiceOperation.GET_MARKET -> "market:read"
         else -> "strategy:read"
