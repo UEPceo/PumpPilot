@@ -41,10 +41,10 @@ object VoiceCommandParser {
             return VoiceParseResult.Rejected("low_confidence")
         }
         val raw = transcript.trim()
-        val marketMatch = Regex("(?i)^(mercado|market)\\s+([1-9A-HJ-NP-Za-km-z]{32,64})$").matchEntire(raw)
+        val marketMatch = Regex("^(?i:mercado|market)\\s+([1-9A-HJ-NP-Za-km-z]{32,64})$").matchEntire(raw)
         if (marketMatch != null) {
             return VoiceParseResult.Accepted(
-                ParsedVoiceCommand(VoiceOperation.GET_MARKET, "mercado", confidence, marketMatch.groupValues[2])
+                ParsedVoiceCommand(VoiceOperation.GET_MARKET, "mercado", confidence, marketMatch.groupValues[1])
             )
         }
         val normalized = Normalizer.normalize(raw.lowercase(), Normalizer.Form.NFD)
