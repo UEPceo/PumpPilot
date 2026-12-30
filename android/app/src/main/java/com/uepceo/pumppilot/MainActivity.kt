@@ -380,43 +380,13 @@ fun PumpPilotScreen() {
         mutableStateOf(if (ApiEndpointValidator.isConfigured(apiBaseUrl)) "Endpoint HTTPS configurado" else "Backend HTTPS sin configurar")
     }
     val sessionManager = remember(apiBaseUrl) { DeviceSessionManager(context, apiBaseUrl) }
-    val voiceOutput = remember { VoiceOutputEngine(context) }
-    val voiceController = remember(sessionManager, voiceOutput) { VoiceController(sessionManager, voiceOutput) }
-    val glassesAlertPresenter = remember(voiceOutput) { GlassesAlertPresenter(voiceOutput) }
-    val eventStatus = remember { kotlinx.coroutines.flow.MutableStateFlow("Alertas inactivas") }
-    val eventStatusText by eventStatus.collectAsState()
-    val deviceEventConnection = remember(sessionManager, glassesAlertPresenter) {
-        DeviceEventConnection(
-            context, sessionManager,
-            onEvent = { event -> glassesAlertPresenter.present(event) },
-            onStatus = { value -> eventStatus.value = value },
-        )
-    }
-    DisposableEffect(deviceEventConnection) {
-        onDispose { deviceEventConnection.close() }
-    }
-    val voiceAdapterRef = remember { java.util.concurrent.atomic.AtomicReference<GlassesSpeechInputAdapter?>(null) }
-    val voiceAdapter = remember(voiceController, sessionManager) {
-        GlassesSpeechInputAdapter(voiceController, { sessionManager.currentAccessToken() }) { }
-    }
     val metaSpeechController = remember {
-        MetaDatSpeechController(context, context as ComponentActivity) { text, isFinal, confidence ->
-            voiceAdapterRef.get()?.onTranscription(text, isFinal, confidence)
-        }
+        MetaDatSpeechController(context) { _, _, _ -> }
     }
     val metaSpeechState by metaSpeechController.state.collectAsState()
-    DisposableEffect(voiceAdapter) {
-        voiceAdapterRef.set(voiceAdapter)
-        onDispose {
-            voiceAdapterRef.compareAndSet(voiceAdapter, null)
-            voiceAdapter.close()
-        }
-    }
-    DisposableEffect(metaSpeechController, voiceOutput) {
-        onDispose {
-            metaSpeechController.close()
-            voiceOutput.close()
-        }
+    val eventStatusText by MetaGlassesRuntimeState.state.collectAsState()
+    DisposableEffect(metaSpeechController) {
+        onDispose { metaSpeechController.close() }
     }
     val repository = remember(apiBaseUrl) { FeedRepository(apiBaseUrl) }
     val scope = rememberCoroutineScope()
@@ -1103,9 +1073,13 @@ fun PumpPilotScreen() {
                         turnkeyWalletLabel=turnkeyWalletLabel,
                     )
                     Tab.SETTINGS -> Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                        MetaGlassesVoicePanel(metaSpeechController, metaSpeechState, eventStatusText) {
-                            deviceEventConnection.start()
-                        }
+                        MetaGlassesVoicePanel(
+                            metaSpeechController,
+                            metaSpeechState,
+                            eventStatusText,
+                            onStartService = { MetaGlassesService.start(context) },
+                            onStopService = { MetaGlassesService.stop(context) },
+                        )
                         LocalRuntimePanel()
                         RadarScreen(
                             running, connected, status, pairingCode, authStatus, accessToken!=null,
