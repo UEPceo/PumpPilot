@@ -60,6 +60,7 @@ class DeviceEventApiIntegrationTests(unittest.IsolatedAsyncioTestCase):
             "entity": {"kind": "provider", "id": "integration-provider"},
             "dedupe_key": "integration:" + uuid.uuid4().hex,
             "requires_ack": True,
+            "alert_id": "alert-" + uuid.uuid4().hex,
         }
         async with self.pool.acquire() as conn:
             async with conn.transaction():
