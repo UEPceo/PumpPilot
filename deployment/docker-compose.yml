@@ -180,6 +180,8 @@ services:
       # Generate each independently: openssl rand -hex 32
       PUMPPILOT_INTERNAL_DEVNET_SECRET: ${PUMPPILOT_INTERNAL_DEVNET_SECRET:-}
       PUMPPILOT_INTERNAL_LIVE_SECRET: ${PUMPPILOT_INTERNAL_LIVE_SECRET:-}
+      # Separate HMAC key for signed monitor -> device-event outbox ingestion.
+      PUMPPILOT_MONITOR_EVENT_SECRET: ${PUMPPILOT_MONITOR_EVENT_SECRET:-}
       # All Devnet runners are disabled unless explicitly enabled. Never set these to Mainnet.
       PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED: ${PUMPPILOT_DEVNET_ORCA_RUNNER_ENABLED:-false}
       PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED: ${PUMPPILOT_DEVNET_ORCA_BROADCAST_APPROVED:-false}
