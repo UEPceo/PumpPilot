@@ -30,6 +30,9 @@ def validate_monitor_event(value: dict[str, Any]) -> dict[str, Any]:
     }
     if not required.issubset(value):
         raise ValueError("event_missing_required_fields")
+    allowed = required | {"entity", "expires_at", "alert_id"}
+    if set(value) - allowed:
+        raise ValueError("unsupported_event_fields")
     if not isinstance(value["schema_version"], int) or value["schema_version"] != 1 or isinstance(value["schema_version"], bool):
         raise ValueError("unsupported_schema_version")
     if not isinstance(value["event_type"], str) or value["event_type"] not in EVENT_TYPES:
