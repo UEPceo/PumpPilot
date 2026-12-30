@@ -382,6 +382,13 @@ fun PumpPilotScreen() {
     val sessionManager = remember(apiBaseUrl) { DeviceSessionManager(context, apiBaseUrl) }
     val voiceOutput = remember { VoiceOutputEngine(context) }
     val voiceController = remember(sessionManager, voiceOutput) { VoiceController(sessionManager, voiceOutput) }
+    val glassesAlertPresenter = remember(voiceOutput) { GlassesAlertPresenter(voiceOutput) }
+    val deviceEventConnection = remember(sessionManager, glassesAlertPresenter) {
+        DeviceEventConnection(context, sessionManager) { event -> glassesAlertPresenter.present(event) }
+    }
+    DisposableEffect(deviceEventConnection) {
+        onDispose { deviceEventConnection.close() }
+    }
     val voiceAdapterRef = remember { java.util.concurrent.atomic.AtomicReference<GlassesSpeechInputAdapter?>(null) }
     val voiceAdapter = remember(voiceController, sessionManager) {
         GlassesSpeechInputAdapter(voiceController, { sessionManager.currentAccessToken() }) { }
@@ -1090,7 +1097,9 @@ fun PumpPilotScreen() {
                         turnkeyWalletLabel=turnkeyWalletLabel,
                     )
                     Tab.SETTINGS -> Column(verticalArrangement=Arrangement.spacedBy(12.dp)) {
-                        MetaGlassesVoicePanel(metaSpeechController, metaSpeechState)
+                        MetaGlassesVoicePanel(metaSpeechController, metaSpeechState) {
+                            deviceEventConnection.start()
+                        }
                         LocalRuntimePanel()
                         RadarScreen(
                             running, connected, status, pairingCode, authStatus, accessToken!=null,
