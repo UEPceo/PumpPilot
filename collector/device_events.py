@@ -187,10 +187,12 @@ async def persist_muse_reply(conn, session_id: uuid.UUID, request_id: uuid.UUID,
     )
     dedupe_key = "muse:reply:" + str(request_id)
     existing = await conn.fetchrow(
-        "SELECT event_id,cursor FROM collector_device_events WHERE dedupe_key=$1 AND event_type='muse.reply.received'",
+        "SELECT event_id,cursor,device_session_id FROM collector_device_events WHERE dedupe_key=$1 AND event_type='muse.reply.received'",
         dedupe_key,
     )
     if existing:
+        if existing["device_session_id"] != session_id:
+            raise ValueError("reply_request_id_conflict")
         return {"event_id": str(existing["event_id"]), "cursor": int(existing["cursor"]), "duplicate": True}
     await conn.execute(
         "UPDATE collector_device_event_cursor SET last_cursor=last_cursor+1 WHERE singleton=TRUE"
