@@ -16,6 +16,33 @@ object VoiceResponseEngine {
         VoiceOperation.ASK_ASSISTANT -> assistant(response)
     }
 
+    fun statusNeedsRepair(json: JSONObject): Boolean {
+        val runtime = json.optJSONObject("paper_runtime")
+        val alive = runtime?.optBoolean("alive", false) == true
+        val health = json.optString("strategy_health_status", "unavailable").lowercase()
+        val knownHealthy = health in setOf("healthy", "ok", "ready")
+        val lastError = runtime?.optString("last_error", "").orEmpty().isNotBlank()
+        return !alive || !knownHealthy || lastError
+    }
+
+    fun statusRepairReport(json: JSONObject, spokenStatus: String): JSONObject {
+        val runtime = json.optJSONObject("paper_runtime")
+        val health = json.optString("strategy_health_status", "unavailable")
+        val reason = json.optString("strategy_health_reason", "")
+        val runtimeStatus = if (runtime == null) "missing" else
+            "alive=${runtime.optBoolean("alive", false)}, reported_status=${runtime.optString("reported_status", "unknown")}, " +
+                "heartbeat_age_seconds=${runtime.optInt("heartbeat_age_seconds", -1)}, last_error=${runtime.optString("last_error", "")}"
+        return JSONObject()
+            .put("schema_version", 1)
+            .put("event_id", "status-" + java.util.UUID.randomUUID().toString())
+            .put("event_type", "status.diagnostic")
+            .put("severity", if (health in setOf("critical", "unavailable") || runtime?.optBoolean("alive", false) != true) "critical" else "warning")
+            .put("occurred_at", java.time.Instant.now().toString())
+            .put("title", "Get status detectó una incidencia")
+            .put("summary", "Estado hablado: $spokenStatus. strategy_health_status=$health; strategy_health_reason=$reason; paper_runtime=$runtimeStatus")
+            .put("source", "pumppilot-android")
+    }
+
     private fun status(json: JSONObject): String {
         val runtime = json.optJSONObject("paper_runtime")
         val alive = runtime?.optBoolean("alive", false) == true
