@@ -21,11 +21,31 @@ promovido.
   el despliegue y T0 porque `entries_enabled` sigue en FALSE
   hasta ese UPDATE.
 - **Operación de la cohorte 2**: posición de la sombra con
-  `entry_time >= T0`. El contador de la cohorte es: outcomes
-  sellados con `entry_time >= T0` + posiciones abiertas con
-  `entry_time >= T0` (una operación cuenta cuando se abre, no
-  cuando sella — la misma regla con la que se contó la primera
-  calibración).
+  `position_id >= 107` (la frontera exacta fijada en el UPDATE
+  de reactivación; ver la fe de erratas de abajo). El contador
+  de la cohorte es: outcomes sellados con `position_id >= 107`
+  + posiciones abiertas con `position_id >= 107` (una operación
+  cuenta cuando se abre, no cuando sella — la misma regla con
+  la que se contó la primera calibración).
+
+> **Fe de erratas (mismo día, tras la verificación del
+> lanzamiento).** La primera versión de este pre-registro definía
+> la membresía por `entry_time >= T0`. Es incorrecta para este
+> runtime: el `entry_time` de una posición en sombra es el
+> `observed_at` del último snapshot colectado contra el que se
+> simula el fill, no el instante de la decisión, y va hasta una
+> cadencia de colecta (120 s) por detrás. Las tres primeras
+> entradas de la cohorte (posiciones 107–109, decididas en el
+> ciclo de las 17:57:20 UTC, tras la activación de las
+> 17:56:26 UTC) llevan `entry_time` 17:55:19 UTC, anterior a T0:
+> con la regla por tiempo habrían contado como cohorte 1. La
+> migración 176 añade `cohort_first_position_id` y la membresía
+> pasa a ser por id de posición (monótono, y presente también en
+> los outcomes), que es exacta. `cohort_started_at` queda como
+> el instante de activación registrado. Las entradas se
+> pausaron (`entries_enabled=false`) entre la detección y el
+> despliegue de la corrección; las posiciones 107–109 siguieron
+> cargándose por sus reglas y cuentan como cohorte 2 por su id.
 - **Tope: 100 operaciones.** Al alcanzarse, la puerta de
   entradas se cierra sola en el ciclo (sin tocar `enabled` ni
   `entries_enabled`); las abiertas siguen cargándose y sellando
@@ -40,7 +60,7 @@ promovido.
 ## Topes y puertas (idénticos a la cohorte 1)
 
 - Kill switch: **250 $ de pérdida realizada de la cohorte 2**
-  (suma de `net_pnl_usd` de outcomes con `entry_time >= T0`).
+  (suma de `net_pnl_usd` de outcomes con `position_id >= 107`).
   Cambio mecánico que lo hace posible: hasta la migración 175 el
   runtime sumaba el realizado de todo el dominio, y con el
   dominio en −80,72 $ la cohorte 2 habría nacido con solo

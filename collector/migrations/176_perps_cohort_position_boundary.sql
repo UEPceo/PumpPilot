@@ -1,0 +1,34 @@
+-- Perps shadow: cohort membership by position id (correction
+-- to migration 175, same day, found by the launch verification
+-- of the second calibration).
+--
+-- Migration 175 defined cohort membership by
+-- `entry_time >= cohort_started_at`. That is wrong for this
+-- runtime: a shadow position's entry_time is the observed_at
+-- of the latest collected snapshot it filled against, not the
+-- wall-clock instant of the entry decision. The collection
+-- cadence is 120 s, so the first entries of the second
+-- calibration (positions 107-109, decided in the 17:57:20 UTC
+-- cycle, right after the 17:56:26 UTC activation) carry
+-- entry_time 17:55:19 -- BEFORE the cohort start -- and would
+-- have been misread as first-calibration positions by the
+-- kill switch, the counter and the report.
+--
+-- Position ids come from a monotonic sequence and outcomes
+-- carry the same position_id (unique), so the exact boundary
+-- is an id: the mode row gains `cohort_first_position_id` and,
+-- while it is set, cohort membership is
+-- `position_id >= cohort_first_position_id` everywhere (kill
+-- switch, entry counter, cohort report). At activation the
+-- operator sets it to the next id the sequence will issue, in
+-- the same UPDATE that flips entries_enabled. For the second
+-- calibration that value is 107 (position 106 is the inherited
+-- first-calibration long).
+--
+-- `cohort_started_at` stays as the recorded activation
+-- instant (informational; the report prints it). Nothing else
+-- changes: with cohort_first_position_id NULL every gate
+-- behaves as before migration 175.
+
+ALTER TABLE perps_shadow_mode
+  ADD COLUMN IF NOT EXISTS cohort_first_position_id BIGINT;

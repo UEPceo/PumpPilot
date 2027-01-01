@@ -14,12 +14,15 @@ the cohort's distance to the shadow -> operational-PAPER gate
 visible so the promotion decision is taken on printed evidence,
 never on impressions.
 
-Calibration cohorts (migration 175): while the mode row carries
-a cohort start, the report scopes itself to that cohort -- the
-promotion gates judge the configuration that produced THOSE
-outcomes, never a mixture of two calibrations -- and prints the
-cohort's entry counter (sealed + still-open entries against the
-pre-registered cap) ahead of the buckets. With no cohort start
+Calibration cohorts (migrations 175-176): while the mode row
+carries a cohort boundary, the report scopes itself to that
+cohort -- the promotion gates judge the configuration that
+produced THOSE outcomes, never a mixture of two calibrations --
+and prints the cohort's entry counter (sealed + still-open
+entries against the pre-registered cap) ahead of the buckets.
+Membership is by position id (a position's entry_time is its
+fill snapshot's observed_at and can predate the activation
+instant; migration 176 records why). With no cohort boundary
 on the row it reports the full history, as before.
 """
 from __future__ import annotations
@@ -53,19 +56,20 @@ SELECT strategy, variant, asset, leverage, entry_time, net_r,
        funding_paid_usd, entry_fee_usd, exit_fee_usd,
        outcome_class, exit_reason, features
 FROM perps_shadow_outcomes
-WHERE venue = $1 AND entry_time >= $2
+WHERE venue = $1 AND position_id >= $2
 ORDER BY entry_time
 """
 
 MODE_SQL = """
-SELECT cohort_started_at, cohort_max_entries
+SELECT cohort_started_at, cohort_max_entries,
+       cohort_first_position_id
 FROM perps_shadow_mode WHERE id = 1
 """
 
 COHORT_OPEN_SQL = """
 SELECT count(*) AS open_positions
 FROM perps_shadow_positions
-WHERE venue = $1 AND entry_time >= $2
+WHERE venue = $1 AND position_id >= $2
 """
 
 
@@ -167,19 +171,19 @@ async def _fetch_state(venue: str) -> tuple[list[dict], dict | None]:
     try:
         async with pool.acquire() as conn:
             mode = await conn.fetchrow(MODE_SQL)
-            started_at = mode["cohort_started_at"] if mode else None
-            if started_at is None:
+            first_id = mode["cohort_first_position_id"] if mode else None
+            if first_id is None:
                 rows = await conn.fetch(OUTCOMES_SQL, venue)
                 return [_outcome_from_row(r) for r in rows], None
             rows = await conn.fetch(
-                COHORT_OUTCOMES_SQL, venue, started_at)
+                COHORT_OUTCOMES_SQL, venue, first_id)
             open_count = await conn.fetchval(
-                COHORT_OPEN_SQL, venue, started_at)
+                COHORT_OPEN_SQL, venue, first_id)
     finally:
         await pool.close()
     outcomes = [_outcome_from_row(r) for r in rows]
     cohort = {
-        "started_at": started_at.isoformat(),
+        "started_at": mode["cohort_started_at"].isoformat(),
         "max_entries": mode["cohort_max_entries"],
         "sealed": len(outcomes),
         "open": int(open_count),

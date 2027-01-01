@@ -57,20 +57,28 @@ durable form of stopping the shadow (the operator stopped it on
 ``enabled``, whose false exits the loop and would strand open
 positions unmanaged.
 
-Calibration cohorts (migration 175; second calibration
+Calibration cohorts (migrations 175-176; second calibration
 pre-registered in docs/PERPS_CALIBRATION_2_2027-01-01.md,
 operator order 2027-01-01): when the mode row carries
-``cohort_started_at``, a bounded cohort runs from that instant.
-A position belongs to the cohort iff its entry_time is at or
-after the cohort start -- a position inherited from the previous
-calibration keeps belonging to the earlier sample even when it
-seals after the cohort starts. While a cohort is active the
-kill switch reads the cohort's realized sum (so its cap is the
-cohort's own 250 USD, not what remains of the domain total),
-and entries stop when the cohort's entry count reaches
+``cohort_first_position_id``, a bounded cohort runs from that
+position id on. Membership is by position id, NOT by entry
+time: a shadow position's entry_time is the observed_at of the
+latest collected snapshot it filled against, which lags the
+entry decision by up to a collection cadence -- the second
+calibration's first entries (decided in the first cycle after
+activation) carry an entry_time BEFORE the activation instant
+and an entry-time boundary misclassifies them (found by the
+launch verification, corrected by migration 176). A position
+inherited from the previous calibration keeps its lower id and
+belongs to the earlier sample even when it seals after the
+cohort starts. While a cohort is active the kill switch reads
+the cohort's realized sum (so its cap is the cohort's own
+250 USD, not what remains of the domain total), and entries
+stop when the cohort's entry count reaches
 ``cohort_max_entries`` (the cycle then carries/seals only, the
-same shape as the entries gate). With both columns NULL every
-gate behaves exactly as before migration 175.
+same shape as the entries gate). ``cohort_started_at`` records
+the activation instant for the report. With the cohort columns
+NULL every gate behaves exactly as before migration 175.
 """
 from __future__ import annotations
 
@@ -110,7 +118,8 @@ MODE_SQL = """
 SELECT enabled, venue, paper_equity_usd, margin_per_position_usd,
        leverage, max_open_positions, max_aggregate_notional_usd,
        max_realized_loss_usd, aggressive_enabled, aggressive_leverage,
-       entries_enabled, cohort_started_at, cohort_max_entries
+       entries_enabled, cohort_started_at, cohort_max_entries,
+       cohort_first_position_id
 FROM perps_shadow_mode WHERE id = 1
 """
 
@@ -205,14 +214,14 @@ SELECT coalesce(sum(net_pnl_usd), 0) AS realized,
 FROM perps_shadow_outcomes WHERE venue = $1
 """
 
-# Cohort-scoped twin of REALIZED_SQL (migration 175): only the
-# outcomes whose positions were opened at or after the cohort
-# start. The kill switch reads this sum while a cohort is
-# active, and the report counts the cohort from it.
+# Cohort-scoped twin of REALIZED_SQL (migrations 175-176): only
+# the outcomes at or after the cohort's first position id. The
+# kill switch reads this sum while a cohort is active, and the
+# report counts the cohort from it.
 COHORT_REALIZED_SQL = """
 SELECT coalesce(sum(net_pnl_usd), 0) AS realized,
        count(*) AS outcomes
-FROM perps_shadow_outcomes WHERE venue = $1 AND entry_time >= $2
+FROM perps_shadow_outcomes WHERE venue = $1 AND position_id >= $2
 """
 
 OUTCOMES_SQL = """
@@ -628,23 +637,26 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
     # would exit the loop and strand the open book.
     entries_enabled = bool(mode["entries_enabled"])
     summary["entries_enabled"] = entries_enabled
-    # Calibration cohort (migration 175): with a cohort start on
-    # the mode row, entries belong to the cohort and stop at its
-    # pre-registered entry cap; the count is the cohort's sealed
-    # outcomes plus its still-open positions, recomputed here --
-    # after the carry, so positions that just sealed count as
-    # sealed, never twice. Positions opened before the cohort
-    # start are not the cohort's, however long they live.
-    cohort_started_at = mode["cohort_started_at"]
+    # Calibration cohort (migrations 175-176): with a cohort
+    # boundary on the mode row, entries belong to the cohort and
+    # stop at its pre-registered entry cap; the count is the
+    # cohort's sealed outcomes plus its still-open positions,
+    # recomputed here -- after the carry, so positions that just
+    # sealed count as sealed, never twice. Membership is by
+    # position id (see the module docstring): positions opened
+    # before the cohort are not the cohort's, however long they
+    # live, and a position decided after activation is the
+    # cohort's even when its snapshot-stamped entry_time is not.
+    cohort_first_position_id = mode["cohort_first_position_id"]
     cohort_max_entries = mode["cohort_max_entries"]
     cohort_entries: int | None = None
-    if cohort_started_at is not None:
+    if cohort_first_position_id is not None:
         async with pool.acquire() as conn:
             cohort_state = await conn.fetchrow(
-                COHORT_REALIZED_SQL, VENUE, cohort_started_at)
+                COHORT_REALIZED_SQL, VENUE, cohort_first_position_id)
         cohort_open = sum(
             1 for r in open_rows
-            if r["entry_time"] >= cohort_started_at)
+            if r["position_id"] >= cohort_first_position_id)
         cohort_entries = int(cohort_state["outcomes"]) + cohort_open
         summary["cohort_entries"] = cohort_entries
         summary["cohort_max_entries"] = cohort_max_entries
@@ -722,10 +734,10 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
     # domain total (migration 175). The domain totals above stay
     # in the summary for the record.
     kill_realized = realized["realized"]
-    if cohort_started_at is not None:
+    if cohort_first_position_id is not None:
         async with pool.acquire() as conn:
             cohort_realized = await conn.fetchrow(
-                COHORT_REALIZED_SQL, VENUE, cohort_started_at)
+                COHORT_REALIZED_SQL, VENUE, cohort_first_position_id)
         summary["cohort_realized_net_usd"] = cohort_realized["realized"]
         summary["cohort_sealed_outcomes"] = int(
             cohort_realized["outcomes"])
