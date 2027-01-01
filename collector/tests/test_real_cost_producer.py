@@ -35,6 +35,7 @@ from collector.real_cost_producer import (
     hmac_secret_from_env, observe_source_snapshot,
     open_manifest_envelope, produce_curve_evidence, seal_manifest_envelope,
     simulator_keypair_from_env, _curve_amounts, _curve_buy_net_and_fees,
+    _fee_component,
 )
 from collector.stateful_evidence_dry import (
     dry_stateful_evidence_assessment, producer_stateful_evidence_assessment,
@@ -311,6 +312,38 @@ class CurveProducerPipelineTests(unittest.TestCase):
         self.assertEqual(amounts["buy_protocol"], 4_691_359)
         self.assertEqual(amounts["buy_creator"], 1_481_482)
         self.assertEqual(amounts["buy_total_cost"], 500_000_000)
+
+    def test_curve_vectors_match_talon_exact_amount_pair(self):
+        """Second landed pair (issue #823, Talon test mint
+        2KKekghomQm7J6i8GxawKJVdySrftxdsKvV4QnCjqxV6, Token-2022,
+        native-SOL curve), both legs over 43,294,697,150 base units.
+
+        Exact-amount buy (slot 487585541, tx 3Fq6FhYB...): fixed
+        amount with max_sol_cost 1,250,171; the curve received
+        1,210,525 and the total swap debit was 1,225,657, leaving
+        24,514 of the limit unused. The helper reads the vector
+        both ways: on the limit it returns the maximal purchasable
+        net, on the landed debit it returns the landed net with its
+        exact components. Limit and debit are different figures.
+
+        Sell (slot 487587302, tx 5AXwAv3f...): the curve account
+        fell by exactly the gross out 1,214,356 with NO System
+        transfer in the transaction (the program debits its own
+        account), and the deduction model on the gross reproduces
+        the landed split: 11,537 at 95 bps and 3,644 at 30 bps,
+        net 1,199,175 before the network fee."""
+        net, components = _curve_buy_net_and_fees(1_250_171, (95, 30, 0, 0))
+        self.assertEqual(net, 1_234_736)
+        self.assertEqual(components, (11_730, 3_705, 0, 0))
+        net, components = _curve_buy_net_and_fees(1_225_657, (95, 30, 0, 0))
+        self.assertEqual(net, 1_210_525)
+        self.assertEqual(components, (11_500, 3_632, 0, 0))
+        self.assertEqual(net + sum(components), 1_225_657)
+        gross_sell = 1_214_356
+        sell_fees = (
+            _fee_component(gross_sell, 95), _fee_component(gross_sell, 30))
+        self.assertEqual(sell_fees, (11_537, 3_644))
+        self.assertEqual(gross_sell - sum(sell_fees), 1_199_175)
 
     def test_dry_shell_reports_producer_but_never_authorizes(self):
         produced, _a, _l = produce()
