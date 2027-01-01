@@ -375,6 +375,18 @@ class CurveProducerPipelineTests(unittest.TestCase):
 
 
 class Token2022AtaLayoutTests(unittest.TestCase):
+    def test_curve_map_binds_the_mints_real_program(self):
+        from collector.real_cost_producer import curve_account_map
+        classic = curve_account_map(MINT, OWNER)
+        self.assertEqual(classic["base_token_program"], TOKEN_PROGRAM)
+        t22 = curve_account_map(
+            MINT, OWNER, base_token_program=TOKEN_2022_PROGRAM)
+        self.assertEqual(t22["base_token_program"], TOKEN_2022_PROGRAM)
+        self.assertNotEqual(
+            t22["associated_base_user"], classic["associated_base_user"])
+        self.assertEqual(
+            t22["associated_quote_user"], classic["associated_quote_user"])
+
     def test_rent_formula_reproduces_the_classic_constant(self):
         from collector.real_cost_producer import rent_exempt_lamports
         self.assertEqual(rent_exempt_lamports(165), 2_039_280)

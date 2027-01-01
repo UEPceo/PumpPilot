@@ -2043,8 +2043,15 @@ def derive_curve_fee_schedule(
         transfer_fee_max_raw=transfer_max)
 
 
-def curve_account_map(mint: str, owner: str) -> dict[str, str]:
-    """The pinned pump account map for a SOL-quoted curve and owner."""
+def curve_account_map(
+    mint: str, owner: str, *, base_token_program: str | None = None,
+) -> dict[str, str]:
+    """The pinned pump account map for a SOL-quoted curve and owner.
+
+    The base token program defaults to classic SPL; a Token-2022
+    mint's map must name Token-2022 and derive its base ATAs under
+    it (issue #823: the binding check in the pipeline rejects a
+    map that names the wrong program, exactly as it should)."""
     from .pumpfun_curve_quotes import derive_bonding_curve
 
     def pda(seeds: list[bytes], program: Pubkey) -> str:
@@ -2060,18 +2067,20 @@ def curve_account_map(mint: str, owner: str) -> dict[str, str]:
         BUYBACK_FEE_RECIPIENT_WALLETS, PUMP_FEE_PROGRAM_ID, WSOL_MINT,
     )
 
+    base_program = Pubkey.from_string(
+        base_token_program or str(TOKEN_PROGRAM_ID))
     curve = derive_bonding_curve(mint)
     return {
         "global": pda([b"global"], PUMP_PROGRAM_ID),
         "base_mint": mint,
         "quote_mint": str(WSOL_MINT),
-        "base_token_program": str(TOKEN_PROGRAM_ID),
+        "base_token_program": str(base_program),
         "quote_token_program": str(TOKEN_PROGRAM_ID),
         "bonding_curve": curve,
-        "associated_base_bonding_curve": ata(curve, mint, TOKEN_PROGRAM_ID),
+        "associated_base_bonding_curve": ata(curve, mint, base_program),
         "associated_quote_bonding_curve": ata(curve, str(WSOL_MINT), TOKEN_PROGRAM_ID),
         "user": owner,
-        "associated_base_user": ata(owner, mint, TOKEN_PROGRAM_ID),
+        "associated_base_user": ata(owner, mint, base_program),
         "associated_quote_user": ata(owner, str(WSOL_MINT), TOKEN_PROGRAM_ID),
         "user_volume_accumulator": pda(
             [b"user_volume_accumulator", bytes(Pubkey.from_string(owner))],
@@ -2359,6 +2368,14 @@ async def _run_curve_cli(args) -> dict[str, Any]:
         preliminary, accounts, mint_data=mint_account.data,
         mint_owner=mint_account.owner, epoch=epoch,
         slot=preliminary.provider_slots[0], trader=owner, observed_at=now)
+    if schedule.token_program != "spl_token":
+        # Rebuild the map under the mint's real program (issue
+        # #823): the preliminary map names classic SPL, and the
+        # pipeline's binding check would -- correctly -- reject
+        # it for a Token-2022 mint.
+        accounts = curve_account_map(
+            args.mint, owner,
+            base_token_program=TOKEN_PROGRAM_IDS[schedule.token_program])
     if schedule.token_program == "spl_token":
         ata_rent = rent_exempt_lamports(165)
     else:
