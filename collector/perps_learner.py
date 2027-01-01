@@ -43,6 +43,12 @@ MIN_PER_WINDOW = 10
 MIN_PF = 1.35
 MAX_DD_R = 15.0
 WINDOW_MS = 30 * 24 * 3600_000
+# Shrinkage prior scale for the REPORTED posterior mean of R
+# (adaptation 2027-01-01, point D): a declared N(0, tau) prior on
+# a bucket's true mean R. It only tempers how the cohort report
+# presents small-n buckets; the promotion gates above never read
+# the posterior -- they run on the raw net R and its NW bound.
+SHRINKAGE_TAU = 0.02
 
 
 def _wilson_lcb(wins: int, n: int, z: float = 1.645) -> float:
@@ -112,10 +118,33 @@ def bucket_stats(outcomes: list[dict]) -> dict:
         windows[ms // WINDOW_MS] += 1
     good_windows = sum(1 for c in windows.values() if c >= MIN_PER_WINDOW)
     liqs = sum(1 for o in ordered if o["outcome_class"] != "closed")
+    # Shrinkage posterior (report-only, adaptation 2027-01-01):
+    # for a normal model with known within-bucket variance s^2
+    # and prior N(0, tau^2) on the mean, the posterior mean is
+    # sum_R / (n + s^2/tau^2); the prior contributes s^2/tau^2
+    # pseudo-observations, reported as the effective-n increment
+    # so a reader can see exactly how hard a small bucket was
+    # pulled toward zero. With n < 2 there is no variance
+    # estimate and the posterior is reported fully shrunk by the
+    # n=1 pseudo-count convention s^2 = tau^2 (pseudo = 1).
+    raw_mean = (sum(rs) / n) if n else 0.0
+    if n >= 2:
+        var = sum((r - raw_mean) ** 2 for r in rs) / (n - 1)
+    else:
+        var = SHRINKAGE_TAU ** 2
+    pseudo = var / (SHRINKAGE_TAU ** 2)
+    post_mean = (sum(rs) / (n + pseudo)) if n else 0.0
+    exit_mix: dict[str, int] = {}
+    for o in ordered:
+        reason = o.get("exit_reason") or "unknown"
+        exit_mix[reason] = exit_mix.get(reason, 0) + 1
     stats = {
         "n": n,
         "sum_R": sum(rs),
-        "mean_R": (sum(rs) / n) if n else 0.0,
+        "mean_R": raw_mean,
+        "post_mean_R": post_mean,
+        "n_effective": n + pseudo,
+        "exit_mix": exit_mix,
         "pf": pf,
         "win_rate": (len(wins) / n) if n else 0.0,
         "wilson_lcb95_winrate": _wilson_lcb(len(wins), n),

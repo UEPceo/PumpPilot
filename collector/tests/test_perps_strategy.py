@@ -470,3 +470,119 @@ def test_resolve_shadow_assets_follows_collection_row():
     assert resolve_shadow_assets({"assets": None}) == [
         "BTC", "ETH", "SOL", "HYPE"]
     assert resolve_shadow_assets({}) == ["BTC", "ETH", "SOL", "HYPE"]
+
+
+# --- adaptation 2027-01-01 (calibration-driven) --------------------------
+
+from collector.perps_strategy import _vol_regime
+
+
+def _confirmed_features(last_three, base_cycles=250):
+    base = [Decimal("0.0004"), Decimal("0.0006")] * (base_cycles // 2)
+    return build_features(NOW, _snaps(base + list(last_three)), [])
+
+
+def test_confirmed_arm_enters_on_sustained_cost_covering_dislocation():
+    feats = _confirmed_features([Decimal("0.0015")] * 3)
+    sig = entry_signal("premium_reversion", feats, variant="confirmed")
+    assert sig["enter"] and sig["side"] == "short"
+    assert sig["reason"] == "premium_confirmed_high"
+
+
+def test_confirmed_arm_rejects_below_cost_floor():
+    # z is extreme and sustained, but 9 bps cannot pay ~9 bps of
+    # round-trip cost: the retired arms died exactly here.
+    feats = _confirmed_features([Decimal("0.0009")] * 3)
+    sig = entry_signal("premium_reversion", feats, variant="confirmed")
+    assert not sig["enter"]
+    assert sig["reason"] == "confirmed_premium_below_cost_floor"
+
+
+def test_confirmed_arm_rejects_unsustained_spike():
+    feats = _confirmed_features(
+        [Decimal("0.0005"), Decimal("0.0005"), Decimal("0.0015")])
+    sig = entry_signal("premium_reversion", feats, variant="confirmed")
+    assert not sig["enter"]
+    assert sig["reason"] == "confirmed_not_sustained"
+
+
+def test_confirmed_min_hold_blocks_signal_exit_only():
+    feats = {"premium_z": Decimal("0")}
+    pos = {"side": "short", "entry_time": NOW - timedelta(minutes=10),
+           "max_hold_until": NOW + timedelta(hours=24)}
+    out = exit_signal("premium_reversion", feats, pos, NOW,
+                      variant="confirmed")
+    assert not out["exit"] and out["reason"] == "confirmed_min_hold"
+    pos["entry_time"] = NOW - timedelta(minutes=31)
+    out = exit_signal("premium_reversion", feats, pos, NOW,
+                      variant="confirmed")
+    assert out["exit"] and out["reason"] == "signal_normalized"
+
+
+def test_control_feature_is_quantized_to_the_utc_day():
+    day_start = NOW.replace(hour=0, minute=0, second=0, microsecond=0)
+    snaps = []
+    # 300 pre-midnight points, mid rising 100 -> 110 (positive
+    # trailing return as of the last closed day).
+    for i in range(300):
+        t = day_start - timedelta(minutes=30 * (300 - i))
+        mid = Decimal("100") + Decimal(i) / Decimal("30")
+        snaps.append({"observed_at": t, "premium": Decimal("0.001"),
+                      "mid_px": mid, "mark_px": mid, "oracle_px": mid,
+                      "open_interest": Decimal("1000")})
+    # Today the mid has crashed: a same-day evaluation would flip
+    # the control short; the daily-quantized feature must not.
+    for h in range(12):
+        t = day_start + timedelta(hours=h)
+        snaps.append({"observed_at": t, "premium": Decimal("0.001"),
+                      "mid_px": Decimal("50"), "mark_px": Decimal("50"),
+                      "oracle_px": Decimal("50"),
+                      "open_interest": Decimal("1000")})
+    feats = build_features(NOW, snaps, [])
+    assert feats["control_ret"] is not None
+    assert feats["control_ret"] > 0
+
+
+def test_regime_bands_recalibrated():
+    # Old bands (2/5) put the observed ~2.65% rv and everything
+    # like it in "mid"; the recalibrated bands must separate.
+    assert _vol_regime(Decimal("1.2")) == "low"
+    assert _vol_regime(Decimal("1.7")) == "mid"
+    assert _vol_regime(Decimal("2.65")) == "mid"
+    assert _vol_regime(Decimal("4")) == "high"
+
+
+def test_guarded_stop_is_half_the_designed_stop():
+    assert stop_price_for(Decimal("100"), "short",
+                          variant="guarded") == Decimal("101.50")
+    assert stop_price_for(Decimal("100"), "long",
+                          variant="guarded") == Decimal("98.50")
+    assert stop_price_for(Decimal("100"), "short") == Decimal("103.00")
+    # Guarded entry bands are the strict bands (isolated A/B).
+    assert (rule_params("funding_contrarian", "guarded")
+            == rule_params("funding_contrarian", "strict"))
+
+
+def test_funding_intensity_features():
+    rates = [Decimal("0.0001")] * 399 + [Decimal("0.001")]
+    feats = build_features(NOW, _snaps([Decimal("0.001")] * 10),
+                           _funding(rates))
+    assert feats["funding_pct"] == Decimal("100")
+    assert feats["funding_bps_per_hour"] == Decimal("10.000")
+    assert feats["funding_tail_distance"] == Decimal("2.5")
+
+
+def test_learner_shrinkage_and_exit_mix():
+    outcomes = []
+    for i, r in enumerate((0.5, -0.25, 0.25)):
+        o = _outcome(r, days_ago=i, strategy="funding_contrarian")
+        o["exit_reason"] = ("signal_normalized" if r > 0
+                            else "price_stop")
+        outcomes.append(o)
+    stats = bucket_stats(outcomes)
+    # Posterior is pulled toward zero relative to the raw mean
+    # and the prior adds pseudo-observations; gates untouched.
+    assert abs(stats["post_mean_R"]) < abs(stats["mean_R"])
+    assert stats["n_effective"] > stats["n"]
+    assert stats["exit_mix"] == {"signal_normalized": 2,
+                                  "price_stop": 1}
