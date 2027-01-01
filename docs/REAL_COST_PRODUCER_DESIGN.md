@@ -308,3 +308,50 @@ the raw payload. Persisting them would cost a migration, decoder
 changes and backfill semantics for an access convenience only.
 Decision: document, do not implement; revisit when a concrete
 consumer (e.g. landed-cost reconciliation at scale) appears.
+
+### 5.4 The curve schedule's lp component — verified zero, fixture corrected
+
+Follow-up observation from §5.1/§5.2: in all three landed curve
+vectors the full accounting closes at 125 bps (95 protocol + 30
+creator) with NO lp residue, while the producer's derivation
+test fixture modelled the curve FeeConfig with lp_fee_bps=20.
+Verified 2027-01-01 against the live accounts (finalized):
+
+- The curve FeeConfig account
+  (8Wf5TiAheLUqBrKXeYg2JtAFFMWtKdG2BSFgqUcPVwTt, owned by the
+  Pump Fees program, seeded by the Pump program) declares lp=0
+  in its flat fees, its exotic flat fees, its single fee tier
+  (threshold 0: 95 + 30) and its single stable tier. The 20 bps
+  lp lives in the OTHER FeeConfig
+  (5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx, seeded by the
+  PumpSwap program: lp=20 in 24 of its 25 tiers, and the
+  PumpSwap GlobalConfig carries lp_fee_basis_points=20) — the
+  AMM venue, where the lp fee is real and stays in the pool.
+  The two accounts are venue-scoped; the curve account map
+  reads only the curve one.
+- Running `derive_curve_fee_schedule` over the live accounts
+  for a classic SPL mint (9Y3C...taoA) yields lp_fee_bps=0,
+  total 125 bps. The §5.1 production CLI validation figures
+  corroborate arithmetically: at the 30,000,000 default quote
+  the lp=0 swap fees are 370,371 and the recorded
+  sell_all_in_fees were 375,371 (= 370,371 + the 5,000 base
+  network fee; buy_all_in_fees 2,414,651 add the 2,039,280 ATA
+  rent). Under lp=20 the swap fees alone would be 428,784 —
+  above the recorded all-in figure, which is impossible.
+  Production derivation never carried the 20; only the test
+  fixture did.
+
+So the curve program charges no lp fee on buys or sells, for
+classic SPL and Token-2022 curves alike: one program and one
+venue-scoped FeeConfig serve both, and the token program
+changes only the transfer-fee extension, separately modelled.
+Correction, scoped to the curve path's test evidence:
+`fee_config_data()` now mirrors the live account (lp=0) and
+the derivation test asserts lp_fee_bps=0, while a synthetic
+lp-bearing variant remains as a pass-through test — the
+derivation stays evidence-driven and carries whatever the
+account declares, never a hardcoded zero. Re-verification
+trigger: if the curve FeeConfig ever declares lp > 0, the
+landed accounting must be re-checked against fresh vectors
+before the pass-through is trusted for that component.
+PumpSwap is untouched: its lp fee is measured and real.
