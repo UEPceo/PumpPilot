@@ -307,6 +307,32 @@ class IndexPredicateAndDecouplingTests(unittest.TestCase):
             "idx_shadow_outcomes_quality_window",
         )
 
+    def test_preselection_selection_is_two_phase_materialized(self):
+        # Regression (2027-01-01): the single-statement lateral +
+        # anti-join form stopped finishing inside the pool's 15 s
+        # command timeout once the snapshot/observation tables grew
+        # to multi-GB size, and paper_decisions froze from
+        # 2026-12-31 11:48 UTC. The selection must materialise the
+        # bounded top-by-score window first, then dedup against it.
+        import inspect
+        from collector import market_observer
+        source = inspect.getsource(market_observer.persist_preselection_observations)
+        self.assertIn("WITH ranked AS MATERIALIZED", source)
+        self.assertIn("FROM ranked r", source)
+        self.assertIn("limit * 5", source)
+
+    def test_opportunity_age_sampler_is_supervised_by_observer(self):
+        # Regression (2027-01-01): the opportunity-age sampler ran
+        # as an unsupervised standalone process and died on
+        # 2026-12-29, silently ending the simultaneity series. The
+        # observer must run it as one of its own decoupled loops.
+        import inspect
+        from collector import market_observer
+        source = inspect.getsource(market_observer.run_with_pool)
+        self.assertIn("_opportunity_age_loop", source)
+        loop_source = inspect.getsource(market_observer._opportunity_age_loop)
+        self.assertIn("sample_opportunity_age", loop_source)
+
     def test_preselection_lock_does_not_collide_with_gecko_claim(self):
         import inspect
         from collector import market_observer
