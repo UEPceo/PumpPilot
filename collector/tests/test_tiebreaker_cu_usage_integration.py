@@ -71,9 +71,17 @@ class TiebreakerCuUsageIntegrationTests(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_monthly_total_sums_across_days(self):
+        # Both seeded days must fall inside TODAY's month: the
+        # original version used YESTERDAY, which on the 1st of a
+        # month belongs to the previous month and made the
+        # (correct) monthly total 20 instead of 60 -- the test,
+        # not monthly_total, was wrong (measured 2027-01-01,
+        # when this failure blocked unrelated PRs' CI).
+        first = TODAY.replace(day=1)
+        other = TODAY if TODAY != first else first + timedelta(days=1)
         async with self.pool.acquire() as conn:
-            await record_cu(conn, method="getTransaction", cost=40, day=YESTERDAY)
-            await record_cu(conn, method="getSlot", cost=20, day=TODAY)
+            await record_cu(conn, method="getTransaction", cost=40, day=first)
+            await record_cu(conn, method="getSlot", cost=20, day=other)
             total = await monthly_total(
                 conn, month=TODAY.strftime("%Y-%m"),
             )
