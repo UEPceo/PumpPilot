@@ -43,6 +43,19 @@ data_gap; ignoring a collected asset would waste the extremes it
 was admitted to catch. (Before this addendum the runtime carried
 its own hardcoded four-asset list; the divergence was latent
 only because the two happened to agree.)
+
+Adaptation (2027-01-01, after the completed 100-operation
+calibration; pre-registration in perps_strategy's docstring):
+the F5 strict/aggressive arms are retired and replaced by the
+single ``confirmed`` arm on dislocation assets; F3 gains the
+``guarded`` arm beside strict/aggressive; the control is capped
+at one open position; and the mode row gains ``entries_enabled``:
+when it is false the cycle still carries and seals every open
+position by its own rules but evaluates NO entries -- the
+durable form of stopping the shadow (the operator stopped it on
+2027-01-01 with the calibration complete), distinct from
+``enabled``, whose false exits the loop and would strand open
+positions unmanaged.
 """
 from __future__ import annotations
 
@@ -59,8 +72,9 @@ from .perps_position import (
     PerpPosition, apply_slippage, mmr_for, slippage_bps)
 from .perps_position import TAKER_FEE_RATE
 from .perps_strategy import (
-    build_features, entry_signal, exit_signal, liq_distance_ok,
-    max_hold_for, rule_params, stop_price_for)
+    PREMIUM_CONFIRMED_ASSETS, build_features, entry_signal,
+    exit_signal, liq_distance_ok, max_hold_for, rule_params,
+    stop_price_for)
 
 LOG = logging.getLogger("pumppilot.perps_shadow")
 
@@ -80,7 +94,8 @@ FUNDING_LOOKBACK = timedelta(days=91)
 MODE_SQL = """
 SELECT enabled, venue, paper_equity_usd, margin_per_position_usd,
        leverage, max_open_positions, max_aggregate_notional_usd,
-       max_realized_loss_usd, aggressive_enabled, aggressive_leverage
+       max_realized_loss_usd, aggressive_enabled, aggressive_leverage,
+       entries_enabled
 FROM perps_shadow_mode WHERE id = 1
 """
 
@@ -88,9 +103,15 @@ FROM perps_shadow_mode WHERE id = 1
 # always the control and is evaluated first; the aggressive arm
 # (spec addendum 2026-12-29) exists only for the designed
 # families, never for the momentum control.
+#
+# Adaptation 2027-01-01: F5's strict/aggressive arms are retired
+# (measured losers, gross and net, over the completed
+# calibration); the family runs only its confirmed arm. F3 gains
+# the guarded arm beside its two existing arms. The control
+# never gains arms.
 ARMS = {
-    "premium_reversion": ("strict", "aggressive"),
-    "funding_contrarian": ("strict", "aggressive"),
+    "premium_reversion": ("confirmed",),
+    "funding_contrarian": ("strict", "aggressive", "guarded"),
     "momentum_control": ("strict",),
 }
 
@@ -172,7 +193,7 @@ FROM perps_shadow_outcomes WHERE venue = $1
 OUTCOMES_SQL = """
 SELECT strategy, variant, asset, leverage, entry_time, net_r,
        net_pnl_usd, entry_fee_usd, exit_fee_usd, funding_paid_usd,
-       outcome_class, features
+       outcome_class, exit_reason, features
 FROM perps_shadow_outcomes WHERE venue = $1
 ORDER BY entry_time ASC
 """
@@ -413,6 +434,7 @@ async def _carry_position(conn, position_row, snapshots, funding,
     exit_decision = exit_signal(
         position_row["strategy"], features,
         {"side": position_row["side"],
+         "entry_time": position_row["entry_time"],
          "max_hold_until": position_row["max_hold_until"]}, now,
         variant=position_row.get("variant", "strict"))
     stop = position_row["stop_price"]
@@ -460,6 +482,13 @@ async def _maybe_enter(conn, mode, strategy: str, asset: str,
     """
     if (asset, strategy, variant) in open_keys:
         return {"entered": False, "reason": "position_already_open"}
+    if variant == "confirmed" and asset not in PREMIUM_CONFIRMED_ASSETS:
+        # The confirmed arm exists only where the collected
+        # premium distribution produces cost-covering
+        # dislocations (adaptation 2027-01-01); on majors the
+        # premise is falsified and the arm never evaluates.
+        return {"entered": False,
+                "reason": "confirmed_asset_out_of_scope"}
     if open_count >= int(mode["max_open_positions"]):
         return {"entered": False, "reason": "max_open_positions"}
     margin = mode["margin_per_position_usd"]
@@ -518,7 +547,7 @@ async def _maybe_enter(conn, mode, strategy: str, asset: str,
     await conn.execute(
         INSERT_POSITION_SQL, VENUE, strategy, variant, asset, side,
         leverage, margin, size, latest["observed_at"], fill, mark,
-        entry_fee, slip, stop_price_for(fill, side),
+        entry_fee, slip, stop_price_for(fill, side, variant=variant),
         max_hold_for(strategy, latest["observed_at"]),
         json.dumps(feature_pin, default=str),
         json.dumps(fee_state, default=str))
@@ -567,7 +596,16 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
         (r["margin_usd"] * int(r["leverage"]) for r in open_rows),
         Decimal(0))
     aggressive_on = bool(mode["aggressive_enabled"])
-    for asset in assets:
+    # Entries gate (adaptation 2027-01-01): with entries_enabled
+    # false the cycle is carry-only -- open positions still seal
+    # by their own rules, but nothing new is evaluated. This is
+    # the durable stopped state of the shadow; `enabled` false
+    # would exit the loop and strand the open book.
+    entries_enabled = bool(mode["entries_enabled"])
+    summary["entries_enabled"] = entries_enabled
+    control_open = sum(
+        1 for r in open_rows if r["strategy"] == "momentum_control")
+    for asset in assets if entries_enabled else ():
         if asset not in data_cache:
             async with pool.acquire() as conn:
                 data_cache[asset] = await _load_asset_data(
@@ -577,12 +615,22 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
             for variant in ARMS[strategy]:
                 if variant == "aggressive" and not aggressive_on:
                     continue
+                if strategy == "momentum_control" and control_open >= 1:
+                    # The control is a baseline, not a strategy:
+                    # at most one of the domain's slots (plan A,
+                    # adaptation 2027-01-01).
+                    summary["rejects"][
+                        f"{asset}:{strategy}:{variant}"] = (
+                        "control_slot_cap")
+                    continue
                 async with pool.acquire() as conn:
                     result = await _maybe_enter(
                         conn, mode, strategy, asset, snapshots,
                         funding, book, open_keys, len(open_rows),
                         open_notional, now, variant=variant)
                 if result["entered"]:
+                    if strategy == "momentum_control":
+                        control_open += 1
                     summary["entered"].append(
                         {"asset": asset, "strategy": strategy,
                          "variant": variant, "side": result["side"]})

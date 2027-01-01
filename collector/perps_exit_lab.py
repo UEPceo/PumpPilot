@@ -18,6 +18,13 @@ Method and its declared approximations:
   exit arms; the position seals when the mark retraces
   ``trail`` x stop distance from its favourable peak. Grid:
   activation in {0.5, 1.0}, trail in {0.5, 1.0}.
+- Second grid, pre-registered 2027-01-01 (adaptation, point E):
+  the stop-unit grid never acted on the completed calibration
+  (acted=0 everywhere: a 1.5% activation is unreachable inside
+  holds whose whole excursion is 20-130 bps), so the same rule
+  is also denominated in raw price bps of entry -- activation
+  in {25, 50} bps, trail in {15, 30} bps. Both grids are
+  reported side by side; neither is favoured in advance.
 - If the trailing rule never triggers before the designed exit,
   the counterfactual IS the designed outcome (same exit, same
   net R) -- the rule can only differ where it would have acted.
@@ -66,6 +73,16 @@ VENUE = "hyperliquid"
 GRID = tuple(
     (Decimal(a), Decimal(t))
     for a in ("0.5", "1.0") for t in ("0.5", "1.0"))
+
+# Second pre-registered grid (2027-01-01), in raw price bps of
+# entry: (activation_bps, trail_bps).
+BPS_GRID = tuple(
+    (Decimal(a), Decimal(t))
+    for a in ("25", "50") for t in ("15", "30"))
+
+
+def bps_grid_key(activation_bps: Decimal, trail_bps: Decimal) -> str:
+    return f"bps{activation_bps}/trail{trail_bps}"
 
 OUTCOMES_SQL = """
 SELECT position_id, strategy, variant, asset, side, leverage,
@@ -134,9 +151,33 @@ def counterfactual_net_r(outcome: dict, marks: list[dict],
     would not have acted first -- the paired-comparison
     convention documented in the module docstring.
     """
+    return _counterfactual(
+        outcome, marks, funding_times,
+        outcome["entry_price"] * PRICE_STOP_PCT, activation, trail)
+
+
+def counterfactual_net_r_bps(outcome: dict, marks: list[dict],
+                             funding_times: list[datetime],
+                             activation_bps: Decimal,
+                             trail_bps: Decimal) -> Decimal:
+    """The bps grid point: distances are raw bps of entry price.
+
+    Expressed through the same simulator by taking the stop
+    distance as the activation distance itself and the trail as
+    its fraction, so both grids share one arithmetic path.
+    """
+    stop_dist = outcome["entry_price"] * activation_bps / Decimal(10000)
+    return _counterfactual(
+        outcome, marks, funding_times, stop_dist, Decimal(1),
+        trail_bps / activation_bps)
+
+
+def _counterfactual(outcome: dict, marks: list[dict],
+                    funding_times: list[datetime],
+                    stop_dist: Decimal, activation: Decimal,
+                    trail: Decimal) -> Decimal:
     designed_r = outcome["net_r"]
     entry_price = outcome["entry_price"]
-    stop_dist = entry_price * PRICE_STOP_PCT
     trigger = simulate_trailing(
         marks, outcome["side"], entry_price, stop_dist,
         activation, trail)
@@ -192,19 +233,26 @@ def build_lab(cases: list[dict]) -> dict:
             outcome["asset"], f"{int(outcome['leverage'])}x"])
         bucket = buckets.setdefault(key, {
             "n": 0, "designed_sum_R": Decimal(0),
-            "grid": {grid_key(a, t): {
+            "grid": {**{grid_key(a, t): {
                 "sum_R": Decimal(0), "diff_sum": Decimal(0),
                 "acted": 0, "improved": 0}
                 for a, t in GRID},
+                **{bps_grid_key(a, t): {
+                    "sum_R": Decimal(0), "diff_sum": Decimal(0),
+                    "acted": 0, "improved": 0}
+                    for a, t in BPS_GRID}},
         })
         bucket["n"] += 1
         designed = outcome["net_r"]
         bucket["designed_sum_R"] += designed
-        for activation, trail in GRID:
-            cf = counterfactual_net_r(
-                outcome, case["marks"], case["funding_times"],
-                activation, trail)
-            cell = bucket["grid"][grid_key(activation, trail)]
+        points = [(grid_key(a, t), counterfactual_net_r(
+            outcome, case["marks"], case["funding_times"], a, t))
+            for a, t in GRID]
+        points += [(bps_grid_key(a, t), counterfactual_net_r_bps(
+            outcome, case["marks"], case["funding_times"], a, t))
+            for a, t in BPS_GRID]
+        for gkey, cf in points:
+            cell = bucket["grid"][gkey]
             cell["sum_R"] += cf
             cell["diff_sum"] += cf - designed
             if cf != designed:

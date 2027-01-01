@@ -69,6 +69,20 @@ def _gate_lines(stats: dict) -> list[str]:
         f"sum R={stats['sum_R']:.2f} "
         f"funding={stats['total_funding_paid']:.2f} "
         f"fees={stats['total_fees']:.2f}",
+        # Report-only context (adaptation 2027-01-01, point D):
+        # the shrinkage posterior tempers small-n readings; the
+        # gates above never read it. Fee drag and the exit-cause
+        # mix are the decomposition the calibration was adapted
+        # on, printed per bucket so the next adaptation starts
+        # from the same evidence.
+        f"mean R raw={stats['mean_R']:.4f} "
+        f"posterior={stats['post_mean_R']:.4f} "
+        f"(n_eff={stats['n_effective']:.1f})",
+        "exits: " + ", ".join(
+            f"{reason}={count}"
+            for reason, count in sorted(
+                stats["exit_mix"].items(),
+                key=lambda kv: (-kv[1], kv[0]))),
     ]
     return lines
 

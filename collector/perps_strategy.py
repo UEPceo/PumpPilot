@@ -53,6 +53,48 @@ refuted rule kept as the harness baseline, and a more sensitive
 momentum rule would be a new hypothesis, not a variant of the
 control.
 
+Adaptation to the completed 100-operation calibration
+(pre-registered 2027-01-01, BEFORE any new run; evidence record:
+perps-estrategia-adaptada-2027-01-01). The calibration sealed 102
+outcomes for a net of -114.02 USD (10 wins, 0 liquidations):
+
+- F1 momentum_control (n=62, -59.93 USD, gross -46.01): the
+  runtime re-evaluated the control every 120 s although its
+  design says daily; 61 of 62 exits were signal_reversed with
+  zero wins. CORRECTED to its design: the control feature is now
+  quantized to the UTC day (only snapshots before the current
+  UTC midnight), so entries and exits re-evaluate once a day,
+  and the runtime caps the control at one open position. It
+  remains the never-promotable harness baseline.
+- F5 premium_reversion strict/aggressive (n=29, -18.47 USD,
+  gross -9.92): RETIRED. The arms lose gross as well as net, and
+  the collected premium distribution falsifies the premise on
+  majors (|premium| >= 12 bps in 0.00-0.08% of snapshots; the
+  round trip costs ~9 bps). The family survives ONLY as the
+  ``confirmed`` arm: |z| >= 2 sustained over the last three
+  collected points AND |premium| >= 12 bps, restricted to the
+  assets whose collected distribution actually produces such
+  dislocations (ONDO, NEAR, PUMP, HYPE, ZEC), 1x, with a 30 min
+  minimum hold before a signal exit. Own bucket; same gates.
+- F3 funding_contrarian (n=11, -35.62 USD) is bimodal, not
+  uniformly bad: signal-normalized exits +23.40 USD over 6
+  (5 wins) against price-stop exits -59.01 USD over 5 (0 wins).
+  The n=5 photo (+22.29 USD) that suggested favouring F3 did
+  not survive the full sample, so F3 gets NO extra capacity.
+  The strict arm stays as the baseline; a new ``guarded`` arm
+  (own bucket, 1x only) tests the decomposition's hypothesis:
+  identical entry bands, but adverse invalidation at 1.5%
+  instead of riding to the 3% stop, which must roughly halve
+  the stop-path loss without amputating the normalization
+  path. Entry pins additionally record funding intensity
+  (bps/hour and tail distance) so entries can be ranked once a
+  cohort exists.
+- Learner regime bands recalibrated (low <1.5%, mid <3.5%):
+  under the old bands 102/102 outcomes landed in ``mid``. The
+  cohort report also gains a declared shrinkage posterior mean
+  of R (prior N(0, tau=0.02)) reported ALONGSIDE the raw mean;
+  the promotion gates are unchanged and never read it.
+
 Features are computed point-in-time from collected rows only:
 premium/funding series from ``perps_asset_snapshots`` and
 ``perps_funding_history``, realized volatility from snapshot mids,
@@ -76,10 +118,24 @@ FUNDING_PCT_ENTER_LOW = Decimal("2.5")
 # Entry thresholds only. Exit bands, stops and holds below are
 # shared by both arms on purpose: the experiment isolates the
 # entry-threshold and leverage effects, nothing else.
-VARIANTS = ("strict", "aggressive")
+VARIANTS = ("strict", "aggressive", "confirmed", "guarded")
 PREMIUM_Z_ENTER_AGGRESSIVE = Decimal("1.5")
 FUNDING_PCT_ENTER_HIGH_AGGRESSIVE = Decimal("95")
 FUNDING_PCT_ENTER_LOW_AGGRESSIVE = Decimal("5")
+# --- adapted arms (pre-registered 2027-01-01) ----------------------
+# F5 confirmed: the dislocation must at least cover the measured
+# round-trip cost (~9 bps taker + slippage) with margin, be
+# sustained over the last three collected points, and occur on an
+# asset whose collected distribution actually produces such
+# dislocations (7-day measurement, 2027-01-01: share of snapshots
+# with |premium| >= 12 bps -- ONDO 12.0%, NEAR 1.8%, PUMP 1.4%,
+# HYPE 1.3%, ZEC 0.7%; majors BTC/ETH/SOL 0.00-0.08%, retired).
+PREMIUM_CONFIRMED_MIN_ABS = Decimal("0.0012")  # 12 bps
+PREMIUM_CONFIRMED_ASSETS = ("ONDO", "NEAR", "PUMP", "HYPE", "ZEC")
+PREMIUM_CONFIRMED_SUSTAIN_POINTS = 3
+PREMIUM_CONFIRMED_MIN_HOLD = timedelta(minutes=30)
+# F3 guarded: adverse invalidation at half the designed stop.
+GUARDED_STOP_PCT = Decimal("0.015")
 FUNDING_PCT_EXIT_LOW = Decimal("25")
 FUNDING_PCT_EXIT_HIGH = Decimal("75")
 FUNDING_WINDOW = timedelta(days=90)
@@ -109,12 +165,18 @@ def rule_params(strategy: str, variant: str = "strict") -> dict:
     """
     aggressive = variant == "aggressive"
     if strategy == "premium_reversion":
+        # The confirmed arm enters at the strict z band; its extra
+        # conditions (magnitude floor, sustain, asset scope) live
+        # in entry_signal / the runtime, not in the band.
         return {
             "z_enter": (PREMIUM_Z_ENTER_AGGRESSIVE if aggressive
                         else PREMIUM_Z_ENTER),
             "z_exit": PREMIUM_Z_EXIT,
         }
     if strategy == "funding_contrarian":
+        # The guarded arm shares the strict entry bands exactly;
+        # its only difference is the adverse-invalidation distance
+        # (see stop_price_for), so the A/B isolates the exit path.
         return {
             "pct_high": (FUNDING_PCT_ENTER_HIGH_AGGRESSIVE if aggressive
                          else FUNDING_PCT_ENTER_HIGH),
@@ -205,10 +267,24 @@ def build_features(now: datetime, snapshots: list[dict],
         and s.get("premium") is not None]
     current_premium = latest.get("premium")
     features["premium_samples"] = len(premium_series)
+    features["premium_now"] = current_premium
     features["premium_z"] = (
         zscore(premium_series[:-1], current_premium)
         if current_premium is not None
         and len(premium_series) >= PREMIUM_MIN_SAMPLES else None)
+    # Z of each of the last three collected points against the
+    # series before it: the confirmed arm's sustain condition is
+    # evaluated on collected points, not on shadow cycles, so it
+    # is a property of the data and replays identically offline.
+    recent_z: list[Decimal | None] = []
+    for i in range(max(0, len(premium_series)
+                       - PREMIUM_CONFIRMED_SUSTAIN_POINTS),
+                   len(premium_series)):
+        prefix = premium_series[:i]
+        recent_z.append(
+            zscore(prefix, premium_series[i])
+            if len(prefix) >= PREMIUM_MIN_SAMPLES else None)
+    features["premium_z_recent"] = recent_z
 
     funding = [r for r in funding_rows if r["funding_time"] <= now]
     trailing = [r["funding_rate"] for r in funding
@@ -218,6 +294,26 @@ def build_features(now: datetime, snapshots: list[dict],
         percentile_rank(trailing[:-1], trailing[-1])
         if len(trailing) >= FUNDING_MIN_SAMPLES else None)
     features["funding_now"] = trailing[-1] if trailing else None
+    # Intensity features (adaptation 2027-01-01, point C): the
+    # percentile saturates at 100 and cannot rank entries; the
+    # pin now also records the funding magnitude in bps/hour and
+    # the signed distance to the strict tail (positive beyond
+    # the tail, negative inside the band).
+    if features["funding_now"] is not None:
+        features["funding_bps_per_hour"] = (
+            features["funding_now"] * Decimal(10000))
+    pct = features["funding_pct"]
+    if pct is not None:
+        if pct >= FUNDING_PCT_ENTER_HIGH:
+            features["funding_tail_distance"] = (
+                pct - FUNDING_PCT_ENTER_HIGH)
+        elif pct <= FUNDING_PCT_ENTER_LOW:
+            features["funding_tail_distance"] = (
+                pct - FUNDING_PCT_ENTER_LOW)
+        else:
+            features["funding_tail_distance"] = -min(
+                FUNDING_PCT_ENTER_HIGH - pct,
+                pct - FUNDING_PCT_ENTER_LOW)
 
     day_ago = now - timedelta(hours=24)
     recent = [s for s in snaps if s["observed_at"] >= day_ago]
@@ -226,7 +322,17 @@ def build_features(now: datetime, snapshots: list[dict],
         realized_vol_pct(mids, _median_step_seconds(recent))
         if len(mids) >= MIN_SNAPSHOTS_FOR_VOL else None)
 
-    week = [s for s in snaps if s["observed_at"] >= now - CONTROL_LOOKBACK]
+    # Control feature, quantized to the UTC day (adaptation
+    # 2027-01-01, plan A): the design re-evaluates the control
+    # once a day, so the 7-day return is computed ONLY from
+    # snapshots before the current UTC midnight -- the value is
+    # constant within the day for entries and exits alike, and
+    # the 120 s re-evaluation churn the calibration measured
+    # (61 signal_reversed exits, 0 wins) is impossible by
+    # construction rather than by a stateful timer.
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    week = [s for s in snaps
+            if day_start - CONTROL_LOOKBACK <= s["observed_at"] < day_start]
     week_mids = [s["mid_px"] for s in week if s.get("mid_px") is not None]
     features["control_samples"] = len(week_mids)
     if len(week_mids) >= CONTROL_MIN_SAMPLES and week_mids[0] > 0:
@@ -275,12 +381,20 @@ def _vol_regime(rv_pct: Decimal | None) -> str:
     Absolute bands (majors, 24 h realized vol): the bucket axis only
     needs to separate calm from violent tape; it is recalibrated
     only through a pre-registered change, never silently.
+
+    Bands recalibrated 2027-01-01 (adaptation, point D): under
+    the original 2%/5% bands the full 102-outcome calibration
+    landed 102/102 in ``mid`` (observed rv ~2.65%) -- a degenerate
+    axis that separated nothing. The new bands (1.5%/3.5%) are
+    declared from the collected rv distribution and apply only
+    to outcomes sealed after the change; sealed outcomes keep
+    the label they were sealed with.
     """
     if rv_pct is None:
         return "unknown"
-    if rv_pct < Decimal("2"):
+    if rv_pct < Decimal("1.5"):
         return "low"
-    if rv_pct < Decimal("5"):
+    if rv_pct < Decimal("3.5"):
         return "mid"
     return "high"
 
@@ -300,6 +414,38 @@ def entry_signal(strategy: str, features: dict,
         z = features.get("premium_z")
         if z is None:
             return {"enter": False, "reason": "premium_history_insufficient"}
+        if variant == "confirmed":
+            # Adapted arm (2027-01-01): the dislocation must cover
+            # the measured round-trip cost with margin and be
+            # sustained over the last three collected points. The
+            # asset scope is enforced by the runtime (it owns the
+            # asset); everything else is a property of the data.
+            prem = features.get("premium_now")
+            if prem is None:
+                return {"enter": False,
+                        "reason": "premium_history_insufficient"}
+            if abs(prem) < PREMIUM_CONFIRMED_MIN_ABS:
+                return {"enter": False,
+                        "reason": "confirmed_premium_below_cost_floor",
+                        "signal_value": str(prem)}
+            recent = features.get("premium_z_recent") or []
+            sustained_short = (
+                len(recent) >= PREMIUM_CONFIRMED_SUSTAIN_POINTS
+                and all(v is not None and v >= z_enter for v in recent))
+            sustained_long = (
+                len(recent) >= PREMIUM_CONFIRMED_SUSTAIN_POINTS
+                and all(v is not None and v <= -z_enter for v in recent))
+            if z >= z_enter and sustained_short:
+                return {"enter": True, "side": "short",
+                        "reason": "premium_confirmed_high",
+                        "signal_value": str(z)}
+            if z <= -z_enter and sustained_long:
+                return {"enter": True, "side": "long",
+                        "reason": "premium_confirmed_low",
+                        "signal_value": str(z)}
+            return {"enter": False,
+                    "reason": "confirmed_not_sustained",
+                    "signal_value": str(z)}
         if z >= z_enter:
             return {"enter": True, "side": "short",
                     "reason": "premium_z_high", "signal_value": str(z)}
@@ -355,6 +501,17 @@ def exit_signal(strategy: str, features: dict, position: dict,
         return {"exit": True, "reason": "time_stop"}
     if strategy == "premium_reversion":
         params = rule_params(strategy, variant)
+        if variant == "confirmed":
+            # Minimum hold before any SIGNAL exit (adaptation
+            # 2027-01-01): the retired arms exited on
+            # normalization in ~3 minutes on noise; the confirmed
+            # dislocation must be given its designed window. The
+            # price stop and the time stop above are NOT delayed:
+            # they are enforced outside/before this rule.
+            entry_time = position.get("entry_time")
+            if (entry_time is not None
+                    and now < entry_time + PREMIUM_CONFIRMED_MIN_HOLD):
+                return {"exit": False, "reason": "confirmed_min_hold"}
         z = features.get("premium_z")
         if z is not None and abs(z) <= params["z_exit"]:
             return {"exit": True, "reason": "signal_normalized"}
@@ -379,11 +536,20 @@ def exit_signal(strategy: str, features: dict, position: dict,
     return {"exit": False, "reason": "hold"}
 
 
-def stop_price_for(entry_price: Decimal, side: str) -> Decimal:
-    """The pre-registered 3% adverse price stop."""
+def stop_price_for(entry_price: Decimal, side: str,
+                   variant: str = "strict") -> Decimal:
+    """The pre-registered adverse price stop for one arm.
+
+    3% for every arm except the F3 ``guarded`` variant, whose
+    entire hypothesis (adaptation 2027-01-01) is adverse
+    invalidation at half that distance; the runtime seals the
+    exit under the same ``price_stop`` reason and the variant
+    label on the outcome is what separates the arms.
+    """
+    pct = GUARDED_STOP_PCT if variant == "guarded" else PRICE_STOP_PCT
     if side == "long":
-        return entry_price * (Decimal(1) - PRICE_STOP_PCT)
-    return entry_price * (Decimal(1) + PRICE_STOP_PCT)
+        return entry_price * (Decimal(1) - pct)
+    return entry_price * (Decimal(1) + pct)
 
 
 def max_hold_for(strategy: str, entry_time: datetime) -> datetime:

@@ -1,13 +1,18 @@
 """Perps shadow runtime (migration 169) integration tests.
 
 Against PostgreSQL with synthetic collected data (no network, no
-venue): a premium shock opens a premium_reversion position with
-the entry gates applied; the position carries hourly funding from
-the collected history and seals a net outcome when the premium
-normalizes; a stale market seals an open position as data_gap
-instead of inventing an exit price; the kill switch disables the
-mode row when realized loss reaches the cap; and the loop exits
-while the mode row is disabled.
+venue): a sustained, cost-covering premium dislocation opens a
+premium_reversion CONFIRMED position (adaptation 2027-01-01: the
+strict/aggressive arms were retired by the completed
+calibration) with the entry gates applied; the position carries
+hourly funding from the collected history and seals a net
+outcome when the premium normalizes; a stale market seals an
+open position as data_gap instead of inventing an exit price;
+the kill switch disables the mode row when realized loss
+reaches the cap; the retired arms and the wrong asset stay
+silent; entries_enabled=FALSE blocks every new entry while the
+carry still runs; and the loop exits while the mode row is
+disabled.
 """
 import os
 import unittest
@@ -70,6 +75,22 @@ async def _seed_terrain(conn, asset="BTC", now=T0):
         conn, asset, now - timedelta(hours=398), 400)
 
 
+async def _seed_confirmed_shock(conn, asset="ONDO", now=T0):
+    """Terrain + a dislocation the confirmed arm accepts.
+
+    Three consecutive prints at +100 bps after the baseline:
+    |z| >> 2, sustained across the last three collected points
+    and above the 12 bps cost floor. Returns the cycle time at
+    which the third print is the latest snapshot.
+    """
+    await _seed_terrain(conn, asset=asset, now=now)
+    for k in (1, 2, 3):
+        await _insert_snapshot(
+            conn, asset, now + timedelta(minutes=5 * k),
+            Decimal("0.01"), Decimal("100"))
+    return now + timedelta(minutes=15)
+
+
 @unittest.skipUnless(DATABASE_URL, "requires PostgreSQL integration service")
 class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -87,10 +108,12 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 await conn.execute(f"DELETE FROM {table}")
             await conn.execute(
                 "UPDATE perps_collection_mode SET enabled=TRUE, "
+                "assets=ARRAY['BTC','ONDO'], "
                 "started_at=now(), disabled_at=NULL, "
                 "disabled_reason=NULL WHERE id=1")
             await conn.execute(
                 "UPDATE perps_shadow_mode SET enabled=TRUE, "
+                "entries_enabled=TRUE, "
                 "started_at=now(), disabled_at=NULL, "
                 "disabled_reason=NULL, paper_equity_usd=10000, "
                 "margin_per_position_usd=250, leverage=1, "
@@ -106,31 +129,32 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_premium_shock_opens_and_normalization_seals(self):
         now = T0
         async with self.pool.acquire() as conn:
-            await _seed_terrain(conn, now=now)
-            await _insert_snapshot(
-                conn, "BTC", now, Decimal("0.01"), Decimal("100"))
-        summary = await ps.run_shadow_cycle(self.pool, now)
+            entry_time = await _seed_confirmed_shock(conn, now=now)
+        summary = await ps.run_shadow_cycle(self.pool, entry_time)
         entered = [e for e in summary["entered"]
                    if e["strategy"] == "premium_reversion"]
         self.assertEqual(len(entered), 1)
         self.assertEqual(entered[0]["side"], "short")
+        self.assertEqual(entered[0]["variant"], "confirmed")
         async with self.pool.acquire() as conn:
             pos = await conn.fetchrow(
                 "SELECT * FROM perps_shadow_positions "
                 "WHERE strategy='premium_reversion'")
             self.assertIsNotNone(pos)
             self.assertEqual(pos["side"], "short")
+            self.assertEqual(pos["variant"], "confirmed")
             self.assertFalse(pos["shadow_authorizes"])
             self.assertEqual(pos["leverage"], 1)
 
         # Two hours pass; the premium is back inside the band and
-        # the price moved in the short's favour.
-        later = now + timedelta(hours=2)
+        # the price moved in the short's favour. The confirmed
+        # arm's 30-minute minimum hold is long past.
+        later = entry_time + timedelta(hours=2)
         async with self.pool.acquire() as conn:
             for i in range(24):
                 await _insert_snapshot(
-                    conn, "BTC",
-                    now + timedelta(minutes=5 * (i + 1)),
+                    conn, "ONDO",
+                    entry_time + timedelta(minutes=5 * (i + 1)),
                     Decimal("0.0015"), Decimal("99"))
         summary = await ps.run_shadow_cycle(self.pool, later)
         actions = [c["action"] for c in summary["carried"]
@@ -143,6 +167,7 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNotNone(outcome)
             self.assertEqual(outcome["exit_reason"], "signal_normalized")
             self.assertEqual(outcome["outcome_class"], "closed")
+            self.assertEqual(outcome["variant"], "confirmed")
             self.assertFalse(outcome["shadow_authorizes"])
             # One hourly funding print fell due while held; the
             # short receives positive funding, so paid is negative.
@@ -156,11 +181,9 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_stale_market_seals_data_gap(self):
         now = T0
         async with self.pool.acquire() as conn:
-            await _seed_terrain(conn, now=now)
-            await _insert_snapshot(
-                conn, "BTC", now, Decimal("0.01"), Decimal("100"))
-        await ps.run_shadow_cycle(self.pool, now)
-        stale = now + timedelta(hours=3)
+            entry_time = await _seed_confirmed_shock(conn, now=now)
+        await ps.run_shadow_cycle(self.pool, entry_time)
+        stale = entry_time + timedelta(hours=3)
         summary = await ps.run_shadow_cycle(self.pool, stale)
         actions = [c["action"] for c in summary["carried"]
                    if c["strategy"] == "premium_reversion"]
@@ -181,21 +204,19 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_kill_switch_trips_on_realized_cap(self):
         now = T0
         async with self.pool.acquire() as conn:
-            await _seed_terrain(conn, now=now)
-            await _insert_snapshot(
-                conn, "BTC", now, Decimal("0.01"), Decimal("100"))
+            entry_time = await _seed_confirmed_shock(conn, now=now)
             # Tighten the loss cap to a hair so one losing seal trips it.
             await conn.execute(
                 "UPDATE perps_shadow_mode "
                 "SET max_realized_loss_usd = 0.05 WHERE id=1")
-        await ps.run_shadow_cycle(self.pool, now)
+        await ps.run_shadow_cycle(self.pool, entry_time)
         # Price runs 5% against the short: the 3% stop seals a loss.
-        later = now + timedelta(minutes=30)
+        later = entry_time + timedelta(minutes=30)
         async with self.pool.acquire() as conn:
             for i in range(6):
                 await _insert_snapshot(
-                    conn, "BTC",
-                    now + timedelta(minutes=5 * (i + 1)),
+                    conn, "ONDO",
+                    entry_time + timedelta(minutes=5 * (i + 1)),
                     Decimal("0.01"), Decimal("105"))
         summary = await ps.run_shadow_cycle(self.pool, later)
         self.assertEqual(summary["status"], "kill_switch_tripped")
@@ -207,12 +228,11 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("realized_loss_cap_reached",
                           mode["disabled_reason"])
 
-    async def test_aggressive_arm_opens_at_2x_and_seals_variant(self):
-        # Pre-registered variant (addendum 2026-12-29): a premium
-        # print at z ~= 1.7 is inside the strict band (>= 2) but
-        # outside the aggressive one (>= 1.5). With the arm enabled,
-        # ONLY the aggressive bucket opens, at the 2x tier, and the
-        # sealed outcome carries variant='aggressive'.
+    async def test_retired_arms_and_wrong_asset_stay_silent(self):
+        # Adaptation 2027-01-01: the fixture that used to open
+        # the F5 aggressive arm at 2x (single print, z ~= 1.7)
+        # now opens NOTHING -- strict and aggressive are retired,
+        # and the confirmed arm needs a sustained dislocation.
         now = T0
         async with self.pool.acquire() as conn:
             await conn.execute(
@@ -224,52 +244,43 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         summary = await ps.run_shadow_cycle(self.pool, now)
         entered = [e for e in summary["entered"]
                    if e["strategy"] == "premium_reversion"]
-        self.assertEqual(len(entered), 1)
-        self.assertEqual(entered[0]["variant"], "aggressive")
-        self.assertEqual(entered[0]["side"], "short")
+        self.assertEqual(entered, [])
+        # Even a sustained +100 bps dislocation on BTC opens no
+        # confirmed position: BTC is outside the confirmed asset
+        # set (its collected distribution never reaches 12 bps).
+        async with self.pool.acquire() as conn:
+            entry_time = await _seed_confirmed_shock(
+                conn, asset="BTC", now=now)
+        summary = await ps.run_shadow_cycle(self.pool, entry_time)
+        entered = [e for e in summary["entered"]
+                   if e["strategy"] == "premium_reversion"]
+        self.assertEqual(entered, [])
         self.assertEqual(
-            summary["rejects"]["BTC:premium_reversion:strict"],
-            "premium_z_inside_band")
+            summary["rejects"]["BTC:premium_reversion:confirmed"],
+            "confirmed_asset_out_of_scope")
         async with self.pool.acquire() as conn:
-            pos = await conn.fetchrow(
-                "SELECT * FROM perps_shadow_positions "
-                "WHERE strategy='premium_reversion'")
-            self.assertIsNotNone(pos)
-            self.assertEqual(pos["variant"], "aggressive")
-            self.assertEqual(pos["leverage"], 2)
-            self.assertEqual(pos["margin_usd"], Decimal("250"))
-            self.assertFalse(pos["shadow_authorizes"])
-            strict_count = await conn.fetchval(
+            count = await conn.fetchval(
                 "SELECT count(*) FROM perps_shadow_positions "
-                "WHERE variant='strict'")
-            self.assertEqual(strict_count, 0)
-
-        # Normalization seals the aggressive position under its
-        # own label; the strict cohort stays empty.
-        later = now + timedelta(hours=2)
-        async with self.pool.acquire() as conn:
-            for i in range(24):
-                await _insert_snapshot(
-                    conn, "BTC",
-                    now + timedelta(minutes=5 * (i + 1)),
-                    Decimal("0.0015"), Decimal("99"))
-        summary = await ps.run_shadow_cycle(self.pool, later)
-        actions = [c["action"] for c in summary["carried"]
-                   if c["strategy"] == "premium_reversion"]
-        self.assertEqual(actions, ["sealed:signal_normalized"])
-        async with self.pool.acquire() as conn:
-            outcome = await conn.fetchrow(
-                "SELECT * FROM perps_shadow_outcomes "
                 "WHERE strategy='premium_reversion'")
-            self.assertIsNotNone(outcome)
-            self.assertEqual(outcome["variant"], "aggressive")
-            self.assertEqual(outcome["leverage"], 2)
-            self.assertEqual(outcome["exit_reason"],
-                             "signal_normalized")
-            strict_outcomes = await conn.fetchval(
-                "SELECT count(*) FROM perps_shadow_outcomes "
-                "WHERE variant='strict'")
-            self.assertEqual(strict_outcomes, 0)
+            self.assertEqual(count, 0)
+
+    async def test_entries_gate_blocks_new_entries(self):
+        # The durable stop (operator order 2027-01-01): with
+        # entries_enabled=FALSE a textbook confirmed dislocation
+        # opens nothing, while the cycle itself still runs.
+        now = T0
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE perps_shadow_mode "
+                "SET entries_enabled=FALSE WHERE id=1")
+            entry_time = await _seed_confirmed_shock(conn, now=now)
+        summary = await ps.run_shadow_cycle(self.pool, entry_time)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["entered"], [])
+        async with self.pool.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT count(*) FROM perps_shadow_positions")
+            self.assertEqual(count, 0)
 
     async def test_loop_exits_while_mode_disabled(self):
         async with self.pool.acquire() as conn:
