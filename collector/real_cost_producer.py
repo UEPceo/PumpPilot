@@ -709,6 +709,117 @@ def _patch_token_account(data: bytes, *, amount: int,
     return patched
 
 
+# -- Token-2022 ATA creation (issue #823) --------------------------------
+#
+# A fresh associated token account under Token-2022 is NOT the
+# classic 165-byte account: the ATA program initializes the
+# ImmutableOwner account extension on every Token-2022 ATA, and
+# the token program additionally requires the account extensions
+# derived from the mint's own extensions -- today exactly one:
+# a mint TransferFeeConfig forces a TransferFeeAmount account
+# extension (withheld starts at zero). The account is the
+# 165-byte base, the 1-byte account-type tag, then the TLV
+# entries in initialization order. Rent is the standard
+# rent-exempt minimum for the exact size, (space + 128) * 6960;
+# for the classic 165-byte account that reproduces the
+# long-standing 2_039_280 lamports exactly.
+#
+# Which mints may take this path is judged by the shared
+# localnet mint policy (the repo's measured allowlist from the
+# batch51/batch54 validation): inert metadata/group extensions
+# and a decodable transfer-fee config are supported; anything
+# else (non-transferable, interest-bearing, confidential,
+# a set permanent delegate or transfer hook, a frozen default
+# state, an unknown type) stays fail-closed with the original
+# unsupported verdict. No approximation anywhere: an unsupported
+# mint raises, it never gets a guessed layout.
+
+_ACCOUNT_EXT_TRANSFER_FEE_AMOUNT = 2
+_ACCOUNT_EXT_IMMUTABLE_OWNER = 7
+_TOKEN_ACCOUNT_TYPE = 2
+_RENT_EXEMPT_LAMPORTS_PER_BYTE_YEAR = 3480
+_RENT_EXEMPT_YEARS = 2
+_RENT_ACCOUNT_OVERHEAD_BYTES = 128
+
+
+def rent_exempt_lamports(space: int) -> int:
+    if isinstance(space, bool) or not isinstance(space, int) or space < 0:
+        raise RealCostProducerError("producer_rent_space_invalid")
+    return ((space + _RENT_ACCOUNT_OVERHEAD_BYTES)
+            * _RENT_EXEMPT_LAMPORTS_PER_BYTE_YEAR * _RENT_EXEMPT_YEARS)
+
+
+def token2022_ata_extensions(
+    mint_data: bytes, *, mint_owner: str,
+) -> tuple[tuple[int, bytes], ...]:
+    """The account-extension TLVs of a fresh Token-2022 ATA for
+    this mint, in initialization order (ImmutableOwner first --
+    the ATA program installs it before the mint-derived set)."""
+    from .token2022_localnet_policy import (
+        EXT_TRANSFER_FEE_CONFIG,
+        evaluate_mint_localnet_policy,
+    )
+
+    policy = evaluate_mint_localnet_policy(mint_owner, mint_data)
+    if not policy.supported:
+        raise RealCostProducerError(
+            "producer_ata_create_token2022_unsupported")
+    extensions = [(_ACCOUNT_EXT_IMMUTABLE_OWNER, b"")]
+    if EXT_TRANSFER_FEE_CONFIG in policy.extension_types:
+        extensions.append(
+            (_ACCOUNT_EXT_TRANSFER_FEE_AMOUNT, bytes(8)))
+    return tuple(extensions)
+
+
+def token2022_ata_account_len(mint_data: bytes, *, mint_owner: str) -> int:
+    extensions = token2022_ata_extensions(
+        mint_data, mint_owner=mint_owner)
+    return 165 + 1 + sum(4 + len(value) for _, value in extensions)
+
+
+def build_token2022_ata_data(
+    mint_data: bytes, *, mint_owner: str, mint: str, owner: str,
+    amount: int,
+) -> bytes:
+    """Exact bytes of a freshly created Token-2022 ATA holding
+    `amount`: the classic base layout (same zero-filled optional
+    fields the classic synthesis uses) + account-type byte + the
+    extension TLVs."""
+    extensions = token2022_ata_extensions(
+        mint_data, mint_owner=mint_owner)
+    data = (
+        bytes(Pubkey.from_string(mint))
+        + bytes(Pubkey.from_string(owner))
+        + amount.to_bytes(8, "little")
+        + bytes(165 - 72)
+        + bytes([_TOKEN_ACCOUNT_TYPE]))
+    for extension_type, value in extensions:
+        data += (
+            extension_type.to_bytes(2, "little")
+            + len(value).to_bytes(2, "little")
+            + value)
+    return data
+
+
+def _created_ata_data(
+    request: SessionRequest, state: Mapping[str, AccountState],
+    *, amount: int,
+) -> bytes:
+    """The created ATA's bytes for this session: classic 165 for
+    SPL Token, the exact Token-2022 layout for Token-2022."""
+    if request.fee_schedule.token_program != "token_2022":
+        return (
+            bytes(Pubkey.from_string(request.mint))
+            + bytes(Pubkey.from_string(request.owner))
+            + amount.to_bytes(8, "little") + bytes(165 - 72))
+    mint_account = state.get(request.mint)
+    if mint_account is None:
+        raise RealCostProducerError("producer_mint_account_missing")
+    return build_token2022_ata_data(
+        mint_account.data, mint_owner=mint_account.owner,
+        mint=request.mint, owner=request.owner, amount=amount)
+
+
 class ReferenceForkSimulator:
     """In-process stateful fork simulator over the source snapshot.
 
@@ -831,12 +942,6 @@ class ReferenceForkSimulator:
             raise RealCostProducerError("producer_curve_vault_accounts_missing")
 
         ata_create = request.ata.state == "create"
-        if ata_create and schedule.token_program == "token_2022":
-            # Constructing exact Token-2022 ATA bytes (extension TLVs)
-            # is outside this simulator's proven layouts; an existing
-            # ATA is fully supported. Fail closed, never approximate.
-            raise RealCostProducerError(
-                "producer_ata_create_token2022_unsupported")
         pre_ata_amount = 0 if ata_create else _token_amount(state[base_ata].data)
 
         def venue_fees(base: int) -> tuple[int, int, int, int]:
@@ -898,10 +1003,7 @@ class ReferenceForkSimulator:
         state[curve_quote_ata] = quote_vault.with_state(data=_patch_token_account(
             quote_vault.data, amount=_token_amount(quote_vault.data) + pool_quote_in))
         if ata_create:
-            ata_data = (
-                bytes(Pubkey.from_string(request.mint))
-                + bytes(Pubkey.from_string(request.owner))
-                + received.to_bytes(8, "little") + bytes(165 - 72))
+            ata_data = _created_ata_data(request, state, amount=received)
             state[base_ata] = AccountState(
                 address=base_ata, owner=TOKEN_PROGRAM_IDS[schedule.token_program],
                 lamports=buy_rent, data=ata_data)
@@ -1027,9 +1129,6 @@ class ReferenceForkSimulator:
             expected_authority=pool_address)
         transfer_config = self._transfer_fee_config(request)
         ata_create = request.ata.state == "create"
-        if ata_create and schedule.token_program == "token_2022":
-            raise RealCostProducerError(
-                "producer_ata_create_token2022_unsupported")
         pre_ata_amount = 0 if ata_create else _token_amount(state[base_ata].data)
 
         amounts = _pumpswap_amounts(
@@ -1077,10 +1176,7 @@ class ReferenceForkSimulator:
             vault.data,
             amount=quote_vault_state.amount_raw + buy_leg.limit_raw))
         if ata_create:
-            ata_data = (
-                bytes(Pubkey.from_string(request.mint))
-                + bytes(Pubkey.from_string(request.owner))
-                + received.to_bytes(8, "little") + bytes(165 - 72))
+            ata_data = _created_ata_data(request, state, amount=received)
             state[base_ata] = AccountState(
                 address=base_ata, owner=TOKEN_PROGRAM_IDS[schedule.token_program],
                 lamports=buy_rent, data=ata_data)
@@ -2263,14 +2359,20 @@ async def _run_curve_cli(args) -> dict[str, Any]:
         preliminary, accounts, mint_data=mint_account.data,
         mint_owner=mint_account.owner, epoch=epoch,
         slot=preliminary.provider_slots[0], trader=owner, observed_at=now)
-    if schedule.token_program != "spl_token":
-        raise RealCostProducerError(
-            "producer_cli_token2022_ata_create_unsupported")
+    if schedule.token_program == "spl_token":
+        ata_rent = rent_exempt_lamports(165)
+    else:
+        try:
+            ata_rent = rent_exempt_lamports(token2022_ata_account_len(
+                mint_account.data, mint_owner=mint_account.owner))
+        except RealCostProducerError:
+            raise RealCostProducerError(
+                "producer_cli_token2022_ata_create_unsupported") from None
     produced = await produce_curve_evidence(
         providers=providers, accounts=accounts, owner=owner,
         owner_funding_lamports=args.funding_lamports, mint=args.mint,
         quote_in_lamports=args.quote_lamports, fee_schedule=schedule,
-        ata=AtaInput(state="create", rent_lamports=2_039_280, observed_at=now),
+        ata=AtaInput(state="create", rent_lamports=ata_rent, observed_at=now),
         priority_buy=PriorityFeeInput(
             compute_unit_limit=200_000,
             micro_lamports_per_cu=args.priority_micro_lamports),
@@ -2336,13 +2438,20 @@ async def _run_pumpswap_cli(args) -> dict[str, Any]:
     ata_exists = (
         user_ata is not None
         and user_ata.owner == accounts["base_token_program"])
-    if not ata_exists and schedule.token_program != "spl_token":
-        raise RealCostProducerError(
-            "producer_cli_token2022_ata_create_unsupported")
+    if ata_exists or schedule.token_program == "spl_token":
+        create_rent = rent_exempt_lamports(165)
+    else:
+        try:
+            create_rent = rent_exempt_lamports(token2022_ata_account_len(
+                base_mint_account.data,
+                mint_owner=base_mint_account.owner))
+        except RealCostProducerError:
+            raise RealCostProducerError(
+                "producer_cli_token2022_ata_create_unsupported") from None
     ata = (
         AtaInput(state="existing", rent_lamports=0, observed_at=now)
         if ata_exists else
-        AtaInput(state="create", rent_lamports=2_039_280, observed_at=now))
+        AtaInput(state="create", rent_lamports=create_rent, observed_at=now))
     produced = await produce_pumpswap_evidence(
         providers=providers, accounts=accounts, owner=owner,
         owner_funding_lamports=args.funding_lamports, mint=pool_state.base_mint,
