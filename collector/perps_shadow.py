@@ -56,6 +56,21 @@ durable form of stopping the shadow (the operator stopped it on
 2027-01-01 with the calibration complete), distinct from
 ``enabled``, whose false exits the loop and would strand open
 positions unmanaged.
+
+Calibration cohorts (migration 175; second calibration
+pre-registered in docs/PERPS_CALIBRATION_2_2027-01-01.md,
+operator order 2027-01-01): when the mode row carries
+``cohort_started_at``, a bounded cohort runs from that instant.
+A position belongs to the cohort iff its entry_time is at or
+after the cohort start -- a position inherited from the previous
+calibration keeps belonging to the earlier sample even when it
+seals after the cohort starts. While a cohort is active the
+kill switch reads the cohort's realized sum (so its cap is the
+cohort's own 250 USD, not what remains of the domain total),
+and entries stop when the cohort's entry count reaches
+``cohort_max_entries`` (the cycle then carries/seals only, the
+same shape as the entries gate). With both columns NULL every
+gate behaves exactly as before migration 175.
 """
 from __future__ import annotations
 
@@ -95,7 +110,7 @@ MODE_SQL = """
 SELECT enabled, venue, paper_equity_usd, margin_per_position_usd,
        leverage, max_open_positions, max_aggregate_notional_usd,
        max_realized_loss_usd, aggressive_enabled, aggressive_leverage,
-       entries_enabled
+       entries_enabled, cohort_started_at, cohort_max_entries
 FROM perps_shadow_mode WHERE id = 1
 """
 
@@ -188,6 +203,16 @@ REALIZED_SQL = """
 SELECT coalesce(sum(net_pnl_usd), 0) AS realized,
        count(*) AS outcomes
 FROM perps_shadow_outcomes WHERE venue = $1
+"""
+
+# Cohort-scoped twin of REALIZED_SQL (migration 175): only the
+# outcomes whose positions were opened at or after the cohort
+# start. The kill switch reads this sum while a cohort is
+# active, and the report counts the cohort from it.
+COHORT_REALIZED_SQL = """
+SELECT coalesce(sum(net_pnl_usd), 0) AS realized,
+       count(*) AS outcomes
+FROM perps_shadow_outcomes WHERE venue = $1 AND entry_time >= $2
 """
 
 OUTCOMES_SQL = """
@@ -603,16 +628,48 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
     # would exit the loop and strand the open book.
     entries_enabled = bool(mode["entries_enabled"])
     summary["entries_enabled"] = entries_enabled
+    # Calibration cohort (migration 175): with a cohort start on
+    # the mode row, entries belong to the cohort and stop at its
+    # pre-registered entry cap; the count is the cohort's sealed
+    # outcomes plus its still-open positions, recomputed here --
+    # after the carry, so positions that just sealed count as
+    # sealed, never twice. Positions opened before the cohort
+    # start are not the cohort's, however long they live.
+    cohort_started_at = mode["cohort_started_at"]
+    cohort_max_entries = mode["cohort_max_entries"]
+    cohort_entries: int | None = None
+    if cohort_started_at is not None:
+        async with pool.acquire() as conn:
+            cohort_state = await conn.fetchrow(
+                COHORT_REALIZED_SQL, VENUE, cohort_started_at)
+        cohort_open = sum(
+            1 for r in open_rows
+            if r["entry_time"] >= cohort_started_at)
+        cohort_entries = int(cohort_state["outcomes"]) + cohort_open
+        summary["cohort_entries"] = cohort_entries
+        summary["cohort_max_entries"] = cohort_max_entries
+    cohort_complete = (
+        cohort_max_entries is not None
+        and cohort_entries is not None
+        and cohort_entries >= cohort_max_entries)
+    summary["cohort_complete"] = bool(cohort_complete)
+    entries_open = entries_enabled and not cohort_complete
     control_open = sum(
         1 for r in open_rows if r["strategy"] == "momentum_control")
-    for asset in assets if entries_enabled else ():
+    for asset in assets if entries_open else ():
+        if cohort_complete:
+            break
         if asset not in data_cache:
             async with pool.acquire() as conn:
                 data_cache[asset] = await _load_asset_data(
                     conn, asset, now)
         snapshots, funding, book = data_cache[asset]
         for strategy in STRATEGIES:
+            if cohort_complete:
+                break
             for variant in ARMS[strategy]:
+                if cohort_complete:
+                    break
                 if variant == "aggressive" and not aggressive_on:
                     continue
                 if strategy == "momentum_control" and control_open >= 1:
@@ -631,6 +688,14 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
                 if result["entered"]:
                     if strategy == "momentum_control":
                         control_open += 1
+                    if cohort_entries is not None:
+                        cohort_entries += 1
+                        summary["cohort_entries"] = cohort_entries
+                        if (cohort_max_entries is not None
+                                and cohort_entries
+                                >= cohort_max_entries):
+                            cohort_complete = True
+                            summary["cohort_complete"] = True
                     summary["entered"].append(
                         {"asset": asset, "strategy": strategy,
                          "variant": variant, "side": result["side"]})
@@ -651,15 +716,29 @@ async def run_shadow_cycle(pool, now: datetime) -> dict:
         realized = await conn.fetchrow(REALIZED_SQL, VENUE)
     summary["realized_net_usd"] = realized["realized"]
     summary["sealed_outcomes"] = int(realized["outcomes"])
-    if realized["realized"] <= -mode["max_realized_loss_usd"]:
+    # While a cohort is active the kill switch reads the cohort's
+    # realized sum: the cap is the cohort's own pre-registered
+    # budget, not what the previous calibration left of the
+    # domain total (migration 175). The domain totals above stay
+    # in the summary for the record.
+    kill_realized = realized["realized"]
+    if cohort_started_at is not None:
+        async with pool.acquire() as conn:
+            cohort_realized = await conn.fetchrow(
+                COHORT_REALIZED_SQL, VENUE, cohort_started_at)
+        summary["cohort_realized_net_usd"] = cohort_realized["realized"]
+        summary["cohort_sealed_outcomes"] = int(
+            cohort_realized["outcomes"])
+        kill_realized = cohort_realized["realized"]
+    if kill_realized <= -mode["max_realized_loss_usd"]:
         async with pool.acquire() as conn:
             await conn.execute(
                 DISABLE_MODE_SQL, now,
-                f"realized_loss_cap_reached:{realized['realized']}")
+                f"realized_loss_cap_reached:{kill_realized}")
         summary["status"] = "kill_switch_tripped"
         LOG.error(
             "perps shadow kill switch tripped realized=%s cap=%s",
-            realized["realized"], mode["max_realized_loss_usd"])
+            kill_realized, mode["max_realized_loss_usd"])
     return summary
 
 
@@ -681,11 +760,15 @@ async def perps_shadow_loop(pool, *, cycle_seconds: float) -> None:
                 pool, datetime.now(timezone.utc))
             LOG.info(
                 "perps_shadow_cycle status=%s carried=%s entered=%s "
-                "realized=%s outcomes=%s",
+                "realized=%s outcomes=%s cohort_entries=%s "
+                "cohort_realized=%s cohort_outcomes=%s",
                 summary.get("status"), len(summary.get("carried", [])),
                 summary.get("entered", []),
                 summary.get("realized_net_usd"),
-                summary.get("sealed_outcomes"))
+                summary.get("sealed_outcomes"),
+                summary.get("cohort_entries"),
+                summary.get("cohort_realized_net_usd"),
+                summary.get("cohort_sealed_outcomes"))
             if summary.get("status") == "kill_switch_tripped":
                 return
         except asyncio.CancelledError:

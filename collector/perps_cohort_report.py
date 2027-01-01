@@ -13,6 +13,14 @@ or enabled by the worker; the report authorizes nothing -- it makes
 the cohort's distance to the shadow -> operational-PAPER gate
 visible so the promotion decision is taken on printed evidence,
 never on impressions.
+
+Calibration cohorts (migration 175): while the mode row carries
+a cohort start, the report scopes itself to that cohort -- the
+promotion gates judge the configuration that produced THOSE
+outcomes, never a mixture of two calibrations -- and prints the
+cohort's entry counter (sealed + still-open entries against the
+pre-registered cap) ahead of the buckets. With no cohort start
+on the row it reports the full history, as before.
 """
 from __future__ import annotations
 
@@ -40,6 +48,26 @@ WHERE venue = $1
 ORDER BY entry_time
 """
 
+COHORT_OUTCOMES_SQL = """
+SELECT strategy, variant, asset, leverage, entry_time, net_r,
+       funding_paid_usd, entry_fee_usd, exit_fee_usd,
+       outcome_class, exit_reason, features
+FROM perps_shadow_outcomes
+WHERE venue = $1 AND entry_time >= $2
+ORDER BY entry_time
+"""
+
+MODE_SQL = """
+SELECT cohort_started_at, cohort_max_entries
+FROM perps_shadow_mode WHERE id = 1
+"""
+
+COHORT_OPEN_SQL = """
+SELECT count(*) AS open_positions
+FROM perps_shadow_positions
+WHERE venue = $1 AND entry_time >= $2
+"""
+
 
 def _outcome_from_row(row) -> dict:
     outcome = dict(row)
@@ -47,14 +75,25 @@ def _outcome_from_row(row) -> dict:
     return outcome
 
 
-def build_report(outcomes: list[dict]) -> dict:
-    """Cohort report over sealed outcome dicts (pure)."""
+def build_report(outcomes: list[dict],
+                 cohort: dict | None = None) -> dict:
+    """Cohort report over sealed outcome dicts (pure).
+
+    ``cohort`` (migration 175), when given, is the active
+    calibration cohort's counter block: its start, its entry cap
+    and its entry count split into sealed and still-open. The
+    outcomes passed in are already the cohort's (the fetch scopes
+    them); the buckets below judge only those.
+    """
     buckets = evaluate_cohort(outcomes)
-    return {
+    report = {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "total_outcomes": len(outcomes),
         "buckets": buckets,
     }
+    if cohort is not None:
+        report["cohort"] = cohort
+    return report
 
 
 def _gate_lines(stats: dict) -> list[str]:
@@ -94,6 +133,15 @@ def render_text(report: dict) -> str:
         f"generated_at={report['generated_at']}",
         f"total_outcomes={report['total_outcomes']}",
     ]
+    cohort = report.get("cohort")
+    if cohort is not None:
+        cap = cohort["max_entries"]
+        cap_text = f"/{cap}" if cap is not None else ""
+        lines.append(
+            f"cohort_started_at={cohort['started_at']}")
+        lines.append(
+            f"cohort_entries={cohort['entries']}{cap_text} "
+            f"(sealed={cohort['sealed']} open={cohort['open']})")
     if not report["buckets"]:
         lines.append("buckets: none (no sealed outcomes yet)")
     for key, stats in report["buckets"].items():
@@ -105,16 +153,39 @@ def render_text(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-async def _fetch_outcomes(venue: str) -> list[dict]:
+async def _fetch_state(venue: str) -> tuple[list[dict], dict | None]:
+    """Sealed outcomes plus, when a cohort is active, its counter.
+
+    Scoping lives here, at the only read: with a cohort start on
+    the mode row the outcomes are the cohort's alone, and the
+    counter adds the cohort's still-open positions to its sealed
+    outcomes (an entry counts when it opens, not when it seals).
+    """
     pool = await asyncpg.create_pool(
         validated_database_url(os.getenv("DATABASE_URL")),
         min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:
-            rows = await conn.fetch(OUTCOMES_SQL, venue)
+            mode = await conn.fetchrow(MODE_SQL)
+            started_at = mode["cohort_started_at"] if mode else None
+            if started_at is None:
+                rows = await conn.fetch(OUTCOMES_SQL, venue)
+                return [_outcome_from_row(r) for r in rows], None
+            rows = await conn.fetch(
+                COHORT_OUTCOMES_SQL, venue, started_at)
+            open_count = await conn.fetchval(
+                COHORT_OPEN_SQL, venue, started_at)
     finally:
         await pool.close()
-    return [_outcome_from_row(r) for r in rows]
+    outcomes = [_outcome_from_row(r) for r in rows]
+    cohort = {
+        "started_at": started_at.isoformat(),
+        "max_entries": mode["cohort_max_entries"],
+        "sealed": len(outcomes),
+        "open": int(open_count),
+        "entries": len(outcomes) + int(open_count),
+    }
+    return outcomes, cohort
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,8 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true",
                         help="emit the report as JSON")
     args = parser.parse_args(argv)
-    outcomes = asyncio.run(_fetch_outcomes(args.venue))
-    report = build_report(outcomes)
+    outcomes, cohort = asyncio.run(_fetch_state(args.venue))
+    report = build_report(outcomes, cohort=cohort)
     if args.json:
         json.dump(report, sys.stdout, indent=2, default=str)
         sys.stdout.write("\n")
