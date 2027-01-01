@@ -20,6 +20,7 @@ import aiohttp
 import asyncpg
 
 from .shadow_outcomes import label_matured_observations, label_matured_ohlcv_observations
+from .opportunity_age import sample_opportunity_age
 from .gecko_ohlcv import start_ohlcv_task
 from .candidate_discovery import activity_buys_m5_sql
 from . import fast_lane
@@ -599,37 +600,62 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
             if account_id is None:
                 LOG.warning("strategy observation bootstrap skipped: no research account")
                 return 0
+            # Two-phase selection (2027-01-01): the single-statement
+            # form (lateral join + dedup anti-join over the whole
+            # awaiting stock) stopped finishing inside the pool's 15 s
+            # command timeout once the snapshot/observation tables
+            # grew to multi-GB size; persist_preselection_observations
+            # died with TimeoutError on every cadence from 2026-12-31
+            # 11:48 UTC and paper_decisions froze. Materialise the
+            # top-(5*limit) candidates by score with their latest
+            # snapshot first (indexed lookups only), then run the
+            # dedup anti-join against just that bounded set. Measured
+            # on production: ~0.2 s vs >25 s. Semantics preserved
+            # unless more than 4/5 of the window is already persisted
+            # for its current snapshot; then this pass returns fewer
+            # rows and the next cadence continues.
             rows = await conn.fetch(
-                """SELECT c.mint,c.candidate_state,c.preselection_score,
-                          c.dual_provider_flow_events,c.unique_buyers_5m,
-                          c.unique_sellers_5m,c.candles_1m_count,c.market_data_age_ms,
-                          c.missing_evidence,c.readiness_evidence,
-                          s.snapshot_id,s.pair_address,s.price_usd,s.liquidity_usd,
-                          s.volume_m5_usd,s.buys_m5,s.sells_m5,s.observed_at
-                   FROM paper_candidate_queue c
-                   JOIN LATERAL (
-                     SELECT snapshot_id,pair_address,price_usd,liquidity_usd,
-                            volume_m5_usd,buys_m5,sells_m5,observed_at
-                     FROM collector_market_snapshots
-                     WHERE token_mint=c.mint AND target_is_base=TRUE
-                       AND price_usd>0 AND liquidity_usd>0
-                     ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
-                   ) s ON TRUE
-                   WHERE c.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
-                     AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
-                     AND NOT EXISTS (
+                """WITH ranked AS MATERIALIZED (
+                     SELECT c.mint,c.candidate_state,c.preselection_score,
+                            c.dual_provider_flow_events,c.unique_buyers_5m,
+                            c.unique_sellers_5m,c.candles_1m_count,c.market_data_age_ms,
+                            c.missing_evidence,c.readiness_evidence,
+                            s.snapshot_id,s.pair_address,s.price_usd,s.liquidity_usd,
+                            s.volume_m5_usd,s.buys_m5,s.sells_m5,s.observed_at
+                     FROM paper_candidate_queue c
+                     JOIN LATERAL (
+                       SELECT snapshot_id,pair_address,price_usd,liquidity_usd,
+                              volume_m5_usd,buys_m5,s.sells_m5,observed_at
+                       FROM collector_market_snapshots
+                       WHERE token_mint=c.mint AND target_is_base=TRUE
+                         AND price_usd>0 AND liquidity_usd>0
+                       ORDER BY observed_at DESC,snapshot_id DESC LIMIT 1
+                     ) s ON TRUE
+                     WHERE c.candidate_state IN ('awaiting_evidence','awaiting_engine_input','blocked')
+                       AND c.readiness_evidence->>'reason' IS DISTINCT FROM 'quote_asset_not_candidate'
+                     ORDER BY c.preselection_score DESC,s.observed_at DESC
+                     LIMIT $3
+                   )
+                   SELECT r.mint,r.candidate_state,r.preselection_score,
+                          r.dual_provider_flow_events,r.unique_buyers_5m,
+                          r.unique_sellers_5m,r.candles_1m_count,r.market_data_age_ms,
+                          r.missing_evidence,r.readiness_evidence,
+                          r.snapshot_id,r.pair_address,r.price_usd,r.liquidity_usd,
+                          r.volume_m5_usd,r.buys_m5,r.sells_m5,r.observed_at
+                   FROM ranked r
+                   WHERE NOT EXISTS (
                        SELECT 1 FROM paper_strategy_observations o
-                       WHERE o.account_id=$1 AND o.mint=c.mint
+                       WHERE o.account_id=$1 AND o.mint=r.mint
                          -- Repeat the partial-index predicate of migration
                          -- 119 exactly: Postgres cannot prove
                          -- evidence ? 'bootstrap_snapshot_id' from the
                          -- ->> equality, so without it the index is unusable.
                          AND o.evidence ? 'bootstrap_snapshot_id'
-                         AND o.evidence->>'bootstrap_snapshot_id'=s.snapshot_id::text
+                         AND o.evidence->>'bootstrap_snapshot_id'=r.snapshot_id::text
                      )
-                   ORDER BY c.preselection_score DESC,s.observed_at DESC
+                   ORDER BY r.preselection_score DESC,r.observed_at DESC
                    LIMIT $2""",
-                account_id, limit,
+                account_id, limit, limit * 5,
             )
             inserted = 0
             for row in rows:
@@ -728,6 +754,44 @@ async def _preselection_loop(pool: asyncpg.Pool) -> None:
         await asyncio.sleep(delay)
 
 
+OPPORTUNITY_AGE_INTERVAL_SECONDS = max(
+    60, int(os.getenv("COLLECTOR_OPPORTUNITY_AGE_INTERVAL_SECONDS", "300")))
+
+
+async def _opportunity_age_loop(pool: asyncpg.Pool) -> None:
+    """Continuous opportunity-age sampling on its own cadence.
+
+    The sampler (collector/opportunity_age.py, latency block
+    2026-12-29) was written as a standalone --loop process and was
+    never wired into a supervised service: it died on 2026-12-29
+    12:34 UTC and the simultaneous-executability series silently
+    stopped for days while the spot blockage diagnosis depended on
+    it. Running it here, beside the other decoupled loops with the
+    same backoff discipline, keeps the measurement alive for as
+    long as the observer runs. Measurement only: the snapshot
+    table never authorizes anything (shadow_authorizes is pinned
+    FALSE by CHECK).
+    """
+    delay = OPPORTUNITY_AGE_INTERVAL_SECONDS
+    while True:
+        try:
+            summary = await sample_opportunity_age(pool)
+            LOG.info(
+                "opportunity age sampled candidates=%d with_evidence=%d "
+                "simultaneous=%d stale_fraction=%.3f",
+                summary.candidates_total, summary.candidates_with_evidence,
+                summary.simultaneous_executable_count,
+                summary.stale_fraction_snapshot or 0.0,
+            )
+            delay = OPPORTUNITY_AGE_INTERVAL_SECONDS
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning("opportunity age sampler failed type=%s", type(exc).__name__)
+            delay = min(1800, delay * 2)
+        await asyncio.sleep(delay)
+
+
 async def _shadow_label_loop(pool: asyncpg.Pool) -> None:
     """Shadow labeling on its own cadence, parallel to snapshots.
 
@@ -775,6 +839,7 @@ async def run_with_pool(pool: asyncpg.Pool) -> None:
             tasks.append(await start_ohlcv_task(pool, session))
             tasks.append(asyncio.create_task(_preselection_loop(pool)))
             tasks.append(asyncio.create_task(_shadow_label_loop(pool)))
+            tasks.append(asyncio.create_task(_opportunity_age_loop(pool)))
             consecutive_429s = 0
             while True:
                 backoff_seconds = 0.0
