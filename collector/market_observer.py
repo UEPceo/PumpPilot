@@ -625,7 +625,7 @@ async def persist_preselection_observations(pool: asyncpg.Pool, *, limit: int = 
                      FROM paper_candidate_queue c
                      JOIN LATERAL (
                        SELECT snapshot_id,pair_address,price_usd,liquidity_usd,
-                              volume_m5_usd,buys_m5,s.sells_m5,observed_at
+                              volume_m5_usd,buys_m5,sells_m5,observed_at
                        FROM collector_market_snapshots
                        WHERE token_mint=c.mint AND target_is_base=TRUE
                          AND price_usd>0 AND liquidity_usd>0

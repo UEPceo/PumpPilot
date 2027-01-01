@@ -321,6 +321,19 @@ class IndexPredicateAndDecouplingTests(unittest.TestCase):
         self.assertIn("FROM ranked r", source)
         self.assertIn("limit * 5", source)
 
+    def test_preselection_lateral_does_not_reference_its_own_alias(self):
+        # Regression (2027-01-01, found in production minutes after
+        # the two-phase deploy): the lateral subquery selected
+        # s.sells_m5, referencing its own alias inside its own
+        # definition -- Postgres 42P01, surfaced by asyncpg as
+        # UndefinedTableError. Only the outer ranked SELECT may use
+        # the s. prefix for that column.
+        import inspect
+        from collector import market_observer
+        source = inspect.getsource(market_observer.persist_preselection_observations)
+        self.assertEqual(source.count("s.sells_m5"), 1)
+        self.assertIn("buys_m5,sells_m5,observed_at", source)
+
     def test_opportunity_age_sampler_is_supervised_by_observer(self):
         # Regression (2027-01-01): the opportunity-age sampler ran
         # as an unsupervised standalone process and died on
