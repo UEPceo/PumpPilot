@@ -1197,7 +1197,11 @@ class ProducedEvidence:
             trusted_simulator_pubkey=self.simulator_pubkey)
 
     def seal_envelope(self, secret: bytes) -> dict[str, Any]:
-        return seal_manifest_envelope(self._payload, secret)
+        # Seal the normalised payload: the raw in-process payload carries
+        # datetime objects, which the canonical envelope encoding rejects.
+        # The envelope must cover exactly the form that may persist or
+        # cross a process boundary (evidence_payload()).
+        return seal_manifest_envelope(self.evidence_payload(), secret)
 
 
 def _sorted_entries(accounts: tuple[AccountState, ...]) -> list[dict[str, Any]]:

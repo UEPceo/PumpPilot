@@ -330,6 +330,20 @@ class EnvelopeAndSecretsTests(unittest.TestCase):
         with self.assertRaises(RealCostProducerError):
             open_manifest_envelope(envelope, b"y" * 40)
 
+    def test_produced_evidence_seal_envelope_round_trip(self):
+        # Regression: ProducedEvidence.seal_envelope used to pass the raw
+        # in-process payload (datetime objects at every observed_at) to
+        # the canonical envelope encoder, which rejects non-JSON-native
+        # values, so sealing a real produced package always failed with
+        # producer_payload_not_canonicalisable. The envelope must cover
+        # the normalised evidence_payload() form.
+        produced, _amounts, _legs = produce()
+        secret = b"x" * 40
+        envelope = produced.seal_envelope(secret)
+        self.assertEqual(
+            open_manifest_envelope(envelope, secret),
+            produced.evidence_payload())
+
     def test_secret_loading_fails_closed(self):
         with self.assertRaises(RealCostProducerError):
             hmac_secret_from_env({})
