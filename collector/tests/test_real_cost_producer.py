@@ -6,8 +6,9 @@ mainnet snapshot: dual-RPC source accounts -> exact unsigned builders
 authenticated assembly -> the consolidated contract. The internal
 verdict must be mainnet-ready under the producer's own trust anchor
 and fail closed under any other; the dry shell must still never
-authorize. Session amounts are cross-checked against the production
-quote producer's net round trip for the identical state and schedule.
+authorize. Session amounts are checked against the chain-measured
+fee basis (issue #823 landed vector): buy components are charged on
+the net entering the curve, solved from the max-cost limit.
 """
 import asyncio
 import base64
@@ -22,10 +23,7 @@ from solders.pubkey import Pubkey
 
 from collector.mainnet_execution_evidence import assess_mainnet_execution_evidence
 from collector.pumpfun_curve_quotes import (
-    BONDING_CURVE_DISCRIMINATOR, CurveState, quote_curve_net_round_trip,
-)
-from collector.pumpfun_net_quote import (
-    FeeScheduleEvidence, PumpFeeRates, TokenProgram,
+    BONDING_CURVE_DISCRIMINATOR, CurveState,
 )
 from collector import real_cost_producer as producer_module
 from collector.execution_readiness import MAINNET_GENESIS_HASH
@@ -36,7 +34,8 @@ from collector.real_cost_producer import (
     build_venue_transactions, curve_account_map, derive_curve_fee_schedule,
     hmac_secret_from_env, observe_source_snapshot,
     open_manifest_envelope, produce_curve_evidence, seal_manifest_envelope,
-    simulator_keypair_from_env, _curve_amounts,
+    simulator_keypair_from_env, _curve_amounts, _curve_buy_net_and_fees,
+    _fee_component,
 )
 from collector.stateful_evidence_dry import (
     dry_stateful_evidence_assessment, producer_stateful_evidence_assessment,
@@ -236,8 +235,71 @@ class CurveProducerPipelineTests(unittest.TestCase):
         self.assertGreater(verdict.buy_all_in_fees_lamports, 0)
         self.assertGreater(verdict.sell_all_in_fees_lamports, 0)
 
-    def test_session_amounts_match_production_quote_math(self):
+    def test_session_amounts_follow_chain_fee_basis(self):
+        """Buy fees are charged on the net entering the curve (issue
+        #823, FEEMOTH landed vector), NOT carved out of the limit as
+        quote_curve_net_round_trip still models them. This test used to
+        pin the producer to the quote producer's math; that pin was
+        the defect. The sell side keeps the shared deduction basis
+        (components on the gross quote out)."""
         _produced, amounts, legs = produce()
+        buy, sell = legs
+        net = amounts["pool_quote_in"]
+        rates = RATES
+
+        def total(n):
+            return n + sum(
+                (n * bps + 9_999) // 10_000 if n and bps else 0
+                for bps in rates)
+
+        # The net is the maximal one whose total debit fits the limit.
+        self.assertLessEqual(total(net), QUOTE_IN)
+        self.assertGreater(total(net + 1), QUOTE_IN)
+        self.assertEqual(amounts["buy_total_cost"], total(net))
+        self.assertEqual(buy.fee_base_lamports, net)
+        self.assertEqual(buy.protocol_fee_lamports, amounts["buy_protocol"])
+        self.assertEqual(buy.creator_fee_lamports, amounts["buy_creator"])
+        self.assertEqual(buy.lp_fee_lamports, amounts["buy_lp"])
+        # Owner debit is the landed total cost, not the limit itself.
+        self.assertEqual(
+            buy.pre_quote_lamports - buy.post_quote_lamports,
+            amounts["buy_total_cost"] + buy.network_fee_lamports
+            + buy.priority_fee_lamports + buy.rent_lamports
+            + buy.jito_tip_lamports)
+        # CPMM runs on the net, exactly as the program settles it.
+        vt, vq = 1_073_000_000_000_000, 30_000_000_000
+        post_vq = vq + net
+        post_vt = (vt * vq + post_vq - 1) // post_vq
+        self.assertEqual(amounts["gross_tokens"], vt - post_vt)
+        # Sell side: components are still computed on the gross out.
+        gross_sell = amounts["gross_sell"]
+        self.assertEqual(
+            sell.protocol_fee_lamports,
+            (gross_sell * RATES[0] + 9_999) // 10_000)
+        self.assertEqual(sell.fee_base_lamports, gross_sell)
+        self.assertEqual(buy.rent_lamports, 2_039_280)
+        self.assertEqual(buy.post_token_raw - buy.pre_token_raw, amounts["received"])
+
+    def test_curve_buy_split_matches_feemoth_chain_vector(self):
+        """Regression vector from a landed buy (issue #823): FEEMOTH,
+        finalized slot 488229977, limit 500,000,000 at 95+30 bps. The
+        curve received 493,827,159 lamports of native SOL; the ceil
+        components on that net are 4,691,359 and 1,481,482 and the
+        total debit equals the limit exactly. The previous model,
+        charging the components on the limit, produced a net of
+        493,750,000 — 77,159 lamports less than what landed."""
+        net, components = _curve_buy_net_and_fees(500_000_000, (95, 30, 0, 0))
+        self.assertEqual(net, 493_827_159)
+        self.assertEqual(components, (4_691_359, 1_481_482, 0, 0))
+        self.assertEqual(net + sum(components), 500_000_000)
+        # End to end through the amounts path with the same schedule.
+        schedule = FeeScheduleInput(
+            token_program="spl_token",
+            protocol_fee_bps=95, creator_fee_bps=30,
+            lp_fee_bps=0, block0_fee_bps=0,
+            source_slot=500, observed_slot=501, max_slot_age=2,
+            provider_ids=PROVIDERS, provider_slots=(500, 501),
+            observed_at=NOW)
         state = CurveState(
             mint=MINT, address="curve", slot=100,
             virtual_token_reserves=1_073_000_000_000_000,
@@ -245,22 +307,43 @@ class CurveProducerPipelineTests(unittest.TestCase):
             real_token_reserves=793_100_000_000_000,
             real_quote_reserves=0, token_total_supply=1_000_000_000_000_000,
             complete=False, creator=OWNER, quote_mint=None)
-        schedule = FeeScheduleEvidence(
-            protocol_fee_bps=RATES[0], creator_fee_bps=RATES[1],
-            lp_fee_bps=RATES[2], block0_fee_bps=RATES[3],
-            token_program=TokenProgram.LEGACY, token_transfer_fee_complete=True,
-            fee_epoch=None, source_slot=99, observed_slot=100, max_slot_age=2)
-        payload = quote_curve_net_round_trip(
-            state, QUOTE_IN, (schedule, PumpFeeRates(*RATES[:3]), {}))
-        self.assertEqual(payload["buy_tokens_gross_raw"], amounts["gross_tokens"])
-        self.assertEqual(payload["tokens_received_raw"], amounts["received"])
-        self.assertEqual(payload["sell_quote_net_lamports"], amounts["net_sell"])
-        buy, sell = legs
-        self.assertEqual(buy.protocol_fee_lamports, payload["buy_fees_lamports"]["protocol"])
-        self.assertEqual(buy.creator_fee_lamports, payload["buy_fees_lamports"]["creator"])
-        self.assertEqual(sell.protocol_fee_lamports, payload["sell_fees_lamports"]["protocol"])
-        self.assertEqual(buy.rent_lamports, 2_039_280)
-        self.assertEqual(buy.post_token_raw - buy.pre_token_raw, amounts["received"])
+        amounts = _curve_amounts(state, schedule, 500_000_000, None)
+        self.assertEqual(amounts["pool_quote_in"], 493_827_159)
+        self.assertEqual(amounts["buy_protocol"], 4_691_359)
+        self.assertEqual(amounts["buy_creator"], 1_481_482)
+        self.assertEqual(amounts["buy_total_cost"], 500_000_000)
+
+    def test_curve_vectors_match_talon_exact_amount_pair(self):
+        """Second landed pair (issue #823, Talon test mint
+        2KKekghomQm7J6i8GxawKJVdySrftxdsKvV4QnCjqxV6, Token-2022,
+        native-SOL curve), both legs over 43,294,697,150 base units.
+
+        Exact-amount buy (slot 487585541, tx 3Fq6FhYB...): fixed
+        amount with max_sol_cost 1,250,171; the curve received
+        1,210,525 and the total swap debit was 1,225,657, leaving
+        24,514 of the limit unused. The helper reads the vector
+        both ways: on the limit it returns the maximal purchasable
+        net, on the landed debit it returns the landed net with its
+        exact components. Limit and debit are different figures.
+
+        Sell (slot 487587302, tx 5AXwAv3f...): the curve account
+        fell by exactly the gross out 1,214,356 with NO System
+        transfer in the transaction (the program debits its own
+        account), and the deduction model on the gross reproduces
+        the landed split: 11,537 at 95 bps and 3,644 at 30 bps,
+        net 1,199,175 before the network fee."""
+        net, components = _curve_buy_net_and_fees(1_250_171, (95, 30, 0, 0))
+        self.assertEqual(net, 1_234_736)
+        self.assertEqual(components, (11_730, 3_705, 0, 0))
+        net, components = _curve_buy_net_and_fees(1_225_657, (95, 30, 0, 0))
+        self.assertEqual(net, 1_210_525)
+        self.assertEqual(components, (11_500, 3_632, 0, 0))
+        self.assertEqual(net + sum(components), 1_225_657)
+        gross_sell = 1_214_356
+        sell_fees = (
+            _fee_component(gross_sell, 95), _fee_component(gross_sell, 30))
+        self.assertEqual(sell_fees, (11_537, 3_644))
+        self.assertEqual(gross_sell - sum(sell_fees), 1_199_175)
 
     def test_dry_shell_reports_producer_but_never_authorizes(self):
         produced, _a, _l = produce()
