@@ -92,7 +92,7 @@ def account(address, owner, lamports, data=b""):
 
 
 def build_snapshot(accounts_map, *, token2022=False, ata_exists=False,
-                   user_base_amount=0):
+                   user_base_amount=0, mint_data=None):
     curve = accounts_map["bonding_curve"]
     wsol = accounts_map["quote_mint"]
     base_program = TOKEN_2022_PROGRAM if token2022 else TOKEN_PROGRAM
@@ -103,7 +103,8 @@ def build_snapshot(accounts_map, *, token2022=False, ata_exists=False,
     entries[OWNER] = account(OWNER, SYSTEM_PROGRAM, 0)
     entries[MINT] = account(
         MINT, base_program, 1_462_000,
-        bytes(82) if not token2022 else bytes(250))
+        mint_data if mint_data is not None
+        else (bytes(82) if not token2022 else bytes(250)))
     entries[curve] = account(
         curve, "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P",
         5_000_000_000, curve_data())
@@ -150,7 +151,7 @@ def blockhash():
         observed_at=NOW)
 
 
-def produce(*, token2022=False, ata_exists=False, tip=False):
+def produce(*, token2022=False, ata_exists=False, tip=False, mint_data=None):
     accounts_map = curve_account_map(MINT, OWNER)
     if token2022:
         accounts_map = dict(accounts_map, base_token_program=TOKEN_2022_PROGRAM)
@@ -166,7 +167,8 @@ def produce(*, token2022=False, ata_exists=False, tip=False):
         accounts_map["associated_base_bonding_curve"] = ata(
             accounts_map["bonding_curve"], MINT)
     snapshot = build_snapshot(
-        accounts_map, token2022=token2022, ata_exists=ata_exists)
+        accounts_map, token2022=token2022, ata_exists=ata_exists,
+        mint_data=mint_data)
     schedule = fee_schedule(token2022=token2022)
     transfer_config = None
     if token2022:
@@ -178,9 +180,16 @@ def produce(*, token2022=False, ata_exists=False, tip=False):
         MINT, accounts_map["bonding_curve"], 500,
         curve_account.owner, curve_account.data)
     amounts = _curve_amounts(state, schedule, QUOTE_IN, transfer_config)
+    if token2022 and not ata_exists and mint_data is not None:
+        from collector.real_cost_producer import (
+            rent_exempt_lamports, token2022_ata_account_len)
+        create_rent = rent_exempt_lamports(token2022_ata_account_len(
+            mint_data, mint_owner=TOKEN_2022_PROGRAM))
+    else:
+        create_rent = 2_039_280
     ata = AtaInput(
         state="existing" if ata_exists else "create",
-        rent_lamports=0 if ata_exists else 2_039_280, observed_at=NOW)
+        rent_lamports=0 if ata_exists else create_rent, observed_at=NOW)
     priority = PriorityFeeInput(
         compute_unit_limit=200_000, micro_lamports_per_cu=10_000)
     tip_buy = TipPolicyInput(
@@ -313,8 +322,85 @@ class CurveProducerPipelineTests(unittest.TestCase):
         self.assertTrue(verdict.mainnet_execution_ready, verdict.reasons)
 
     def test_token2022_ata_create_fails_closed(self):
+        # The default fixture mint is 250 zero bytes -- not a
+        # valid Token-2022 mint layout at all, so the shared mint
+        # policy rejects it and creation stays fail-closed
+        # (issue #823 keeps the verdict for unsupported mints).
         with self.assertRaises(RealCostProducerError):
             produce(token2022=True, ata_exists=False)
+
+    def test_token2022_ata_create_supported_mint(self):
+        # Issue #823: the measured pump profile -- inert metadata
+        # extensions plus a TransferFeeConfig -- now creates the
+        # ATA with its exact Token-2022 layout (182 bytes:
+        # ImmutableOwner + TransferFeeAmount) and exact rent.
+        from collector.tests.test_token2022_localnet_policy import (
+            fee_config_payload, token2022_mint)
+        mint_data = token2022_mint([
+            (18, bytes(64)),                     # MetadataPointer
+            (19, bytes(32)),                     # TokenMetadata
+            (1, fee_config_payload(
+                older_bps=100, older_max=1_000_000, older_epoch=3,
+                newer_bps=100, newer_max=1_000_000, newer_epoch=3)),
+        ])
+        produced, amounts, legs = produce(
+            token2022=True, ata_exists=False, mint_data=mint_data)
+        self.assertEqual(legs[0].rent_lamports, 2_157_600)
+        created = [a for a in legs[0].post_accounts
+                   if a.owner == TOKEN_2022_PROGRAM
+                   and len(a.data) == 182
+                   and a.data[32:64] == bytes(Pubkey.from_string(OWNER))]
+        self.assertEqual(len(created), 1)
+        data = created[0].data
+        self.assertEqual(data[165], 2)  # account-type tag
+        self.assertEqual(
+            int.from_bytes(data[64:72], "little"), amounts["received"])
+        # TLVs in initialization order: ImmutableOwner (7, len 0),
+        # then TransferFeeAmount (2, len 8, withheld starts at 0).
+        self.assertEqual(int.from_bytes(data[166:168], "little"), 7)
+        self.assertEqual(int.from_bytes(data[168:170], "little"), 0)
+        self.assertEqual(int.from_bytes(data[170:172], "little"), 2)
+        self.assertEqual(int.from_bytes(data[172:174], "little"), 8)
+        self.assertEqual(int.from_bytes(data[174:182], "little"), 0)
+        verdict = produced.assess(now=NOW)
+        self.assertTrue(verdict.mainnet_execution_ready, verdict.reasons)
+
+    def test_token2022_ata_create_unsupported_mint_fails_closed(self):
+        from collector.tests.test_token2022_localnet_policy import (
+            token2022_mint)
+        mint_data = token2022_mint([(9, b"")])  # NonTransferable
+        with self.assertRaises(RealCostProducerError):
+            produce(token2022=True, ata_exists=False,
+                    mint_data=mint_data)
+
+
+class Token2022AtaLayoutTests(unittest.TestCase):
+    def test_rent_formula_reproduces_the_classic_constant(self):
+        from collector.real_cost_producer import rent_exempt_lamports
+        self.assertEqual(rent_exempt_lamports(165), 2_039_280)
+
+    def test_lengths_and_withheld_patchability(self):
+        from collector.real_cost_producer import (
+            _patch_token_account, build_token2022_ata_data,
+            token2022_ata_account_len)
+        from collector.tests.test_token2022_localnet_policy import (
+            fee_config_payload, token2022_mint)
+        metadata_only = token2022_mint([(18, bytes(64)), (19, bytes(32))])
+        self.assertEqual(
+            token2022_ata_account_len(
+                metadata_only, mint_owner=TOKEN_2022_PROGRAM), 170)
+        with_fee = token2022_mint([(1, fee_config_payload())])
+        self.assertEqual(
+            token2022_ata_account_len(
+                with_fee, mint_owner=TOKEN_2022_PROGRAM), 182)
+        data = build_token2022_ata_data(
+            with_fee, mint_owner=TOKEN_2022_PROGRAM,
+            mint=MINT, owner=OWNER, amount=1_000)
+        # The sell leg's withheld patcher must find the
+        # TransferFeeAmount TLV inside the created layout.
+        patched = _patch_token_account(data, amount=900, withheld_delta=7)
+        self.assertEqual(int.from_bytes(patched[174:182], "little"), 7)
+        self.assertEqual(int.from_bytes(patched[64:72], "little"), 900)
 
 
 class EnvelopeAndSecretsTests(unittest.TestCase):
