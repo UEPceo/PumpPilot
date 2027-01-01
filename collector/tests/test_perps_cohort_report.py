@@ -100,3 +100,24 @@ def test_buckets_split_by_variant():
     }
     assert buckets[
         "premium_reversion|aggressive|BTC|low|2x"]["n"] == 1
+
+
+def test_cohort_counter_renders_when_active():
+    # Migration 175: with an active calibration cohort the report
+    # carries its counter block (entries = sealed + still-open,
+    # against the pre-registered cap) ahead of the buckets.
+    cohort = {
+        "started_at": "2027-01-01T18:00:00+00:00",
+        "max_entries": 100, "sealed": 3, "open": 1, "entries": 4,
+    }
+    report = build_report([_outcome(0)], cohort=cohort)
+    assert report["cohort"]["entries"] == 4
+    text = render_text(report)
+    assert "cohort_started_at=2027-01-01T18:00:00+00:00" in text
+    assert "cohort_entries=4/100 (sealed=3 open=1)" in text
+
+
+def test_no_cohort_block_without_active_cohort():
+    report = build_report([_outcome(0)])
+    assert "cohort" not in report
+    assert "cohort_entries" not in render_text(report)

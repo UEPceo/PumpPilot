@@ -120,7 +120,8 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "max_open_positions=4, "
                 "max_aggregate_notional_usd=3000, "
                 "max_realized_loss_usd=250, "
-                "aggressive_enabled=FALSE, aggressive_leverage=2 "
+                "aggressive_enabled=FALSE, aggressive_leverage=2, "
+                "cohort_started_at=NULL, cohort_max_entries=NULL "
                 "WHERE id=1")
 
     async def asyncTearDown(self):
@@ -277,6 +278,120 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         summary = await ps.run_shadow_cycle(self.pool, entry_time)
         self.assertEqual(summary["status"], "ok")
         self.assertEqual(summary["entered"], [])
+        async with self.pool.acquire() as conn:
+            count = await conn.fetchval(
+                "SELECT count(*) FROM perps_shadow_positions")
+            self.assertEqual(count, 0)
+
+    async def test_cohort_kill_switch_reads_cohort_realized(self):
+        # Migration 175: while a cohort is active the kill switch
+        # reads the cohort's realized sum, not the domain's. A
+        # pre-cohort loss beyond a tightened cap must NOT trip it;
+        # an in-cohort loss beyond the same cap must.
+        # (The adverse prints carry a BASELINE premium: the stop
+        # is price-driven, and a still-dislocated premium would
+        # re-open the confirmed arm in the sealing cycle. The
+        # phase-2 cycle runs at +14 min because the funding
+        # fixture's print at T0+1h sits at the distribution max,
+        # where the F3 percentile saturates and would fire.)
+        now = T0
+        async with self.pool.acquire() as conn:
+            entry_time = await _seed_confirmed_shock(conn, now=now)
+        await ps.run_shadow_cycle(self.pool, entry_time)
+        # Price runs 5% against the short: the 3% stop seals a
+        # pre-cohort loss on the domain total (cap still 250).
+        later = entry_time + timedelta(minutes=30)
+        async with self.pool.acquire() as conn:
+            for i in range(6):
+                await _insert_snapshot(
+                    conn, "ONDO",
+                    entry_time + timedelta(minutes=5 * (i + 1)),
+                    Decimal("0.0015"), Decimal("105"))
+        summary = await ps.run_shadow_cycle(self.pool, later)
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["entered"], [])
+        self.assertLess(summary["realized_net_usd"], Decimal("-0.05"))
+        # The cohort starts at `later` (the sealed position was
+        # opened before it, so it is not the cohort's). Tighten
+        # the cap below the domain loss: the cohort's realized is
+        # still zero, so the switch must stay silent.
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE perps_shadow_mode SET cohort_started_at=$1, "
+                "max_realized_loss_usd=0.05 WHERE id=1", later)
+            for k in (1, 2):
+                await _insert_snapshot(
+                    conn, "ONDO", later + timedelta(minutes=5 * k),
+                    Decimal("0.0015"), Decimal("100"))
+        summary = await ps.run_shadow_cycle(
+            self.pool, later + timedelta(minutes=14))
+        self.assertEqual(summary["status"], "ok")
+        self.assertEqual(summary["entered"], [])
+        self.assertEqual(
+            summary["cohort_realized_net_usd"], Decimal("0"))
+        self.assertEqual(summary["cohort_sealed_outcomes"], 0)
+        async with self.pool.acquire() as conn:
+            enabled = await conn.fetchval(
+                "SELECT enabled FROM perps_shadow_mode WHERE id=1")
+        self.assertTrue(enabled)
+        # An in-cohort loser seals: now the cohort sum crosses the
+        # same cap and the switch trips.
+        async with self.pool.acquire() as conn:
+            entry2 = await _seed_confirmed_shock(
+                conn, now=later + timedelta(hours=3))
+        await ps.run_shadow_cycle(self.pool, entry2)
+        async with self.pool.acquire() as conn:
+            for i in range(6):
+                await _insert_snapshot(
+                    conn, "ONDO",
+                    entry2 + timedelta(minutes=5 * (i + 1)),
+                    Decimal("0.0015"), Decimal("105"))
+        summary = await ps.run_shadow_cycle(
+            self.pool, entry2 + timedelta(minutes=30))
+        self.assertEqual(summary["status"], "kill_switch_tripped")
+        self.assertLess(
+            summary["cohort_realized_net_usd"], Decimal("-0.05"))
+        self.assertEqual(summary["cohort_sealed_outcomes"], 1)
+        self.assertEqual(summary["sealed_outcomes"], 2)
+        async with self.pool.acquire() as conn:
+            mode = await conn.fetchrow(
+                "SELECT enabled, disabled_reason FROM perps_shadow_mode "
+                "WHERE id=1")
+            self.assertFalse(mode["enabled"])
+            self.assertIn("realized_loss_cap_reached",
+                          mode["disabled_reason"])
+
+    async def test_cohort_entry_cap_stops_entries(self):
+        # Migration 175: the cohort's entries stop at its
+        # pre-registered cap; the cycle then carries/seals only.
+        now = T0
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE perps_shadow_mode SET cohort_started_at=$1, "
+                "cohort_max_entries=1 WHERE id=1",
+                now - timedelta(hours=1))
+            entry_time = await _seed_confirmed_shock(conn, now=now)
+        summary = await ps.run_shadow_cycle(self.pool, entry_time)
+        entered = [e for e in summary["entered"]
+                   if e["strategy"] == "premium_reversion"]
+        self.assertEqual(len(entered), 1)
+        self.assertEqual(summary["cohort_entries"], 1)
+        self.assertTrue(summary["cohort_complete"])
+        # Seal it as data_gap so its (asset, strategy, variant)
+        # key frees up; the entry still counts for the cohort.
+        stale = entry_time + timedelta(hours=3)
+        summary = await ps.run_shadow_cycle(self.pool, stale)
+        actions = [c["action"] for c in summary["carried"]
+                   if c["strategy"] == "premium_reversion"]
+        self.assertEqual(actions, ["sealed:data_gap"])
+        # A fresh textbook shock opens nothing: the cohort is
+        # complete, however valid the signal.
+        async with self.pool.acquire() as conn:
+            entry2 = await _seed_confirmed_shock(
+                conn, now=stale + timedelta(hours=1))
+        summary = await ps.run_shadow_cycle(self.pool, entry2)
+        self.assertEqual(summary["entered"], [])
+        self.assertTrue(summary["cohort_complete"])
         async with self.pool.acquire() as conn:
             count = await conn.fetchval(
                 "SELECT count(*) FROM perps_shadow_positions")
