@@ -195,3 +195,80 @@ uses it keeps the "declared, not measured" label.
   recoverable reserve (dual-RPC exact since #787).
 - No historical rewrite: sealed shadow artefacts keep their
   declared assumptions; measured values version forward.
+
+## 5. Issue #823 follow-up: landed curve evidence (2027-01-01)
+
+### 5.1 Curve buy fee basis — corrected to the landed basis
+
+Measured on a real landed buy (FEEMOTH, mint
+`Cv6bw86tS62ii3BzWkvDa6aawofoMXwkAgrYKHAEX3cA`, tx
+`3bijtXSEGCMghtJG3V4yuThNS6JVmoM5M4To2oR4a6fZPbGVzRqLXxsfamym6VRN5asaj6K5yF3MuZMNiYXud918`,
+finalized slot 488229977, dual-RPC agreement): with a 500,000,000
+max-cost limit at 95+30 bps, the curve received **493,827,159**
+lamports and the ceil components charged on that net were
+4,691,359 + 1,481,482, totalling exactly the limit. The program
+charges the components on the NET entering the curve; the limit is
+a total-cost cap. The producer previously charged the components
+on the limit and carved them out of it (net 493,750,000), a
+measured understatement of 77,159 lamports. `_curve_buy_net_and_fees`
+now solves the maximal net whose net + fees(net) fits the limit,
+and both the fork session and `_curve_amounts` use it; the buy
+leg's `fee_base_lamports` is the net and the owner debit is the
+landed total cost. The FEEMOTH figures are a regression vector in
+`test_real_cost_producer.py`. The sell side keeps the deduction
+model (components on the gross quote out): no landed sell vector
+contradicts it yet (see §5.2). Known divergence, deliberately not
+aligned here: `quote_curve_net_round_trip` (production quote math)
+still carves the components out of its input, so producer and
+quote figures differ by this basis delta until a separate decision
+aligns the quote producer.
+
+### 5.2 Token-2022 curve path: native-SOL settlement redesign
+
+The remaining #823 scope. Measured on-chain (3 Token-2022 mints)
+and confirmed by the §5.1 vector: a Token-2022 curve owns ONLY its
+base vault; there is no WSOL quote token account, because the quote
+leg settles in native SOL directly against the bonding-curve
+account itself — in the vector, inner instruction 5 of the buy is
+a System transfer of 493,827,159 lamports from the buyer into the
+curve account, whose lamport balance moves 860,050 → 494,687,209
+while 17,376,518,166,910 base units leave its base ATA; the event's
+quote mint is 32 zero bytes. The fork currently requires a curve
+quote ATA and fails closed with
+`producer_curve_vault_accounts_missing` for this population.
+
+Redesign (not yet implemented): when the curve's quote is native
+(zero quote mint, Token-2022 population), the session models the
+quote leg as lamports on the curve account — pre/post lamport
+balance as the real quote reserve carrier, adjusted by the solved
+net on buy and by the gross out on sell — and the account map
+carries no quote ATA for the curve. The §5.1 transaction is the
+buy-side regression vector (account indices, the System transfer,
+both balance deltas). Explicitly NOT yet established, and not to
+be assumed when implementing:
+
+- The SELL side of a Token-2022 curve (expected symmetric — a
+  System transfer out of the curve account — but unverified; a
+  landed sell vector is required before modelling it).
+- Other quote types: classic SPL curves DO own a WSOL quote vault
+  (measured control mint), so the vault path stays for them;
+  non-SOL quote mints remain unsupported and fail closed.
+- The separate 329,600-lamport transfer to the creator vault
+  observed in the vector, apart from the creator fee component;
+  it belongs to the creator-flow accounting and is not part of
+  the fee split above.
+
+### 5.3 Collector conservation gap — evaluated, not implemented
+
+The decoder computes outer/inner instruction indices, but the
+normalized tables persist only the flattened `event_index`, and
+they do not persist the curve account's lamport pre/post pair.
+Both are rederivable from the hydrated raw transaction the
+collector already retains, and no current consumer needs them
+persisted: the producer observes its balances from dual-RPC
+snapshots, not from decoded-event tables, and the one analysis
+that needed the pair (the §5.1 verification) rederived it from
+the raw payload. Persisting them would cost a migration, decoder
+changes and backfill semantics for an access convenience only.
+Decision: document, do not implement; revisit when a concrete
+consumer (e.g. landed-cost reconciliation at scale) appears.

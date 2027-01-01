@@ -660,6 +660,38 @@ def _fee_component(amount: int, bps: int) -> int:
     return (amount * bps + 9_999) // 10_000 if amount and bps else 0
 
 
+def _curve_buy_net_and_fees(
+    limit: int, rates: tuple[int, int, int, int],
+) -> tuple[int, tuple[int, int, int, int]]:
+    """Landed curve-buy split for a max-cost limit (chain-measured).
+
+    Issue #823 evidence (FEEMOTH buy, finalized slot 488229977): the
+    program charges every fee component on the NET lamports that enter
+    the curve, and the buyer's swap debit is net + fees(net), capped by
+    the limit with the net maximal — the limit is a total-cost cap, not
+    the fee base. Charging the components on the limit itself and
+    carving them out of it (the previous model) understated the net
+    reaching the curve by 77,159 lamports on a 500,000,000 limit at
+    95+30 bps (net 493,750,000 modelled vs 493,827,159 landed).
+    Returns (net, components); net is 0 when no positive net fits.
+    """
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise RealCostProducerError("producer_fee_amount_invalid")
+
+    def total(net: int) -> int:
+        return net + sum(_fee_component(net, bps) for bps in rates)
+
+    lo, hi = 0, limit
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if total(mid) <= limit:
+            lo = mid
+        else:
+            hi = mid - 1
+    net = lo
+    return net, tuple(_fee_component(net, bps) for bps in rates)
+
+
 def _patch_u64(data: bytes, offset: int, value: int) -> bytes:
     if offset < 0 or offset + 8 > len(data):
         raise RealCostProducerError("producer_account_patch_out_of_range")
@@ -953,11 +985,17 @@ class ReferenceForkSimulator:
             )
 
         # ---- BUY ----
-        quote_in = buy_leg.limit_raw
-        protocol, creator, lp, block0 = venue_fees(quote_in)
-        pool_quote_in = quote_in - (protocol + creator + lp + block0)
+        # The limit is a total-cost cap: on chain the fee components
+        # are charged on the net that enters the curve, so the net is
+        # solved from the limit (see _curve_buy_net_and_fees).
+        quote_limit = buy_leg.limit_raw
+        pool_quote_in, (protocol, creator, lp, block0) = (
+            _curve_buy_net_and_fees(quote_limit, (
+                schedule.protocol_fee_bps, schedule.creator_fee_bps,
+                schedule.lp_fee_bps, schedule.block0_fee_bps)))
         if pool_quote_in <= 0:
             raise RealCostProducerError("producer_curve_buy_fees_exceed_input")
+        buy_total_cost = pool_quote_in + protocol + creator + lp + block0
         vt, vq = curve_state.virtual_token_reserves, curve_state.virtual_quote_reserves
         k = vt * vq
         post_vq = vq + pool_quote_in
@@ -983,7 +1021,7 @@ class ReferenceForkSimulator:
         buy_pre_accounts = self._leg_accounts(
             state, addresses, exclude=base_ata if ata_create else None)
         post_buy_quote = (
-            owner_pre.lamports - quote_in - buy_network - buy_priority
+            owner_pre.lamports - buy_total_cost - buy_network - buy_priority
             - buy_rent - buy_tip)
         if post_buy_quote < 0:
             raise RealCostProducerError("producer_fork_owner_underfunded")
@@ -1019,7 +1057,7 @@ class ReferenceForkSimulator:
             pre_token_raw=pre_ata_amount, post_token_raw=pre_ata_amount + received,
             pre_quote_lamports=owner_pre.lamports,
             post_quote_lamports=post_buy_quote,
-            fee_base_lamports=quote_in,
+            fee_base_lamports=pool_quote_in,
             protocol_fee_lamports=protocol, creator_fee_lamports=creator,
             lp_fee_lamports=lp, block0_fee_lamports=block0,
             network_fee_lamports=buy_network, priority_fee_lamports=buy_priority,
@@ -1768,7 +1806,16 @@ async def observe_source_snapshot(
 
 def _curve_amounts(curve_state, fee_schedule: FeeScheduleInput,
                    quote_in: int, transfer_config) -> dict[str, int]:
-    """Deterministic curve round-trip amounts (quote producers' math)."""
+    """Deterministic curve round-trip amounts for a max-cost limit.
+
+    The buy side follows the chain-measured fee basis (issue #823):
+    components are charged on the net entering the curve, solved from
+    the limit by _curve_buy_net_and_fees. This deliberately diverges
+    from quote_curve_net_round_trip, which still carves the components
+    out of the input; aligning the quote producer is a separate
+    decision. The sell side keeps the deduction model (components on
+    the gross quote out); no landed sell vector contradicts it yet.
+    """
     from .pump_account_decoders import calculate_transfer_fee
 
     def fees(base: int) -> tuple[int, int, int, int]:
@@ -1779,8 +1826,11 @@ def _curve_amounts(curve_state, fee_schedule: FeeScheduleInput,
             _fee_component(base, fee_schedule.block0_fee_bps),
         )
 
-    protocol, creator, lp, block0 = fees(quote_in)
-    pool_quote_in = quote_in - (protocol + creator + lp + block0)
+    pool_quote_in, (protocol, creator, lp, block0) = _curve_buy_net_and_fees(
+        quote_in, (fee_schedule.protocol_fee_bps,
+                   fee_schedule.creator_fee_bps,
+                   fee_schedule.lp_fee_bps,
+                   fee_schedule.block0_fee_bps))
     if pool_quote_in <= 0:
         raise RealCostProducerError("producer_curve_buy_fees_exceed_input")
     vt, vq = curve_state.virtual_token_reserves, curve_state.virtual_quote_reserves
@@ -1809,7 +1859,11 @@ def _curve_amounts(curve_state, fee_schedule: FeeScheduleInput,
         raise RealCostProducerError("producer_curve_sell_output_invalid")
     return {"gross_tokens": gross, "buy_transfer": buy_transfer,
             "received": received, "sell_transfer": sell_transfer,
-            "gross_sell": gross_sell, "net_sell": net_sell}
+            "gross_sell": gross_sell, "net_sell": net_sell,
+            "pool_quote_in": pool_quote_in,
+            "buy_protocol": protocol, "buy_creator": creator,
+            "buy_lp": lp, "buy_block0": block0,
+            "buy_total_cost": pool_quote_in + protocol + creator + lp + block0}
 
 
 def _pumpswap_amounts(pool_state, base_reserve: int, quote_vault_amount: int,
