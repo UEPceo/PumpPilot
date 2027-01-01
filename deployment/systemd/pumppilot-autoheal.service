@@ -1,0 +1,14 @@
+[Unit]
+Description=PumpPilot autoheal watchdog (bounded restarts of unhealthy services)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pumppilot-autoheal.sh
+User=root
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pumppilot-autoheal

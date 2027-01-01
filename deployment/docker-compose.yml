@@ -86,6 +86,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 20
+      # First-boot initdb/migrations must not count as failures.
+      start_period: 30s
     security_opt:
       - no-new-privileges:true
 
@@ -607,6 +609,16 @@ services:
       SOLANA_PROVIDER_B_BEARER_TOKEN: ${SOLANA_PROVIDER_B_BEARER_TOKEN:-}
       JUPITER_API_KEY: ${JUPITER_API_KEY:-}
       PUMP_LOCALNET_SOURCE_RPC: ${PUMP_LOCALNET_SOURCE_RPC:-${SOLANA_PROVIDER_A_HTTP:-https://api.mainnet-beta.solana.com}}
+      # Liveness heartbeat touched every poll loop turn; the
+      # healthcheck below stats its mtime (same pattern as the
+      # Rust paper runtimes).
+      PAPER_LOCALNET_WORKER_HEARTBEAT_FILE: /tmp/localnet-paper-worker-heartbeat
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/localnet-paper-worker-heartbeat && test $$(( $$(date +%s) - $$(stat -c %Y /tmp/localnet-paper-worker-heartbeat) )) -lt 120"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 180s
     depends_on:
       migrate:
         condition: service_completed_successfully

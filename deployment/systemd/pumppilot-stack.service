@@ -1,0 +1,21 @@
+[Unit]
+Description=PumpPilot stack bring-up (idempotent compose up after boot)
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=/opt/PumpPilot
+# Boot safety net: restart policies resurrect containers that
+# existed at shutdown; this unit additionally recreates anything
+# missing (e.g. removed while the host was down). It mirrors the
+# official deploy compose invocation minus build/pull/migrate:
+# `up -d --no-build` is idempotent and changes nothing when the
+# stack already matches. It never uses down/rm and never prunes.
+ExecStart=/usr/bin/docker compose --env-file deployment/.env -f deployment/docker-compose.yml -f deployment/docker-compose.research.yml --profile research --profile localnet up -d --no-build
+TimeoutStartSec=600
+
+[Install]
+WantedBy=multi-user.target
