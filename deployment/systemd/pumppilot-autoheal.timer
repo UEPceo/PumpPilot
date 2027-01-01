@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the PumpPilot autoheal watchdog every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=60s
+AccuracySec=10s
+Unit=pumppilot-autoheal.service
+
+[Install]
+WantedBy=timers.target

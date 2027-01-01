@@ -283,6 +283,29 @@ async def _run_intent(pool: asyncpg.Pool, intent: asyncpg.Record) -> None:
     await _finish(pool, intent["intent_id"], succeeded=True, result=result)
 
 
+def _heartbeat_file() -> str:
+    return os.environ.get(
+        "PAPER_LOCALNET_WORKER_HEARTBEAT_FILE",
+        "/tmp/localnet-paper-worker-heartbeat",
+    )
+
+
+def _touch_heartbeat() -> None:
+    """Liveness heartbeat (2027-01-01): the worker has no HTTP
+    server, so the Compose healthcheck stats this file's mtime --
+    the same pattern as the Rust paper runtimes. A failed touch
+    degrades the log line only; it never kills the worker."""
+    try:
+        with open(_heartbeat_file(), "a"):
+            os.utime(_heartbeat_file(), None)
+    except OSError as error:
+        print(
+            "paper_localnet_worker_heartbeat_degraded "
+            f"error_class={type(error).__name__}",
+            file=sys.stderr, flush=True,
+        )
+
+
 async def main() -> None:
     if os.environ.get("PAPER_LOCALNET_WORKER_ENABLED", "false").strip().lower() != "true":
         print("paper_localnet_worker_disabled", flush=True)
@@ -314,6 +337,7 @@ async def main() -> None:
         if not table_exists:
             raise RuntimeError("paper_localnet_candidate_intents_migration_missing")
         print("paper_localnet_worker_ready cluster=localnet_only queue=candidate_intents", flush=True)
+        _touch_heartbeat()
         once = os.environ.get("PAPER_LOCALNET_WORKER_ONCE", "false").strip().lower() == "true"
         while True:
             try:
@@ -334,6 +358,10 @@ async def main() -> None:
                     f"error_class={type(error).__name__}",
                     file=sys.stderr, flush=True,
                 )
+            # The loop turned (work done or degraded cycle): the
+            # process is alive and polling, which is exactly what
+            # the healthcheck attests. A hung loop stops touching.
+            _touch_heartbeat()
             if once:
                 break
             await asyncio.sleep(poll_seconds)
