@@ -558,23 +558,38 @@ def global_fees_data():
     return bytes(raw)
 
 
-def fee_config_data():
-    raw = bytearray(137)
+def fee_config_data(lp=0):
+    """Byte shape of the LIVE curve FeeConfig account
+    (8Wf5TiAheLUqBrKXeYg2JtAFFMWtKdG2BSFgqUcPVwTt, decoded
+    2027-01-01 at a finalized slot): flat fees, ONE fee tier at
+    threshold 0, ONE stable tier at threshold 0 and the exotic
+    flat fees, every group (lp, 95, 30) in on-chain file order
+    (lp, protocol, creator). The curve venue declares NO lp fee:
+    every landed curve vector closes at 125 bps (design doc
+    §5.4). The 20 bps lp of the PumpSwap FeeConfig
+    (5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx) belongs to
+    the AMM venue and must not leak into this fixture; the lp
+    parameter exists only for the pass-through derivation test.
+    """
+    raw = bytearray(177)
     raw[0:8] = bytes((143, 52, 146, 187, 219, 123, 76, 155))
     raw[8] = 0                                  # bump; admin stays zeroed
-    # On-chain fee order is (lp, protocol, creator): RATES is (95, 30, 20)
-    # as (protocol, creator, lp), so the file order is (20, 95, 30).
-    for i, v in enumerate((20, 95, 30)):        # flat fees at 41
+    for i, v in enumerate((lp, 95, 30)):        # flat fees at 41
         raw[41 + i * 8:49 + i * 8] = v.to_bytes(8, "little")
     raw[65:69] = (1).to_bytes(4, "little")      # one fee tier
     raw[69:85] = (0).to_bytes(16, "little")     # tier threshold (u128)
-    for i, v in enumerate((20, 95, 30)):        # tier fees at 85
+    for i, v in enumerate((lp, 95, 30)):        # tier fees at 85
         raw[85 + i * 8:93 + i * 8] = v.to_bytes(8, "little")
-    raw[109:113] = (0).to_bytes(4, "little")    # zero stable tiers
-    return bytes(raw)                           # exotic fees stay zeroed
+    raw[109:113] = (1).to_bytes(4, "little")    # one stable tier
+    raw[113:129] = (0).to_bytes(16, "little")   # stable threshold (u128)
+    for i, v in enumerate((lp, 95, 30)):        # stable tier fees at 129
+        raw[129 + i * 8:137 + i * 8] = v.to_bytes(8, "little")
+    for i, v in enumerate((lp, 95, 30)):        # exotic flat fees at 153
+        raw[153 + i * 8:161 + i * 8] = v.to_bytes(8, "little")
+    return bytes(raw)
 
 
-def derive_snapshot(accounts_map):
+def derive_snapshot(accounts_map, fee_config=None):
     snapshot = build_snapshot(accounts_map)
     entries = dict(snapshot.accounts)
     entries[accounts_map["global"]] = account(
@@ -584,7 +599,7 @@ def derive_snapshot(accounts_map):
     entries[accounts_map["fee_config"]] = account(
         accounts_map["fee_config"],
         "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ",
-        1_000_000, fee_config_data())
+        1_000_000, fee_config if fee_config is not None else fee_config_data())
     return SourceSnapshot(
         accounts=entries, provider_ids=PROVIDERS, provider_slots=(500, 501))
 
@@ -623,6 +638,31 @@ class CurveFeeScheduleDerivationTests(unittest.TestCase):
             mint_data=bytes(mint_data), mint_owner=TOKEN_PROGRAM,
             epoch=700, slot=500, trader=OWNER, observed_at=NOW)
         self.assertEqual(schedule.token_program, "spl_token")
+        self.assertEqual(schedule.protocol_fee_bps, 95)
+        self.assertEqual(schedule.creator_fee_bps, 30)
+        # The live curve FeeConfig declares lp=0 (design doc §5.4):
+        # the curve program charges no lp fee on either leg. The
+        # 20 bps lp this assertion used to expect came from a
+        # fixture modelled on the PumpSwap FeeConfig, a different
+        # account where the lp fee is real.
+        self.assertEqual(schedule.lp_fee_bps, 0)
+
+    def test_derive_passes_through_declared_lp_fee(self):
+        # The derivation is evidence-driven pass-through, NOT a
+        # hardcoded zero: if the curve FeeConfig ever declares an
+        # lp fee, the derived schedule must carry it (and the
+        # landed accounting must then be re-verified before that
+        # component is trusted — design doc §5.4). This synthetic
+        # lp-bearing config is not a chain claim; the live account
+        # declares lp=0 (the fee_config_data default).
+        accounts_map = curve_account_map(MINT, OWNER)
+        mint_data = bytearray(82)
+        mint_data[36:44] = (1_000_000_000_000_000).to_bytes(8, "little")
+        schedule = derive_curve_fee_schedule(
+            derive_snapshot(accounts_map, fee_config=fee_config_data(lp=20)),
+            accounts_map,
+            mint_data=bytes(mint_data), mint_owner=TOKEN_PROGRAM,
+            epoch=700, slot=500, trader=OWNER, observed_at=NOW)
         self.assertEqual(schedule.protocol_fee_bps, 95)
         self.assertEqual(schedule.creator_fee_bps, 30)
         self.assertEqual(schedule.lp_fee_bps, 20)
