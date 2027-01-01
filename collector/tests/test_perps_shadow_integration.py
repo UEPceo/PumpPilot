@@ -121,7 +121,8 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "max_aggregate_notional_usd=3000, "
                 "max_realized_loss_usd=250, "
                 "aggressive_enabled=FALSE, aggressive_leverage=2, "
-                "cohort_started_at=NULL, cohort_max_entries=NULL "
+                "cohort_started_at=NULL, cohort_max_entries=NULL, "
+                "cohort_first_position_id=NULL "
                 "WHERE id=1")
 
     async def asyncTearDown(self):
@@ -311,14 +312,20 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["status"], "ok")
         self.assertEqual(summary["entered"], [])
         self.assertLess(summary["realized_net_usd"], Decimal("-0.05"))
-        # The cohort starts at `later` (the sealed position was
-        # opened before it, so it is not the cohort's). Tighten
-        # the cap below the domain loss: the cohort's realized is
-        # still zero, so the switch must stay silent.
+        # The cohort starts at `later`; its boundary is the next
+        # position id (the sealed position sits below it, so it
+        # is not the cohort's). Tighten the cap below the domain
+        # loss: the cohort's realized is still zero, so the
+        # switch must stay silent.
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE perps_shadow_mode SET cohort_started_at=$1, "
-                "max_realized_loss_usd=0.05 WHERE id=1", later)
+                "cohort_first_position_id = ("
+                "  SELECT coalesce(max(position_id), 0) + 1 FROM ("
+                "    SELECT position_id FROM perps_shadow_positions "
+                "    UNION ALL "
+                "    SELECT position_id FROM perps_shadow_outcomes) s"
+                "), max_realized_loss_usd=0.05 WHERE id=1", later)
             for k in (1, 2):
                 await _insert_snapshot(
                     conn, "ONDO", later + timedelta(minutes=5 * k),
@@ -368,7 +375,12 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         async with self.pool.acquire() as conn:
             await conn.execute(
                 "UPDATE perps_shadow_mode SET cohort_started_at=$1, "
-                "cohort_max_entries=1 WHERE id=1",
+                "cohort_first_position_id = ("
+                "  SELECT coalesce(max(position_id), 0) + 1 FROM ("
+                "    SELECT position_id FROM perps_shadow_positions "
+                "    UNION ALL "
+                "    SELECT position_id FROM perps_shadow_outcomes) s"
+                "), cohort_max_entries=1 WHERE id=1",
                 now - timedelta(hours=1))
             entry_time = await _seed_confirmed_shock(conn, now=now)
         summary = await ps.run_shadow_cycle(self.pool, entry_time)
@@ -396,6 +408,31 @@ class PerpsShadowIntegrationTests(unittest.IsolatedAsyncioTestCase):
             count = await conn.fetchval(
                 "SELECT count(*) FROM perps_shadow_positions")
             self.assertEqual(count, 0)
+
+    async def test_cohort_membership_by_position_id_not_entry_time(self):
+        # Migration 176 regression: a position's entry_time is
+        # its fill snapshot's observed_at, which lags the entry
+        # decision by up to a collection cadence. A position
+        # decided after activation whose entry_time falls BEFORE
+        # cohort_started_at is still the cohort's, because
+        # membership is by position id.
+        now = T0
+        async with self.pool.acquire() as conn:
+            entry_time = await _seed_confirmed_shock(conn, now=now)
+            await conn.execute(
+                "UPDATE perps_shadow_mode SET cohort_started_at=$1, "
+                "cohort_first_position_id = ("
+                "  SELECT coalesce(max(position_id), 0) + 1 FROM ("
+                "    SELECT position_id FROM perps_shadow_positions "
+                "    UNION ALL "
+                "    SELECT position_id FROM perps_shadow_outcomes) s"
+                "), cohort_max_entries=100 WHERE id=1",
+                entry_time + timedelta(hours=1))
+        summary = await ps.run_shadow_cycle(self.pool, entry_time)
+        entered = [e for e in summary["entered"]
+                   if e["strategy"] == "premium_reversion"]
+        self.assertEqual(len(entered), 1)
+        self.assertEqual(summary["cohort_entries"], 1)
 
     async def test_loop_exits_while_mode_disabled(self):
         async with self.pool.acquire() as conn:
