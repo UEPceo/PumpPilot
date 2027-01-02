@@ -9014,6 +9014,10 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 "cooldown_remaining_seconds=%.2f "
                 "rate_limit_429_events=%s decode_background_ratio=%s "
                 "hot_decode_grants_last_60s=%s hot_decode_cap_per_minute=%s "
+                "origin_priority_enabled=%s "
+                "origin_priority_grants_last_60s=%s "
+                "origin_priority_cap_per_minute=%s "
+                "deadline_expired=%s caller_deadline_expired=%s "
                 "caller_slot_grants=%s caller_wait_seconds_total=%s "
                 "caller_wait_seconds_max=%s "
                 "global_pacing_configured=%s global_reservations=%s "
@@ -9028,6 +9032,17 @@ async def rpc_capacity_diagnostics_loop() -> None:
                 item["decode_background_ratio"],
                 item["hot_decode_grants_last_60s"],
                 item["hot_decode_cap_per_minute"],
+                # Origin-fetch priority (2027-01-02): the snapshot
+                # carried deadline_expired per caller all along but
+                # the log dropped it, so the origin class's queue
+                # deaths had to be counted from warning lines; the
+                # priority's own grants/cap ride the same line so
+                # its effect is separable in production logs.
+                item.get("origin_priority_enabled"),
+                item.get("origin_priority_grants_last_60s"),
+                item.get("origin_priority_cap_per_minute"),
+                item.get("deadline_expired"),
+                item.get("caller_deadline_expired"),
                 item["caller_slot_grants"],
                 item["caller_wait_seconds_total"],
                 item["caller_wait_seconds_max"],
