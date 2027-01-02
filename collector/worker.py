@@ -6753,7 +6753,10 @@ async def _launch_repair_attempt(
         )
         completeness = outcome["completeness"] if outcome else None
         decode_status = outcome["decode_status"] if outcome else None
-        retry_exhausted = bool(outcome["retry_exhausted"]) if outcome else False
+        retry_exhausted = (
+            bool(outcome["retry_exhausted"])
+            if outcome is not None and "retry_exhausted" in outcome
+            else False)
         if decode_status in ("pending", "transaction_unavailable"):
             # Dual hydration has not settled: a completeness flag
             # written by an earlier single view is not quorum
