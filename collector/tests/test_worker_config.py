@@ -878,9 +878,12 @@ class ProviderSourceBackfillTests(unittest.IsolatedAsyncioTestCase):
         coverage_query, coverage_args = pool.connection.queries[0]
         self.assertEqual(coverage_args[0], 12)
         self.assertIn("collector_mint_slot_pairs", coverage_query)
-        self.assertIn("r.signature=pairs.signature", coverage_query)
-        self.assertIn("r.program_id=pairs.program_id", coverage_query)
-        self.assertIn("r.slot=pairs.slot", coverage_query)
+        # 2027-01-02 simultaneity scheduling: the pair CTE is named
+        # pair_set; the ranked per-signature winners are aliased
+        # pairs in the outer select. The pair-exact join is unchanged.
+        self.assertIn("r.signature=pair_set.signature", coverage_query)
+        self.assertIn("r.program_id=pair_set.program_id", coverage_query)
+        self.assertIn("r.slot=pair_set.slot", coverage_query)
         self.assertIn("cov.complete=FALSE", coverage_query)
         self.assertIn("'awaiting_engine_input','awaiting_evidence'",
                       coverage_query)
