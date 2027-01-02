@@ -3782,7 +3782,7 @@ COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
               COALESCE(pool.unique_buyers_5m,0) DESC,
               pool.preselection_score DESC NULLS LAST, pool.mint ASC
      LIMIT 8
-   ), pairs AS MATERIALIZED (
+   ), pair_set AS MATERIALIZED (
      SELECT pair.mint, pair.slot, pair.signature, pair.program_id,
             cand.candidate_state, cand.pair_rows_remaining,
             CASE WHEN COALESCE(cand.unique_buyers_5m,0)>=20
@@ -3797,30 +3797,74 @@ COVERAGE_PAIR_CLAIM_SQL = f"""WITH cand_pool AS MATERIALIZED (
        ON cov.mint=pair.mint AND cov.slot=pair.slot
       AND cov.complete=FALSE
    )
+   -- Simultaneity scheduling (2027-01-02): the batch now counts
+   -- signatures, not rows, and spends its first attempts where the
+   -- dual decode is cheapest to complete. Measured on production
+   -- the same morning: of 2,102 distinct pair signatures of the
+   -- gapped mints touched in 6 h, 225 already held BOTH providers'
+   -- hydrated transactions (raw_transaction stored, so an attempt
+   -- needs no RPC fetch at all) and 571 held one view (one fetch),
+   -- yet only ~13 % of pair rows had ever been attempted and ~1 %
+   -- were terminal: the LIMIT counted rows, both provider rows of
+   -- one signature consumed two batch slots while the per-signature
+   -- lease lets only one attempt run, and the ranking ignored the
+   -- stored views the decode path already reuses
+   -- (load_prehydrated_provider_transactions). The ranked subquery
+   -- keeps one row per (signature, slot) -- the row whose own
+   -- provider view is missing first, so a successful single fetch
+   -- both stores and completes the pair -- and the outer order
+   -- ranks stored_views DESC inside the unchanged tiers, so
+   -- zero-fetch signatures close before one-fetch ones and
+   -- one-fetch before two-fetch. Same batch (12), same candidate
+   -- pool, same eligibility, backoff and gates -- claim order and
+   -- batch accounting only.
    SELECT r.id,r.provider_id,r.signature,r.slot,r.received_at
-   FROM pairs
-   -- Exact provider join: (provider_id, signature, program_id)
-   -- is the unique index; provider_id=ANY(...) forced bitmap
-   -- signature+slot scans per pair (7.4 s measured) instead of
-   -- index probes (0.11 s measured, 2026-12-25).
-   CROSS JOIN unnest($2::text[]) AS prov(provider_id)
-   JOIN collector_raw_notifications r
-     ON r.provider_id=prov.provider_id
-    AND r.signature=pairs.signature
-    AND r.program_id=pairs.program_id
-    AND r.slot=pairs.slot
-   WHERE r.decode_status IN ('pending','transaction_unavailable')
-     AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
-     AND NOT (r.id = ANY($3::bigint[]))
-     AND NOT (r.signature = ANY($4::text[]))
-     AND (
-       r.last_decode_attempt_at IS NULL
-       OR r.last_decode_attempt_at < now() - make_interval(
-            secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
-          )
-     )
+   FROM (
+     SELECT r.id AS claim_id,
+            pair_set.near_gate_tier, pair_set.hot_tier,
+            pair_set.pair_rows_remaining, pair_set.mint, pair_set.slot,
+            (SELECT count(DISTINCT v.provider_id)
+               FROM collector_raw_notifications v
+              WHERE v.signature=r.signature AND v.slot=r.slot
+                AND v.provider_id=ANY($2::text[])
+                AND v.raw_transaction IS NOT NULL) AS stored_views,
+            ROW_NUMBER() OVER (
+              PARTITION BY r.signature, r.slot
+              ORDER BY
+                CASE WHEN EXISTS (
+                  SELECT 1 FROM collector_raw_notifications v
+                   WHERE v.provider_id=r.provider_id
+                     AND v.signature=r.signature AND v.slot=r.slot
+                     AND v.raw_transaction IS NOT NULL)
+                     THEN 1 ELSE 0 END ASC,
+                r.provider_id ASC, r.received_at ASC, r.id ASC
+            ) AS signature_rank
+     FROM pair_set
+     -- Exact provider join: (provider_id, signature, program_id)
+     -- is the unique index; provider_id=ANY(...) forced bitmap
+     -- signature+slot scans per pair (7.4 s measured) instead of
+     -- index probes (0.11 s measured, 2026-12-25).
+     CROSS JOIN unnest($2::text[]) AS prov(provider_id)
+     JOIN collector_raw_notifications r
+       ON r.provider_id=prov.provider_id
+      AND r.signature=pair_set.signature
+      AND r.program_id=pair_set.program_id
+      AND r.slot=pair_set.slot
+     WHERE r.decode_status IN ('pending','transaction_unavailable')
+       AND r.retry_exhausted=FALSE AND r.decode_attempts < 20
+       AND NOT (r.id = ANY($3::bigint[]))
+       AND NOT (r.signature = ANY($4::text[]))
+       AND (
+         r.last_decode_attempt_at IS NULL
+         OR r.last_decode_attempt_at < now() - make_interval(
+              secs => LEAST(300.0, 30.0 * power(2.0, LEAST(r.decode_attempts, 4)))
+            )
+       )
+   ) pairs
+   JOIN collector_raw_notifications r ON r.id=pairs.claim_id
+   WHERE pairs.signature_rank=1
    ORDER BY pairs.near_gate_tier ASC, pairs.hot_tier ASC,
-            pairs.pair_rows_remaining ASC,
+            pairs.pair_rows_remaining ASC, pairs.stored_views DESC,
             r.last_decode_attempt_at ASC NULLS FIRST,
             pairs.mint ASC, pairs.slot ASC,
             CASE WHEN EXISTS (
