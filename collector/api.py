@@ -1616,6 +1616,30 @@ def _mono_provider_candle_suffix(rows, minimum: int = 35):
     return rows
 
 
+def _ohlcv_missing_reason(*, candle_count: int, provider_consistent: bool,
+                          fetches_fresh: bool,
+                          history_complete: bool) -> str | None:
+    """Name why the OHLCV component is not available, truthfully.
+
+    The empty case used to fall into the provenance bucket: with zero
+    candles the provider set is empty, so consistency read as False
+    and the reason claimed "mixed_or_missing_candle_provider_
+    provenance" for a pair the GeckoTerminal poller simply never
+    covered. Production census 2027-01-02: 299 of 300 sampled mints
+    carrying that reason had ZERO rows in collector_ohlcv_candles.
+    Diagnostic metadata only -- no gate reads this string.
+    """
+    if candle_count == 0:
+        return "no_candles_for_pair"
+    if not provider_consistent:
+        return "mixed_or_missing_candle_provider_provenance"
+    if not fetches_fresh:
+        return "stale_candle_provider_provenance"
+    if not history_complete:
+        return "insufficient_or_gapped_closed_candles"
+    return None
+
+
 async def internal_ohlcv_candles(request: web.Request) -> web.Response:
     """HMAC-authenticated OHLCV history for the private paper supervisor."""
     raw = await request.read()
@@ -6888,13 +6912,11 @@ async def _internal_strategy_input_evidence_uncached(
                 "fetched_at_ms": int(row["fetched_at"].timestamp() * 1000),
             } for row in ordered_candles],
         },
-        "missing_reason": (
-            "mixed_or_missing_candle_provider_provenance"
-            if not candle_provider_consistent else
-            "stale_candle_provider_provenance"
-            if not candle_fetches_fresh else
-            "insufficient_or_gapped_closed_candles"
-            if not candle_history_complete else None
+        "missing_reason": _ohlcv_missing_reason(
+            candle_count=len(ordered_candles),
+            provider_consistent=candle_provider_consistent,
+            fetches_fresh=candle_fetches_fresh,
+            history_complete=candle_history_complete,
         ),
     }
 
