@@ -6186,6 +6186,27 @@ def launch_repair_complete_reason(lr_b: bool) -> str:
     return "complete_launch_lr_b" if lr_b else "complete_launch"
 
 
+def launch_repair_origin_decode_outcome(
+        decode_status: str, retry_exhausted: bool) -> tuple[str, bool]:
+    """(reason, terminal) for an origin decode that has not settled.
+
+    A raw row whose decode attempts are exhausted is a permanent
+    fact: mark_decode_attempt_started refuses it forever and no code
+    path resets decode_attempts/retry_exhausted, so re-attempting
+    the origin can never settle the pair -- the mint would ride the
+    geometric backoff to the generic 8-failure terminal carrying a
+    "transient" label that measurement has already falsified
+    (2027-01-02 census: origin rows pending since 2026-12-18).
+    Classify it terminal at once, under its own reason prefix so
+    the series stays separable from both the transient series and
+    the generic failure terminal. Non-exhausted rows keep the
+    transient path unchanged: a provider view can still land.
+    """
+    if retry_exhausted:
+        return (f"origin_decode_exhausted_{decode_status}", True)
+    return (f"origin_decode_transient_{decode_status}", False)
+
+
 def launch_repair_lr_b_spare_slot(
         selected_count: int, batch: int, attempt_reasons,
         mature_selected: bool) -> bool:
@@ -6724,7 +6745,7 @@ async def _launch_repair_attempt(
                       "completed": False, "pages": progress["pages"]}
     async with pool.acquire() as conn:
         outcome = await conn.fetchrow(
-            """SELECT l.completeness, r.decode_status
+            """SELECT l.completeness, r.decode_status, r.retry_exhausted
                FROM (SELECT $1::text AS mint) m
                LEFT JOIN token_launches l ON l.mint=m.mint
                LEFT JOIN collector_raw_notifications r ON r.id=$2""",
@@ -6732,24 +6753,32 @@ async def _launch_repair_attempt(
         )
         completeness = outcome["completeness"] if outcome else None
         decode_status = outcome["decode_status"] if outcome else None
+        retry_exhausted = bool(outcome["retry_exhausted"]) if outcome else False
         if decode_status in ("pending", "transaction_unavailable"):
             # Dual hydration has not settled: a completeness flag
             # written by an earlier single view is not quorum
-            # evidence (batch 9). Transient, never complete_launch.
+            # evidence (batch 9). Transient, never complete_launch --
+            # unless the raw row's decode attempts are exhausted, in
+            # which case no future attempt can settle it either and
+            # the outcome is terminal under its own reason.
+            reason, terminal = launch_repair_origin_decode_outcome(
+                decode_status, retry_exhausted)
             await conn.execute(
                 """UPDATE launch_repair_progress
                    SET last_reason=$2, updated_at=now()
                    WHERE mint=$1""",
-                mint, f"origin_decode_transient_{decode_status}",
+                mint, reason,
             )
             # Persisted geometric backoff; the conn block above only
             # names the reason, the outcome recorder owns timing.
-            attempt_result["reason"] = (
-                f"origin_decode_transient_{decode_status}")
-            await _record_launch_repair_outcome(
-                pool, mint,
-                reason=f"origin_decode_transient_{decode_status}",
-                failure=True)
+            attempt_result["reason"] = reason
+            if terminal:
+                await _record_launch_repair_outcome(
+                    pool, mint, reason=reason, failure=True,
+                    terminal_status="failed", defer_seconds=0)
+            else:
+                await _record_launch_repair_outcome(
+                    pool, mint, reason=reason, failure=True)
         elif completeness == "complete":
             # LR-B completions write their own reason so the main
             # path's 'complete_launch' finalisation series stays
