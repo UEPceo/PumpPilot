@@ -273,6 +273,14 @@ REQUIRED_SCHEMA_COLUMNS = (
     ("launch_repair_progress", "next_attempt_at"),
     ("launch_repair_progress", "last_attempt_at"),
     ("launch_repair_progress", "failed_reason"),
+    # LR-B anticipatory pre-repair (migration 177): the repair loop
+    # logs every LR-B attempt and reads the hourly cap from this
+    # table, so it must never start pre-177 and silently lose the
+    # attribution (or the cap) the experiment is judged by.
+    ("launch_repair_lr_b_attempts", "mint"),
+    ("launch_repair_lr_b_attempts", "attempted_at"),
+    ("launch_repair_lr_b_attempts", "outcome_reason"),
+    ("launch_repair_lr_b_attempts", "completed"),
     # Batch 12 (migration 153): ticket queue, provider views,
     # signature lease, delta views, demand shadow.
     ("rpc_slot_tickets", "ticket_id"),
