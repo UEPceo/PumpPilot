@@ -6127,6 +6127,98 @@ def launch_repair_is_deterministic(reason: str) -> bool:
             return False
         return 400 <= status < 500 and status != 429
     return False
+
+
+# LR-B anticipatory pre-repair (pre-registered 2027-01-02, daily-work
+# measurement spot-launch-repair-medicion-2027-01-02): the main path's
+# budget is devoured by a dozen "monster" mints paging 122k-993k
+# signatures that never complete (finalisations fell 319/371 on
+# 26/27 Dec to 42/1/0), while the cheap class -- young mints whose
+# create is already decoded, so the batch-9 shortcut completes the
+# launch with ZERO signature pages -- sits at ~1,189 mints and is
+# only reached after every mature candidate. LR-B pre-repairs that
+# class ahead of time so that if a young mint later matures or heats
+# up, its launch is already complete instead of joining the monster
+# queue at the worst moment. Hard bounds from the pre-registration:
+# at most ONE attempt per hour; only in a poll where a slot is left
+# without a consumed grant (defer by slot_wait_timeout /
+# rpc_global_pacing_unavailable), or the batch came back short, or
+# no mature candidate was due in the poll; zero extra pages (the
+# candidate SQL only admits the shortcut shape); and the main
+# path's total budget does not grow -- the origin decode consumes
+# its usual grant, like any repair attempt, and the hourly cap
+# bounds LR-B to ~0.8 % of daily attempts. LR-B never touches the
+# router: a young mint with a complete launch still ranks below
+# mature ones there (the 2026-12-18 lesson: the harm was promotion
+# to hot, not the repair itself). Attribution is kept separate from
+# the main path by construction: every LR-B attempt is logged in
+# launch_repair_lr_b_attempts (migration 177) BEFORE it runs, and an
+# LR-B completion writes last_reason='complete_launch_lr_b', never
+# 'complete_launch', so the simultaneity-claim remeasurement keeps
+# counting main-path finalisations exactly as before.
+LAUNCH_REPAIR_LR_B_MIN_INTERVAL_SECONDS = 3600
+LAUNCH_REPAIR_LR_B_NO_GRANT_REASONS = frozenset({
+    "slot_wait_timeout", "rpc_global_pacing_unavailable",
+})
+LAUNCH_REPAIR_LR_B_FETCH_LIMIT = 4
+
+
+def launch_repair_lr_b_enabled(environ: dict | None = None) -> bool:
+    """Env master switch for LR-B; default on (pre-registered).
+
+    Anything but an explicit false value keeps it on, mirroring the
+    graduated-shadow switch convention; the switch only stops the
+    LR-B block from running at all, it never changes its bounds.
+    """
+    raw = (environ or os.environ).get("COLLECTOR_LAUNCH_REPAIR_LR_B")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"false", "0", "no", "off"}
+
+
+def launch_repair_complete_reason(lr_b: bool) -> str:
+    """last_reason written when a repair attempt completes a launch.
+
+    LR-B completions carry their own reason so finalisation counts
+    for the main path ('complete_launch') stay attributable to the
+    main path alone.
+    """
+    return "complete_launch_lr_b" if lr_b else "complete_launch"
+
+
+def launch_repair_lr_b_spare_slot(
+        selected_count: int, batch: int, attempt_reasons,
+        mature_selected: bool) -> bool:
+    """True when a poll may host an LR-B pre-repair.
+
+    The pre-registered trigger, any of: the batch came back short
+    (a slot had no due candidate at all); no mature candidate was
+    due in the poll (the selection holds only young mints -- in the
+    measured regime the awaiting pool is almost all young, so this
+    is the common case and the hourly cap is what actually bounds
+    LR-B); or one of the poll's attempts deferred without consuming
+    a grant (pacing/slot-wait deferrals are recorded failure=False
+    with a 30 s defer precisely because no grant was spent).
+    """
+    if selected_count < batch:
+        return True
+    if not mature_selected:
+        return True
+    return any(reason in LAUNCH_REPAIR_LR_B_NO_GRANT_REASONS
+               for reason in attempt_reasons)
+
+
+def launch_repair_lr_b_due(last_attempt_at, now) -> bool:
+    """Hourly cap: at most one LR-B attempt per hour, persisted.
+
+    last_attempt_at is the max(attempted_at) of the LR-B log table
+    (None before the first attempt), so restarts and deploys cannot
+    reset the cap.
+    """
+    if last_attempt_at is None:
+        return True
+    return (now - last_attempt_at).total_seconds() \
+        >= LAUNCH_REPAIR_LR_B_MIN_INTERVAL_SECONDS
 PUMP_PROGRAM_ID = "6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P"
 PUMPSWAP_PROGRAM_ID = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA"
 
@@ -6452,8 +6544,17 @@ async def _launch_repair_attempt(
     pool, session: aiohttp.ClientSession, resolver: Provider,
     provider_map: dict, registry: dict, row,
     paging_provider: Provider | None = None,
-) -> None:
-    """One mint's repair attempt; failures stay inside this mint."""
+    lr_b: bool = False,
+) -> dict:
+    """One mint's repair attempt; failures stay inside this mint.
+
+    Returns {"reason", "completed", "pages"} for the caller's
+    accounting (the repair loop's LR-B spare-slot detection and the
+    LR-B attempt log). With lr_b=True the attempt is an LR-B
+    pre-repair: identical mechanics, but a completion is recorded
+    as 'complete_launch_lr_b' so it never mixes into the main
+    path's finalisation counts.
+    """
     mint = row["mint"]
     # Resume from the persisted cursor; first attempt anchors at the
     # earliest decoded event we already hold, which is itself a
@@ -6482,11 +6583,23 @@ async def _launch_repair_attempt(
                               row["created_anchor_slot"])
     except (KeyError, TypeError):
         created_anchor = None
-    if created_anchor is not None and oldest is None:
+    if created_anchor is not None and (oldest is None or lr_b):
         # Batch 9 shortcut: the create event is already decoded
         # (only blockTime/completeness missing); decode it dual
         # directly with zero signature pages instead of paging
         # the whole history to rediscover it.
+        # LR-B (pre-registered 2027-01-02): its candidate SQL only
+        # admits mints whose create is already decoded, so an LR-B
+        # attempt always takes this shortcut -- even though the
+        # generic anchor above also resolved an `oldest` (paging
+        # from the anchor would spend a signature page just to
+        # rediscover that nothing predates the create, and for a
+        # late-observed mint could page far more). The dual decode
+        # below applies the same evidence bar either way, and if
+        # the anchored create is not a usable Pump create the
+        # terminal outcome is the same one the main path reaches
+        # after paging to it. Main-path attempts (lr_b=False) keep
+        # the batch-9 condition exactly.
         progress = {
             "status": "origin_reached",
             "reason": "created_anchor_shortcut",
@@ -6544,7 +6657,8 @@ async def _launch_repair_attempt(
             # Healthy paging advance: due next poll, streak cleared.
             await _record_launch_repair_outcome(
                 pool, mint, reason=progress["reason"], failure=False)
-        return
+        return {"reason": progress["reason"], "completed": False,
+                "pages": progress["pages"]}
     new_oldest = progress["oldest"]
     if new_oldest is None:
         LOG.info(
@@ -6553,7 +6667,8 @@ async def _launch_repair_attempt(
         await _record_launch_repair_outcome(
             pool, mint, reason="no_successful_signature",
             failure=True, deterministic=True)
-        return
+        return {"reason": "no_successful_signature",
+                "completed": False, "pages": progress["pages"]}
     signature, slot = new_oldest
     try:
         # Batch 18: register before storing so the pending claim
@@ -6573,7 +6688,8 @@ async def _launch_repair_attempt(
                 await _record_launch_repair_outcome(
                     pool, mint, reason="raw_notification_not_stored",
                     failure=True)
-                return
+                return {"reason": "raw_notification_not_stored",
+                        "completed": False, "pages": progress["pages"]}
             result = await decode_and_persist(
                 pool, session, resolver, raw_id, signature, slot,
                 datetime.now(timezone.utc), registry,
@@ -6588,7 +6704,8 @@ async def _launch_repair_attempt(
             await _record_launch_repair_outcome(
                 pool, mint, reason="origin_decode_lease_held",
                 failure=False, defer_seconds=30)
-            return
+            return {"reason": "origin_decode_lease_held",
+                    "completed": False, "pages": progress["pages"]}
     except Exception as exc:
         # Origin reached but the decode itself failed (DB timeout,
         # hydration error). This is transient evidence, not proof
@@ -6601,7 +6718,10 @@ async def _launch_repair_attempt(
             mint[:8], reason)
         await _record_launch_repair_outcome(
             pool, mint, reason=reason, failure=True)
-        return
+        return {"reason": reason, "completed": False,
+                "pages": progress["pages"]}
+    attempt_result = {"reason": "origin_not_complete_launch",
+                      "completed": False, "pages": progress["pages"]}
     async with pool.acquire() as conn:
         outcome = await conn.fetchrow(
             """SELECT l.completeness, r.decode_status
@@ -6624,19 +6744,27 @@ async def _launch_repair_attempt(
             )
             # Persisted geometric backoff; the conn block above only
             # names the reason, the outcome recorder owns timing.
+            attempt_result["reason"] = (
+                f"origin_decode_transient_{decode_status}")
             await _record_launch_repair_outcome(
                 pool, mint,
                 reason=f"origin_decode_transient_{decode_status}",
                 failure=True)
         elif completeness == "complete":
+            # LR-B completions write their own reason so the main
+            # path's 'complete_launch' finalisation series stays
+            # purely main-path (attribution, migration 177 log).
+            attempt_result["reason"] = launch_repair_complete_reason(
+                lr_b)
+            attempt_result["completed"] = True
             await conn.execute(
                 """UPDATE launch_repair_progress
-                   SET last_reason='complete_launch',
+                   SET last_reason=$2,
                        consecutive_failures=0, next_attempt_at=NULL,
                        attempt_count=attempt_count+1,
                        last_attempt_at=now(), updated_at=now()
                    WHERE mint=$1""",
-                mint,
+                mint, attempt_result["reason"],
             )
         else:
             # Terminal decode, no complete launch: the oldest
@@ -6644,6 +6772,9 @@ async def _launch_repair_attempt(
             # without launch evidence). Batch 10: terminal 'failed',
             # never recycled by a 600 s timer into re-paging and
             # re-decoding the same origin forever.
+            attempt_result["reason"] = (
+                f"origin_{decode_status or 'unknown'}"
+                "_not_complete_launch")
             await _record_launch_repair_outcome(
                 pool, mint,
                 reason=(f"origin_{decode_status or 'unknown'}"
@@ -6655,6 +6786,7 @@ async def _launch_repair_attempt(
         "completeness_after=%s decode_status=%s",
         mint[:8], signature[:10], slot, completeness, decode_status,
     )
+    return attempt_result
 
 
 # Maturity first, then quotable (2026-12-18): repairing a young
@@ -6882,6 +7014,190 @@ LAUNCH_REPAIR_CANDIDATE_SQL = f"""WITH candidates AS (
                                 preselection_score DESC NULLS LAST,
                                 last_seen_at DESC, mint ASC
                        LIMIT 64"""
+
+
+# LR-B candidate (pre-registered 2027-01-02): the best YOUNG mint
+# whose launch the batch-9 shortcut can complete with zero signature
+# pages. Same base pool and evidence predicates as the main repair
+# candidate (awaiting state, not known-nonquotable, launch not
+# complete, progress not terminal, due), narrowed to the cheap
+# class the measurement identified (~1,189 mints): candles below
+# near-maturity (<29, so it can never displace a mature candidate's
+# purpose), the create already decoded (created_anchor present) with
+# no persisted oldest yet -- the shape on which an lr_b=True attempt
+# takes the zero-page shortcut over the created anchor.
+# Documented deviation from the pre-registration's wording, forced
+# by live measurement at implementation time (2027-01-02): the
+# pre-registration described the pick as "quotable and with proven
+# activity", but as ADMISSION filters those two predicates measure
+# empty on this class -- of 1,378 young created-decoded mints in the
+# live pool, 0 were quotable (quote producers only quote near-gate
+# mints, and quotable requires a quote fresher than 120 s) and 0
+# had proven activity (buys_m5 needs a liquid PumpSwap pair, which
+# curve-stage mints do not have, and fresh unique>=20 rides the
+# dual router flow that currently produces ~0). With both as
+# filters LR-B would never fire -- an inert lever -- and a mint
+# already quotable and hot is precisely one the main path's
+# activity jump repairs imminently anyway, which contradicts the
+# pre-registration's own judgement (the fraction of pre-repaired
+# mints that LATER reach maturity/hot with the launch complete).
+# So the cheap class itself is the admission, and activity survives
+# as ordering: closest to maturity first (highest chance of being
+# needed soonest), then proven activity, fresh unique, score,
+# recency. Every hard bound of the pre-registration (hourly cap,
+# spare-slot trigger, zero pages, per-mint-once, budget share) is
+# unchanged. One LR-B attempt per mint, ever: the NOT EXISTS
+# against the LR-B log keeps the experiment's cohort exact (a mint
+# LR-B deferred transiently stays fully eligible for the main path,
+# it is simply not re-attempted by LR-B). Fetches a few rows so the
+# loop can skip a mint the main batch already selected this poll.
+LAUNCH_REPAIR_LR_B_CANDIDATE_SQL = f"""WITH candidates AS (
+                       SELECT q.mint, q.candles_1m_count,
+                              q.unique_buyers_5m, q.unique_buyers_as_of,
+                              q.preselection_score, q.last_seen_at,
+                              p.cursor_signature, p.oldest_signature,
+                              p.oldest_slot, p.pages_scanned,
+                              p.signatures_scanned,
+                              anchor.signature AS anchor_signature,
+                              anchor.slot AS anchor_slot,
+                              created_anchor.signature
+                                AS created_anchor_signature,
+                              created_anchor.slot AS created_anchor_slot,
+                              {ACTIVITY_BUYS_M5_SQL} AS buys_m5,
+                              (q.unique_buyers_as_of
+                                   >= now()-interval '60 seconds'
+                               AND COALESCE(q.unique_buyers_5m,0) >= 20)
+                                  AS fresh_unique_ge20
+                       FROM paper_candidate_queue q
+                       LEFT JOIN token_launches l ON l.mint=q.mint
+                       LEFT JOIN launch_repair_progress p ON p.mint=q.mint
+                       LEFT JOIN LATERAL (
+                           SELECT e.signature, e.slot
+                           FROM collector_decoded_events e
+                           WHERE e.mint=q.mint
+                           ORDER BY e.slot ASC, e.event_index ASC
+                           LIMIT 1
+                       ) anchor ON TRUE
+                       LEFT JOIN LATERAL (
+                           SELECT e.signature, e.slot
+                           FROM collector_decoded_events e
+                           WHERE e.mint=q.mint AND e.relation='created'
+                             AND e.instruction_name<>'create_pool'
+                           ORDER BY e.slot ASC, e.event_index ASC
+                           LIMIT 1
+                       ) created_anchor ON TRUE
+                       WHERE q.candidate_state IN
+                             ('awaiting_engine_input','awaiting_evidence')
+                         AND NOT {KNOWN_NONQUOTABLE_EXISTS_SQL}
+                         AND (l.mint IS NULL OR l.completeness<>'complete')
+                         AND COALESCE(p.status,'paging')
+                               NOT IN ('exhausted','failed')
+                         AND (p.next_attempt_at IS NULL
+                              OR p.next_attempt_at <= now())
+                         AND q.candles_1m_count<{MATURITY_NEAR_CANDLES_1M}
+                         AND created_anchor.signature IS NOT NULL
+                         AND p.oldest_signature IS NULL
+                         AND NOT EXISTS (
+                             SELECT 1 FROM launch_repair_lr_b_attempts b
+                             WHERE b.mint=q.mint)
+                       )
+                       SELECT mint, candles_1m_count,
+                              cursor_signature, oldest_signature,
+                              oldest_slot, pages_scanned,
+                              signatures_scanned, anchor_signature,
+                              anchor_slot, created_anchor_signature,
+                              created_anchor_slot, buys_m5
+                       FROM candidates
+                       ORDER BY candles_1m_count DESC,
+                                buys_m5 DESC NULLS LAST,
+                                (CASE WHEN unique_buyers_as_of
+                                            >= now()-interval '60 seconds'
+                                      THEN unique_buyers_5m END)
+                                  DESC NULLS LAST,
+                                preselection_score DESC NULLS LAST,
+                                last_seen_at DESC, mint ASC
+                       LIMIT {LAUNCH_REPAIR_LR_B_FETCH_LIMIT}"""
+
+
+async def _launch_repair_lr_b_pre_repair(
+    pool, session: aiohttp.ClientSession, resolver: Provider,
+    provider_map: dict, registry: dict, *, exclude_mints,
+) -> None:
+    """At most one LR-B pre-repair, inside a poll with a spare slot.
+
+    The attempt is written to launch_repair_lr_b_attempts BEFORE it
+    runs, so the cohort is exact even if the process dies mid-attempt
+    (a row with outcome_reason NULL marks an interrupted attempt),
+    and the persisted log is what enforces the hourly cap across
+    restarts. The outcome (reason, completion, pages actually
+    consumed -- 0 by construction, recorded so any deviation is
+    visible) is filled in when the attempt returns. Failures stay
+    inside this helper: an LR-B failure must never fail the repair
+    cycle.
+    """
+    try:
+        async with pool.acquire() as conn:
+            last_attempt_at = await conn.fetchval(
+                "SELECT max(attempted_at) "
+                "FROM launch_repair_lr_b_attempts")
+            if not launch_repair_lr_b_due(
+                    last_attempt_at, datetime.now(timezone.utc)):
+                return
+            rows = await conn.fetch(LAUNCH_REPAIR_LR_B_CANDIDATE_SQL)
+        row = next((r for r in rows if r["mint"] not in exclude_mints),
+                   None)
+        if row is None:
+            return
+        mint = row["mint"]
+        async with pool.acquire() as conn:
+            inserted = await conn.execute(
+                """INSERT INTO launch_repair_lr_b_attempts
+                     (mint, candles_1m_count, buys_m5)
+                   VALUES ($1,$2,$3)
+                   ON CONFLICT (mint) DO NOTHING""",
+                mint, row["candles_1m_count"], row["buys_m5"])
+        if inserted != "INSERT 0 1":
+            # Lost a race with another writer (or the mint was
+            # logged between candidate fetch and insert): the
+            # hourly slot stays unconsumed rather than doubling.
+            return
+        try:
+            result = await _launch_repair_attempt(
+                pool, session, resolver, provider_map, registry, row,
+                paging_provider=resolver, lr_b=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOG.warning(
+                "launch_repair_lr_b_mint_failed mint=%s error_type=%s",
+                mint[:8], type(exc).__name__)
+            result = {"reason": (f"repair_attempt_failed_"
+                                 f"{type(exc).__name__}"),
+                      "completed": False, "pages": 0}
+            try:
+                await _record_launch_repair_outcome(
+                    pool, mint, reason=result["reason"], failure=True)
+            except Exception:
+                LOG.warning(
+                    "launch_repair_lr_b_outcome_record_failed mint=%s",
+                    mint[:8])
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE launch_repair_lr_b_attempts
+                   SET outcome_reason=$2, completed=$3, pages_scanned=$4
+                   WHERE mint=$1""",
+                mint, result["reason"], result["completed"],
+                result["pages"])
+        LOG.info(
+            "launch_repair_lr_b_attempt mint=%s candles=%s buys_m5=%s "
+            "reason=%s completed=%s pages=%s",
+            mint[:8], row["candles_1m_count"], row["buys_m5"],
+            result["reason"], result["completed"], result["pages"])
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        LOG.warning("launch_repair_lr_b_failed error_type=%s",
+                    type(exc).__name__)
 
 
 def _hot_activity_env_int(name: str, default: int) -> int:
@@ -8545,6 +8861,10 @@ async def launch_repair_loop(
         LAUNCH_REPAIR_PAGES_PER_ATTEMPT,
         LAUNCH_REPAIR_HTTP_TIMEOUT_SECONDS,
         LAUNCH_REPAIR_SLOT_WAIT_SECONDS)
+    LOG.info(
+        "launch_repair_lr_b enabled=%s min_interval_seconds=%s",
+        launch_repair_lr_b_enabled(),
+        LAUNCH_REPAIR_LR_B_MIN_INTERVAL_SECONDS)
     while True:
         cycle_started = time.monotonic()
         try:
@@ -8568,10 +8888,12 @@ async def launch_repair_loop(
                     row["candles_1m_count"], row["pages_scanned"],
                     row["yield_rank"], row["stub_no_activity"])
 
+            attempt_results: dict = {}
+
             async def attempt(row, paging_provider) -> None:
                 mint = row["mint"]
                 try:
-                    await _launch_repair_attempt(
+                    attempt_results[mint] = await _launch_repair_attempt(
                         pool, session, resolver, provider_map,
                         registry, row,
                         paging_provider=paging_provider)
@@ -8581,6 +8903,10 @@ async def launch_repair_loop(
                     LOG.warning(
                         "launch_repair_mint_failed mint=%s "
                         "error_type=%s", mint[:8], type(exc).__name__)
+                    attempt_results[mint] = {
+                        "reason": (f"repair_attempt_failed_"
+                                   f"{type(exc).__name__}"),
+                        "completed": False, "pages": 0}
                     try:
                         await _record_launch_repair_outcome(
                             pool, mint,
@@ -8596,6 +8922,28 @@ async def launch_repair_loop(
                 await asyncio.gather(*(
                     attempt(row, providers[index % len(providers)])
                     for index, row in enumerate(selected)))
+            # LR-B (pre-registered 2027-01-02): only in a poll the
+            # pre-registration allows -- the batch came back short,
+            # no mature candidate was due, or an attempt deferred
+            # without consuming a grant -- pre-repair one young
+            # cheap mint through the zero-page shortcut, at most
+            # once per hour (the cap is enforced inside from the
+            # persisted LR-B log). Runs after the main batch so it
+            # can never displace or delay a main-path attempt in
+            # the same poll.
+            if launch_repair_lr_b_enabled() and \
+                    launch_repair_lr_b_spare_slot(
+                        len(selected), LAUNCH_REPAIR_BATCH,
+                        [attempt_results.get(row["mint"], {}).get(
+                            "reason")
+                         for row in selected],
+                        mature_selected=any(
+                            row["candles_1m_count"]
+                            >= MATURITY_CANDLES_1M
+                            for row in selected)):
+                await _launch_repair_lr_b_pre_repair(
+                    pool, session, resolver, provider_map, registry,
+                    exclude_mints={row["mint"] for row in selected})
         except asyncio.CancelledError:
             raise
         except Exception as exc:
