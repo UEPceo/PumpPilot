@@ -141,6 +141,70 @@ HOT_ACTIVITY_CALLERS = frozenset(
 HOT_DECODE_CALLERS = frozenset({"hot_activity_decode"})
 DEFAULT_PRIORITY = BACKGROUND_PRIORITY
 
+# Origin-fetch priority for live launch-repair candidates
+# (2027-01-02, operator order: same total consumption, only the
+# relative order inside the ceiling changes). The launch repair
+# loop's origin decode -- caller "launch_repair_decode", produced
+# ONLY by _launch_repair_attempt's decode_and_persist call, so
+# caller == launch_repair_decode is exactly "origin fetch of a
+# candidate the repair selection already proved live" -- fetches
+# the missing provider view of that candidate's origin
+# transaction. It used to compete as plain decode: locally behind
+# the live-intake FIFO and globally at ticket rank 1, behind an
+# unbounded rank-0 evidence stream fed by two processes, so its
+# 45 s deadline expired in queue (rpc_slot_deadline_expired on
+# publicnode, whose queue the evidence consumers saturate) while
+# ~15 live mints waited on exactly that view; the repair path has
+# completed 0 launches/day since 2026-12-29 while the live path
+# completes ~42/day. The lever reorders INSIDE the unchanged
+# per-provider ceiling: a bounded priority turn in the local
+# scheduler (see _choose_waiter) plus ticket rank 0 in the global
+# queue, hard-capped per minute and share-bounded against other
+# grants, so the displaced classes keep every floor they already
+# had. No interval, cap, pacing or quota value changes: total
+# consumption is identical by construction, and the switch below
+# restores the exact previous ordering in one deploy.
+LAUNCH_REPAIR_ORIGIN_CALLER = "launch_repair_decode"
+ORIGIN_PRIORITY_DEFAULT_CAP_PER_MINUTE = 4
+ORIGIN_PRIORITY_DEFAULT_SHARE_DIVISOR = 2
+
+
+def origin_fetch_priority_enabled() -> bool:
+    """Kill switch for the origin-fetch priority (default on).
+
+    Off restores the pre-2027-01-02 ordering exactly: the origin
+    fetch is plain decode locally and ticket rank 1 globally.
+    """
+    raw = os.getenv("COLLECTOR_RPC_LAUNCH_REPAIR_ORIGIN_PRIORITY")
+    if raw is None:
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
+def _origin_priority_cap_per_minute() -> int:
+    raw = os.getenv(
+        "COLLECTOR_RPC_LAUNCH_REPAIR_ORIGIN_PRIORITY_PER_MINUTE")
+    try:
+        cap = int(raw) if raw is not None and raw.strip() else \
+            ORIGIN_PRIORITY_DEFAULT_CAP_PER_MINUTE
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rpc_origin_priority_cap_invalid") from exc
+    if not 1 <= cap <= 40:
+        raise ValueError("rpc_origin_priority_cap_out_of_range")
+    return cap
+
+
+def _origin_priority_share_divisor() -> int:
+    raw = os.getenv("COLLECTOR_RPC_LAUNCH_REPAIR_ORIGIN_PRIORITY_SHARE")
+    try:
+        divisor = int(raw) if raw is not None and raw.strip() else \
+            ORIGIN_PRIORITY_DEFAULT_SHARE_DIVISOR
+    except (TypeError, ValueError) as exc:
+        raise ValueError("rpc_origin_priority_share_invalid") from exc
+    if not 1 <= divisor <= 64:
+        raise ValueError("rpc_origin_priority_share_out_of_range")
+    return divisor
+
 # Alchemy free-tier global gate (operator notice 2026-12-18 13:05 CET:
 # first throughput rate-limit email, ~62k/3M monthly CU, so the limit
 # hit was CU/second, not the monthly cap; no upgrade). Every Alchemy
@@ -205,6 +269,11 @@ class ProviderRateState:
     # anyone else is waiting.
     other_grants_since_evidence: int = EVIDENCE_OTHER_GRANTS_BETWEEN
     hot_grants_since_other: int = 0
+    origin_grant_history: deque = None
+    # Starts saturated like other_grants_since_evidence: the first
+    # origin grant under contention is immediate; afterwards the
+    # share divisor bounds origin to <= 1/(1+divisor) of grants.
+    other_grants_since_origin: int = ORIGIN_PRIORITY_DEFAULT_SHARE_DIVISOR
     caller_slot_grants: dict = None
     caller_wait_seconds_total: dict = None
     caller_wait_seconds_max: dict = None
@@ -241,6 +310,8 @@ class ProviderRateState:
             self.hot_decode_grant_history = deque()
         if self.hot_signature_grant_history is None:
             self.hot_signature_grant_history = deque()
+        if self.origin_grant_history is None:
+            self.origin_grant_history = deque()
         if self.caller_deadline_expired is None:
             self.caller_deadline_expired = {}
         if self.caller_slot_grants is None:
@@ -372,6 +443,16 @@ _GLOBAL_TICKET_DELETE_SQL = (
 
 def _ticket_priority_rank(priority: str, caller: str) -> int:
     if caller in HOT_ACTIVITY_CALLERS:
+        return 0
+    if caller == LAUNCH_REPAIR_ORIGIN_CALLER \
+            and origin_fetch_priority_enabled():
+        # Origin fetch of a live candidate joins the top class in
+        # the cross-process queue. Inside rank 0 its real 45 s
+        # deadline wins the batch-17 EDF ordering against the
+        # 120 s default tickets, and the local per-minute cap
+        # bounds how many such tickets this process can create.
+        # Aging still never crosses class boundaries (batch 15),
+        # so nothing else's rank changes.
         return 0
     return {EVIDENCE_PRIORITY: 0, DECODE_PRIORITY: 1}.get(priority, 2)
 
@@ -666,6 +747,8 @@ def validate_provider_rate_limit_config() -> None:
     _429_cooldown_seconds()
     _background_max_defer_seconds()
     _decode_background_ratio()
+    _origin_priority_cap_per_minute()
+    _origin_priority_share_divisor()
 
 
 def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
@@ -699,6 +782,16 @@ def provider_rate_metrics_snapshot(reset: bool = False) -> list[dict]:
             # cap binding is observable in rpc_capacity (audit v2).
             "hot_decode_grants_last_60s": len(state.hot_decode_grant_history),
             "hot_decode_cap_per_minute": HOT_ACTIVITY_CAP_PER_MINUTE,
+            # Origin-fetch priority usage (2027-01-02): grants in
+            # the last 60 s against the cap, so a binding cap and
+            # the class's deadline expiries (caller_deadline_
+            # expired["launch_repair_decode"] above) are readable
+            # from the same rpc_capacity line.
+            "origin_priority_enabled": origin_fetch_priority_enabled(),
+            "origin_priority_grants_last_60s": len(
+                state.origin_grant_history),
+            "origin_priority_cap_per_minute":
+                _origin_priority_cap_per_minute(),
             "global_pacing_configured": _GLOBAL_PACING_POOL is not None,
             "global_reservations": state.global_reservations,
             "global_wait_seconds_total": round(
@@ -762,6 +855,38 @@ def _fairest_background(state: ProviderRateState,
             / BACKGROUND_CALLER_WEIGHTS.get(waiter.caller, 1.0),
             waiter.requested_at),
     )
+
+
+def _origin_priority_waiter(state: ProviderRateState,
+                            live: list, now: float) -> _SlotWaiter | None:
+    """Oldest origin-fetch waiter when its bounded priority turn is due.
+
+    Due only when the rolling per-minute cap has room AND at least
+    the share divisor's worth of other grants landed since the last
+    origin grant (the counter starts saturated, so the first origin
+    grant under contention is immediate). Not due -> the waiter
+    keeps its plain decode FIFO place below: the priority is a
+    bounded boost inside the same ceiling, never a second queue
+    that could starve or be starved.
+    """
+    if not origin_fetch_priority_enabled():
+        return None
+    origin_waiters = [
+        w for w in live
+        if w.priority == DECODE_PRIORITY
+        and w.caller == LAUNCH_REPAIR_ORIGIN_CALLER]
+    if not origin_waiters:
+        return None
+    while state.origin_grant_history and \
+            state.origin_grant_history[0] < now - 60:
+        state.origin_grant_history.popleft()
+    if len(state.origin_grant_history) \
+            >= _origin_priority_cap_per_minute():
+        return None
+    if state.other_grants_since_origin \
+            < _origin_priority_share_divisor():
+        return None
+    return min(origin_waiters, key=lambda w: w.requested_at)
 
 
 def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
@@ -856,6 +981,20 @@ def _choose_waiter(state: ProviderRateState, now: float) -> _SlotWaiter | None:
             and state.decode_grants_since_background
             >= _decode_background_ratio()):
         return background
+    # Origin-fetch priority turn (2027-01-02): placed AFTER every
+    # hard floor the displaced classes already had -- aged evidence
+    # (pair completion), the signature page, hot decode, and
+    # background's guaranteed ratio turn just above -- and BEFORE
+    # the evidence share turn and the generic decode FIFO, the two
+    # queues the origin fetch used to die behind. Origin grants
+    # count as decode for the background ratio and as "other" for
+    # the evidence share, so both floors keep accruing exactly as
+    # with any other decode grant; evidence additionally keeps its
+    # aged jump ahead of origin, so a starving evidence waiter
+    # still completes first.
+    origin = _origin_priority_waiter(state, live, now)
+    if origin is not None:
+        return origin
     # Hot evidence jumps decode/background so a dual-provider pair
     # samples inside the quorum slot window, share-bounded to one
     # grant per EVIDENCE_OTHER_GRANTS_BETWEEN other grants while
@@ -953,18 +1092,26 @@ async def _run_slot_scheduler(provider_id: str, state: ProviderRateState) -> Non
                     state.hot_decode_grant_history.append(granted_at)
                 if waiter.caller == "hot_activity_signatures":
                     state.hot_signature_grant_history.append(granted_at)
+                if waiter.caller == LAUNCH_REPAIR_ORIGIN_CALLER \
+                        and origin_fetch_priority_enabled():
+                    state.origin_grant_history.append(granted_at)
+                    state.other_grants_since_origin = 0
+                else:
+                    state.other_grants_since_origin += 1
                 state.decode_slot_grants += 1
                 state.decode_grants_since_background += 1
                 state.other_grants_since_evidence += 1
             elif waiter.priority == EVIDENCE_PRIORITY:
                 state.evidence_slot_grants += 1
                 state.other_grants_since_evidence = 0
+                state.other_grants_since_origin += 1
                 state.evidence_grant_history.append(
                     (granted_at, waiter.caller))
             else:
                 state.background_slot_grants += 1
                 state.decode_grants_since_background = 0
                 state.other_grants_since_evidence += 1
+                state.other_grants_since_origin += 1
                 state.background_grant_history.append(
                     (granted_at, waiter.caller))
             state.decode_waiters = sum(
